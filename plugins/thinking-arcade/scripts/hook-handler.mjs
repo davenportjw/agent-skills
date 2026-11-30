@@ -1,4 +1,62 @@
 #!/usr/bin/env node
+/**
+ * Thinking Arcade (Model Invaders) — Multi-Harness Lifecycle Hook Handler
+ * ========================================================================
+ *
+ * Entry point wired by `hooks.json` (Antigravity), `~/.claude/settings.json` (Claude Code),
+ * and `~/.codex/hooks.json` (OpenAI Codex CLI):
+ *
+ *   node ./scripts/hook-handler.mjs <event>
+ *
+ * Where `<event>` is one of:
+ *   `session-start` | `pre-invocation` | `user-prompt-submit` | `pre-tool-use` |
+ *   `post-tool-use` | `permission-request` | `stop` | `subagent-stop`
+ *
+ * ## Stdin Contract (per harness)
+ * Hooks receive a single JSON object on `stdin` and MUST write a single JSON object to `stdout`
+ * (never log plain text to `stdout`, and never exit non-zero on sidecar/UI failures or the host
+ * will surface a hook error and may block execution).
+ *
+ * - **Google Antigravity (camelCase protojson)**:
+ *   - Common: `conversationId`, `workspacePaths[]`, `artifactDirectoryPath`, `lastUserInput`, `cwd`
+ *   - `PreInvocation`: `invocationNum`, `initialNumSteps`
+ *   - `PreToolUse` / `PostToolUse`: `toolCall: { id, name, args }`, `stepIdx`, `error`
+ *   - `Stop`: `fullyIdle` (`false` while background commands/workflows/timers/subagents are running),
+ *     `terminationReason` (`"NO_TOOL_CALL"`, `"USER_CANCELED"`, `"ERROR"`, `"MAX_INVOCATIONS"`, etc.)
+ * - **Claude Code (snake_case)**:
+ *   - `hook_event_name`, `session_id`, `transcript_path`, `tool_name`, `cwd`
+ * - **OpenAI Codex CLI**:
+ *   - `session_id` / `threadId`, `turn_id` / `turnId`, `codex_version`, `toolName`
+ *
+ * ## Stdout Contract (Antigravity)
+ * - `SessionStart`: `{ injectSteps: [{ systemMessage: { systemMessage } }] }`
+ *   (NOTE: `systemMessage.metadata` is omitted by default because some builds panic on map values;
+ *   enable `banner_user_markdown` only on builds known to support `metadata.user_markdown`.)
+ * - `PreInvocation`: `{ injectSteps: [{ ephemeralMessage }] }` only on user prompt starts
+ *   (skipped for mid-turn calls, reactive background-task wakeups, and subagent sessions).
+ * - `PreToolUse` / `Stop`: `{ decision: "allow" }` so this hook observes without blocking.
+ *
+ * ## State Machine & Background Task / Subagent Semantics
+ *   SessionStart                               -> IDLE       (never triggers "Needs you")
+ *   PreInvocation / UserPromptSubmit           -> THINKING   (playable)
+ *   PreToolUse                                 -> TOOL_RUNNING (playable; `ask_question` pauses UI)
+ *   PostToolUse                                -> THINKING   (playable)
+ *   PermissionRequest / Notification           -> WAITING_FOR_APPROVAL (pauses UI)
+ *   Stop (fullyIdle=false, normal termination) -> THINKING   (stays playable when `keep_alive_on_subagents=true`)
+ *   Stop (fullyIdle=true, or abnormal stop)    -> IDLE       (pauses UI & raises "Needs you" for user sessions)
+ *
+ * **Subagent sessions** (Antigravity sessions with explicit `lastUserInput === ""` on non-`SessionStart`
+ * events, explicit `isSubagent`/`parentConversationId`, or Claude Code `SubagentStop`):
+ * - Do NOT count as user prompt starts (no UI pill injection, no window pop, no `ackAttention`).
+ * - Do NOT trigger "Needs you" or focus stealing when they `Stop` (they report back to their parent).
+ * - Still pause the game if they explicitly ask a question (`ask_question`) or need permission approval.
+ *
+ * ## Dual Persistence (Disk + HTTP Sidecar)
+ * Every hook call writes immediately to `~/.config/agent-skills/thinking-arcade-state.json` AND
+ * best-effort POSTs to `http://127.0.0.1:4777/api/event` (auto-spawning `arcade-server.mjs` if down).
+ * Disk is the shared source of truth because Antigravity also runs a separate managed sidecar process
+ * on its own port for the Right Auxiliary Pane that never receives hook POSTs directly.
+ */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,6 +75,21 @@ export const GLOBAL_FLAGS_PATH = path.join(
   'agent-skills',
   'thinking-arcade.json',
 );
+
+/**
+ * Antigravity `Stop.terminationReason` values indicating an abnormal or user-initiated halt.
+ * Even if background tasks are still running (`fullyIdle === false`), these stops must transition
+ * the session to `IDLE` so the user notices the error, cancellation, or budget/step limit.
+ */
+export const ABNORMAL_STOP_REASONS = new Set([
+  'USER_CANCELED',
+  'ERROR',
+  'MAX_INVOCATIONS',
+  'MAX_FORCED_INVOCATIONS',
+  'MAX_TOKEN_BUDGET_EXCEEDED',
+  'TERMINAL_STEP_TYPE',
+  'TERMINAL_CUSTOM_HOOK',
+]);
 
 function readJsonSafe(filePath) {
   try {
@@ -160,11 +233,31 @@ export function focusAntigravityIfGameFront(options = {}) {
   return { cmd: 'osascript', script };
 }
 
-/** True when this event means a conversation now needs the user. */
+/**
+ * Returns true only when this hook event means a user-facing conversation now requires human
+ * attention (used in `display_mode=window` to return macOS focus to Antigravity).
+ *
+ * Returns `false` when:
+ * - `Stop` kept the session active (`transition.state !== 'IDLE'`, e.g., `fullyIdle === false`
+ *   while waiting on background tasks or subagents).
+ * - `Stop` belongs to a subagent session (`transition.isSubagent === true`), since subagents
+ *   report back to their parent agent rather than the user.
+ *
+ * Always returns `true` for `ask_question` and permission prompts (even inside subagents).
+ */
 export function isAttentionEvent(eventArg, transition = {}) {
   const ev = String(eventArg || '').toLowerCase();
-  if (ev === 'stop') return true;
-  if ((ev === 'pre-tool-use' || ev === 'pretooluse') && transition.detail === 'ask_question') return true;
+  if (ev === 'permission-request' || ev === 'permissionrequest' || ev === 'notification') {
+    return true;
+  }
+  if ((ev === 'pre-tool-use' || ev === 'pretooluse') && transition.detail === 'ask_question') {
+    return true;
+  }
+  if (ev === 'stop') {
+    if (transition.isSubagent === true) return false;
+    if (transition.state && transition.state !== 'IDLE') return false;
+    return true;
+  }
   return false;
 }
 
@@ -314,9 +407,23 @@ export function resetArcadeFlags(options = {}) {
 }
 
 /**
- * Normalizes hook stdin across Google Antigravity, Claude Code, and OpenAI Codex CLI.
+ * Normalizes hook `stdin` JSON across Google Antigravity, Claude Code, and OpenAI Codex CLI.
+ *
+ * Key Antigravity nuances handled here:
+ * - `fullyIdle`: present on `Stop`; `false` when background commands, workflows, timers, or
+ *   subagents are still running (defaults to `true` when omitted).
+ * - `isSubagent`: detected from explicit `payload.isSubagent` / `payload.parentConversationId`, or
+ *   on Antigravity when `lastUserInput` is explicitly `""` on any post-startup event (user-driven
+ *   Antigravity conversations always carry a non-empty `lastUserInput` once a turn begins; subagents
+ *   start from a `SYSTEM_MESSAGE` so `lastUserInput` stays `""`). Empty `lastUserInput` on
+ *   `SessionStart` is NOT treated as a subagent because `SessionStart` fires before the first prompt.
+ * - `invocationNum`: Antigravity omits `invocationNum` on invocation 0 in some protojson encodings
+ *   when `initialNumSteps` is present, so missing `invocationNum` + defined `initialNumSteps` maps to `0`.
+ *
+ * @param {string} [rawStdin=''] Raw JSON string read from stdin.
+ * @param {string} [eventArg=''] Optional CLI event name (e.g., `'session-start'`, `'stop'`).
  */
-export function parseMultiHarnessHookStdin(rawStdin = '') {
+export function parseMultiHarnessHookStdin(rawStdin = '', eventArg = '') {
   const trimmed = (rawStdin || '').trim();
   let payload = {};
   if (trimmed) {
@@ -379,6 +486,20 @@ export function parseMultiHarnessHookStdin(rawStdin = '') {
   const lastUserInput =
     typeof payload.lastUserInput === 'string' ? payload.lastUserInput : undefined;
 
+  const evNorm = String(eventArg || payload.hookEventName || payload.hook_event_name || '')
+    .toLowerCase()
+    .trim();
+  const isSessionStart = evNorm === 'session-start' || evNorm === 'sessionstart';
+  const isSubagent =
+    payload.isSubagent === true ||
+    (typeof payload.parentConversationId === 'string' && payload.parentConversationId.trim() !== '') ||
+    evNorm === 'subagent-stop' ||
+    evNorm === 'subagentstop' ||
+    (!isSessionStart &&
+      harness === 'antigravity' &&
+      typeof payload.lastUserInput === 'string' &&
+      payload.lastUserInput.trim() === '');
+
   return {
     harness,
     sessionId,
@@ -391,6 +512,7 @@ export function parseMultiHarnessHookStdin(rawStdin = '') {
     initialNumSteps,
     stepIdx,
     lastUserInput,
+    isSubagent,
     payload,
   };
 }
@@ -420,14 +542,19 @@ export function isHeadlessSession(info = {}, env = process.env) {
 }
 
 /**
- * Maps a lifecycle hook event into the target Thinking Arcade session state:
- *   - 'THINKING'
- *   - 'TOOL_RUNNING'
- *   - 'WAITING_FOR_APPROVAL'
- *   - 'IDLE'
+ * Maps a lifecycle hook event + raw stdin payload into a normalized Thinking Arcade transition:
+ * - `state`: `'THINKING'` | `'TOOL_RUNNING'` | `'WAITING_FOR_APPROVAL'` | `'IDLE'`
+ * - `event`: human-readable event label recorded in session history and UI subtitle
+ * - `isSubagent`: true when the event originated from a background subagent/worker session
+ *
+ * On `Stop`:
+ * - When `fullyIdle === false`, `terminationReason` is not in `ABNORMAL_STOP_REASONS`, and
+ *   `keep_alive_on_subagents === true` (the default), the session stays `THINKING` with event
+ *   `'Stop (Background Tasks)'` so the game does not pause while waiting for reactive wakeup.
+ * - Otherwise transitions to `IDLE` (`event: 'Stop'`).
  */
 export function computeArcadeTransition(eventArg = '', rawStdin = '', flagOptions = {}) {
-  const info = parseMultiHarnessHookStdin(rawStdin);
+  const info = parseMultiHarnessHookStdin(rawStdin, eventArg);
   const headless = isHeadlessSession(info, flagOptions.env || process.env);
   const resolved = resolveArcadeFlags({
     ...flagOptions,
@@ -473,12 +600,23 @@ export function computeArcadeTransition(eventArg = '', rawStdin = '', flagOption
     state = 'WAITING_FOR_APPROVAL';
     eventLabel = 'PermissionRequest';
     detail = 'Waiting for user confirmation';
-  } else if (ev === 'stop' || ev === 'subagent-stop' || ev === 'turn-completed') {
-    // By default (keep_alive_on_subagents === false), always stop the game immediately when the response is done.
-    // If the user explicitly enabled keep_alive_on_subagents === true and fullyIdle is false, keep it running.
-    if (info.fullyIdle === false && flags.keep_alive_on_subagents === true) {
+  } else if (
+    ev === 'stop' ||
+    ev === 'subagent-stop' ||
+    ev === 'subagentstop' ||
+    ev === 'turn-completed'
+  ) {
+    // Antigravity fires Stop with `fullyIdle: false` whenever the model yields its turn to wait
+    // on a background command, workflow, timer, or subagent (reactive wakeup — user not needed).
+    // Abnormal stops (cancel, error, step/token limit) still pause so the user sees them.
+    const isAbnormalStop = ABNORMAL_STOP_REASONS.has(info.terminationReason);
+    if (
+      info.fullyIdle === false &&
+      !isAbnormalStop &&
+      flags.keep_alive_on_subagents === true
+    ) {
       state = 'THINKING';
-      eventLabel = 'Stop (Subagents Running)';
+      eventLabel = 'Stop (Background Tasks)';
       detail = 'Background tasks still active';
     } else {
       state = 'IDLE';
@@ -505,6 +643,8 @@ export function computeArcadeTransition(eventArg = '', rawStdin = '', flagOption
     artifactDirectoryPath: info.artifactDirectoryPath,
     workspaceRoot: info.workspaceRoot,
     fullyIdle: info.fullyIdle,
+    terminationReason: info.terminationReason,
+    isSubagent: info.isSubagent,
     invocationNum: info.invocationNum,
     initialNumSteps: info.initialNumSteps,
     stepIdx: info.stepIdx,
@@ -584,7 +724,14 @@ export function syncArtifactIfPresent(artifactDirectoryPath = '', transition = n
 }
 
 /**
- * Builds the stdout JSON response expected by the calling agent harness.
+ * Builds the `stdout` JSON response expected by the calling agent harness.
+ *
+ * Harness output contract:
+ * - Antigravity `SessionStart`: `{ injectSteps: [{ systemMessage: { systemMessage } }] }`
+ * - Antigravity `PreInvocation`: `{ injectSteps: [{ ephemeralMessage }] }` on user prompt starts
+ *   (skipped entirely for subagents, mid-turn invocations, and `display_mode=off` / `window`).
+ * - Antigravity `PreToolUse` / `Stop`: `{ decision: 'allow' }` (observe-only; never blocks).
+ * - Claude Code / Codex CLI: `{}` (hooks are pure side-effect observers).
  */
 export function buildHookStdout(eventArg = '', transition = {}, options = {}) {
   const ev = (eventArg || '').toLowerCase().trim();
@@ -654,6 +801,12 @@ export function buildHookStdout(eventArg = '', transition = {}, options = {}) {
   //       - 'both': instruct the agent to do both
   //       - 'window': no injected steps; main() opens a standalone app window on prompt start
   //       - 'off': do not inject any UI steps
+  // Subagents report to their parent agent rather than the user; never inject UI mount/reopen
+  // instructions into a subagent's prompt context.
+  if ((ev === 'pre-invocation' || ev === 'preinvocation') && transition.isSubagent === true) {
+    return {};
+  }
+
   const isFollowMode = displayMode === 'inline-follow';
   const isPromptStart =
     options.isPromptStart !== undefined
@@ -753,6 +906,17 @@ export async function notifySidecarDaemon(transition, options = {}) {
   const nextSessions = { ...(disk.sessions || {}) };
   if (transition.sessionId) {
     const prevSess = nextSessions[transition.sessionId] || {};
+    const nextLastUserInput =
+      transition.lastUserInput !== undefined
+        ? transition.lastUserInput
+        : prevSess.lastUserInput;
+    // Once a session carries any non-empty user input, it is a user conversation (never a subagent).
+    const nextIsSubagent =
+      typeof nextLastUserInput === 'string' && nextLastUserInput.trim() !== ''
+        ? false
+        : transition.isSubagent !== undefined
+          ? Boolean(transition.isSubagent)
+          : Boolean(prevSess.isSubagent);
     nextSessions[transition.sessionId] = {
       ...prevSess,
       state: transition.state,
@@ -760,10 +924,8 @@ export async function notifySidecarDaemon(transition, options = {}) {
       detail: transition.detail,
       artifactDirectoryPath:
         transition.artifactDirectoryPath || prevSess.artifactDirectoryPath || '',
-      lastUserInput:
-        transition.lastUserInput !== undefined
-          ? transition.lastUserInput
-          : prevSess.lastUserInput,
+      lastUserInput: nextLastUserInput,
+      isSubagent: nextIsSubagent,
       lastToolStepIdx:
         typeof transition.stepIdx === 'number'
           ? transition.stepIdx
@@ -847,13 +1009,33 @@ export async function notifySidecarDaemon(transition, options = {}) {
 }
 
 /**
- * True when a PreInvocation starts a new user turn. `invocationNum === 0` alone is not reliable
- * (it is not always reset per prompt), so a changed `lastUserInput` or a previously idle session
- * also counts. Prompt starts auto-acknowledge finished conversations so the game resumes.
+ * Returns true when a `PreInvocation` starts a new user-initiated turn.
+ *
+ * Used for three side effects that should ONLY fire when a human submits a prompt:
+ * 1. Auto-acknowledging (`ackAttention`) previously finished conversations so play resumes.
+ * 2. Injecting the one-time UI mount instruction (`display_mode=auxiliary|inline|inline-follow|both`).
+ * 3. Raising/opening the standalone Chrome app window (`display_mode=window`).
+ *
+ * Important edge cases handled here:
+ * - **Subagent sessions** (`transition.isSubagent === true`): always returns `false` so spawning a
+ *   subagent never injects UI pills into its context, opens Chrome, or dismisses user notifications.
+ * - **Reactive wakeups from background tasks**: if the session never went `IDLE` (e.g., it stayed
+ *   `THINKING` after `Stop` with `fullyIdle: false`) and `lastUserInput` is unchanged, returns `false`
+ *   even if Antigravity resets `invocationNum` to `0` on wakeup.
+ * - **Non-resetting `invocationNum`**: some turns keep incrementing `invocationNum`, so a changed
+ *   `lastUserInput` or transitioning from `IDLE` also counts as a prompt start.
  */
 export function isPromptStartEvent(eventArg, transition, prevSession = {}, prevSessionState = 'IDLE') {
   const evNorm = String(eventArg || '').toLowerCase();
   if (evNorm !== 'pre-invocation' && evNorm !== 'preinvocation') return false;
+  if (transition.isSubagent === true) return false;
+  // Session is still active (e.g., mid-turn or waking up from a background task) with the same prompt.
+  const samePromptWhileActive =
+    prevSessionState !== 'IDLE' &&
+    typeof transition.lastUserInput === 'string' &&
+    transition.lastUserInput !== '' &&
+    transition.lastUserInput === prevSession.lastUserInput;
+  if (samePromptWhileActive) return false;
   if (transition.invocationNum === 0) return true;
   if (prevSessionState === 'IDLE') return true;
   return (
@@ -863,6 +1045,20 @@ export function isPromptStartEvent(eventArg, transition, prevSession = {}, prevS
   );
 }
 
+// ---------------------------------------------------------------------------
+// CLI Hook Entry Point (executed by hooks.json / Claude Code / Codex CLI)
+//
+// Execution pipeline (must complete well within the 5s hook timeout):
+//   1. Read JSON hook payload from stdin and normalize into a state transition.
+//   2. Backfill `artifactDirectoryPath` / `sessionId` from disk if omitted by the event.
+//   3. Determine `isPromptStart` (human prompt start vs. mid-turn / wakeup / subagent).
+//   4. Sync the standalone HTML artifact into the conversation's artifact directory (once).
+//   5. Build the harness-specific stdout JSON (`injectSteps` / `{ decision: 'allow' }`).
+//   6. Handle `display_mode=window` side effects (open/raise window on prompt start; return
+//      macOS focus to Antigravity only on real user-attention events).
+//   7. Persist state to disk + best-effort POST to `127.0.0.1:4777/api/event`, then write
+//      stdout JSON cleanly (even if the HTTP POST fails or times out).
+// ---------------------------------------------------------------------------
 const isMain =
   process.argv[1] &&
   fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);

@@ -112,24 +112,40 @@ describe('thinking-arcade plugin (Model Invaders sidecar)', () => {
     expect(toolRun.detail).toBe('run_command');
   });
 
-  it('stops the game immediately on Stop by default even if fullyIdle is false, unless keep_alive_on_subagents is explicitly enabled', () => {
-    const defaultStop = computeArcadeTransition(
+  it('keeps the game active on Stop when fullyIdle is false (background tasks) by default, while pausing on abnormal stops or opt-out', () => {
+    const bgTaskStop = computeArcadeTransition(
       'stop',
-      JSON.stringify({ terminationReason: 'NO_TOOL_CALL', fullyIdle: false }),
+      JSON.stringify({ terminationReason: 'NO_TOOL_CALL', fullyIdle: false, lastUserInput: 'run tests' }),
     );
-    expect(defaultStop.state).toBe('IDLE');
-    expect(defaultStop.fullyIdle).toBe(false);
+    expect(bgTaskStop.state).toBe('THINKING');
+    expect(bgTaskStop.event).toBe('Stop (Background Tasks)');
+    expect(bgTaskStop.fullyIdle).toBe(false);
 
-    const optInKeepAliveStop = computeArcadeTransition(
+    // Abnormal stops (cancel/error) still pause even if background tasks linger
+    const canceledStop = computeArcadeTransition(
       'stop',
-      JSON.stringify({ terminationReason: 'NO_TOOL_CALL', fullyIdle: false }),
-      { envFlags: 'keep_alive_on_subagents=true' },
+      JSON.stringify({ terminationReason: 'USER_CANCELED', fullyIdle: false, lastUserInput: 'run tests' }),
     );
-    expect(optInKeepAliveStop.state).toBe('THINKING');
+    expect(canceledStop.state).toBe('IDLE');
+    expect(canceledStop.detail).toBe('USER_CANCELED');
+
+    const errorStop = computeArcadeTransition(
+      'stop',
+      JSON.stringify({ terminationReason: 'ERROR', fullyIdle: false, lastUserInput: 'run tests' }),
+    );
+    expect(errorStop.state).toBe('IDLE');
+
+    // Explicit opt-out restores immediate pause on every Stop
+    const optOutStop = computeArcadeTransition(
+      'stop',
+      JSON.stringify({ terminationReason: 'NO_TOOL_CALL', fullyIdle: false, lastUserInput: 'run tests' }),
+      { envFlags: 'keep_alive_on_subagents=false' },
+    );
+    expect(optOutStop.state).toBe('IDLE');
 
     const fullStop = computeArcadeTransition(
       'stop',
-      JSON.stringify({ terminationReason: 'NO_TOOL_CALL', fullyIdle: true }),
+      JSON.stringify({ terminationReason: 'NO_TOOL_CALL', fullyIdle: true, lastUserInput: 'run tests' }),
     );
     expect(fullStop.state).toBe('IDLE');
     expect(fullStop.fullyIdle).toBe(true);
@@ -465,9 +481,14 @@ describe('thinking-arcade plugin (Model Invaders sidecar)', () => {
     expect(payload.attention).toHaveLength(1);
   });
 
-  it('hands focus back to Antigravity on Stop / ask_question only when the game window is frontmost', () => {
+  it('hands focus back to Antigravity on Stop / ask_question only when the game window is frontmost and attention is truly needed', () => {
     expect(isAttentionEvent('stop', {})).toBe(true);
+    expect(isAttentionEvent('stop', { state: 'IDLE', isSubagent: false })).toBe(true);
+    // Yielded to background tasks (still THINKING) or finished subagent -> do not steal focus
+    expect(isAttentionEvent('stop', { state: 'THINKING', fullyIdle: false })).toBe(false);
+    expect(isAttentionEvent('stop', { state: 'IDLE', isSubagent: true })).toBe(false);
     expect(isAttentionEvent('pre-tool-use', { detail: 'ask_question' })).toBe(true);
+    expect(isAttentionEvent('permission-request', {})).toBe(true);
     expect(isAttentionEvent('pre-tool-use', { detail: 'run_command' })).toBe(false);
     expect(isAttentionEvent('pre-invocation', {})).toBe(false);
     const calls: any[] = [];
@@ -614,6 +635,121 @@ describe('isPromptStartEvent (auto-resume on new prompt)', () => {
     expect(isPromptStartEvent('pre-invocation', { invocationNum: 0 }, prev, 'THINKING')).toBe(true);
     expect(isPromptStartEvent('pre-invocation', { invocationNum: 3 }, {}, 'IDLE')).toBe(true);
     expect(isPromptStartEvent('pre-tool-use', { invocationNum: 0, lastUserInput: 'x' }, {}, 'IDLE')).toBe(false);
+  });
+
+  it('ignores subagent starts and reactive wakeups from background tasks', () => {
+    const activeParent = { state: 'THINKING', lastEvent: 'Stop (Background Tasks)', lastUserInput: 'run tests' };
+    // Reactive wakeup with unchanged prompt while parent stayed THINKING (even if invocationNum resets to 0)
+    expect(isPromptStartEvent('pre-invocation', { invocationNum: 0, lastUserInput: 'run tests' }, activeParent, 'THINKING')).toBe(false);
+    // Same prompt text after the previous turn actually completed (IDLE) IS a new user turn
+    expect(isPromptStartEvent('pre-invocation', { invocationNum: 0, lastUserInput: 'yes' }, { state: 'IDLE', lastUserInput: 'yes' }, 'IDLE')).toBe(true);
+    // Subagent session starting (isSubagent: true) must never count as a user prompt start
+    expect(isPromptStartEvent('pre-invocation', { invocationNum: 0, lastUserInput: '', isSubagent: true }, {}, 'IDLE')).toBe(false);
+  });
+});
+
+describe('subagent & background task lifecycle isolation', () => {
+  it('detects Antigravity subagents via empty lastUserInput on post-startup events but not SessionStart', () => {
+    const sessionStart = parseMultiHarnessHookStdin(
+      JSON.stringify({ conversationId: 'user-1', lastUserInput: '' }),
+      'session-start',
+    );
+    expect(sessionStart.isSubagent).toBe(false);
+
+    const subPreInv = computeArcadeTransition(
+      'pre-invocation',
+      JSON.stringify({ conversationId: 'sub-1', lastUserInput: '', invocationNum: 0, artifactDirectoryPath: '/tmp/sub-1' }),
+    );
+    expect(subPreInv.isSubagent).toBe(true);
+    // Subagents must never receive UI mount / pill instructions
+    expect(
+      buildHookStdout('pre-invocation', subPreInv, { newlyCreated: true, isPromptStart: false, port: 4777 }),
+    ).toEqual({});
+
+    const subStop = computeArcadeTransition(
+      'stop',
+      JSON.stringify({ conversationId: 'sub-1', lastUserInput: '', terminationReason: 'NO_TOOL_CALL', fullyIdle: true }),
+    );
+    expect(subStop.isSubagent).toBe(true);
+    expect(isAttentionEvent('stop', subStop)).toBe(false);
+  });
+
+  it('keeps the game playing while a parent waits on a subagent and when the subagent finishes', () => {
+    const now = Date.parse('2026-11-30T05:00:00Z');
+    const iso = (secAgo: number) => new Date(now - secAgo * 1000).toISOString();
+
+    // Parent yielded to background subagent (THINKING); subagent finished (IDLE + Stop, lastUserInput: '')
+    const g1 = computeGlobalState(
+      {
+        parent: {
+          state: 'THINKING',
+          lastEvent: 'Stop (Background Tasks)',
+          lastUserInput: 'audit plugins',
+          updatedAt: iso(10),
+        },
+        sub1: {
+          state: 'IDLE',
+          lastEvent: 'Stop',
+          lastUserInput: '',
+          isSubagent: true,
+          updatedAt: iso(1),
+        },
+        // Legacy state-file entry without explicit isSubagent flag (detected via empty lastUserInput)
+        subLegacy: {
+          state: 'IDLE',
+          lastEvent: 'Stop',
+          lastUserInput: '',
+          updatedAt: iso(2),
+        },
+      },
+      { now },
+    );
+    expect(g1.state).toBe('THINKING');
+    expect(g1.active).toEqual(['parent']);
+    expect(g1.attention).toEqual([]);
+    expect(g1.waiting).toEqual([]);
+
+    // Running subagent counts as active; subagent asking a question still pauses for user input
+    const gAsk = computeGlobalState(
+      {
+        subAsk: {
+          state: 'TOOL_RUNNING',
+          lastEvent: 'PreToolUse',
+          detail: 'ask_question',
+          lastUserInput: '',
+          isSubagent: true,
+          updatedAt: iso(1),
+        },
+      },
+      { now },
+    );
+    expect(gAsk.state).toBe('IDLE');
+    expect(gAsk.attention).toHaveLength(1);
+    expect(gAsk.attention[0]).toMatchObject({ id: 'subAsk', reason: 'question' });
+
+    // Once the parent finishes its final turn with fullyIdle: true, the game pauses for the user
+    const gDone = computeGlobalState(
+      {
+        parent: {
+          state: 'IDLE',
+          lastEvent: 'Stop',
+          lastUserInput: 'audit plugins',
+          isSubagent: false,
+          updatedAt: iso(1),
+        },
+        sub1: {
+          state: 'IDLE',
+          lastEvent: 'Stop',
+          lastUserInput: '',
+          isSubagent: true,
+          updatedAt: iso(5),
+        },
+      },
+      { now },
+    );
+    expect(gDone.state).toBe('IDLE');
+    expect(gDone.attention.map((x: any) => x.id)).toEqual(['parent']);
+    expect(gDone.waiting.map((x: any) => x.id)).toEqual(['parent']);
   });
 });
 

@@ -90,15 +90,23 @@ export function writeStateDisk(nextState, statePath = DEFAULT_STATE_PATH) {
 }
 
 /**
- * Creates the Thinking Arcade HTTP + SSE sidecar server instance.
- */
-/**
- * Cross-session aggregation for the single global game window (display_mode=window).
- * - attention: a conversation finished its turn (Stop) after the last ack, is asking the user a question
- *   (ask_question tool running), or is waiting for approval.
- * - active: a conversation is thinking or running tools.
- * Game plays only while at least one conversation is active and none needs attention.
- * Sessions not updated within `windowMs` are ignored (stale/abandoned).
+ * Cross-session aggregation for global-scope views (`display_mode=window` and Right Auxiliary Pane).
+ *
+ * Categorizes every session updated within `windowMs` (default 30 min) into:
+ * - `attention`: a user-facing conversation that needs human interaction — finished its turn (`Stop`)
+ *   after the last ack, is running `ask_question`, or is `WAITING_FOR_APPROVAL`.
+ * - `waiting`: every conversation awaiting the user (including finished turns dismissed via "Keep playing").
+ * - `active`: conversations currently `THINKING` (including turns that yielded to background tasks via
+ *   `Stop` with `fullyIdle: false`) or `TOOL_RUNNING`.
+ *
+ * Subagent / background-worker sessions (`sess.isSubagent === true`, or Antigravity sessions whose
+ * `lastUserInput === ''`) report back to their parent agent rather than the user:
+ * - While running (`THINKING` / `TOOL_RUNNING`), they still count in `active`.
+ * - If they ask a question or need permission approval (`asking || approval`), they DO raise `attention`.
+ * - When they finish (`IDLE` + `Stop`), they do NOT raise `attention` or appear in `waiting`, so a
+ *   completing subagent never pauses the game while its parent wakes up to process the result.
+ *
+ * Global game playability: plays whenever `active.length > 0 && attention.length === 0`.
  */
 export function computeGlobalState(sessions = {}, options = {}) {
   const now = options.now ?? Date.now();
@@ -114,9 +122,10 @@ export function computeGlobalState(sessions = {}, options = {}) {
     const t = Date.parse(sess.updatedAt || '') || 0;
     if (!t || now - t > windowMs) continue;
     latest = Math.max(latest, t);
+    const isSubagent = sess.isSubagent === true || sess.lastUserInput === '';
     const asking = sess.state === 'TOOL_RUNNING' && sess.detail === 'ask_question';
     const approval = sess.state === 'WAITING_FOR_APPROVAL';
-    const doneTurn = sess.state === 'IDLE' && sess.lastEvent === 'Stop';
+    const doneTurn = !isSubagent && sess.state === 'IDLE' && sess.lastEvent === 'Stop';
     const finished = doneTurn && t > ackAt;
     if (asking || approval || doneTurn) {
       const item = {
@@ -278,6 +287,15 @@ export function createArcadeServer(options = {}) {
     const nextSessions = { ...(current.sessions || {}), ...(disk.sessions || {}) };
     if (patch.sessionId) {
       const prevSess = nextSessions[patch.sessionId] || {};
+      const nextLastUserInput =
+        patch.lastUserInput !== undefined ? patch.lastUserInput : prevSess.lastUserInput;
+      // Once a session carries any non-empty user input, it is a user conversation (not a subagent).
+      const nextIsSubagent =
+        typeof nextLastUserInput === 'string' && nextLastUserInput.trim() !== ''
+          ? false
+          : patch.isSubagent !== undefined
+            ? Boolean(patch.isSubagent)
+            : Boolean(prevSess.isSubagent);
       nextSessions[patch.sessionId] = {
         ...prevSess,
         state: patch.state || prevSess.state || entry.state,
@@ -285,8 +303,8 @@ export function createArcadeServer(options = {}) {
         detail: patch.detail !== undefined ? patch.detail : prevSess.detail,
         artifactDirectoryPath:
           patch.artifactDirectoryPath || prevSess.artifactDirectoryPath || '',
-        lastUserInput:
-          patch.lastUserInput !== undefined ? patch.lastUserInput : prevSess.lastUserInput,
+        lastUserInput: nextLastUserInput,
+        isSubagent: nextIsSubagent,
         lastToolStepIdx:
           typeof patch.stepIdx === 'number' ? patch.stepIdx : prevSess.lastToolStepIdx,
         workspaceRoot: patch.workspaceRoot || prevSess.workspaceRoot || '',

@@ -20,8 +20,8 @@
     },
     "keep_alive_on_subagents": {
       "type": "boolean",
-      "value": false,
-      "description": "When true, keeps the game unlocked when the main turn stops if background tasks or subagents are still running (fullyIdle === false). Defaults to false so the game always stops immediately when the response is done."
+      "value": true,
+      "description": "When true (default), keeps the game unlocked when a turn yields to background tasks or subagents (fullyIdle === false, unless canceled or errored). Set to false to pause immediately on every Stop hook."
     },
     "banner_user_markdown": {
       "type": "boolean",

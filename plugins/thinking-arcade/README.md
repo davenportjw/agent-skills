@@ -13,9 +13,11 @@ Works with **Google Antigravity**, **Claude Code**, and **OpenAI Codex CLI**.
 | Game | `ui/index.html` | Canvas game. Move with `←`/`→` or the mouse, fire with `Space` or click. Each tool call spawns a bonus UFO labeled with the tool name. |
 
 **Pause and resume**
-- The game pauses when a conversation finishes a turn, asks a question, or waits for approval.
+- The game pauses when a user-facing conversation finishes its turn (`Stop` with `fullyIdle: true`), asks a question (`ask_question`), hits an error/cancellation, or waits for approval.
+- Background tasks and subagents do **not** pause the game: when a turn yields to a background command, workflow, timer, or subagent (`Stop` with `fullyIdle: false`), or when a subagent session finishes and hands results back to its parent, play stays unlocked (`keep_alive_on_subagents` defaults to `true`).
 - **Keep playing** (Enter) dismisses finished turns so you can play while other conversations work. Questions and approvals stay paused until answered.
 - A new prompt resumes play automatically. Antigravity has no prompt-submit hook, so resume happens on the first model call of the turn, which can lag up to about a minute while a long conversation is compacted.
+- **Adapting or reusing the hooks**: see the top-of-file contract header and JSDoc in [`scripts/hook-handler.mjs`](scripts/hook-handler.mjs) and `computeGlobalState` in [`scripts/arcade-server.mjs`](scripts/arcade-server.mjs) for exact stdin/stdout schemas, subagent detection, and multi-instance disk sync details.
 
 ## Install
 
