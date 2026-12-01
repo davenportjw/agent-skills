@@ -14,7 +14,7 @@ export { RustCompilerAdapter } from './adapters/rust-adapter.js';
 export { PolyglotCompilerAdapter, detectPolyglotLanguage } from './adapters/polyglot-adapter.js';
 export { analyzeGraph, runBenchmark, synthesizeBenchmarkWorkload, isPolyglotTestFile, } from './analyzer.js';
 export { startSidecarDaemon, } from './daemon.js';
-export { AstMcpServer, MCP_TOOLS_MANIFEST, normalizeMcpToolArgs, } from './mcp.js';
+export { AstMcpServer, MCP_TOOLS_MANIFEST, PLUGIN_ROOT, isNonWorkspaceDir, isPluginInstallDir, normalizeMcpToolArgs, } from './mcp.js';
 export { extractGitLifecycleActions, handleHookInvocation, parseHookInput, } from './hook-handler.js';
 export { executeCliCommand, } from './cli.js';
 //# sourceMappingURL=index.js.map

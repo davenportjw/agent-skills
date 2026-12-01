@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   assessWorkspace,
   canonicalizeWorkspaceRoot,
+  isUnindexableSystemDir,
   pruneGlobalRegistry,
   resolveGitHeadSignature,
   unregisterWorkspaceFromGlobalRegistry,
@@ -966,6 +967,15 @@ export async function executeCliCommand(
     };
   }
   const dbFlag = parseFlagValue(rawArgs, '--db');
+  const isRegistryCleanup = command === 'prune' || command === 'cleanup-worktree';
+  if (!isRegistryCleanup && !options?.dbPath && !dbFlag && isUnindexableSystemDir(workspaceRoot)) {
+    const message = `INVALID_WORKSPACE: "${workspaceRoot}" is a system/root directory and cannot be indexed. Pass --workspace <repo-or-worktree-root>.`;
+    return {
+      exitCode: 2,
+      output: rawJson ? JSON.stringify({ error: 'INVALID_WORKSPACE', workspace: workspaceRoot, message }, null, 2) : message,
+      data: { error: 'INVALID_WORKSPACE', workspace: workspaceRoot },
+    };
+  }
   const dbPath =
     options?.dbPath ??
     (dbFlag ? path.resolve(workspaceRoot, dbFlag) : path.join(workspaceRoot, '.ast-graph', 'ast.db'));

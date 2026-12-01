@@ -12,7 +12,7 @@ Always use the **AST GraphDB Plugin** (`node ~/.gemini/config/plugins/ast-graph/
 - `.ast-graph/` is automatically excluded via `<repo-root>/.git/info/exclude` so git status stays clean without modifying committed `.gitignore` files.
 - Always pass `--workspace <repo-path>` to the CLI (or `workspace: "<repo-name-or-path>"` if using MCP). Git worktrees and nested clones are separate repos with their own index: pass the worktree path as `--workspace <path-to-worktree>`; the parent index never contains `.worktrees/` files.
 - `[index busy]` means another session is re-indexing; results come from the last committed index and are safe to use. `INDEX_BUILDING` means the first index is still being built: retry the same call shortly instead of switching to grep.
-- If an MCP call returns `NO_WORKSPACE` or `UNKNOWN_WORKSPACE`, retry with `--workspace` via CLI or the listed repo name. Do not fall back to grep.
+- If an MCP call returns `NO_WORKSPACE`, `UNKNOWN_WORKSPACE`, or `INVALID_WORKSPACE`, retry with `--workspace <repo-or-worktree-root>` via CLI or pass a real repository path/name. Never target `/`, `~`, or bare system/temp roots. Do not fall back to grep.
 
 ## 2. AST-First Lookup & Smart Read Sizing
 1. **AST-First Lookup (No Regex Structural Outlines)**: Run `outline`, `symbol`, `refs`, or `search` **first** instead of `grep -n "function|class|interface|def "`, and never use bash `sed -n X,Yp`, `cat`, `head`, or `tail` to slice source files when `read_file` with `StartLine`/`EndLine` works directly.
@@ -35,4 +35,4 @@ Always use the **AST GraphDB Plugin** (`node ~/.gemini/config/plugins/ast-graph/
 - Subagents and swarm workers start fresh and often only see their brief. When you write a brief (`invoke_subagent` prompt or `swarm` `add`) for code work in a repo, **paste the exact CLI line with the worktree the worker will use**, e.g.:
   `Code navigation: use node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline|symbol|refs|search|blast|tests <targets...> --workspace /abs/path/to/repo/.worktrees/<item> instead of grep/sed/cat.`
 - Name the CLI, not MCP tool names (`ast_outline`, ...): the CLI works in every harness and worker, while MCP may be unmounted (or a stale server build) in a worker session.
-- `WORKSPACE_NOT_FOUND` (exit 2) means the `--workspace` path does not exist (e.g. a removed worktree); run `git worktree list` and retry with a live path.
+- `WORKSPACE_NOT_FOUND` (exit 2) means the `--workspace` path does not exist (e.g. a removed worktree); run `git worktree list` and retry with a live path. `INVALID_WORKSPACE` (exit 2) means `--workspace` points at a system/root directory (`/`, `~`, `/tmp`, etc.); pass a project or repository root instead.

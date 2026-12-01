@@ -77,7 +77,7 @@ node ~/.gemini/config/plugins/ast-graph/dist/cli.js blast <SymbolOrFile> --works
 node ~/.gemini/config/plugins/ast-graph/dist/cli.js tests <SymbolOrFile> --workspace /path/to/repo
 ```
 
-**Delegating?** Subagents and swarm workers usually only see their brief. Paste the exact CLI line with the worker's worktree path into every brief for code work, e.g. `Code navigation: node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline|symbol|refs|search|blast|tests <targets...> --workspace /abs/repo/.worktrees/<item> (not grep/sed/cat).` A nonexistent `--workspace` path now fails with `WORKSPACE_NOT_FOUND` (exit 2) instead of creating an empty index.
+**Delegating?** Subagents and swarm workers usually only see their brief. Paste the exact CLI line with the worker's worktree path into every brief for code work, e.g. `Code navigation: node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline|symbol|refs|search|blast|tests <targets...> --workspace /abs/repo/.worktrees/<item> (not grep/sed/cat).` A nonexistent `--workspace` path fails with `WORKSPACE_NOT_FOUND` (exit 2), and a system/root directory (`/`, `~`, `os.tmpdir()`) fails with `INVALID_WORKSPACE` (exit 2) instead of creating an index there.
 
 The SessionStart hook injects the same CLI line, the repo root, and linked worktrees into the session (Antigravity `injectSteps` / Claude Code `additionalContext`). Disable with `AST_GRAPH_SESSION_HINT=0`.
 
@@ -105,10 +105,10 @@ When `workspace` is omitted, the target repository is resolved in this order:
 
 1. An absolute file path in the arguments (its enclosing repo).
 2. The client's MCP workspace roots (`roots/list`). One root becomes the default; with several, the server probes them for the symbol or file.
-3. The server's launch directory (`AST_GRAPH_WORKSPACE` / `--workspace` / cwd), but **only if it is not a plugin install directory** (this plugin's root, `~/.gemini/config/plugins`, `~/.claude/plugins`, `~/.codex/plugins`).
+3. The server's launch directory (`AST_GRAPH_WORKSPACE` / `--workspace` / cwd), but **only if it is a writable project workspace** — never a plugin install directory (this plugin's root, `~/.gemini/config/plugins`, `~/.claude/plugins`, `~/.codex/plugins`), a system/root directory (`/`, `~`, `os.tmpdir()`, `/tmp`, `/etc`, `/usr`, `/System`, `/Applications`), or an unwritable/unavailable directory. (Dotfile repositories directly at `~` with `~/.git` are intentionally excluded so home directories are never auto-indexed.)
 4. A probe of registered repos (`~/.gemini/config/ast-graph-workspaces.json` or `AST_GRAPH_REGISTRY_PATH`, plus `~/GitHub/*/.ast-graph`) for a matching relative path or symbol.
 
-If none of these match, the tool returns `NO_WORKSPACE` with the list of known repositories. A `workspace` value that is not an existing path or a registered repo name returns `UNKNOWN_WORKSPACE`. The server never silently queries the plugin directory.
+If none of these match, the tool returns `NO_WORKSPACE` with the list of known repositories. A `workspace` value that is not an existing path or a registered repo name returns `UNKNOWN_WORKSPACE`; an explicit `workspace` targeting a system/root directory (`/`, `~`, `/tmp`, etc.) returns `INVALID_WORKSPACE` (absolute file paths outside any repository are ignored during workspace inference). The server never silently queries the plugin directory or creates `/.ast-graph`.
 
 ### Schema Versioning
 

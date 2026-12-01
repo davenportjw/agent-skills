@@ -1,5 +1,16 @@
 # Changelog — `ast-graph`
 
+## 2026-12-01 — System-root & unwritable-cwd MCP startup guard (`INVALID_WORKSPACE`)
+
+### Why
+macOS GUI hosts commonly spawn stdio MCP servers with `cwd=/` (or `$HOME`, or a read-only/unavailable directory). Previously `new AstMcpServer(process.cwd())` eagerly attempted `mkdirSync('/.ast-graph')`, crashing with `ENOENT` before the MCP server could respond to `initialize` (`connection closed: calling "initialize": EOF`).
+
+### Changed
+- **System/non-workspace directory guard** (`src/assessor.ts`, `src/mcp.ts`): added `isUnindexableSystemDir` (case-canonical via `fs.realpathSync.native` on macOS) and `isNonWorkspaceDir`. Filesystem roots (`/` / `C:\`), `$HOME`, bare temp roots (`os.tmpdir()`, `/tmp`, `/private/tmp`), and system dirs (`/etc`, `/usr`, `/var`, `/System`, `/Applications`) are never used as `defaultWorkspaceRoot`, never accepted as `roots/list` entries, and never returned by `findEnclosingRepoRoot`. Note: a dotfiles repo directly at `~` (`~/.git`) is intentionally not auto-resolved as a repo root.
+- **Resilient MCP startup** (`src/mcp.ts`, `src/db.ts`): `AstMcpServer` catches unwritable filesystem errors (`EACCES`, `EPERM`, `EROFS`, `ENOENT`, `ENOTDIR`) and SQLite read-only/permission errors (`SQLITE_PERM`, `SQLITE_READONLY`, `SQLITE_CANTOPEN`) when opening the launch cwd (dropping `defaultWorkspaceRoot` to `null` rather than serving read-only or crashing), while still rethrowing real database/schema errors; `isMain` also guards `process.cwd()` failures. Both `AstGraphDatabase` and `getOrOpenWorkspace` close the SQLite handle if initialization throws.
+- **`INVALID_WORKSPACE` error** (`src/mcp.ts`, `src/cli.ts`, `src/hook-handler.ts`): explicit MCP or CLI targets resolving to a system/root directory return `INVALID_WORKSPACE` (CLI exit code `2`), and `session-start`/`post-tool-use` hooks skip system/root directories instead of attempting `mkdir /.ast-graph`.
+- **Docs & tests**: documented `INVALID_WORKSPACE` in `rules/AGENTS.md` and `skills/ast-graph-traceability/SKILL.md`; expanded `test/workspace-resolution.test.ts` with root/home/read-only/empty-cwd/case-insensitive/error-propagation/subprocess coverage.
+
 ## 2026-11-21 — CLI adoption in subagents & swarm workers
 
 ### Why

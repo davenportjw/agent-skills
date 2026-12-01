@@ -49,9 +49,21 @@ export class AstGraphDatabase {
             enableForeignKeyConstraints: true,
             timeout: 5000,
         });
-        this.initializeSchema();
-        if (expectedWorkspaceRoot) {
-            this.verifyRepoBinding(expectedWorkspaceRoot);
+        try {
+            this.initializeSchema();
+            if (expectedWorkspaceRoot) {
+                this.verifyRepoBinding(expectedWorkspaceRoot);
+            }
+        }
+        catch (err) {
+            try {
+                this.db.close();
+            }
+            catch {
+                // ignore close errors
+            }
+            this.isClosed = true;
+            throw err;
         }
     }
     queryAliasCache = null;

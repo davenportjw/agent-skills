@@ -9,6 +9,12 @@ export declare const PLUGIN_ROOT: string;
  * default index target.
  */
 export declare function isPluginInstallDir(dir: string, pluginRoot?: string): boolean;
+/**
+ * True when `dir` cannot safely serve as an MCP default workspace: a plugin install/cache dir,
+ * a system/root directory (`/`, `~`, `os.tmpdir()`, `/etc`, `/usr`, etc.), or a non-existent /
+ * non-directory path. MCP hosts on macOS commonly spawn stdio servers with `cwd=/` or `$HOME`.
+ */
+export declare function isNonWorkspaceDir(dir: string, pluginRoot?: string): boolean;
 export interface JsonRpcRequest {
     jsonrpc: '2.0';
     id?: string | number | null;
@@ -347,7 +353,8 @@ export declare class AstMcpServer {
     readonly workspaceRoot: string;
     /**
      * Default workspace used when a tool call does not name one. `null` when the launch directory is a
-     * plugin install dir; in that case MCP client roots (`roots/list`) or explicit `workspace` args are required.
+     * plugin install dir or a non-workspace/unwritable dir; in that case MCP client roots (`roots/list`)
+     * or explicit `workspace` args are required.
      */
     readonly defaultWorkspaceRoot: string | null;
     private readonly explicitDbPath?;

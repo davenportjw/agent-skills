@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { assessWorkspace, canonicalizeWorkspaceRoot, pruneGlobalRegistry, resolveGitHeadSignature, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
+import { assessWorkspace, canonicalizeWorkspaceRoot, isUnindexableSystemDir, pruneGlobalRegistry, resolveGitHeadSignature, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
 import { isWorkspaceFilesystemClean } from './candidate-files.js';
 import { AstGraphDatabase } from './db.js';
 import { activeLockOwner, syncLockPath } from './sync-lock.js';
@@ -779,6 +779,15 @@ export async function executeCliCommand(rawArgs, options) {
         };
     }
     const dbFlag = parseFlagValue(rawArgs, '--db');
+    const isRegistryCleanup = command === 'prune' || command === 'cleanup-worktree';
+    if (!isRegistryCleanup && !options?.dbPath && !dbFlag && isUnindexableSystemDir(workspaceRoot)) {
+        const message = `INVALID_WORKSPACE: "${workspaceRoot}" is a system/root directory and cannot be indexed. Pass --workspace <repo-or-worktree-root>.`;
+        return {
+            exitCode: 2,
+            output: rawJson ? JSON.stringify({ error: 'INVALID_WORKSPACE', workspace: workspaceRoot, message }, null, 2) : message,
+            data: { error: 'INVALID_WORKSPACE', workspace: workspaceRoot },
+        };
+    }
     const dbPath = options?.dbPath ??
         (dbFlag ? path.resolve(workspaceRoot, dbFlag) : path.join(workspaceRoot, '.ast-graph', 'ast.db'));
     const useDaemon = options?.useDaemon === true && !dbFlag && !workspaceFlag;

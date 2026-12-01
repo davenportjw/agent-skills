@@ -9,6 +9,7 @@ import {
   computeRepoId,
   findEnclosingRepoRoot,
   getRegisteredWorkspaces,
+  isUnindexableSystemDir,
 } from './assessor.js';
 import { formatCompactCliOutput } from './cli.js';
 import { AstGraphDatabase } from './db.js';
@@ -36,6 +37,21 @@ export function isPluginInstallDir(dir: string, pluginRoot: string = PLUGIN_ROOT
     path.join(home, '.codex', 'plugins'),
   ];
   return caches.some((c) => within(path.resolve(c)) || within(canonicalizeWorkspaceRoot(c)));
+}
+
+/**
+ * True when `dir` cannot safely serve as an MCP default workspace: a plugin install/cache dir,
+ * a system/root directory (`/`, `~`, `os.tmpdir()`, `/etc`, `/usr`, etc.), or a non-existent /
+ * non-directory path. MCP hosts on macOS commonly spawn stdio servers with `cwd=/` or `$HOME`.
+ */
+export function isNonWorkspaceDir(dir: string, pluginRoot: string = PLUGIN_ROOT): boolean {
+  if (isPluginInstallDir(dir, pluginRoot) || isUnindexableSystemDir(dir)) return true;
+  const real = canonicalizeWorkspaceRoot(dir);
+  try {
+    return !fs.statSync(real).isDirectory();
+  } catch {
+    return true;
+  }
 }
 
 export interface JsonRpcRequest {
@@ -458,13 +474,27 @@ interface WorkspaceHandle {
 }
 
 const WORKTREE_HANDLE_IDLE_MS = 10 * 60 * 1000;
+const UNWRITABLE_FS_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR']);
+// SQLite primary result codes: SQLITE_PERM (3), SQLITE_READONLY (8), SQLITE_CANTOPEN (14)
+const UNWRITABLE_SQLITE_CODES = new Set([3, 8, 14]);
+
+function isUnwritableLaunchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as NodeJS.ErrnoException & { errcode?: number };
+  if (typeof e.code === 'string' && UNWRITABLE_FS_CODES.has(e.code)) return true;
+  if (typeof e.errcode === 'number' && UNWRITABLE_SQLITE_CODES.has(e.errcode & 0xff)) {
+    return true;
+  }
+  return false;
+}
 
 export class AstMcpServer {
   /** Directory the server was launched for (cwd / --workspace / AST_GRAPH_WORKSPACE). */
   public readonly workspaceRoot: string;
   /**
    * Default workspace used when a tool call does not name one. `null` when the launch directory is a
-   * plugin install dir; in that case MCP client roots (`roots/list`) or explicit `workspace` args are required.
+   * plugin install dir or a non-workspace/unwritable dir; in that case MCP client roots (`roots/list`)
+   * or explicit `workspace` args are required.
    */
   public readonly defaultWorkspaceRoot: string | null;
   private readonly explicitDbPath?: string;
@@ -477,13 +507,30 @@ export class AstMcpServer {
   public sendToClient: ((msg: Record<string, unknown>) => void) | null = null;
 
   constructor(workspaceRoot: string, dbPath?: string) {
-    this.workspaceRoot = canonicalizeWorkspaceRoot(workspaceRoot);
+    this.workspaceRoot = workspaceRoot.trim() ? canonicalizeWorkspaceRoot(workspaceRoot) : '';
     this.explicitDbPath = dbPath;
-    this.defaultWorkspaceRoot =
-      dbPath || !isPluginInstallDir(this.workspaceRoot) ? this.workspaceRoot : null;
-    if (this.defaultWorkspaceRoot) {
-      this.getOrOpenWorkspace(this.defaultWorkspaceRoot, dbPath);
+    let defaultRoot: string | null =
+      dbPath || (this.workspaceRoot && !isNonWorkspaceDir(this.workspaceRoot))
+        ? this.workspaceRoot
+        : null;
+    if (defaultRoot) {
+      try {
+        this.getOrOpenWorkspace(defaultRoot, dbPath);
+      } catch (err) {
+        if (dbPath || !isUnwritableLaunchError(err)) {
+          throw err;
+        }
+        // Launch cwd may be read-only or otherwise unwritable (e.g. macOS app bundle or RO mount);
+        // keep the MCP server alive so it can complete `initialize`, request `roots/list`, and
+        // serve explicit `workspace` tool calls instead of crashing with EOF.
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(
+          `[ast-graph] ignoring unwritable launch directory "${defaultRoot}": ${msg}\n`,
+        );
+        defaultRoot = null;
+      }
     }
+    this.defaultWorkspaceRoot = defaultRoot;
   }
 
   private requireDefaultHandle(): WorkspaceHandle {
@@ -513,8 +560,9 @@ export class AstMcpServer {
     for (const uri of uris) {
       try {
         const p = uri.startsWith('file://') ? fileURLToPath(uri) : uri;
-        if (!fs.existsSync(p) || isPluginInstallDir(p)) continue;
+        if (isNonWorkspaceDir(p)) continue;
         const root = findEnclosingRepoRoot(p) ?? canonicalizeWorkspaceRoot(p);
+        if (isNonWorkspaceDir(root)) continue;
         if (!roots.includes(root)) roots.push(root);
       } catch {
         // Ignore malformed root URIs
@@ -536,13 +584,18 @@ export class AstMcpServer {
   private noWorkspaceMessage(): string {
     const known = new Set<string>();
     for (const reg of getRegisteredWorkspaces()) {
-      if (!isPluginInstallDir(reg.canonicalRoot)) known.add(reg.canonicalRoot);
+      if (!isNonWorkspaceDir(reg.canonicalRoot)) known.add(reg.canonicalRoot);
     }
     for (const key of this.pool.keys()) known.add(key.split('::')[0]!);
     const list = [...known].slice(0, 12).map((r) => `  - ${path.basename(r)}  (${r})`).join('\n');
+    const launchReason = !this.workspaceRoot
+      ? 'an unavailable working directory'
+      : isPluginInstallDir(this.workspaceRoot)
+        ? `a plugin install directory (${this.workspaceRoot})`
+        : `a non-workspace directory (${this.workspaceRoot})`;
     return (
-      `NO_WORKSPACE: could not infer which repository to query. The MCP server was launched from a plugin ` +
-      `install directory (${this.workspaceRoot}) and the client reported no workspace roots. ` +
+      `NO_WORKSPACE: could not infer which repository to query. The MCP server was launched from ` +
+      `${launchReason} and the client reported no workspace roots. ` +
       `Pass \`workspace: "<repo-name-or-absolute-path>"\` (or an absolute file path).` +
       (list ? `\nKnown repositories:\n${list}` : '\nNo repositories are registered yet; pass an absolute path to index one.')
     );
@@ -590,7 +643,21 @@ export class AstMcpServer {
 
   private getOrOpenWorkspace(rawWorkspace: string, explicitDbPath?: string): WorkspaceHandle {
     this.evictStaleHandles();
-    const repoRoot = findEnclosingRepoRoot(rawWorkspace) ?? canonicalizeWorkspaceRoot(rawWorkspace);
+    let repoRoot = findEnclosingRepoRoot(rawWorkspace);
+    if (!repoRoot) {
+      const canonical = canonicalizeWorkspaceRoot(rawWorkspace);
+      try {
+        repoRoot = fs.statSync(canonical).isFile() ? path.dirname(canonical) : canonical;
+      } catch {
+        repoRoot = canonical;
+      }
+    }
+    if (!explicitDbPath && isUnindexableSystemDir(repoRoot)) {
+      throw new Error(
+        `INVALID_WORKSPACE: "${repoRoot}" is a system/root directory and cannot be indexed. ` +
+          `Pass a repository or project directory via \`workspace\`.`,
+      );
+    }
     const key = explicitDbPath ? `${repoRoot}::${explicitDbPath}` : repoRoot;
     const existing = this.pool.get(key);
     if (existing) {
@@ -603,7 +670,17 @@ export class AstMcpServer {
         ? ':memory:'
         : explicitDbPath ?? path.join(repoRoot, '.ast-graph', 'ast.db');
     const db = new AstGraphDatabase(resolvedDb);
-    const indexer = new AstGraphIndexer(repoRoot, db);
+    let indexer: AstGraphIndexer;
+    try {
+      indexer = new AstGraphIndexer(repoRoot, db);
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors
+      }
+      throw err;
+    }
     let dbInode: number | null = null;
     if (db.dbPath !== ':memory:') {
       try {
@@ -661,12 +738,12 @@ export class AstMcpServer {
     }
     for (const key of this.pool.keys()) {
       const rootPart = key.split('::')[0];
-      if (rootPart && !isPluginInstallDir(rootPart)) {
+      if (rootPart && !isNonWorkspaceDir(rootPart)) {
         addCandidate(rootPart);
       }
     }
     for (const reg of getRegisteredWorkspaces()) {
-      if (!isPluginInstallDir(reg.canonicalRoot)) {
+      if (!isNonWorkspaceDir(reg.canonicalRoot)) {
         addCandidate(reg.canonicalRoot);
       }
     }
@@ -697,13 +774,15 @@ export class AstMcpServer {
       if (fs.existsSync(wsArg)) {
         return this.getOrOpenWorkspace(wsArg);
       }
-      const relCandidate = path.resolve(this.workspaceRoot, wsArg);
-      if (fs.existsSync(relCandidate)) {
-        return this.getOrOpenWorkspace(relCandidate);
-      }
-      const siblingCandidate = path.resolve(path.dirname(this.workspaceRoot), wsArg);
-      if (fs.existsSync(siblingCandidate)) {
-        return this.getOrOpenWorkspace(siblingCandidate);
+      if (this.defaultWorkspaceRoot) {
+        const relCandidate = path.resolve(this.defaultWorkspaceRoot, wsArg);
+        if (fs.existsSync(relCandidate)) {
+          return this.getOrOpenWorkspace(relCandidate);
+        }
+        const siblingCandidate = path.resolve(path.dirname(this.defaultWorkspaceRoot), wsArg);
+        if (fs.existsSync(siblingCandidate)) {
+          return this.getOrOpenWorkspace(siblingCandidate);
+        }
       }
       const registered = getRegisteredWorkspaces();
       const matched = registered.find(
@@ -737,7 +816,10 @@ export class AstMcpServer {
     // 1. Absolute path inside a repository
     for (const val of pathCandidates) {
       if (path.isAbsolute(val) && fs.existsSync(val)) {
-        return this.getOrOpenWorkspace(val);
+        const enclosing = findEnclosingRepoRoot(val);
+        if (enclosing) {
+          return this.getOrOpenWorkspace(enclosing);
+        }
       }
     }
 
@@ -1213,7 +1295,14 @@ const isMain =
   (process.argv[1].endsWith('/mcp.js') || process.argv[1].endsWith('/mcp.ts'));
 
 if (isMain) {
-  let workspaceRoot = process.env.AST_GRAPH_WORKSPACE ?? process.cwd();
+  let workspaceRoot = process.env.AST_GRAPH_WORKSPACE?.trim() || '';
+  if (!workspaceRoot) {
+    try {
+      workspaceRoot = process.cwd();
+    } catch {
+      workspaceRoot = '';
+    }
+  }
   const args = process.argv.slice(2);
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--workspace' && args[i + 1]) {

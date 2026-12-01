@@ -26,6 +26,9 @@ export {
 export {
   AstMcpServer,
   MCP_TOOLS_MANIFEST,
+  PLUGIN_ROOT,
+  isNonWorkspaceDir,
+  isPluginInstallDir,
   normalizeMcpToolArgs,
   type JsonRpcRequest,
   type JsonRpcResponse,

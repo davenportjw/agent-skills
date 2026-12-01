@@ -4,7 +4,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { assessWorkspace, canonicalizeWorkspaceRoot, findEnclosingRepoRoot, pruneGlobalRegistry, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
+import { assessWorkspace, canonicalizeWorkspaceRoot, findEnclosingRepoRoot, isUnindexableSystemDir, pruneGlobalRegistry, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
 import { AstGraphDatabase } from './db.js';
 import { AstGraphIndexer } from './indexer.js';
 import { activeLockOwner, syncLockPath } from './sync-lock.js';
@@ -285,6 +285,8 @@ function resolveCliEntrypoint() {
 }
 /** Start a detached cold build unless another process already owns the repo's sync lock. */
 function spawnBackgroundBuild(wsRoot, dbPath) {
+    if (isUnindexableSystemDir(wsRoot))
+        return false;
     if (activeLockOwner(syncLockPath(dbPath)))
         return true; // someone is already building it
     const cli = resolveCliEntrypoint();
@@ -498,6 +500,9 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
                 : findEnclosingRepoRoot(r) ?? canonicalizeWorkspaceRoot(r))),
         ];
         for (const wsRoot of uniqueRoots) {
+            if (!options?.workspaceRoot && !options?.dbPath && isUnindexableSystemDir(wsRoot)) {
+                continue;
+            }
             resolvedWorkspaces.push(wsRoot);
             const dbPath = options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
             const daemonHandled = options?.useDaemon === true
@@ -517,22 +522,24 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
             const wsRoot = options?.workspaceRoot
                 ? canonicalizeWorkspaceRoot(options.workspaceRoot)
                 : findEnclosingRepoRoot(absTarget) ?? fallbackRoot;
-            resolvedWorkspaces.push(wsRoot);
-            const dbPath = options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
-            const daemonHandled = options?.useDaemon === true
-                ? await tryPingDaemonSync('/sync', { full: false, paths: [parsed.filePath] }, options?.daemonHost ?? DEFAULT_HOST, options?.daemonPort ?? DEFAULT_PORT)
-                : false;
-            if (daemonHandled) {
-                filesUpdated = 1;
-            }
-            else {
-                filesUpdated = runHookSync(wsRoot, dbPath, coldBuild, (indexer, db) => {
-                    if (db.getCounts().files === 0) {
-                        indexer.syncWorkspace({ full: true });
-                    }
-                    const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
-                    return delta.filesUpdated + delta.filesDeleted;
-                });
+            if (options?.workspaceRoot || options?.dbPath || !isUnindexableSystemDir(wsRoot)) {
+                resolvedWorkspaces.push(wsRoot);
+                const dbPath = options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
+                const daemonHandled = options?.useDaemon === true
+                    ? await tryPingDaemonSync('/sync', { full: false, paths: [parsed.filePath] }, options?.daemonHost ?? DEFAULT_HOST, options?.daemonPort ?? DEFAULT_PORT)
+                    : false;
+                if (daemonHandled) {
+                    filesUpdated = 1;
+                }
+                else {
+                    filesUpdated = runHookSync(wsRoot, dbPath, coldBuild, (indexer, db) => {
+                        if (db.getCounts().files === 0) {
+                            indexer.syncWorkspace({ full: true });
+                        }
+                        const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
+                        return delta.filesUpdated + delta.filesDeleted;
+                    });
+                }
             }
         }
         else if (parsed.commandLine !== undefined) {
@@ -553,6 +560,9 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
                     if (!fs.existsSync(rawTargetRoot))
                         continue;
                     const wsRoot = findEnclosingRepoRoot(rawTargetRoot) ?? canonicalizeWorkspaceRoot(rawTargetRoot);
+                    if (!options?.dbPath && isUnindexableSystemDir(wsRoot)) {
+                        continue;
+                    }
                     if (!resolvedWorkspaces.includes(wsRoot)) {
                         resolvedWorkspaces.push(wsRoot);
                     }
@@ -574,12 +584,14 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
             const wsRoot = options?.workspaceRoot
                 ? canonicalizeWorkspaceRoot(options.workspaceRoot)
                 : findEnclosingRepoRoot(parsed.workspacePaths[0] ?? fallbackRoot) ?? fallbackRoot;
-            resolvedWorkspaces.push(wsRoot);
-            const dbPath = options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
-            filesUpdated = runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
-                const delta = indexer.lazySyncIfDirty();
-                return delta.filesUpdated + delta.filesDeleted;
-            });
+            if (options?.workspaceRoot || options?.dbPath || !isUnindexableSystemDir(wsRoot)) {
+                resolvedWorkspaces.push(wsRoot);
+                const dbPath = options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
+                filesUpdated = runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
+                    const delta = indexer.lazySyncIfDirty();
+                    return delta.filesUpdated + delta.filesDeleted;
+                });
+            }
         }
     }
     const durationMs = Number((performance.now() - startTime).toFixed(2));
