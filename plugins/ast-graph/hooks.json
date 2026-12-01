@@ -15,7 +15,7 @@
           {
             "type": "command",
             "command": "node --no-warnings ./dist/hook-handler.js pre-tool-use",
-            "timeout": 5
+            "timeout": 15
           }
         ]
       }
