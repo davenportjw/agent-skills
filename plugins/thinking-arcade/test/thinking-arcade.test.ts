@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { generateClaudeConfigSnippet, generateCodexConfigSnippet } from '../scripts/arcade-cli.mjs';
 import { computeGlobalState, createArcadeServer, readStateDisk, withGlobalState } from '../scripts/arcade-server.mjs';
@@ -9,6 +10,7 @@ import {
   focusAntigravityIfGameFront,
   isAttentionEvent,
   isGameWindowClosedByUser,
+  isHeadlessSession,
   openArcadeWindow,
   shouldOpenArcadeWindow,
   computeArcadeTransition,
@@ -24,13 +26,31 @@ import {
 describe('thinking-arcade plugin (Model Invaders sidecar)', () => {
   let tmpDir: string;
   let statePath: string;
+  const ENV_KEYS = [
+    'THINKING_ARCADE_HEADLESS',
+    'THINKING_ARCADE_DISABLE',
+    'THINKING_ARCADE_DISPLAY_MODE',
+    'THINKING_ARCADE_FLAGS',
+    'AGY_HEADLESS',
+    'ANTIGRAVITY_HEADLESS',
+  ] as const;
+  let savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(() => {
+    savedEnv = {};
+    for (const k of ENV_KEYS) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinking-arcade-test-'));
     statePath = path.join(tmpDir, 'state.json');
   });
 
   afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -594,5 +614,64 @@ describe('isPromptStartEvent (auto-resume on new prompt)', () => {
     expect(isPromptStartEvent('pre-invocation', { invocationNum: 0 }, prev, 'THINKING')).toBe(true);
     expect(isPromptStartEvent('pre-invocation', { invocationNum: 3 }, {}, 'IDLE')).toBe(true);
     expect(isPromptStartEvent('pre-tool-use', { invocationNum: 0, lastUserInput: 'x' }, {}, 'IDLE')).toBe(false);
+  });
+});
+
+describe('isHeadlessSession (suppresses hooks during headless agy -p / cross-review runs)', () => {
+  it('detects headless env vars and stdin payload flags (while keeping THINKING_ARCADE_DISPLAY_MODE=off non-headless)', () => {
+    expect(isHeadlessSession({}, {})).toBe(false);
+    expect(isHeadlessSession({}, { THINKING_ARCADE_HEADLESS: '1' })).toBe(true);
+    expect(isHeadlessSession({}, { THINKING_ARCADE_HEADLESS: 'on' })).toBe(true);
+    expect(isHeadlessSession({}, { THINKING_ARCADE_DISABLE: 'true' })).toBe(true);
+    expect(isHeadlessSession({}, { AGY_HEADLESS: '1' })).toBe(true);
+    expect(isHeadlessSession({}, { THINKING_ARCADE_DISPLAY_MODE: 'off' })).toBe(false);
+    expect(isHeadlessSession({ payload: { headless: true } }, {})).toBe(true);
+    expect(isHeadlessSession({ payload: { headless: 'true' } }, {})).toBe(true);
+    expect(isHeadlessSession({ payload: { printMode: true } }, {})).toBe(true);
+    expect(isHeadlessSession({ payload: { mode: 'print' } }, {})).toBe(true);
+
+    // Interactive user setting THINKING_ARCADE_DISPLAY_MODE=off suppresses UI injection without flipping headless=true
+    const tr = computeArcadeTransition('pre-invocation', JSON.stringify({ conversationId: 'interactive-1', invocationNum: 0 }), {
+      env: { THINKING_ARCADE_DISPLAY_MODE: 'off' },
+    });
+    expect(tr.headless).toBe(false);
+    expect(tr.displayMode).toBe('off');
+    expect(buildHookStdout('pre-invocation', tr, { isPromptStart: true })).toEqual({});
+  });
+
+  it('forces displayMode=off and returns empty stdout on SessionStart/PreInvocation (allow on PreToolUse/Stop)', () => {
+    const stdin = JSON.stringify({
+      conversationId: 'headless-review-1',
+      artifactDirectoryPath: '/tmp/nonexistent-headless-artifacts',
+      invocationNum: 0,
+      headless: true,
+    });
+    const tr = computeArcadeTransition('pre-invocation', stdin, { env: {} });
+    expect(tr.headless).toBe(true);
+    expect(tr.displayMode).toBe('off');
+    expect(buildHookStdout('session-start', tr)).toEqual({});
+    expect(buildHookStdout('pre-invocation', tr, { isPromptStart: true, newlyCreated: true })).toEqual({});
+    expect(buildHookStdout('pre-tool-use', tr)).toEqual({ decision: 'allow' });
+    expect(buildHookStdout('stop', tr)).toEqual({ decision: 'allow' });
+  });
+
+  it('exits cleanly with {} and writes zero artifacts when invoked as CLI subprocess with THINKING_ARCADE_HEADLESS=1', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ta-headless-'));
+    try {
+      const handlerPath = path.join(__dirname, '..', 'scripts', 'hook-handler.mjs');
+      const stdout = execFileSync(process.execPath, [handlerPath, 'pre-invocation'], {
+        input: JSON.stringify({
+          conversationId: 'headless-sub-1',
+          artifactDirectoryPath: dir,
+          invocationNum: 0,
+        }),
+        env: { ...process.env, THINKING_ARCADE_HEADLESS: '1' },
+        encoding: 'utf8',
+      });
+      expect(JSON.parse(stdout.trim())).toEqual({});
+      expect(fs.existsSync(path.join(dir, 'model_invaders_arcade.html'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

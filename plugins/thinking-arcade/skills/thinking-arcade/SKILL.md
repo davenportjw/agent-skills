@@ -59,6 +59,8 @@ node ~/.gemini/config/plugins/thinking-arcade/scripts/arcade-cli.mjs set spawn_u
 node ~/.gemini/config/plugins/thinking-arcade/scripts/arcade-cli.mjs reset
 ```
 
+> **Headless / non-interactive suppression:** Set `THINKING_ARCADE_HEADLESS=1`, `THINKING_ARCADE_DISABLE=1`, `AGY_HEADLESS=1`, or `ANTIGRAVITY_HEADLESS=1` (or pass `headless: true` / `printMode: true` / `mode: "print"` on hook stdin) to bypass UI injections, window opens, artifact writes, and sidecar state updates during headless CLI runs (such as cross-family `agy -p` reviews). Setting `THINKING_ARCADE_DISPLAY_MODE=off` suppresses UI injections while keeping the background sidecar daemon active.
+
 ---
 
 ## 3. Running in Claude Code & Claude Desktop

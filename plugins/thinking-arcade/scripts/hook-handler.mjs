@@ -395,6 +395,30 @@ export function parseMultiHarnessHookStdin(rawStdin = '') {
   };
 }
 
+export function isHeadlessSession(info = {}, env = process.env) {
+  const e = env || {};
+  const isTruthy = (v) => v === true || /^(1|true|yes|on)$/i.test(String(v || '').trim());
+  if (
+    isTruthy(e.THINKING_ARCADE_HEADLESS) ||
+    isTruthy(e.THINKING_ARCADE_DISABLE) ||
+    isTruthy(e.AGY_HEADLESS) ||
+    isTruthy(e.ANTIGRAVITY_HEADLESS)
+  ) {
+    return true;
+  }
+  const p = (info && info.payload && typeof info.payload === 'object' ? info.payload : info) || {};
+  if (
+    isTruthy(p.headless) ||
+    isTruthy(p.isHeadless) ||
+    isTruthy(p.printMode) ||
+    isTruthy(p.nonInteractive) ||
+    String(p.mode || '').trim().toLowerCase() === 'print'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Maps a lifecycle hook event into the target Thinking Arcade session state:
  *   - 'THINKING'
@@ -404,6 +428,7 @@ export function parseMultiHarnessHookStdin(rawStdin = '') {
  */
 export function computeArcadeTransition(eventArg = '', rawStdin = '', flagOptions = {}) {
   const info = parseMultiHarnessHookStdin(rawStdin);
+  const headless = isHeadlessSession(info, flagOptions.env || process.env);
   const resolved = resolveArcadeFlags({
     ...flagOptions,
     workspaceRoot: flagOptions.workspaceRoot ?? info.workspaceRoot,
@@ -462,6 +487,15 @@ export function computeArcadeTransition(eventArg = '', rawStdin = '', flagOption
     }
   }
 
+  const envModeOverride = String((flagOptions.env || process.env).THINKING_ARCADE_DISPLAY_MODE || '')
+    .trim()
+    .toLowerCase();
+  const resolvedDisplayMode = headless
+    ? 'off'
+    : envModeOverride && ['window', 'auxiliary', 'inline', 'inline-follow', 'both', 'off'].includes(envModeOverride)
+      ? envModeOverride
+      : flags.display_mode || 'inline';
+
   return {
     state,
     event: eventLabel,
@@ -475,7 +509,8 @@ export function computeArcadeTransition(eventArg = '', rawStdin = '', flagOption
     initialNumSteps: info.initialNumSteps,
     stepIdx: info.stepIdx,
     lastUserInput: info.lastUserInput,
-    displayMode: flags.display_mode || 'inline',
+    headless,
+    displayMode: resolvedDisplayMode,
     spawnUfoOnToolUse: flags.spawn_ufo_on_tool_use !== false,
   };
 }
@@ -554,6 +589,12 @@ export function syncArtifactIfPresent(artifactDirectoryPath = '', transition = n
 export function buildHookStdout(eventArg = '', transition = {}, options = {}) {
   const ev = (eventArg || '').toLowerCase().trim();
   const port = options.port || Number(process.env.THINKING_ARCADE_PORT || 4777);
+  if (transition.headless === true) {
+    if ((ev === 'pre-tool-use' || ev === 'pretooluse' || ev === 'stop') && transition.harness === 'antigravity') {
+      return { decision: 'allow' };
+    }
+    return {};
+  }
   const displayMode = (
     options.displayMode ||
     transition.displayMode ||
@@ -828,13 +869,22 @@ const isMain =
 if (isMain) {
   const eventArg = process.argv[2] || 'pre-invocation';
   let rawStdin = '';
-  try {
-    rawStdin = fs.readFileSync(0, 'utf8');
-  } catch {
-    rawStdin = '';
+  if (!process.stdin.isTTY) {
+    try {
+      rawStdin = fs.readFileSync(0, 'utf8');
+    } catch {
+      rawStdin = '';
+    }
   }
 
   const transition = computeArcadeTransition(eventArg, rawStdin);
+  if (transition.headless) {
+    // Headless/non-interactive runs (e.g., cross-family `agy -p` reviews): never inject UI preambles,
+    // never open or focus windows, never write artifacts, and never pollute active interactive sidecar state.
+    const headlessPayload = buildHookStdout(eventArg, transition);
+    process.stdout.write(JSON.stringify(headlessPayload) + '\n');
+    process.exit(0);
+  }
   const disk = readStateDisk();
   const sessionArtifactDir =
     transition.sessionId && disk.sessions?.[transition.sessionId]?.artifactDirectoryPath

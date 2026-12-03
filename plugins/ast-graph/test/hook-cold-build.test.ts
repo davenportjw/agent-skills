@@ -85,4 +85,27 @@ describe('hook cold builds and lock contention', () => {
     expect(session.filesUpdated).toBe(0);
     expect(fileCount(dbPath)).toBe(0);
   });
+
+  it('pre-tool-use does not statically import indexer.js or typescript so missing node_modules never bricks Bash/run_command', async () => {
+    const distHook = path.resolve(__dirname, '..', 'dist', 'hook-handler.js');
+    expect(fs.existsSync(distHook)).toBe(true);
+    const src = fs.readFileSync(distHook, 'utf8');
+    // Must not have a top-level static import of ./indexer.js or typescript
+    expect(src).not.toMatch(/^\s*import\s+.*from\s+['"]\.\/indexer\.js['"]/m);
+    expect(src).not.toMatch(/^\s*import\s+.*from\s+['"]typescript['"]/m);
+
+    // Run pre-tool-use in an isolated copy of dist/ with ZERO node_modules present
+    const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'ast-graph-no-nm-'));
+    tempDirs.push(isolated);
+    const distDir = path.resolve(__dirname, '..', 'dist');
+    fs.cpSync(distDir, path.join(isolated, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(isolated, 'package.json'), JSON.stringify({ type: 'module' }));
+
+    const { execFileSync } = await import('node:child_process');
+    const out = execFileSync(process.execPath, ['--no-warnings', path.join(isolated, 'dist', 'hook-handler.js'), 'pre-tool-use'], {
+      input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } }, workspacePaths: [isolated] }),
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(out.trim())).toEqual({ decision: 'allow' });
+  });
 });

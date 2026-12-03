@@ -13,7 +13,7 @@ import {
   unregisterWorkspaceFromGlobalRegistry,
 } from './assessor.js';
 import { AstGraphDatabase } from './db.js';
-import { AstGraphIndexer } from './indexer.js';
+import type { AstGraphIndexer } from './indexer.js';
 import { activeLockOwner, syncLockPath } from './sync-lock.js';
 
 export type HookHarnessFormat = 'antigravity' | 'claude-code' | 'unknown';
@@ -391,15 +391,16 @@ function spawnBackgroundBuild(wsRoot: string, dbPath: string): boolean {
  * in the background (when requested), and lock contention / INDEX_BUILDING are treated as no-ops
  * because the lock owner is already bringing the index up to date.
  */
-function runHookSync(
+async function runHookSync(
   wsRoot: string,
   dbPath: string,
   coldBuild: 'inline' | 'background',
   work: (indexer: AstGraphIndexer, db: AstGraphDatabase) => number,
-): number {
+): Promise<number> {
   assessWorkspace(wsRoot);
   const db = new AstGraphDatabase(dbPath);
   try {
+    const { AstGraphIndexer } = await import('./indexer.js');
     const indexer = new AstGraphIndexer(wsRoot, db);
     if (coldBuild === 'background' && db.getCounts().files === 0) {
       db.close();
@@ -623,7 +624,7 @@ export async function handleHookInvocation(
           : false;
 
       if (!daemonHandled) {
-        filesUpdated += runHookSync(wsRoot, dbPath, coldBuild, (indexer) => indexer.lazySyncIfDirty().filesUpdated);
+        filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => indexer.lazySyncIfDirty().filesUpdated);
       }
     }
   } else {
@@ -657,7 +658,7 @@ export async function handleHookInvocation(
         if (daemonHandled) {
           filesUpdated = 1;
         } else {
-          filesUpdated = runHookSync(wsRoot, dbPath, coldBuild, (indexer, db) => {
+          filesUpdated = await runHookSync(wsRoot, dbPath, coldBuild, (indexer, db) => {
             if (db.getCounts().files === 0) {
               indexer.syncWorkspace({ full: true });
             }
@@ -697,7 +698,7 @@ export async function handleHookInvocation(
             assessWorkspace(wsRoot);
             spawnBackgroundBuild(wsRoot, dbPath);
           } else {
-            filesUpdated += runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
+            filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
               const delta = indexer.lazySyncIfDirty();
               return delta.filesUpdated + delta.filesDeleted;
             });
@@ -712,7 +713,7 @@ export async function handleHookInvocation(
         resolvedWorkspaces.push(wsRoot);
         const dbPath =
           options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
-        filesUpdated = runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
+        filesUpdated = await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
           const delta = indexer.lazySyncIfDirty();
           return delta.filesUpdated + delta.filesDeleted;
         });
