@@ -65,7 +65,7 @@ cp -R .skills/<skill_name> ~/.gemini/config/skills/<skill_name>
 
 | Plugin | What it does | Use it when |
 | :--- | :--- | :--- |
-| [`ast-graph`](plugins/ast-graph) | Local code & cross-layer dependency graph (`ast_symbol`, `ast_outline`, `ast_refs`, `ast_blast_radius`, `ast_tests_for`, `ast_lineage`). | You want agents to find symbols, trace lineage, and pick targeted tests without grepping or chunk-reading large files. |
+| [`ast-graph`](plugins/ast-graph) | Local code & cross-layer dependency graph (`outline`, `symbol`, `refs`, `blast`, `tests`, `lineage`) plus **Intent & Feature Overlay** (`.intent-graph/overlay.json`, `/ast-graph:view`, `/ast-graph:capture`, `/ast-graph:drift`, `blast`/`symbol` product guardrails). | You want agents to jump straight to exact line spans, blast radius, targeted tests, and product intent/rejected-decision guardrails without grepping or chunk-reading large files. |
 | [`feature-flags`](plugins/feature-flags) | Reference plugin for runtime flags via `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`) backed by workspace/global JSON state. Ships **disabled**. | You're learning how to build hook-driven policy gates (read-only mode, release channels, tool argument rewriting) or need a template for your own. |
 | [`thinking-arcade`](plugins/thinking-arcade) | "Model Invaders" sidecar game (`hooks.json` + `sidecar.json` on `127.0.0.1:4777`). Docked in the right pane, it plays while any agent conversation is working, pauses when one needs you, and lists those conversations with links back. | You run several long agent sessions at once and want a single place that tells you which one is waiting on you (Antigravity, Claude Code, Codex CLI). |
 | [`adaptive-learning`](plugins/adaptive-learning) | Interactive mastery-based learning journeys that embed `<agent-embed>` micro-simulators, `diff` blocks, and Mermaid diagrams directly inside `ask_question`, validate answers via callback (`scripts/journey-engine.mjs`), and pivot modalities when you miss a concept. | You want to learn or practice architecture topics (`agentic-ui-architectures`, `token-economics-and-ast-graph`, `cloud-run-l4-and-vertex-inference`) with interactive visualizers and closed-loop remediation. |
@@ -74,11 +74,17 @@ cp -R .skills/<skill_name> ~/.gemini/config/skills/<skill_name>
 
 | Skill | Purpose |
 | :--- | :--- |
+| [`adversarial-subagent-challenger`](.skills/adversarial-subagent-challenger) | Product-First + Adversarial Context-Zero cross-family verifier (`Gemini` ↔ `Claude Opus`) via `scripts/cross-review.mjs` with live Pass 1 product execution, durable `.cross-reviews/` artifacts, and multi-round lineage. |
+| [`subagent-delegated-execution`](.skills/subagent-delegated-execution) | Model-aware subagent delegation (frontier direct execution vs. `flash` high-entropy quarantine vs. `inherit` parallel fan-out) paired with cross-family verification. |
 | [`apple_container`](.skills/apple_container) | Replaces Docker with Apple's native container CLI on macOS. |
 | [`gcp_auth`](.skills/gcp_auth) | Google Cloud authentication patterns for Identity Platform, Firebase, and Cloud Run IAM. |
 | [`llm_tutor`](.skills/llm_tutor) | Interactive curriculum-driven technical tutor skill. |
 | [`session-journal`](.skills/session-journal) | Tracks and summarizes active coding sessions locally in `.local/sessions/`. |
 | [`update_documentation`](.skills/update_documentation) | Keeps project docs and tests in sync after code changes. |
+
+### Cross-Device Sync
+
+See [`docs/DEVICE_CLEANUP.md`](docs/DEVICE_CLEANUP.md) for cross-machine sync instructions covering global `GEMINI.md` / `CLAUDE.md` / `AGENTS.md` rules, global skills, and plugin updates.
 
 ## License
 
