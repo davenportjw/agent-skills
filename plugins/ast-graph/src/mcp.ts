@@ -13,6 +13,10 @@ import {
 } from './assessor.js';
 import { formatCompactCliOutput } from './cli.js';
 import { AstGraphDatabase } from './db.js';
+import {
+  attachIntentGuardrailsToBlast,
+  attachIntentGuardrailsToSymbol,
+} from './intent-overlay.js';
 import { AstGraphIndexer } from './indexer.js';
 
 /** Real path of this plugin's install root (`<root>/dist/mcp.js` or `<root>/src/mcp.ts` -> `<root>`). */
@@ -997,7 +1001,7 @@ export class AstMcpServer {
                 const didYouMean = matches.length === 0 ? db.suggestClosestSymbols(q, 5) : undefined;
                 return { query: q, kind, matches, ...(didYouMean ? { didYouMean } : {}) };
               }
-              const res = db.getSymbolNeighborhood(q, { limit });
+              const res = attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(q, { limit }));
               if (!res.symbol && res.matches.length === 0) {
                 return { ...res, matches: db.suggestClosestSymbols(q, 5) };
               }
@@ -1107,7 +1111,7 @@ export class AstMcpServer {
             const targets = norm.symbolTargets.length > 0 ? norm.symbolTargets : [''];
             const maxHops = args.maxHops !== undefined ? Number(args.maxHops) : 3;
             const runOne = (t: string) => {
-              const res = db.getBlastRadius(t, maxHops);
+              const res = attachIntentGuardrailsToBlast(workspaceRoot, db.getBlastRadius(t, maxHops));
               const didYouMean =
                 res.resolvedSymbols.length === 0 ? db.suggestClosestSymbols(t, 5) : undefined;
               return { ...res, ...(didYouMean ? { didYouMean } : {}) };

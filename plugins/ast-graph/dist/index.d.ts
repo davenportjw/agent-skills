@@ -17,4 +17,6 @@ export { startSidecarDaemon, type SidecarDaemonOptions, type SidecarDaemonInstan
 export { AstMcpServer, MCP_TOOLS_MANIFEST, PLUGIN_ROOT, isNonWorkspaceDir, isPluginInstallDir, normalizeMcpToolArgs, type JsonRpcRequest, type JsonRpcResponse, } from './mcp.js';
 export { extractGitLifecycleActions, handleHookInvocation, parseHookInput, type GitLifecycleAction, type HookHarnessFormat, type HookResult, type HookInvocationOptions, type ParsedHookInput, } from './hook-handler.js';
 export { executeCliCommand, type CliExecutionOptions, } from './cli.js';
+export * from './intent-overlay.js';
+export * from './intent-ui.js';
 //# sourceMappingURL=index.d.ts.map

@@ -47,3 +47,5 @@ export {
   executeCliCommand,
   type CliExecutionOptions,
 } from './cli.js';
+export * from './intent-overlay.js';
+export * from './intent-ui.js';

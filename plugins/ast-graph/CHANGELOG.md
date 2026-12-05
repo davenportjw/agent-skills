@@ -1,5 +1,23 @@
 # Changelog — `ast-graph`
 
+## 2026-12-03 — Intent & Feature Overlay (`v1.0`), slash commands & lazy `PreToolUse` hook
+
+### Why
+The code graph answers *what* calls *what* and *which tests* cover it, but cannot tell an agent **why** a quirky rule exists or **what UX choices were already tried and rejected** in earlier sessions. Meanwhile, statically importing `indexer.js` (which loads `typescript`) inside the `PreToolUse` hook could fail in environments missing `node_modules`.
+
+### Changed
+- **Intent & Feature Overlay (`v1.0`)** (`src/intent-overlay.ts`, `src/intent-ui.ts`, `docs/INTENT_OVERLAY_STANDARD.md`, `schemas/intent-overlay.v1.schema.json`):
+  - Stores human-diffable product memory in `<repo>/.intent-graph/overlay.json` (git-tracked) while `.ast-graph/ast.db` remains git-ignored and rebuilt from code.
+  - Groups product memory into plain-English **User Features** → atomic **Rules** (with causal `how` rationales, `v2`-over-`v1` `supersedes`/`supersededBy` version stacks, and live `filePath#Symbol` anchors rather than line numbers).
+  - Automatically enriches `blast` and `symbol` (CLI and MCP) with matching **User Features**, **Active Rules**, and **Superseded/Rejected Decisions** whenever `.intent-graph/overlay.json` exists (zero overhead when absent).
+  - Added CLI subcommands: `features`, `drift`, `capture [--writes-only]`, and `ui [--open]` (generates live Cards/Atom + Freshness interactive graph HTML at `<repo>/.ast-graph/intent-overlay.html`).
+- **Human-facing slash commands** (`skills/view/SKILL.md`, `skills/capture/SKILL.md`, `skills/drift/SKILL.md`, `plugin.json`):
+  - `/ast-graph:view` — generate and open the interactive Intent & Feature graph.
+  - `/ast-graph:capture` — passively harvest file-editing sessions into `.intent-graph/overlay.json`.
+  - `/ast-graph:drift` — audit symbol anchors, covering tests, and freshness lag against live `ast.db`.
+- **Lazy-loaded `PreToolUse` indexer** (`src/hook-handler.ts`, commit `caf8208`): `PreToolUse` no longer statically imports `indexer.js`/`typescript`, preventing missing `node_modules` from blocking `Bash`/`run_command`.
+- **Tests**: added `test/intent-overlay.test.ts` and `test/hook-cold-build.test.ts` (93/93 tests passing).
+
 ## 2026-12-01 — System-root & unwritable-cwd MCP startup guard (`INVALID_WORKSPACE`)
 
 ### Why

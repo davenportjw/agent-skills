@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://davenporter.com/schemas/intent-overlay.v1.schema.json",
+  "title": "Intent & Feature Overlay v1",
+  "description": "Lightweight, git-tracked convention mapping user intents and plain-English User Features onto behavioral rules, rejected/superseded decisions, and live AST symbol anchors.",
+  "type": "object",
+  "required": ["schemaVersion", "features"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference for editor validation."
+    },
+    "schemaVersion": {
+      "const": "1.0"
+    },
+    "product": {
+      "type": "string",
+      "description": "Human-readable product or repository name."
+    },
+    "features": {
+      "type": "array",
+      "description": "5-12 plain-English User Features (Jobs-to-be-Done) that cut across code modules.",
+      "items": {
+        "$ref": "#/$defs/UserFeature"
+      }
+    },
+    "sessions": {
+      "type": "array",
+      "description": "Optional distilled session intents with plain-English titles, dates, and causal summaries.",
+      "items": {
+        "$ref": "#/$defs/CapturedSession"
+      }
+    }
+  },
+  "$defs": {
+    "IsoDateOrTimestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?$"
+    },
+    "UserFeature": {
+      "type": "object",
+      "required": ["id", "name", "updatedAt", "rules"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable kebab-case feature identifier (e.g. uf-history-calendar)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Plain-English capability from the user's perspective (e.g. Track & Catch Up)."
+        },
+        "summary": {
+          "type": "string",
+          "description": "1-sentence user outcome."
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/IsoDateOrTimestamp"
+        },
+        "rules": {
+          "type": "array",
+          "description": "Active behavioral rules and superseded/rejected decisions belonging to this User Feature.",
+          "items": {
+            "$ref": "#/$defs/IntentRule"
+          }
+        }
+      }
+    },
+    "IntentRule": {
+      "type": "object",
+      "required": ["id", "title", "detail", "status", "updatedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable kebab-case rule identifier (e.g. rule-gray-until-completed)."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short behavioral rule or decision headline."
+        },
+        "how": {
+          "type": "string",
+          "description": "Concise causal phrase explaining how this intent/rule yielded the code (e.g. added 302 host redirect + GCS WAL)."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Plain-English rule explanation or why a superseded option was rejected."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "superseded"]
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/IsoDateOrTimestamp"
+        },
+        "supersedes": {
+          "type": "string",
+          "description": "ID of an older rule replaced by this rule."
+        },
+        "supersededBy": {
+          "type": "string",
+          "description": "ID of the newer rule that replaced this rule."
+        },
+        "symbols": {
+          "type": "array",
+          "description": "Live AST symbol anchors ('filePath#SymbolName' preferred, or exact symbol/qualifiedName). Never line numbers.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "files": {
+          "type": "array",
+          "description": "Repo-relative file or directory glob anchors (e.g. ui/workbench.html or packs/core/challenges/*).",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "tests": {
+          "type": "array",
+          "description": "Repo-relative test file paths or TestCase names locking this rule.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "sessions": {
+          "type": "array",
+          "description": "Source coding-agent session IDs for audit provenance.",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "CapturedSession": {
+      "type": "object",
+      "required": ["sessionId", "title", "date", "features"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short or full agent session ID (kept in metadata, not shown as top-level title)."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Brief plain-English summary of what the user asked for."
+        },
+        "date": {
+          "$ref": "#/$defs/IsoDateOrTimestamp"
+        },
+        "how": {
+          "type": "string",
+          "description": "Concise causal phrase explaining how this session shaped the target feature(s)."
+        },
+        "promptSummary": {
+          "type": "string",
+          "description": "Distilled user intent quote or summary."
+        },
+        "features": {
+          "type": "array",
+          "description": "User Feature IDs (e.g. uf-moniker-boards) motivated by this session.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "rules": {
+          "type": "array",
+          "description": "Optional specific Rule IDs created or pivoted by this session.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "filesTouched": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

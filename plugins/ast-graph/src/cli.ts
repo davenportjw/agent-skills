@@ -13,6 +13,18 @@ import {
 import { isWorkspaceFilesystemClean } from './candidate-files.js';
 import { AstGraphDatabase } from './db.js';
 import { activeLockOwner, syncLockPath, type SyncLockInfo } from './sync-lock.js';
+import { execFile } from 'node:child_process';
+import {
+  attachIntentGuardrailsToBlast,
+  attachIntentGuardrailsToSymbol,
+  buildDriftReport,
+  buildFeaturesReport,
+  buildIntentGraphPayload,
+  captureAntigravitySessions,
+  formatIntentGuardrailsLines,
+  type IntentGuardrailsMatch,
+} from './intent-overlay.js';
+import { renderIntentGraphHtml } from './intent-ui.js';
 
 type FastFreshnessResult =
   | { status: 'clean' }
@@ -572,6 +584,10 @@ function formatCompactBody(
           `Recommended Action: view_file on ${sym.filePath} with StartLine=${sym.startLine}, EndLine=${sym.endLine}`,
         );
       }
+      const guardrails = rec.intentGuardrails as IntentGuardrailsMatch | undefined;
+      for (const gl of formatIntentGuardrailsLines(guardrails)) {
+        lines.push(gl);
+      }
       return lines.join('\n');
     }
   }
@@ -777,6 +793,128 @@ function formatCompactBody(
     }
     lines.push(`Impacted Packages: ${impactedPackages.join(', ') || 'none'}`);
     lines.push(`Recommended Test Command: ${vitestCmd}`);
+    const guardrails = rec.intentGuardrails as IntentGuardrailsMatch | undefined;
+    for (const gl of formatIntentGuardrailsLines(guardrails)) {
+      lines.push(gl);
+    }
+    return lines.join('\n');
+  }
+
+  if (command === 'features') {
+    const hasOverlay = Boolean(rec.hasOverlay);
+    const overlayPath = String(rec.overlayPath ?? '.intent-graph/overlay.json');
+    if (!hasOverlay) {
+      return [
+        `${repoPrefix}[AST FEATURES] No intent overlay found at ${overlayPath}.`,
+        '',
+        SUMMARY_MARKER,
+        `Overlay Status: not initialized (${overlayPath})`,
+        `Recommended Action: Run \`capture\` to extract recent session intents for this repo, then save User Features + Rules to ${overlayPath}.`,
+      ].join('\n');
+    }
+    const features = (rec.features as Array<Record<string, unknown>> | undefined) ?? [];
+    const activeTotal = Number(rec.activeRuleCount ?? 0);
+    const supTotal = Number(rec.supersededRuleCount ?? 0);
+    const lines: string[] = [
+      `${repoPrefix}[AST FEATURES] ${features.length} user features (${activeTotal} active rules, ${supTotal} superseded) from ${overlayPath}`,
+    ];
+    for (const f of features) {
+      const rules = (f.rules as Array<Record<string, unknown>> | undefined) ?? [];
+      const tests = (f.coveringTests as string[] | undefined) ?? [];
+      lines.push(
+        `  [${String(f.updatedAt || 'undated')}] ${String(f.name)} (${String(f.id)}) — ${String(f.summary ?? '')}`,
+      );
+      lines.push(
+        `    Rules: ${Number(f.activeRuleCount ?? 0)} active, ${Number(f.supersededRuleCount ?? 0)} superseded | Anchors: ${Number(f.resolvedSymbolCount ?? 0)}/${Number(f.declaredSymbolCount ?? 0)} symbols resolved | Tests: ${tests.slice(0, 3).join(', ') || 'none'}`,
+      );
+      for (const r of rules.slice(0, 5)) {
+        const tag = r.status === 'superseded' ? 'REJECTED/SUPERSEDED' : 'RULE';
+        lines.push(`    - [${tag} · ${String(r.updatedAt || '')}] ${String(r.title)}`);
+      }
+    }
+    lines.push('');
+    lines.push(SUMMARY_MARKER);
+    lines.push(`User Features: ${features.length} (${activeTotal} active rules, ${supTotal} superseded)`);
+    lines.push(
+      `Freshest Features: ${features
+        .slice(0, 4)
+        .map((f) => `${String(f.name)} (${String(f.updatedAt || 'undated')})`)
+        .join(', ')}`,
+    );
+    lines.push(`Overlay File: ${overlayPath}`);
+    return lines.join('\n');
+  }
+
+  if (command === 'drift') {
+    const hasOverlay = Boolean(rec.hasOverlay);
+    const overlayPath = String(rec.overlayPath ?? '.intent-graph/overlay.json');
+    if (!hasOverlay) {
+      return [
+        `${repoPrefix}[AST DRIFT] No intent overlay found at ${overlayPath}.`,
+        '',
+        SUMMARY_MARKER,
+        `Drift Status: no overlay (${overlayPath})`,
+      ].join('\n');
+    }
+    const orphaned = (rec.orphanedAnchors as Array<Record<string, unknown>> | undefined) ?? [];
+    const unprotected = (rec.unprotectedRules as Array<Record<string, unknown>> | undefined) ?? [];
+    const stale = (rec.staleRules as Array<Record<string, unknown>> | undefined) ?? [];
+    const checked = Number(rec.checkedRuleCount ?? 0);
+    const lines: string[] = [
+      `${repoPrefix}[AST DRIFT] checked ${checked} active rules -> ${orphaned.length} orphaned, ${unprotected.length} unprotected, ${stale.length} freshness-stale`,
+    ];
+    if (orphaned.length > 0) {
+      lines.push('Orphaned Anchors (symbol/file missing from ast.db):');
+      for (const o of orphaned.slice(0, 10)) {
+        lines.push(`  - [${String(o.featureName)}] ${String(o.ruleTitle)} -> missing ${String(o.anchorKind)} "${String(o.anchor)}"`);
+      }
+    }
+    if (unprotected.length > 0) {
+      lines.push('Unprotected Rules (no covering tests found):');
+      for (const u of unprotected.slice(0, 10)) {
+        lines.push(`  - [${String(u.featureName)}] ${String(u.ruleTitle)} (${String(u.updatedAt || 'undated')})`);
+      }
+    }
+    if (stale.length > 0) {
+      lines.push('Freshness Drift (code changed after rule updatedAt):');
+      for (const s of stale.slice(0, 10)) {
+        lines.push(
+          `  - [${String(s.featureName)}] ${String(s.ruleTitle)} (rule ${String(s.ruleUpdatedAt)}, ${String(s.filePath)} edited ${String(s.fileModifiedAt)}, +${Number(s.lagHours ?? 0)}h)`,
+        );
+      }
+    }
+    lines.push('');
+    lines.push(SUMMARY_MARKER);
+    lines.push(
+      `Drift Status: ${Boolean(rec.clean) ? 'CLEAN' : 'ISSUES FOUND'} (checked=${checked}, orphaned=${orphaned.length}, unprotected=${unprotected.length}, stale=${stale.length})`,
+    );
+    lines.push(`Overlay File: ${overlayPath}`);
+    return lines.join('\n');
+  }
+
+  if (command === 'capture') {
+    const sessions = (rec.sessions as Array<Record<string, unknown>> | undefined) ?? [];
+    const scanned = Number(rec.scannedCount ?? 0);
+    const noise = Number(rec.filteredNoiseCount ?? 0);
+    const lines: string[] = [
+      `${repoPrefix}[AST CAPTURE] ${sessions.length} verified repo sessions (scanned=${scanned}, filteredNoise=${noise})`,
+    ];
+    for (const s of sessions.slice(0, 15)) {
+      const files = (s.filesTouched as string[] | undefined) ?? [];
+      const feats = (s.matchedFeatures as string[] | undefined) ?? [];
+      lines.push(
+        `  [${String(s.date)}] ${String(s.sessionId).slice(0, 8)} (${Number(s.promptCount ?? 0)} prompts, ${files.length} files, ${String(s.provenance)}): "${oneLine(String(s.firstPrompt ?? ''), 95)}"`,
+      );
+      if (feats.length > 0 || files.length > 0) {
+        lines.push(
+          `    Features: ${feats.join(', ') || 'unmapped'} | Files: ${files.slice(0, 4).join(', ')}${files.length > 4 ? ` +${files.length - 4}` : ''}`,
+        );
+      }
+    }
+    lines.push('');
+    lines.push(SUMMARY_MARKER);
+    lines.push(`Captured Sessions: ${sessions.length} verified (filtered ${noise} non-workspace/hook-noise sessions)`);
+    lines.push(`Recommended Action: Distill session prompts + touched symbols into .intent-graph/overlay.json`);
     return lines.join('\n');
   }
 
@@ -917,7 +1055,10 @@ function getPositionalArgs(args: string[]): string[] {
           arg === '--filter' ||
           arg === '--format' ||
           arg === '--db' ||
-          arg === '--workspace') &&
+          arg === '--workspace' ||
+          arg === '--brain-dir' ||
+          arg === '--stale-hours' ||
+          arg === '--out') &&
         i + 1 < args.length
       ) {
         i++;
@@ -1185,7 +1326,7 @@ export async function executeCliCommand(
             target: t,
             result: kind
               ? { query: t, kind, count: 0, matches: db.searchSymbols(t, kind, limit) }
-              : db.getSymbolNeighborhood(t, { limit }),
+              : attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(t, { limit })),
           }));
           const data = { batchCount: batchItems.length, batchItems };
           return { exitCode: 0, output: formatOutWithNotice('symbol', data), data };
@@ -1196,7 +1337,7 @@ export async function executeCliCommand(
           const data = { query, kind, count: matches.length, matches };
           return { exitCode: 0, output: formatOutWithNotice('symbol', data), data };
         }
-        const neighborhood = db.getSymbolNeighborhood(query, { limit });
+        const neighborhood = attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(query, { limit }));
         return { exitCode: 0, output: formatOutWithNotice('symbol', neighborhood), data: neighborhood };
       }
 
@@ -1310,8 +1451,67 @@ export async function executeCliCommand(
       case 'blast': {
         const symbol = primaryTarget;
         const depth = Number(parseFlagValue(rawArgs, '--depth') ?? parseFlagValue(rawArgs, '--hops') ?? '3');
-        const data = db.getBlastRadius(symbol, depth);
+        const data = attachIntentGuardrailsToBlast(workspaceRoot, db.getBlastRadius(symbol, depth));
         return { exitCode: 0, output: formatOutWithNotice('blast-radius', data), data };
+      }
+
+      case 'features': {
+        const data = buildFeaturesReport(workspaceRoot, db);
+        return { exitCode: 0, output: formatOutWithNotice('features', data), data };
+      }
+
+      case 'drift': {
+        const staleHours = Number(parseFlagValue(rawArgs, '--stale-hours') ?? '24');
+        const data = buildDriftReport(workspaceRoot, db, {
+          staleThresholdHours: Number.isFinite(staleHours) && staleHours > 0 ? staleHours : 24,
+        });
+        return { exitCode: 0, output: formatOutWithNotice('drift', data), data };
+      }
+
+      case 'capture': {
+        const brainDir = parseFlagValue(rawArgs, '--brain-dir');
+        const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
+        const writesOnly = rawArgs.includes('--writes-only');
+        const data = captureAntigravitySessions(workspaceRoot, db, {
+          brainDir,
+          limit: Number.isFinite(limit) && limit > 0 ? limit : 20,
+          writesOnly,
+        });
+        return { exitCode: 0, output: formatOutWithNotice('capture', data), data };
+      }
+
+      case 'ui':
+      case 'graph-ui': {
+        const payload = buildIntentGraphPayload(workspaceRoot, db);
+        const outFlag = parseFlagValue(rawArgs, '--out');
+        const outPath = outFlag
+          ? path.resolve(workspaceRoot, outFlag)
+          : path.join(workspaceRoot, '.ast-graph', 'intent-overlay.html');
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        const html = renderIntentGraphHtml(payload);
+        fs.writeFileSync(outPath, html, 'utf8');
+        if (rawArgs.includes('--open')) {
+          const openCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
+          const openArgs = process.platform === 'win32' ? ['/c', 'start', '', outPath] : [outPath];
+          execFile(openCmd, openArgs, () => {
+            // fire-and-forget browser launch
+          });
+        }
+        const resultData = {
+          workspaceRoot,
+          outPath,
+          overlayPath: payload.overlayPath,
+          stats: payload.stats,
+        };
+        const output = rawJson
+          ? JSON.stringify(resultData, null, 2)
+          : [
+              `[repo=${path.basename(workspaceRoot)}] [AST UI] Generated live intent overlay graph -> ${outPath}`,
+              SUMMARY_MARKER,
+              `Output HTML: ${outPath}`,
+              `Graph Stats: ${payload.stats.sessions} sessions, ${payload.stats.features} features, ${payload.stats.activeRules} active rules (${payload.stats.supersededRules} superseded), ${payload.stats.codeNodes} code nodes`,
+            ].join('\n');
+        return { exitCode: 0, output, data: resultData };
       }
 
       case 'tests-for':
@@ -1376,6 +1576,10 @@ export async function executeCliCommand(
             'callers <symbol> [--limit <n>] [--raw-json]',
             'callees <symbol> [--limit <n>] [--raw-json]',
             'blast | blast-radius <symbol> [--depth <n>] [--raw-json]',
+            'features [--raw-json]',
+            'drift [--stale-hours <n>] [--raw-json]',
+            'capture [--brain-dir <dir>] [--limit <n>] [--writes-only] [--raw-json]',
+            'ui | graph-ui [--out <file>] [--open] [--raw-json]',
             'tests | tests-for <symbol> [--raw-json]',
             'lineage <schemaOrRoute> [--raw-json]',
             'path <fromSymbol> <toSymbol> [--depth <n>] [--raw-json]',

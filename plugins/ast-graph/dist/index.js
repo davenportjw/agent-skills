@@ -17,4 +17,6 @@ export { startSidecarDaemon, } from './daemon.js';
 export { AstMcpServer, MCP_TOOLS_MANIFEST, PLUGIN_ROOT, isNonWorkspaceDir, isPluginInstallDir, normalizeMcpToolArgs, } from './mcp.js';
 export { extractGitLifecycleActions, handleHookInvocation, parseHookInput, } from './hook-handler.js';
 export { executeCliCommand, } from './cli.js';
+export * from './intent-overlay.js';
+export * from './intent-ui.js';
 //# sourceMappingURL=index.js.map

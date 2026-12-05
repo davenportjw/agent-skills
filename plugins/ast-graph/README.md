@@ -80,7 +80,83 @@ The plugin ships no built-in, repo-specific aliases. To map stale names your tea
 }
 ```
 
-Aliases are only consulted when a query has no exact match, and results are labelled as alias suggestions rather than presented as the requested symbol.
+Aliased matches are only consulted when a query has no exact match, and results are labelled as alias suggestions rather than presented as the requested symbol.
+
+## Intent & Feature Overlay (`.intent-graph/overlay.json`)
+
+The code graph tells an agent *what* calls *what* and *which tests* to run. It cannot tell an agent **why** a quirky rule exists or **what UX choice you already tried and rejected** three sessions ago. Without that memory, a well-meaning refactor quietly breaks hard-won fixes or re-introduces designs you explicitly threw out.
+
+The **Intent Overlay** solves this without asking anyone to write specs upfront:
+
+- **One small committed file**: Save product memory in `<repo>/.intent-graph/overlay.json` (git-tracked so it travels with branches and teammates), while `.ast-graph/ast.db` stays git-ignored and rebuilt from code.
+- **User Features, not file lists**: Group memory around 5–12 plain-English things a user actually does (for example, *Keep Moniker & Rank* or *Track & Catch Up*).
+- **Rules & rejected ideas live inside each feature**: Granular behavior like *"uncompleted calendar days and today stay gray"* is stored as a **Rule** inside *Track & Catch Up*—not inflated into its own standalone spec—alongside any **Superseded / Rejected** decision it replaced.
+- **Anchored to live code symbols, not line numbers**: Rules attach to symbol names (`src/server.ts#buildUidCookie`) or files. Because `ast-graph` resolves them live against `ast.db`, line shifts never rot your overlay and deleted symbols get flagged automatically.
+- **Zero upfront spec writing**: Build normally in Antigravity sessions, then run `capture` to pull recent sessions that actually edited files in this repo (ignoring global hook noise from other repos) and distill new rules or pivots into `.intent-graph/overlay.json`.
+
+### How It Pays Off Day-to-Day
+
+- **Guardrails right inside `blast` and `symbol`**: Whenever `.intent-graph/overlay.json` exists, `blast` and `symbol` automatically append the affected **User Features**, **Active Rules**, and **Rejected/Superseded Decisions** in the summary block—before the agent edits a single line. (Repos without an overlay see zero overhead and zero output change.)
+- **Catch drift automatically (`drift`)**: Checks every active rule against live `ast.db` to flag **orphaned anchors** (symbol or file was renamed/deleted), **unprotected rules** (no covering tests), and **freshness drift** (code changed significantly after the rule was last updated).
+- **Instant repo orientation (`features`)**: Shows every User Feature ordered by freshness, its active rules, rejected decisions, resolved symbol count, and covering tests.
+
+### Slash Commands (Antigravity & Claude Code)
+
+Only the 3 human-facing overlay workflows are exposed as slash commands (low-level code lookups like `blast`, `symbol`, and `outline` stay automatic behind the scenes):
+
+- `/ast-graph:view` — Generate and open the interactive **What You Asked → User Features → How It Works → Code** graph (Cards DAG + Atom view, freshness gradient, stacked version history) for the active repo.
+- `/ast-graph:capture` — Harvest recent file-editing sessions and distill atomic behaviors or `v2` changes into `.intent-graph/overlay.json`.
+- `/ast-graph:drift` — Audit `.intent-graph/overlay.json` against live `ast.db` for broken anchors, untested behaviors, and stale cards before a PR or release.
+
+### CLI Equivalents
+
+```bash
+# List User Features sorted by freshness, with active rules and test locks
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js features --workspace /path/to/repo
+
+# Check for orphaned symbol links, untested rules, or code modified after its rule
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js drift --workspace /path/to/repo
+
+# Passively harvest Antigravity sessions that actually touched this repo (--writes-only skips read-only sessions)
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js capture --writes-only --workspace /path/to/repo
+
+# Generate (and optionally open) the interactive Cards / Atom + Freshness graph HTML
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js ui --open --workspace /path/to/repo
+
+# Blast radius now includes matching User Features, Active Rules & Superseded Decisions
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js blast <SymbolName> --workspace /path/to/repo
+```
+
+Minimal `.intent-graph/overlay.json` example (full micro-standard in [docs/INTENT_OVERLAY_STANDARD.md](docs/INTENT_OVERLAY_STANDARD.md) and JSON Schema in [schemas/intent-overlay.v1.schema.json](schemas/intent-overlay.v1.schema.json)):
+
+```json
+{
+  "schemaVersion": "1.0",
+  "product": "Daily Drill",
+  "features": [
+    {
+      "id": "uf-history-calendar",
+      "name": "Track & Catch Up",
+      "summary": "Review 4 weeks of reps and click any past day to catch up.",
+      "updatedAt": "2026-12-02",
+      "rules": [
+        {
+          "id": "rule-gray-until-completed",
+          "title": "Uncompleted past days and today stay neutral gray",
+          "how": "made uncompleted past days & today render neutral gray until done",
+          "detail": "Show performance colors only after a rep is completed.",
+          "status": "active",
+          "updatedAt": "2026-12-02",
+          "supersedes": "rule-colored-unattempted-cells",
+          "symbols": ["src/history.ts#buildPersonalHistoryResponse"],
+          "files": ["ui/workbench.html"],
+          "tests": ["test/history-calendar.test.ts"]
+        }
+      ]
+    }
+  ]
+}
+```
 
 ## Installation
 

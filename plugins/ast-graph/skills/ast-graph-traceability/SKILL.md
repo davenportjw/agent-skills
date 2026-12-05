@@ -98,6 +98,7 @@ All MCP tools accept an optional `workspace` parameter (repository path or regis
 - `ast_shortest_path`: Find the shortest dependency chain between two symbols.
 - `ast_analyze`: Compute package coupling/instability, untested hubs, dead exports, and cycles.
 - `ast_sync`: Trigger incremental or full synchronization.
+- CLI Intent Overlay (`features`, `drift`, `capture`, `ui`): When `<repo>/.intent-graph/overlay.json` exists, `symbol` and `blast` automatically append matching **User Features**, **Active Rules** (with causal `how` rationales), and **Rejected/Superseded Decisions**. Use `features` to list User Features by freshness, `drift` to catch orphaned anchors/untested rules/freshness lag, `capture [--writes-only]` to harvest workspace-verified Antigravity sessions, and `ui [--open]` to generate the live Cards/Atom + Freshness interactive graph.
 
 ### Workspace Resolution
 

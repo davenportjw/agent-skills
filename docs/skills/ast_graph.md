@@ -83,17 +83,39 @@ npm run build
 npm test
 ```
 
-### Optional CLI usage
+### CLI-First Usage & Intent Overlay
+
+The CLI is the primary fast path across solo sessions, subagents, and swarm workers (~4x faster than MCP and inherited via global `GEMINI.md` / `CLAUDE.md` / `AGENTS.md` instructions):
 
 ```bash
 # Index a repository (add --export to also write export.cypher / snapshot.jsonl)
 node ~/.gemini/config/plugins/ast-graph/dist/cli.js sync --workspace /path/to/repo
 
-# Look up a symbol, its blast radius, or covering tests
+# Look up symbols, outlines, property refs, blast radius, or covering tests (batch targets in one call)
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline src/server.ts --workspace /path/to/repo
 node ~/.gemini/config/plugins/ast-graph/dist/cli.js symbol <SymbolName> --workspace /path/to/repo
-node ~/.gemini/config/plugins/ast-graph/dist/cli.js blast-radius <SymbolOrFile> --workspace /path/to/repo
-node ~/.gemini/config/plugins/ast-graph/dist/cli.js tests-for <SymbolOrFile> --workspace /path/to/repo
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js blast <SymbolOrFile> --workspace /path/to/repo
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js tests <SymbolOrFile> --workspace /path/to/repo
+
+# Intent & Feature Overlay (.intent-graph/overlay.json)
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js features --workspace /path/to/repo
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js drift --workspace /path/to/repo
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js capture --writes-only --workspace /path/to/repo
+node ~/.gemini/config/plugins/ast-graph/dist/cli.js ui --open --workspace /path/to/repo
 ```
+
+- **Workspace guards**: Missing paths exit `2` with `WORKSPACE_NOT_FOUND` (check `git worktree list`); system/root directories (`/`, `~`, `/tmp`, `/etc`, `/usr`, `/System`) exit `2` with `INVALID_WORKSPACE` and never crash MCP startup.
+- **Brief auto-injection**: `PreToolUse` automatically injects the `ast-graph` CLI line into subagent and swarm worker briefs (and lazy-loads `indexer.js` so missing `node_modules` never blocks shell execution).
+
+## Intent & Feature Overlay (`.intent-graph/overlay.json`)
+
+Store plain-English product memory (**User Features**, atomic **Rules** with causal `how` rationales, and **Superseded/Rejected** `v2`-over-`v1` decisions) in git-tracked `<repo>/.intent-graph/overlay.json`, anchored to live `filePath#Symbol` names instead of line numbers:
+
+- **Automatic guardrails**: When `.intent-graph/overlay.json` exists, `blast` and `symbol` append matching User Features, Active Rules, and Superseded Decisions before an agent edits code.
+- **Slash commands**:
+  - `/ast-graph:view` — generate and open the live interactive Cards/Atom + Freshness graph HTML (`<repo>/.ast-graph/intent-overlay.html`).
+  - `/ast-graph:capture` — passively harvest recent file-editing sessions into `.intent-graph/overlay.json`.
+  - `/ast-graph:drift` — flag broken symbol/file anchors, untested rules, and code modified after its recorded rule.
 
 ## Core MCP Tools
 

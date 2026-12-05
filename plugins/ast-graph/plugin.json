@@ -4,8 +4,10 @@
   "version": "1.0.0",
   "description": "Local per-repo code graph so coding agents get exact line spans, callers, blast radius, and covering tests instead of reading whole files. TypeScript/JS, Python, Go, Rust, plus structural support for Java, C#, Ruby, PHP, SQL, Terraform, and more.",
   "suggestedPrompts": [
+    "View the interactive Intent & Feature graph for this project (/ast-graph:view)",
+    "Capture recent coding sessions into .intent-graph/overlay.json (/ast-graph:capture)",
+    "Check for intent/code drift, broken symbol anchors, or untested behaviors (/ast-graph:drift)",
     "Assess this repository and synchronize its AST GraphDB index",
-    "Compute the 3-hop upstream blast radius and covering tests for a core symbol",
-    "Trace end-to-end cross-layer lineage across schemas, HTTP routes, and infrastructure"
+    "Compute the 3-hop upstream blast radius and covering tests for a core symbol"
   ]
 }
