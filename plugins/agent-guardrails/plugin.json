@@ -1,0 +1,15 @@
+{
+  "name": "agent-guardrails",
+  "displayName": "Agent Guardrails — Runtime Hygiene Hooks",
+  "version": "1.0.0",
+  "description": "Lightweight lifecycle hooks for Google Antigravity that enforce command hygiene (block missing rg, sed -n on code, structural regex grep), auto-quarantine noisy non-rtk test/build logs, prevent read_file micro-slicing loops, and inject 150K/185K context and swarm-polling nudges.",
+  "author": {
+    "name": "Jason Davenport",
+    "url": "https://github.com/davenportjw"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/davenportjw/agent-skills"
+  },
+  "disabled": false
+}

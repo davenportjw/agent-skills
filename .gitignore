@@ -13,3 +13,4 @@ __pycache__/
 node_modules/
 *.tsbuildinfo
 .ast-graph/
+plugins/weekly-agent-telemetry/scripts/spec_changes.jsonl

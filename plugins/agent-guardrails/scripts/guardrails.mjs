@@ -1,0 +1,765 @@
+#!/usr/bin/env node
+/**
+ * Antigravity Agent Guardrails Hook Handler
+ *
+ * Portable, zero-dependency lifecycle hooks enforcing:
+ *   - pre-command    (PreToolUse: run_command)
+ *       1. Block missing ripgrep (`rg` / `rtk rg`) when `rg` is not on PATH
+ *       2. Block `sed -n` line-slicing on source code files
+ *       3. Block structural declaration regex `grep`/`egrep`/`rg`/`git grep` on code targets
+ *       4. Auto-quarantine un-redirected verbose commands not compressed by rtk
+ *   - pre-read       (PreToolUse: read_file|view_file)
+ *       Prevent <=260-line micro-slicing loops (deny once on 3rd small slice) and flag >=4 unedited re-reads
+ *   - post-edit      (PostToolUse: edit/write tools)
+ *       Reset read counters for edited files
+ *   - pre-invocation (PreInvocation)
+ *       Inject one-time 150K/185K context ceiling, truncated-log quarantine, and swarm-polling nudges
+ *
+ * Machine-local / private overrides (never committed to git):
+ *   Place optional JSON at `~/.gemini/config/agent-guardrails.local.json` (or set `AGY_GUARDRAILS_CONFIG`):
+ *   {
+ *     "ctxSoftLimit": 150000,
+ *     "ctxHardLimit": 185000,
+ *     "smallSliceMaxLines": 260,
+ *     "microLoopTriggerCount": 2,
+ *     "repeatReadWarnCount": 4,
+ *     "quarantineTailLines": 120,
+ *     "disableChecks": [],            // e.g. ["missing-rg", "sed-code", "structural-grep", "log-quarantine", "micro-loop", "context", "swarm-poll"]
+ *     "blockedExecutables": [],       // extra machine-specific executables to deny
+ *     "extraVerbosePrefixes": []      // extra command prefixes (e.g. ["bazel test"]) to auto-quarantine
+ *   }
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const STATE_DIR = process.env.AGY_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "agy-guardrails");
+const LOG_DIR = process.env.AGY_GUARDRAILS_LOG_DIR || path.join(STATE_DIR, "logs");
+const DEFAULT_LOCAL_CONFIG = path.join(os.homedir(), ".gemini", "config", "agent-guardrails.local.json");
+
+const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|cs|rb|ex|exs|php|c|cpp|cc|h|hpp|swift|zig|sql|tf|hcl|proto|graphql|dart|vue|svelte|templ)\b/i;
+const NON_CODE_EXTS = [
+  ".css", ".scss", ".html", ".md", ".txt", ".json", ".yml", ".yaml",
+  ".toml", ".svg", ".xml", ".csv", ".env", ".log",
+];
+
+// Patterns that clearly search for AST declarations rather than UI copy / string literals
+const STRUCTURAL_GREP_RE = /(?:function\s*\||class\s*\||interface\s*\||\\bfunction\b|\\bclass\b|\\binterface\b|\\bstruct\b|\\bimpl\b|\\bdef\s+|\\bfn\s+|\\bfunc\s+|\^?\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)|async\s+function|pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|def\s+\w|class\s+\w|func\s+\w|struct\s+\w|impl\s+\w))/;
+
+const TRANSCRIPT_TAIL_BYTES = 192 * 1024;
+
+export function loadConfig() {
+  const defaults = {
+    ctxSoftLimit: 150_000,
+    ctxHardLimit: 185_000,
+    smallSliceMaxLines: 260,
+    microLoopTriggerCount: 2, // Deny once on the 3rd small slice
+    repeatReadWarnCount: 4,
+    quarantineTailLines: 120,
+    disableChecks: [],
+    blockedExecutables: [],
+    extraVerbosePrefixes: [],
+  };
+  const cfgPath = process.env.AGY_GUARDRAILS_CONFIG || DEFAULT_LOCAL_CONFIG;
+  try {
+    if (!fs.existsSync(cfgPath)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    return {
+      ctxSoftLimit: Number.isFinite(raw.ctxSoftLimit) ? raw.ctxSoftLimit : defaults.ctxSoftLimit,
+      ctxHardLimit: Number.isFinite(raw.ctxHardLimit) ? raw.ctxHardLimit : defaults.ctxHardLimit,
+      smallSliceMaxLines: Number.isFinite(raw.smallSliceMaxLines) ? raw.smallSliceMaxLines : defaults.smallSliceMaxLines,
+      microLoopTriggerCount: Number.isFinite(raw.microLoopTriggerCount) ? raw.microLoopTriggerCount : defaults.microLoopTriggerCount,
+      repeatReadWarnCount: Number.isFinite(raw.repeatReadWarnCount) ? raw.repeatReadWarnCount : defaults.repeatReadWarnCount,
+      quarantineTailLines: Number.isFinite(raw.quarantineTailLines) ? raw.quarantineTailLines : defaults.quarantineTailLines,
+      disableChecks: Array.isArray(raw.disableChecks) ? raw.disableChecks.map(String) : [],
+      blockedExecutables: Array.isArray(raw.blockedExecutables) ? raw.blockedExecutables.map(String) : [],
+      extraVerbosePrefixes: Array.isArray(raw.extraVerbosePrefixes) ? raw.extraVerbosePrefixes.map(String) : [],
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function isDisabled(cfg, checkName) {
+  return cfg.disableChecks.includes(checkName);
+}
+
+/**
+ * Fast PATH check without spawning a subprocess.
+ */
+export function hasExecutableOnPath(exeName, pathEnv = process.env.PATH || "") {
+  if (!exeName) return false;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, exeName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const st = fs.statSync(candidate);
+      if (st.isFile()) return true;
+    } catch {
+      // continue
+    }
+  }
+  return false;
+}
+
+function ensureDir(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // ignore
+  }
+}
+
+function safeId(raw) {
+  return String(raw || "default").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+}
+
+function stateFilePath(conversationId) {
+  return path.join(STATE_DIR, `${safeId(conversationId)}.json`);
+}
+
+function loadState(conversationId) {
+  const fp = stateFilePath(conversationId);
+  try {
+    const raw = fs.readFileSync(fp, "utf8");
+    const parsed = JSON.parse(raw);
+    return {
+      files: parsed.files || {},
+      pendingNotices: Array.isArray(parsed.pendingNotices) ? parsed.pendingNotices : [],
+      ctx150Warned: Boolean(parsed.ctx150Warned),
+      ctx185Warned: Boolean(parsed.ctx185Warned),
+      lastTruncWarnInv: Number.isFinite(parsed.lastTruncWarnInv) ? parsed.lastTruncWarnInv : -10,
+      lastPollWarnInv: Number.isFinite(parsed.lastPollWarnInv) ? parsed.lastPollWarnInv : -10,
+    };
+  } catch {
+    return {
+      files: {},
+      pendingNotices: [],
+      ctx150Warned: false,
+      ctx185Warned: false,
+      lastTruncWarnInv: -10,
+      lastPollWarnInv: -10,
+    };
+  }
+}
+
+function saveState(conversationId, state) {
+  ensureDir(STATE_DIR);
+  const fp = stateFilePath(conversationId);
+  const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+  fs.renameSync(tmp, fp);
+}
+
+/**
+ * Strip heredoc bodies so embedded text/code doesn't trigger shell command guards.
+ */
+export function stripHeredocs(cmd) {
+  const lines = String(cmd || "").split(/\r?\n/);
+  const out = [];
+  let endMarker = null;
+  for (const line of lines) {
+    if (endMarker !== null) {
+      if (line.trim() === endMarker) {
+        endMarker = null;
+      }
+      continue;
+    }
+    out.push(line);
+    const m = line.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?(?:\s|$)/);
+    if (m) {
+      endMarker = m[1];
+    }
+  }
+  return out.join("\n");
+}
+
+/**
+ * Split a shell command into pipeline stages/segments while respecting single & double quotes.
+ */
+export function splitShellStages(cmd) {
+  const cleaned = stripHeredocs(cmd);
+  const stages = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      cur += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      const two = cleaned.slice(i, i + 2);
+      if (two === "&&" || two === "||") {
+        if (cur.trim()) stages.push(cur.trim());
+        cur = "";
+        i++;
+        continue;
+      }
+      if (ch === ";" || ch === "\n" || ch === "|") {
+        if (cur.trim()) stages.push(cur.trim());
+        cur = "";
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) stages.push(cur.trim());
+  return stages;
+}
+
+/**
+ * Tokenize a single shell stage (lightweight quote-aware splitter).
+ */
+export function tokenizeStage(stage) {
+  const tokens = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < stage.length; i++) {
+    const ch = stage[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function stripCommandPrefixes(tokens) {
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+      i++;
+      continue;
+    }
+    if (t === "env" || t === "command" || t === "time" || t === "nice" || t === "nohup" || t === "sudo") {
+      i++;
+      continue;
+    }
+    if (t === "rtk") {
+      i++;
+      if (tokens[i] === "bypass") i++;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(i);
+}
+
+function isOnlyNonCodeTargets(stage) {
+  const fileTokens = stage.match(/[\w./~-]+\.[a-zA-Z0-9]+/g) || [];
+  if (fileTokens.length === 0) {
+    if (/\b(?:docs|templates|css|styles|content|posts)\//.test(stage) &&
+        !/\b(?:src|crates|packages|lib|app|server|web\/src|scripts)\//.test(stage)) {
+      return true;
+    }
+    return false;
+  }
+  if (fileTokens.some((t) => CODE_EXT_RE.test(t))) {
+    return false;
+  }
+  return fileTokens.every((t) => {
+    const low = t.toLowerCase();
+    return NON_CODE_EXTS.some((ext) => low.endsWith(ext));
+  });
+}
+
+function hasUnquotedPipeOrRedirect(cmd) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "|" || ch === ">" || ch === "&" || ch === ";" || ch === "\n") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Evaluate PreToolUse for run_command.
+ */
+export function handlePreCommand(payload, opts = {}) {
+  const cfg = opts.config || loadConfig();
+  const rgInstalled = opts.rgInstalled !== undefined ? opts.rgInstalled : hasExecutableOnPath("rg");
+
+  const args = payload?.toolCall?.args || {};
+  const cmd = String(args.CommandLine || "").trim();
+  if (!cmd) return { decision: "allow" };
+
+  const stages = splitShellStages(cmd);
+  for (const stage of stages) {
+    if (!stage || stage.startsWith("#")) continue;
+    const rawTokens = tokenizeStage(stage);
+    const tokens = stripCommandPrefixes(rawTokens);
+    if (tokens.length === 0) continue;
+
+    const exe = path.basename(tokens[0]);
+
+    // Skip inline python/node one-liner stages only (not subsequent chained stages)
+    if ((exe === "python" || exe === "python3" || exe === "node") && tokens.slice(1).some((t) => t === "-c" || t === "-e")) {
+      continue;
+    }
+
+    // 0. Local user-configured blocked executables
+    if (cfg.blockedExecutables.includes(exe)) {
+      return {
+        decision: "deny",
+        reason: `Executable '${exe}' is blocked by local agent-guardrails config (~/.gemini/config/agent-guardrails.local.json).`,
+      };
+    }
+
+    // 1. Hard-block missing ripgrep (rg) when rg is not installed on this machine
+    if (exe === "rg" && !rgInstalled && !isDisabled(cfg, "missing-rg")) {
+      return {
+        decision: "deny",
+        reason:
+          "ripgrep (rg) is not installed on this machine. Use ast-graph CLI " +
+          "(node ~/.gemini/config/plugins/ast-graph/dist/cli.js search|symbol|refs ... --workspace <root>) " +
+          "for code symbols, or grep -rn (with quoted globs and || true) for string literals, UI copy, CSS, or docs.",
+      };
+    }
+
+    // 2. Hard-block sed/gsed -n line-slicing on code files
+    if ((exe === "sed" || exe === "gsed") && !isDisabled(cfg, "sed-code")) {
+      const hasSuppressFlag = tokens.slice(1).some((t) => /^-[A-Za-z]*n[A-Za-z]*$/.test(t) || t === "--quiet" || t === "--silent");
+      const targetsCode = tokens.slice(1).some((t) => !t.startsWith("-") && CODE_EXT_RE.test(t));
+      if (hasSuppressFlag && targetsCode) {
+        return {
+          decision: "deny",
+          reason:
+            "Do not use `sed -n` to slice source files. Run ast-graph outline/symbol to find line spans, " +
+            "then call read_file with StartLine/EndLine (up to 800 contiguous lines for coupled monoliths).",
+        };
+      }
+    }
+
+    // 3. Hard-block structural declaration regex grep/rg on code files/dirs
+    const isGrep = exe === "grep" || exe === "egrep" || exe === "rg" || (exe === "git" && tokens[1] === "grep");
+    if (isGrep && !isDisabled(cfg, "structural-grep") && !isOnlyNonCodeTargets(stage) && !stage.includes(".ast-graph/")) {
+      const argStart = exe === "git" ? 2 : 1;
+      const grepArgs = tokens.slice(argStart);
+      const patterns = [];
+      let skipNext = false;
+      let positionalFound = false;
+      for (let i = 0; i < grepArgs.length; i++) {
+        const t = grepArgs[i];
+        if (skipNext) {
+          skipNext = false;
+          continue;
+        }
+        if (t === "-e" || t === "--regexp") {
+          if (grepArgs[i + 1]) patterns.push(grepArgs[i + 1]);
+          skipNext = true;
+          continue;
+        }
+        if (/^-(?:m|A|B|C|f|d|D|g|t|T)$/.test(t) || t === "--include" || t === "--exclude" || t === "--exclude-dir" || t === "--glob" || t === "--type") {
+          skipNext = true;
+          continue;
+        }
+        if (t.startsWith("-")) continue;
+        if (!positionalFound) {
+          patterns.push(t);
+          positionalFound = true;
+        }
+      }
+      if (patterns.some((p) => STRUCTURAL_GREP_RE.test(p))) {
+        return {
+          decision: "deny",
+          reason:
+            "Do not use regex grep to locate code declarations/structure. Use ast-graph CLI " +
+            "(node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline|symbol|search|refs ... --workspace <root>) instead. " +
+            "Reserve grep -rn strictly for string literals, UI copy, CSS values, and docs.",
+        };
+      }
+    }
+  }
+
+  // 4. Auto-quarantine verbose commands that rtk does NOT rewrite (when un-redirected & non-daemon)
+  if (!isDisabled(cfg, "log-quarantine") && !args.IsDaemon && !hasUnquotedPipeOrRedirect(cmd)) {
+    const tokens = stripCommandPrefixes(tokenizeStage(cmd));
+    const exe = tokens[0] ? path.basename(tokens[0]) : "";
+    const sub = tokens[1] || "";
+    const normalized = tokens.join(" ");
+    const matchesExtra = cfg.extraVerbosePrefixes.some((p) => p && (normalized === p || normalized.startsWith(`${p} `)));
+    const isUncompressedVerbose =
+      matchesExtra ||
+      (exe === "flutter" && (sub === "test" || sub === "analyze" || sub === "build")) ||
+      (exe === "swift" && (sub === "test" || sub === "build")) ||
+      exe === "xcodebuild" ||
+      ((exe === "docker" && sub === "compose" && tokens[2] === "logs" || exe === "docker-compose" && sub === "logs") &&
+        !tokens.some((t) => t === "--tail" || t.startsWith("--tail="))) ||
+      (exe === "kubectl" && sub === "logs" && !tokens.some((t) => t === "--tail" || t.startsWith("--tail=")));
+
+    if (isUncompressedVerbose) {
+      ensureDir(LOG_DIR);
+      const logPath = path.join(LOG_DIR, `cmd-${Date.now()}-${process.pid}.log`);
+      const tailN = Math.max(20, Math.floor(cfg.quarantineTailLines));
+      const wrapped =
+        `{ ${cmd} ; } > "${logPath}" 2>&1; __ec=$?; tail -n ${tailN} "${logPath}"; ` +
+        `printf '\\n[agy-guardrails: full log saved to %s | exit=%d]\\n' "${logPath}" "$__ec"; exit "$__ec"`;
+      return {
+        decision: "allow",
+        reason: `Auto-quarantined verbose non-rtk command output to scratch log (last ${tailN} lines shown).`,
+        overwrite: { CommandLine: wrapped },
+      };
+    }
+  }
+
+  return { decision: "allow" };
+}
+
+/**
+ * Evaluate PreToolUse for read_file / view_file.
+ */
+export function handlePreRead(payload, opts = {}) {
+  const cfg = opts.config || loadConfig();
+  if (isDisabled(cfg, "micro-loop")) return { decision: "allow" };
+
+  const args = payload?.toolCall?.args || {};
+  const rawPath = String(args.Path || args.AbsolutePath || "").trim();
+  if (!rawPath) return { decision: "allow" };
+
+  const cid = payload?.conversationId || "default";
+  const state = loadState(cid);
+  const key = path.resolve(rawPath);
+  const entry = state.files[key] || {
+    totalReads: 0,
+    smallSlices: [],
+    nudgedMicroLoop: false,
+    rereadWarned: false,
+  };
+
+  const hasStart = args.StartLine !== undefined && args.StartLine !== null;
+  const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
+  const s = hasStart ? Number(args.StartLine) : null;
+  const e = hasEnd ? Number(args.EndLine) : null;
+  const isSmallSlice = Number.isFinite(s) && Number.isFinite(e) && e >= s && (e - s + 1) <= cfg.smallSliceMaxLines;
+
+  // Count small slices that form a contiguous/overlapping chunk scan (within 40 lines of another slice)
+  // so targeted reads of distant symbols (e.g., L10-40, L300-330, L900-960) are NOT flagged as a micro-loop.
+  const isNearExistingSlice =
+    isSmallSlice &&
+    entry.smallSlices.some((prev) => s <= prev.e + 40 && e >= prev.s - 40);
+
+  if (isSmallSlice && isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount && !entry.nudgedMicroLoop) {
+    entry.nudgedMicroLoop = true;
+    state.files[key] = entry;
+    saveState(cid, state);
+    const bn = path.basename(rawPath);
+    const suggestedEnd = s + 799;
+    const n = entry.smallSlices.length + 1;
+    return {
+      decision: "deny",
+      reason:
+        `Micro-slicing loop prevented (slice #${n} of <=${cfg.smallSliceMaxLines} lines on ${bn} in this session). ` +
+        `Read up to 800 contiguous lines in ONE read_file call (e.g., StartLine=${s}, EndLine=${suggestedEnd}) ` +
+        `or run ast-graph outline first. (If you specifically need this narrow span, retry once to proceed.)`,
+    };
+  }
+
+  entry.totalReads += 1;
+  if (isSmallSlice) {
+    entry.smallSlices.push({ s, e, span: e - s + 1 });
+  }
+  if (entry.totalReads >= cfg.repeatReadWarnCount && !entry.rereadWarned) {
+    entry.rereadWarned = true;
+    const bn = path.basename(rawPath);
+    state.pendingNotices.push(
+      `[GUARDRAIL: HOT FILE RE-READ] You have read ${bn} ${entry.totalReads} times in this session without editing it. ` +
+      `Use ast-graph outline/symbol or one contiguous <=800-line read instead of re-reading.`
+    );
+  }
+  state.files[key] = entry;
+  saveState(cid, state);
+  return { decision: "allow" };
+}
+
+/**
+ * Evaluate PostToolUse for edit/write tools (reset micro-slice counter for the edited file).
+ */
+export function handlePostEdit(payload) {
+  const args = payload?.toolCall?.args || {};
+  const rawPath = String(args.Path || args.TargetFile || "").trim();
+  if (!rawPath) return {};
+
+  const cid = payload?.conversationId || "default";
+  const state = loadState(cid);
+  const key = path.resolve(rawPath);
+  if (state.files[key]) {
+    state.files[key].smallSlices = [];
+    state.files[key].nudgedMicroLoop = false;
+    state.files[key].totalReads = 0;
+    state.files[key].rereadWarned = false;
+    saveState(cid, state);
+  }
+  return {};
+}
+
+function readTranscriptTail(transcriptPath) {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return [];
+  const stat = fs.statSync(transcriptPath);
+  if (stat.size === 0) return [];
+
+  const readLen = Math.min(stat.size, TRANSCRIPT_TAIL_BYTES);
+  const offset = stat.size - readLen;
+  const buf = Buffer.allocUnsafe(readLen);
+  const fd = fs.openSync(transcriptPath, "r");
+  try {
+    fs.readSync(fd, buf, 0, readLen, offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let text = buf.toString("utf8");
+  if (offset > 0) {
+    const nl = text.indexOf("\n");
+    text = nl >= 0 ? text.slice(nl + 1) : "";
+  }
+  const records = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      records.push(JSON.parse(line));
+    } catch {
+      // ignore malformed trailing line
+    }
+  }
+  return records;
+}
+
+/**
+ * Evaluate PreInvocation: context ceiling (150K/185K), truncated log quarantine,
+ * bare swarm polling guard, and pending read_file notices.
+ */
+export function handlePreInvocation(payload, opts = {}) {
+  const cfg = opts.config || loadConfig();
+  const cid = payload?.conversationId || "default";
+  const invNum = Number(payload?.invocationNum || 0);
+  const state = loadState(cid);
+  const notices = [];
+  let dirty = false;
+
+  const records = readTranscriptTail(payload?.transcriptPath);
+
+  // 1. Latest context size (input_tokens + cache_read_tokens)
+  if (!isDisabled(cfg, "context")) {
+    let latestCtx = 0;
+    for (let i = records.length - 1; i >= 0; i--) {
+      const r = records[i];
+      if ("input_tokens" in r || "cache_read_tokens" in r) {
+        latestCtx = Number(r.input_tokens || 0) + Number(r.cache_read_tokens || 0);
+        break;
+      }
+    }
+
+    if (latestCtx >= cfg.ctxHardLimit && !state.ctx185Warned) {
+      state.ctx185Warned = true;
+      state.ctx150Warned = true;
+      dirty = true;
+      notices.push(
+        `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxHardLimit / 1000)}K] Approaching the 200K penalty zone. ` +
+        `Finish only the active atomic step, report progress clearly, and recommend /compact or hand off remaining work to a fresh session/subagent.`
+      );
+    } else if (latestCtx >= cfg.ctxSoftLimit && !state.ctx150Warned) {
+      state.ctx150Warned = true;
+      dirty = true;
+      notices.push(
+        `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxSoftLimit / 1000)}K] At the next natural milestone (or before a long review/pause), ` +
+        `recommend /compact or delegate remaining independent work to a fresh subagent/session instead of running past 200K.`
+      );
+    }
+  }
+
+  // 2. Truncated tool output since the last PLANNER_RESPONSE
+  if (!isDisabled(cfg, "log-quarantine")) {
+    let lastPlannerIdx = -1;
+    for (let i = records.length - 1; i >= 0; i--) {
+      if (records[i].type === "PLANNER_RESPONSE" || Array.isArray(records[i].tool_calls)) {
+        lastPlannerIdx = i;
+        break;
+      }
+    }
+    if (lastPlannerIdx >= 0 && (invNum - state.lastTruncWarnInv) >= 5) {
+      let sawTruncated = false;
+      for (let i = lastPlannerIdx + 1; i < records.length; i++) {
+        const content = String(records[i].content || "");
+        if (content.includes("The tool's output was truncated")) {
+          sawTruncated = true;
+          break;
+        }
+      }
+      if (sawTruncated) {
+        state.lastTruncWarnInv = invNum;
+        dirty = true;
+        notices.push(
+          `[GUARDRAIL: LOG QUARANTINE] The previous tool output was truncated. ` +
+          `Pipe verbose test/build/log commands to a scratch file (> /tmp/cmd.log 2>&1) and inspect only the last 40 lines, ` +
+          `or delegate log/DOM/transcript triage to a read-only subagent with Model: "flash".`
+        );
+      }
+    }
+  }
+
+  // 3. Consecutive bare swarm polling turns (read_board / swarm_wait only)
+  if (!isDisabled(cfg, "swarm-poll") && (invNum - state.lastPollWarnInv) >= 4) {
+    let consecutivePolls = 0;
+    for (let i = records.length - 1; i >= 0; i--) {
+      const r = records[i];
+      if (!Array.isArray(r.tool_calls) || r.tool_calls.length === 0) continue;
+      const allPoll = r.tool_calls.every((tc) => tc.name === "read_board" || tc.name === "swarm_wait");
+      if (allPoll) {
+        consecutivePolls++;
+      } else {
+        break;
+      }
+    }
+    if (consecutivePolls >= 2) {
+      state.lastPollWarnInv = invNum;
+      dirty = true;
+      notices.push(
+        `[GUARDRAIL: SWARM POLLING] ${consecutivePolls} consecutive bare read_board/swarm_wait polling turns detected. ` +
+        `Pair status checks with concrete work or stop calling tools so reactive wakeup resumes you at zero token cost.`
+      );
+    }
+  }
+
+  // 4. Flush any pending read_file notices
+  if (state.pendingNotices.length > 0) {
+    notices.push(...state.pendingNotices);
+    state.pendingNotices = [];
+    dirty = true;
+  }
+
+  if (dirty) {
+    saveState(cid, state);
+  }
+
+  if (notices.length === 0) {
+    return {};
+  }
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: notices.join("\n"),
+        },
+      },
+    ],
+  };
+}
+
+function readStdin() {
+  return new Promise((resolve) => {
+    const chunks = [];
+    process.stdin.on("data", (c) => chunks.push(c));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", () => resolve(""));
+  });
+}
+
+async function main() {
+  const mode = process.argv[2];
+  const raw = await readStdin();
+  let payload = {};
+  try {
+    payload = raw.trim() ? JSON.parse(raw) : {};
+  } catch {
+    payload = {};
+  }
+
+  let out = {};
+  try {
+    if (mode === "pre-command") {
+      out = handlePreCommand(payload);
+    } else if (mode === "pre-read") {
+      out = handlePreRead(payload);
+    } else if (mode === "post-edit") {
+      out = handlePostEdit(payload);
+    } else if (mode === "pre-invocation") {
+      out = handlePreInvocation(payload);
+    }
+  } catch {
+    out = mode === "pre-command" || mode === "pre-read" ? { decision: "allow" } : {};
+  }
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  main();
+}

@@ -32,6 +32,18 @@
       "source": "./plugins/adaptive-learning",
       "description": "Interactive mastery-based learning journeys with embedded <agent-embed> simulators, code diffs, Mermaid diagrams, and closed-loop callback remediation inside native ask_question cards.",
       "version": "1.0.0"
+    },
+    {
+      "name": "agent-guardrails",
+      "source": "./plugins/agent-guardrails",
+      "description": "Runtime hygiene hooks for Antigravity: block missing rg, sed -n on code, and structural regex grep; auto-quarantine noisy non-rtk commands; stop read_file micro-slicing loops; inject 150K/185K context and swarm-polling alerts.",
+      "version": "1.0.0"
+    },
+    {
+      "name": "weekly-agent-telemetry",
+      "source": "./plugins/weekly-agent-telemetry",
+      "description": "Local Antigravity session telemetry, 6-dimension A-F weekly grading report, and before/after FIX_LINEAGE_EVALUATION attribution for spec/hook/shell changes.",
+      "version": "1.0.0"
     }
   ]
 }

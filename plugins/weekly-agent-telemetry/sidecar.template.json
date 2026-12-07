@@ -1,0 +1,18 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ={{TZ}} {{CRON}}",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "Weekly Agent Telemetry, Grading Report & Change-Lineage Validation for local Antigravity sessions.\n\n1. Run exactly this command once and read its full output: {{SIDECAR_DIR}}/weekly_agent_report.sh\n   It prints this_week (last 7 days) vs prior_week (7 days prior) metrics, A-F grades across 6 dimensions, FIX_LINEAGE_EVALUATION (strict before/after attribution for every spec/hook/env change in spec_changes.jsonl), per-workspace rollups, top 5 token-burn sessions, and top 5 re-read files as TSV tables from local Antigravity transcripts. Do not query transcripts any other way.\n\n2. Reply with a concise, high-signal markdown Weekly Grading Report (under ~75 lines):\n   - One-line headline: Overall Weekly GPA (letter grade + score + delta vs prior week), total sessions (+ subagents), total Tokens In (fresh + cached, cache hit %), and Tokens Out.\n   - 6-Dimension Grade Card table (this week vs prior week, delta, and one crisp driver note per row): AST-Graph Adoption & Discipline, Subagent AST Propagation, Context & Cache Hygiene, File Read & Monolith Discipline, Swarm & Log Quarantine Hygiene, and Execution Cleanliness.\n   - Fix Quality & Change Lineage table (from FIX_LINEAGE_EVALUATION): list every active change_id, post-change sample size, verdict (BENEFIT / DRAWBACK / MIXED / NEUTRAL / INSUFFICIENT_DATA), before->after metric deltas, and estimated benefit or drawback. Flag any guardrail regressions prominently so bad spec edits get reverted quickly.\n   - Workspace table (sessions, AST adoption & avg score, tokens in/out, re-read %, cmd error %).\n   - Top 5 Sessions by Token Spend this week (with AST vs grep/sed counts and AST score) + Top 5 Re-Read Files.\n   - 'Top 3 Spec Fixes for Next Week': 3 concrete, actionable rules or environment/hook tweaks directly addressing the lowest-scoring dimensions, any regressed changes, or worst hot files from this week's numbers (never fabricate numbers not in the script output)."
+  ],
+  "restart_policy": "always",
+  "display_name": "Weekly Agent Telemetry & Spec Audit",
+  "description": "Scheduled weekly audit that grades the last 7 days of Antigravity sessions (vs. prior week), validates before/after fix quality for tracked changes in spec_changes.jsonl, and recommends the top 3 agent spec fixes.",
+  "agent_permissions": {
+    "access_grants": [
+      "command({{SIDECAR_DIR}}/weekly_agent_report.sh)"
+    ]
+  }
+}

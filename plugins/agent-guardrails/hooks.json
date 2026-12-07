@@ -1,0 +1,46 @@
+{
+  "agent-guardrails": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/guardrails.mjs pre-command",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/guardrails.mjs pre-read",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/guardrails.mjs post-edit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node --no-warnings ./scripts/guardrails.mjs pre-invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -2,7 +2,71 @@
 
 Apply these steps on other machines after pulling `agent-skills` so global agent rules, skills, and plugins stay in sync.
 
-> **Fast path for an agent on another machine:** Ask your coding agent to *"pull `~/GitHub/agent-skills` and apply the `2026-12-04` section of `docs/DEVICE_CLEANUP.md`."*
+> **Fast path for an agent on another machine:** Ask your coding agent to *"pull `~/GitHub/agent-skills` and apply the `2026-12-07` section of `docs/DEVICE_CLEANUP.md`."*
+
+---
+
+## 2026-12-07 — `agent-guardrails` Hooks, `weekly-agent-telemetry`, `rtk`, and `~/.zshenv` Hygiene
+
+Incremental upgrade on top of `2026-12-04` below. Adds runtime hook enforcement where prose-only rules drifted (`>200K` turns, micro-slicing loops, truncated logs, missing `rg`, zsh glob errors) and packages the weekly telemetry sidecar portably.
+
+### 1. Pull `agent-skills` and symlink new plugins
+
+```bash
+cd ~/GitHub/agent-skills
+git pull --ff-only
+
+mkdir -p ~/.gemini/config/plugins
+for p in agent-guardrails weekly-agent-telemetry; do
+  dst="$HOME/.gemini/config/plugins/$p"
+  [ -d "$dst" ] && [ ! -L "$dst" ] && mv "$dst" "${dst}.bak.$(date +%s)"
+  ln -sfn "$(pwd)/plugins/$p" "$dst"
+done
+
+# Install/refresh the weekly telemetry sidecar (preserves any existing local spec_changes.jsonl & sidecar.json)
+# Note: defaults to ~/.gemini/antigravity; set AGY_DATA_DIR=~/.gemini/antigravity-cli for CLI-only machines.
+./plugins/weekly-agent-telemetry/scripts/install-sidecar.sh
+```
+
+*(Optional machine-local / private overrides for `agent-guardrails` go in `~/.gemini/config/agent-guardrails.local.json`, never in git.)*
+
+### 2. Ensure `rtk` and `~/.zshenv` shell hygiene are active
+
+```bash
+# Verify rtk (install via Homebrew if missing on this machine)
+which rtk || brew install rtk
+```
+
+Ensure `~/.zshenv` sets PATH for non-interactive agent subshells and prevents unmatched zsh globs (such as unquoted `--include=*.ts`) from aborting commands:
+
+```bash
+# Ensure non-interactive agent subshells have Rust/Cargo and user local bins on PATH
+[ -d "$HOME/.cargo/bin" ] && case ":$PATH:" in *":$HOME/.cargo/bin:"*) ;; *) export PATH="$HOME/.cargo/bin:$PATH" ;; esac
+[ -d "$HOME/.local/bin" ] && case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac
+
+# Prevent unmatched globs (e.g. unquoted --include=*.ts) from aborting zsh commands
+if [ -n "${ZSH_VERSION:-}" ]; then
+  setopt nonomatch
+fi
+```
+
+### 3. Add `## Context & Swarm Hygiene` to `~/.gemini/GEMINI.md`
+
+```markdown
+## Context & Swarm Hygiene
+
+- **High-Entropy Quarantine (`Model: "flash"`)**: `rtk` automatically condenses standard test/build/git commands; for oversized or unfiltered outputs (>150 lines, Playwright DOM dumps, long transcripts, or any `[GUARDRAIL: LOG QUARANTINE]` alert), pipe commands to a scratch file (`> /tmp/cmd.log 2>&1`) and inspect only the last 40 lines or delegate triage to a read-only `Model: "flash"` subagent.
+- **Context & Cache-TTL Budget**: Honor `[GUARDRAIL: CONTEXT]` alerts at 150K/185K tokens—at the next natural milestone (or before a multi-minute pause/review that risks KV cache TTL expiry), recommend `/compact` or hand off to a fresh milestone session/subagent instead of running past 200K.
+- **Swarm Board Efficiency**: Keep board posts concise (≤15 lines: status, files touched, test result, blocker) and link long diffs/logs in artifacts so `read_board` never truncates. Avoid bare `read_board` polling turns — pair status checks with concrete work or stop calling tools and let reactive wakeup resume you.
+```
+
+### 4. Verify on the destination machine
+
+```bash
+node --test ~/.gemini/config/plugins/agent-guardrails/scripts/guardrails.test.mjs
+python3 ~/.gemini/config/plugins/weekly-agent-telemetry/scripts/weekly_agent_report.test.py
+zsh -c 'echo --include=*.nonexistent_glob_check'
+```
 
 ---
 
