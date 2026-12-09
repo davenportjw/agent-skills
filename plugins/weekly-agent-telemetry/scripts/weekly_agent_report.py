@@ -53,6 +53,211 @@ def resolve_ledger_path(explicit=None):
 
 LEDGER_PATH = resolve_ledger_path()
 
+# Default estimated standard API list pricing (USD per 1M tokens).
+# Override or extend locally via --pricing, AGY_TELEMETRY_PRICING, or
+# ~/.gemini/config/sidecars/weekly-agent-telemetry/model_pricing.json.
+DEFAULT_MODEL_PRICING = {
+    "gemini-4-neon": {"input": 3.00, "cache_read": 0.15, "output": 15.00},
+    "gemini-4-hydrogen": {"input": 1.50, "cache_read": 0.075, "output": 7.50},
+    "gemini-4-carbon": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
+    "gemini-4-argon": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
+    "gemini-3.8-flash": {"input": 0.75, "cache_read": 0.075, "output": 3.75},
+    "gemini-3.5-flash-lite": {"input": 0.30, "cache_read": 0.03, "output": 2.50},
+    "gemini-3.1-flash-lite": {"input": 0.30, "cache_read": 0.03, "output": 2.50},
+    "gemini-3.1-pro": {
+        "input": 2.00, "cache_read": 0.20, "output": 12.00,
+        "gt200k": {"input": 4.00, "cache_read": 0.40, "output": 18.00},
+    },
+    "gemini-3-pro": {
+        "input": 2.00, "cache_read": 0.20, "output": 12.00,
+        "gt200k": {"input": 4.00, "cache_read": 0.40, "output": 18.00},
+    },
+    "gemini-2.5-pro": {
+        "input": 1.25, "cache_read": 0.125, "output": 10.00,
+        "gt200k": {"input": 2.50, "cache_read": 0.25, "output": 15.00},
+    },
+    "gemini-2.5-flash-lite": {"input": 0.10, "cache_read": 0.01, "output": 0.40},
+    "gemini-2.5-flash": {"input": 0.30, "cache_read": 0.03, "output": 2.50},
+    "claude-fable": {"input": 8.00, "cache_read": 0.20, "output": 40.00},
+    "claude-mythos": {"input": 8.00, "cache_read": 0.20, "output": 40.00},
+    "claude-opus-5-5": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
+    "claude-opus-5": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
+    "claude-opus-4-6": {"input": 5.00, "cache_read": 0.50, "output": 25.00},
+    "claude-opus-4-5": {"input": 5.00, "cache_read": 0.50, "output": 25.00},
+    "claude-opus-4": {"input": 15.00, "cache_read": 1.50, "output": 75.00},
+    "claude-sonnet-5-5": {"input": 2.00, "cache_read": 0.10, "output": 10.00},
+    "claude-sonnet-5": {"input": 2.00, "cache_read": 0.10, "output": 10.00},
+    "claude-sonnet-4": {"input": 3.00, "cache_read": 0.30, "output": 15.00},
+    "claude-haiku-5-5": {
+        "input": 0.10, "cache_read": 0.01, "output": 0.50,
+        "gt100k": {"input": 0.50, "cache_read": 0.05, "output": 2.50},
+    },
+    "claude-haiku-4": {"input": 0.80, "cache_read": 0.08, "output": 4.00},
+}
+
+
+def _valid_rate_entry(entry, allow_tiers=True):
+    if not isinstance(entry, dict):
+        return None
+    out = {}
+    for k in ("input", "cache_read", "output"):
+        v = entry.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            return None
+        out[k] = float(v)
+    if allow_tiers:
+        for tier in ("gt100k", "gt200k"):
+            if tier in entry:
+                sub = _valid_rate_entry(entry[tier], allow_tiers=False)
+                if sub is None:
+                    return None
+                out[tier] = sub
+    return out
+
+
+def load_pricing_table(explicit=None, strict=False, warn_stderr=False):
+    table = {k: dict(v) for k, v in DEFAULT_MODEL_PRICING.items()}
+    path = None
+    if explicit:
+        path = os.path.expanduser(explicit)
+    elif os.environ.get("AGY_TELEMETRY_PRICING"):
+        path = os.path.expanduser(os.environ["AGY_TELEMETRY_PRICING"])
+    else:
+        default_local = os.path.expanduser("~/.gemini/config/sidecars/weekly-agent-telemetry/model_pricing.json")
+        if os.path.isfile(default_local):
+            path = default_local
+    if not path:
+        return table
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as exc:
+        msg = f"Failed to load pricing file {path}: {exc}"
+        if strict:
+            raise ValueError(msg) from exc
+        if warn_stderr:
+            print(f"Warning: {msg}; falling back to built-in pricing.", file=sys.stderr)
+        return table
+    if not isinstance(raw, dict):
+        msg = f"Pricing file {path} must be a JSON object mapping model prefixes to rate dicts"
+        if strict:
+            raise ValueError(msg)
+        if warn_stderr:
+            print(f"Warning: {msg}; falling back to built-in pricing.", file=sys.stderr)
+        return table
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            msg = f"Invalid empty model key in pricing file {path}"
+            if strict:
+                raise ValueError(msg)
+            if warn_stderr:
+                print(f"Warning: {msg}; skipping entry.", file=sys.stderr)
+            continue
+        parsed = _valid_rate_entry(v)
+        if parsed is None:
+            msg = f"Invalid pricing entry for '{k}' in {path}"
+            if strict:
+                raise ValueError(msg)
+            if warn_stderr:
+                print(f"Warning: {msg}; keeping built-in rate.", file=sys.stderr)
+            continue
+        table[k.strip().lower()] = parsed
+    return table
+
+
+MODEL_PRICING = load_pricing_table(strict=False, warn_stderr=False)
+
+
+def lookup_model_rate(model_name, pricing_table=None):
+    table = MODEL_PRICING if pricing_table is None else pricing_table
+    norm = (model_name or "").strip().lower()
+    if norm.startswith("models/"):
+        norm = norm[len("models/"):]
+    if not norm or norm == "unknown":
+        return None, None
+    best_key = None
+    best_rate = None
+    for key, rate in table.items():
+        if norm == key or any(norm.startswith(key + sep) for sep in ("-", ".", ":", "@", "_")):
+            if best_key is None or len(key) > len(best_key):
+                best_key = key
+                best_rate = rate
+    return best_key, best_rate
+
+
+def estimate_turn_cost(model_name, fresh_in, cache_in, out_tok, pricing_table=None):
+    _, rate = lookup_model_rate(model_name, pricing_table)
+    if rate is None:
+        return 0.0, False
+    ctx = fresh_in + cache_in
+    active = rate
+    if ctx > 200_000 and "gt200k" in rate:
+        active = rate["gt200k"]
+    elif ctx > 100_000 and "gt100k" in rate:
+        active = rate["gt100k"]
+    cost = (
+        (fresh_in * active["input"])
+        + (cache_in * active["cache_read"])
+        + (out_tok * active["output"])
+    ) / 1_000_000.0
+    return cost, True
+
+
+def _fmt_rate_num(v):
+    s = f"{v:.3f}".rstrip("0").rstrip(".")
+    return f"${s}"
+
+
+def format_rate_note(model_name, pricing_table=None):
+    _, rate = lookup_model_rate(model_name, pricing_table)
+    if rate is None:
+        return "unpriced"
+    base = f"{_fmt_rate_num(rate['input'])}/{_fmt_rate_num(rate['cache_read'])}/{_fmt_rate_num(rate['output'])}"
+    if "gt200k" in rate:
+        r2 = rate["gt200k"]
+        base += f" (>200k:{_fmt_rate_num(r2['input'])}/{_fmt_rate_num(r2['cache_read'])}/{_fmt_rate_num(r2['output'])})"
+    elif "gt100k" in rate:
+        r2 = rate["gt100k"]
+        base += f" (>100k:{_fmt_rate_num(r2['input'])}/{_fmt_rate_num(r2['cache_read'])}/{_fmt_rate_num(r2['output'])})"
+    return f"{base}/1M"
+
+
+def fmt_usd(val, signed=False):
+    if val is None:
+        return "N/A"
+    if abs(val) < 0.005:
+        return "+$0.00" if signed else "$0.00"
+    if signed:
+        sign = "+" if val >= 0 else "-"
+        return f"{sign}${abs(val):,.2f}"
+    sign = "-" if val < 0 else ""
+    return f"{sign}${abs(val):,.2f}"
+
+
+def sanitize_tsv(val):
+    return re.sub(r"[\t\r\n]+", " ", str(val)).strip()
+
+
+def parse_cutoff_dt(val, tz, end_of_day_if_date=False):
+    s = (val or "").strip()
+    if not s:
+        raise ValueError("Empty cutoff datetime")
+    date_only = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", s))
+    date_with_tz = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(Z|[+-]\d{2}:?\d{2})", s, re.IGNORECASE)
+    if date_with_tz:
+        s = f"{date_with_tz.group(1)}T00:00:00{date_with_tz.group(2).upper()}"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO date/datetime: {val}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    else:
+        dt = dt.astimezone(tz)
+    if date_only and end_of_day_if_date:
+        dt = dt + timedelta(days=1)
+    return dt, date_only
+
 AST_SUBCMDS = {
     "outline": "outline", "ast_outline": "outline",
     "symbol": "symbol", "ast_symbol": "symbol",
@@ -168,12 +373,13 @@ def parse_ast_cli(cmd):
     return hits
 
 
-def analyze_tx(tx_path):
+def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
     r = {
         "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0,
+        "cost_usd": 0.0, "unpriced_turns": 0,
         "turns_gt200k": 0, "cache_busts": 0, "cache_bust_fresh": 0,
         "swarm_poll_turns": 0, "swarm_poll_in": 0,
-        "flash_turns": 0, "models": Counter(),
+        "flash_turns": 0, "models": Counter(), "model_usage": {},
         "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_subcmds": Counter(),
         "ast_errs": 0, "hook_kills": 0,
         "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0,
@@ -182,48 +388,102 @@ def analyze_tx(tx_path):
         "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0,
         "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
         "truncated_cmd": 0, "truncated_board": 0,
+        "last_in_window_utc": None,
     }
     if not os.path.exists(tx_path):
         return r
+    if start_utc is not None:
+        start_utc = start_utc.astimezone(timezone.utc)
+    if end_utc is not None:
+        end_utc = end_utc.astimezone(timezone.utc)
+    if fallback_dt_utc is not None:
+        fallback_dt_utc = fallback_dt_utc.astimezone(timezone.utc)
+
+    lines = []
     with open(tx_path, encoding="utf-8", errors="replace") as f:
-        lines = []
+        first_ts_checked = False
         for l in f:
             if not l.strip():
                 continue
             try:
-                lines.append(json.loads(l))
+                obj = json.loads(l)
             except Exception:
                 continue
+            if not first_ts_checked and end_utc is not None:
+                ts_first = parse_ts(obj.get("created_at"))
+                if ts_first is not None:
+                    first_ts_checked = True
+                    if ts_first.astimezone(timezone.utc) >= end_utc:
+                        return r
+            lines.append(obj)
 
     prev_ctx = 0
     file_ranges = defaultdict(list)
+    last_seen_dt = None
 
     for i, d in enumerate(lines):
+        ts_raw = parse_ts(d.get("created_at"))
+        if ts_raw is not None:
+            line_dt = ts_raw.astimezone(timezone.utc)
+            last_seen_dt = line_dt
+        else:
+            line_dt = last_seen_dt if last_seen_dt is not None else fallback_dt_utc
+
+        if start_utc is None and end_utc is None:
+            in_window = True
+        elif line_dt is None:
+            in_window = True
+        else:
+            in_window = (start_utc is None or line_dt >= start_utc) and (end_utc is None or line_dt < end_utc)
+
         if "input_tokens" in d or "output_tokens" in d:
-            fi = int(d.get("input_tokens") or 0)
-            ci = int(d.get("cache_read_tokens") or 0)
-            ot = int(d.get("output_tokens") or 0)
+            try:
+                fi = max(0, int(d.get("input_tokens") or 0))
+                ci = max(0, int(d.get("cache_read_tokens") or 0))
+                ot = max(0, int(d.get("output_tokens") or 0))
+            except (TypeError, ValueError):
+                fi, ci, ot = 0, 0, 0
             ctx = fi + ci
-            r["in"] += ctx
-            r["fresh"] += fi
-            r["cache"] += ci
-            r["out"] += ot
-            r["turns"] += 1
-            if ctx >= 200_000:
-                r["turns_gt200k"] += 1
-            mdl = d.get("model") or "unknown"
-            r["models"][mdl] += 1
-            if "flash" in mdl.lower():
-                r["flash_turns"] += 1
-            if prev_ctx >= 40_000 and fi >= 35_000 and ci < 0.3 * prev_ctx:
-                r["cache_busts"] += 1
-                r["cache_bust_fresh"] += fi
+            if in_window:
+                if line_dt is not None and (r["last_in_window_utc"] is None or line_dt > r["last_in_window_utc"]):
+                    r["last_in_window_utc"] = line_dt
+                r["in"] += ctx
+                r["fresh"] += fi
+                r["cache"] += ci
+                r["out"] += ot
+                r["turns"] += 1
+                if ctx >= 200_000:
+                    r["turns_gt200k"] += 1
+                mdl = sanitize_tsv(d.get("model") or "unknown") or "unknown"
+                r["models"][mdl] += 1
+                turn_cost, priced = estimate_turn_cost(mdl, fi, ci, ot)
+                r["cost_usd"] += turn_cost
+                if not priced:
+                    r["unpriced_turns"] += 1
+                mu = r["model_usage"].get(mdl)
+                if mu is None:
+                    mu = {"turns": 0, "in": 0, "fresh": 0, "cache": 0, "out": 0, "cost_usd": 0.0, "priced": priced}
+                    r["model_usage"][mdl] = mu
+                mu["turns"] += 1
+                mu["in"] += ctx
+                mu["fresh"] += fi
+                mu["cache"] += ci
+                mu["out"] += ot
+                mu["cost_usd"] += turn_cost
+                if "flash" in mdl.lower():
+                    r["flash_turns"] += 1
+                if prev_ctx >= 40_000 and fi >= 35_000 and ci < 0.3 * prev_ctx:
+                    r["cache_busts"] += 1
+                    r["cache_bust_fresh"] += fi
+
+                tcs_tok = d.get("tool_calls") or []
+                if isinstance(tcs_tok, list) and tcs_tok and all(tc.get("name") in ("read_board", "swarm_wait") for tc in tcs_tok):
+                    r["swarm_poll_turns"] += 1
+                    r["swarm_poll_in"] += ctx
             prev_ctx = ctx
 
-            tcs = d.get("tool_calls") or []
-            if isinstance(tcs, list) and tcs and all(tc.get("name") in ("read_board", "swarm_wait") for tc in tcs):
-                r["swarm_poll_turns"] += 1
-                r["swarm_poll_in"] += ctx
+        if not in_window:
+            continue
 
         tcs = d.get("tool_calls") or []
         if not isinstance(tcs, list):
@@ -344,10 +604,30 @@ def analyze_tx(tx_path):
     return r
 
 
+def _merge_model_usage(dst, src, add_session=False):
+    for mdl, mu in src.items():
+        cur = dst.get(mdl)
+        if cur is None:
+            cur = {
+                "sessions": 0, "turns": 0, "in": 0, "fresh": 0,
+                "cache": 0, "out": 0, "cost_usd": 0.0, "priced": mu["priced"],
+            }
+            dst[mdl] = cur
+        if add_session:
+            cur["sessions"] += 1
+        cur["turns"] += mu["turns"]
+        cur["in"] += mu["in"]
+        cur["fresh"] += mu["fresh"]
+        cur["cache"] += mu["cache"]
+        cur["out"] += mu["out"]
+        cur["cost_usd"] += mu["cost_usd"]
+
+
 def aggregate_window(sessions):
     w = {
         "roots": len(sessions), "code_roots": 0, "ast_roots": 0, "children": 0,
         "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "turns_gt200k": 0,
+        "cost_usd": 0.0, "unpriced_turns": 0,
         "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
         "flash_turns": 0, "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
         "hook_kills": 0, "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
@@ -356,6 +636,7 @@ def aggregate_window(sessions):
         "truncated_cmd": 0, "truncated_board": 0,
         "kids_code": 0, "kids_ast": 0, "cross_family_roots": 0,
         "ast_scores": [], "hot_files": Counter(), "by_ws": defaultdict(list),
+        "by_model": {}, "by_ws_model": defaultdict(dict),
     }
     for s in sessions:
         w["by_ws"][s["ws"]].append(s)
@@ -368,6 +649,7 @@ def aggregate_window(sessions):
         if s["cross_family"]:
             w["cross_family_roots"] += 1
         for k in ("in", "fresh", "cache", "out", "turns", "turns_gt200k",
+                  "cost_usd", "unpriced_turns",
                   "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
                   "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
                   "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
@@ -376,6 +658,8 @@ def aggregate_window(sessions):
                   "truncated_cmd", "truncated_board", "kids_code", "kids_ast"):
             w[k] += s[k]
         w["hot_files"].update(s["file_reads"])
+        _merge_model_usage(w["by_model"], s["model_usage"], add_session=True)
+        _merge_model_usage(w["by_ws_model"][s["ws"]], s["model_usage"], add_session=True)
 
     reads = w["read_scoped"] + w["read_unscoped"]
     cmds = max(1, w["cmds"])
@@ -431,6 +715,7 @@ def aggregate_window(sessions):
         "rg_not_found_per_100_cmds": round(100.0 * w["rg_not_found"] / cmds, 2) if w["cmds"] else 0.0,
         "cargo_path_errors_per_100_cmds": round(100.0 * w["cargo_path_errs"] / cmds, 2) if w["cmds"] else 0.0,
         "zsh_glob_errors_per_100_cmds": round(100.0 * w["zsh_glob_errs"] / cmds, 2) if w["cmds"] else 0.0,
+        "est_cost_usd": round(w["cost_usd"], 2),
     }
     w["grades"] = {
         "ast": g_ast, "prop": g_prop, "ctx": g_ctx,
@@ -439,7 +724,7 @@ def aggregate_window(sessions):
     return w
 
 
-def build_sessions(start_dt, end_dt, exclude_ids=None):
+def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
     exclude_ids = set(exclude_ids or [])
     if not os.path.isfile(DB_PATH):
         return []
@@ -475,6 +760,9 @@ def build_sessions(start_dt, end_dt, exclude_ids=None):
         if cid != r:
             kids_by_root[r].append(cid)
 
+    start_utc = start_dt.astimezone(timezone.utc)
+    end_utc = end_dt.astimezone(timezone.utc)
+
     results = []
     for cid, m in meta.items():
         if m["parent"] or cid in exclude_ids:
@@ -482,34 +770,67 @@ def build_sessions(start_dt, end_dt, exclude_ids=None):
         dt = parse_ts(m["lmt"])
         if not dt or dt.year < 2000:
             continue
+        dt_utc = dt.astimezone(timezone.utc)
         dt_local = dt.astimezone(TZ)
-        if not (start_dt <= dt_local < end_dt):
-            continue
         tx_path = os.path.join(BRAIN_DIR, cid, ".system_generated", "logs", "transcript.jsonl")
         if not os.path.exists(tx_path):
             continue
 
-        direct = analyze_tx(tx_path)
-        kid_ids = [k for k in kids_by_root[cid] if os.path.exists(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl"))]
-        kid_stats = [analyze_tx(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl")) for k in kid_ids]
+        all_kid_ids = [k for k in kids_by_root[cid] if os.path.exists(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl"))]
+        if filter_turns:
+            max_lmt = dt_utc
+            active_kid_entries = []
+            for k in all_kid_ids:
+                k_dt = parse_ts(meta[k]["lmt"])
+                k_utc = k_dt.astimezone(timezone.utc) if (k_dt and k_dt.year >= 2000) else dt_utc
+                if k_utc > max_lmt:
+                    max_lmt = k_utc
+                if k_utc >= start_utc:
+                    active_kid_entries.append((k, k_utc))
+            if max_lmt < start_utc:
+                continue
+            direct = analyze_tx(tx_path, start_utc=start_utc, end_utc=end_utc, fallback_dt_utc=dt_utc)
+            kid_stats = [
+                analyze_tx(
+                    os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl"),
+                    start_utc=start_utc,
+                    end_utc=end_utc,
+                    fallback_dt_utc=k_utc,
+                )
+                for k, k_utc in active_kid_entries
+            ]
+            kid_stats = [ks for ks in kid_stats if ks["in"] > 0 or ks["out"] > 0 or ks["turns"] > 0]
+        else:
+            if not (start_dt <= dt_local < end_dt):
+                continue
+            direct = analyze_tx(tx_path)
+            kid_stats = [analyze_tx(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl")) for k in all_kid_ids]
+
+        last_active_utc = direct["last_in_window_utc"]
+        for ks in kid_stats:
+            if ks["last_in_window_utc"] is not None and (last_active_utc is None or ks["last_in_window_utc"] > last_active_utc):
+                last_active_utc = ks["last_in_window_utc"]
+        disp_dt_local = last_active_utc.astimezone(TZ) if last_active_utc is not None else dt_local
 
         agg = {
             "id": cid, "title": re.sub(r"\s+", " ", (m["title"] or m["preview"] or "(untitled)")).strip(),
-            "dt_utc": dt.astimezone(timezone.utc),
-            "date": dt_local.strftime("%Y-%m-%d"),
-            "ws": ", ".join(dict.fromkeys(os.path.basename(u.rstrip("/")) for u in re.findall(r"file://([^,\"\]]+)", m["ws_raw"] or ""))) or "-",
-            "children": len(kid_ids), "kids_code": 0, "kids_ast": 0,
+            "dt_utc": dt_utc,
+            "date": disp_dt_local.strftime("%Y-%m-%d"),
+            "ws": sanitize_tsv(", ".join(dict.fromkeys(os.path.basename(u.rstrip("/")) for u in re.findall(r"file://([^,\"\]]+)", m["ws_raw"] or "")))) or "-",
+            "children": len(kid_stats), "kids_code": 0, "kids_ast": 0,
             "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "turns_gt200k": 0,
+            "cost_usd": 0.0, "unpriced_turns": 0,
             "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
             "flash_turns": 0, "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
             "hook_kills": 0, "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
             "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0, "code_reads": 0, "code_edits": 0,
             "rereads": 0, "micro_loops": 0, "edits": 0, "edit_fails": 0,
             "cmds": 0, "cmd_fails": 0, "truncated_cmd": 0, "truncated_board": 0,
-            "ast_subcmds": Counter(), "models": Counter(), "file_reads": Counter(),
+            "ast_subcmds": Counter(), "models": Counter(), "model_usage": {}, "file_reads": Counter(),
         }
         for idx_p, p in enumerate([direct] + kid_stats):
             for k in ("in", "fresh", "cache", "out", "turns", "turns_gt200k",
+                      "cost_usd", "unpriced_turns",
                       "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
                       "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
                       "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
@@ -520,6 +841,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None):
             agg["micro_loops"] += len(p["micro_loops"])
             agg["ast_subcmds"].update(p["ast_subcmds"])
             agg["models"].update(p["models"])
+            _merge_model_usage(agg["model_usage"], p["model_usage"], add_session=False)
             agg["file_reads"].update(p["file_reads"])
             if idx_p > 0:
                 k_ast = p["ast_cli"] + p["ast_mcp"]
@@ -575,8 +897,8 @@ def evaluate_change_lineage(now_local):
     if not changes:
         return []
 
-    # Pull all sessions in the last 60 days once
-    all_sessions = build_sessions(now_local - timedelta(days=60), now_local + timedelta(seconds=1))
+    # Pull all sessions in the last 60 days once (session-level attribution for change lineage)
+    all_sessions = build_sessions(now_local - timedelta(days=60), now_local + timedelta(seconds=1), filter_turns=False)
     now_utc = now_local.astimezone(timezone.utc)
     evals = []
 
@@ -771,9 +1093,12 @@ def evaluate_change_lineage(now_local):
 
 
 def main():
-    global TZ, LEDGER_PATH
+    global TZ, LEDGER_PATH, MODEL_PRICING
     ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--days", type=int, default=7, help="Lookback days when --since is not set (default: 7)")
+    ap.add_argument("--since", default=None, help="Explicit window start ISO date (YYYY-MM-DD) or datetime (YYYY-MM-DDTHH:MM:SS[±HH:MM|Z])")
+    ap.add_argument("--until", default=None, help="Explicit window end ISO date (inclusive day) or datetime (exclusive, default: now)")
+    ap.add_argument("--pricing", default=None, help="Path to JSON model pricing overrides (USD per 1M input/cache_read/output tokens)")
     ap.add_argument("--snapshot-14d", action="store_true", help="Print JSON 14-day baseline metrics snapshot and exit")
     ap.add_argument("--ledger", default=None, help="Path to spec_changes.jsonl ledger (default: local sidecar ledger)")
     ap.add_argument("--tz", default=None, help="IANA timezone name (default: host local timezone)")
@@ -781,6 +1106,8 @@ def main():
 
     if args.days < 1:
         ap.error("--days must be >= 1")
+    if args.snapshot_14d and (args.since or args.until):
+        ap.error("--snapshot-14d cannot be combined with --since or --until")
     if args.tz:
         try:
             TZ = resolve_tz(args.tz, strict=True)
@@ -788,6 +1115,13 @@ def main():
             ap.error(str(exc))
     if args.ledger:
         LEDGER_PATH = resolve_ledger_path(args.ledger)
+    if args.pricing or os.environ.get("AGY_TELEMETRY_PRICING"):
+        try:
+            MODEL_PRICING = load_pricing_table(args.pricing, strict=True)
+        except ValueError as exc:
+            ap.error(str(exc))
+    else:
+        MODEL_PRICING = load_pricing_table(strict=False, warn_stderr=True)
 
     if not os.path.isfile(DB_PATH):
         print(
@@ -802,22 +1136,56 @@ def main():
         print(json.dumps({"captured_at": now.astimezone(timezone.utc).isoformat(), "sessions_14d": w14["roots"], "metrics": w14["metrics"]}, indent=2))
         return
 
-    end_this = now + timedelta(seconds=1)
-    start_this = (now - timedelta(days=args.days)).replace(hour=0, minute=0, second=0, microsecond=0)
-    end_prior = start_this
-    start_prior = start_this - timedelta(days=args.days)
+    if args.until:
+        try:
+            end_this, until_date_only = parse_cutoff_dt(args.until, TZ, end_of_day_if_date=True)
+        except ValueError as exc:
+            ap.error(str(exc))
+    else:
+        end_this = now + timedelta(seconds=1)
+        until_date_only = False
+
+    def _fmt_dt(dt):
+        return dt.strftime("%Y-%m-%d") if (dt.hour == 0 and dt.minute == 0 and dt.second == 0) else dt.strftime("%Y-%m-%dT%H:%M")
+
+    if args.since:
+        try:
+            start_this, since_date_only = parse_cutoff_dt(args.since, TZ, end_of_day_if_date=False)
+        except ValueError as exc:
+            ap.error(str(exc))
+        if start_this >= end_this:
+            ap.error("--since must be strictly earlier than --until / now")
+        span = end_this - start_this
+        end_prior = start_this
+        start_prior = start_this - span
+        disp_end_this = (end_this - timedelta(days=1)) if until_date_only else (now if not args.until else end_this)
+        if since_date_only and until_date_only:
+            disp_end_prior = end_prior - timedelta(days=1)
+        else:
+            disp_end_prior = end_prior
+        win_this_str = f"{_fmt_dt(start_this)}..{_fmt_dt(disp_end_this)}"
+        win_prior_str = f"{_fmt_dt(start_prior)}..{_fmt_dt(disp_end_prior)}"
+    else:
+        base_end = (end_this - timedelta(days=1)) if until_date_only else (now if not args.until else end_this)
+        start_this = (base_end - timedelta(days=args.days)).replace(hour=0, minute=0, second=0, microsecond=0)
+        end_prior = start_this
+        start_prior = start_this - timedelta(days=args.days)
+        win_this_str = f"{start_this.strftime('%Y-%m-%d')}..{base_end.strftime('%Y-%m-%d')}"
+        win_prior_str = f"{start_prior.strftime('%Y-%m-%d')}..{(end_prior - timedelta(days=1)).strftime('%Y-%m-%d')}"
 
     this_s = build_sessions(start_this, end_this)
     prior_s = build_sessions(start_prior, end_prior)
     tw = aggregate_window(this_s)
     pw = aggregate_window(prior_s)
 
-    print(f"WINDOW\tthis_week={start_this.strftime('%Y-%m-%d')}..{now.strftime('%Y-%m-%d')}\tprior_week={start_prior.strftime('%Y-%m-%d')}..{(end_prior - timedelta(days=1)).strftime('%Y-%m-%d')}")
+    print(f"WINDOW\tthis_week={win_this_str}\tprior_week={win_prior_str}")
     print("\n=== SUMMARY_METRICS ===")
     print("metric\tthis_week\tprior_week\tdelta")
     def row(name, a, b, fmt="int"):
         if fmt == "int":
             print(f"{name}\t{a:,}\t{b:,}\t{a-b:+,}")
+        elif fmt == "usd":
+            print(f"{name}\t{fmt_usd(a)}\t{fmt_usd(b)}\t{fmt_usd(a - b, signed=True)}")
         elif fmt == "pct":
             if a is None or b is None:
                 print(f"{name}\t{a if a is not None else 'N/A'}\t{b if b is not None else 'N/A'}\t—")
@@ -837,6 +1205,8 @@ def main():
     row("tokens_in_total", tw["in"], pw["in"])
     row("tokens_in_fresh", tw["fresh"], pw["fresh"])
     row("tokens_out_total", tw["out"], pw["out"])
+    row("est_cost_usd", tw["cost_usd"], pw["cost_usd"], "usd")
+    row("unpriced_turns", tw["unpriced_turns"], pw["unpriced_turns"])
     row("cache_hit_rate", tm["cache_hit_rate"], pm["cache_hit_rate"], "pct")
     row("turns_over_200k_ctx", tm["turns_over_200k_ctx"], pm["turns_over_200k_ctx"], "pct")
     row("cache_bust_fresh_pct", tm["cache_bust_fresh_pct"], pm["cache_bust_fresh_pct"], "pct")
@@ -882,21 +1252,45 @@ def main():
             print(f"{ev['change_id']}\t{ev['date']}\t{ev['title']}\t{ev['pre_n']}\t{ev['post_n']}\t{ev['verdict']}\t{ev['impact_est']}\t{ev['details']}")
 
     print("\n=== BY_WORKSPACE_THIS_WEEK ===")
-    print("workspace\tsessions\tast_used\tavg_ast\ttokens_in\ttokens_out\treread_pct\tcmd_err_pct")
-    for ws, items in sorted(tw["by_ws"].items(), key=lambda kv: -sum(x["in"] for x in kv[1])):
+    print("workspace\tsessions\tast_used\tavg_ast\ttokens_in\ttokens_out\treread_pct\tcmd_err_pct\tfresh_in\tcache_in\test_cost_usd")
+    ws_sorted = sorted(tw["by_ws"].items(), key=lambda kv: (-sum(x["cost_usd"] for x in kv[1]), -sum(x["in"] for x in kv[1])))
+    for ws, items in ws_sorted:
         used = [x for x in items if x["ast_total"] > 0]
         avg_a = f"{sum(x['ast_score'] for x in used)/len(used):.0f}" if used else "—"
         rds = sum(x["read_scoped"] + x["read_unscoped"] for x in items)
         rr = (100 * sum(x["rereads"] for x in items) / rds) if rds else 0
         cmds_w = sum(x["cmds"] for x in items)
         ce = (100 * sum(x["cmd_fails"] for x in items) / cmds_w) if cmds_w else 0
-        print(f"{ws}\t{len(items)}\t{len(used)}/{len(items)}\t{avg_a}\t{sum(x['in'] for x in items):,}\t{sum(x['out'] for x in items):,}\t{rr:.1f}%\t{ce:.1f}%")
+        ws_in = sum(x["in"] for x in items)
+        ws_out = sum(x["out"] for x in items)
+        ws_fresh = sum(x["fresh"] for x in items)
+        ws_cache = sum(x["cache"] for x in items)
+        ws_cost = sum(x["cost_usd"] for x in items)
+        print(f"{ws}\t{len(items)}\t{len(used)}/{len(items)}\t{avg_a}\t{ws_in:,}\t{ws_out:,}\t{rr:.1f}%\t{ce:.1f}%\t{ws_fresh:,}\t{ws_cache:,}\t{fmt_usd(ws_cost)}")
+
+    print("\n=== BY_MODEL_THIS_WEEK ===")
+    print("model\tsessions\tturns\tfresh_in\tcache_in\ttokens_in\ttokens_out\test_cost_usd\trate_card")
+    for mdl, mu in sorted(tw["by_model"].items(), key=lambda kv: (-kv[1]["cost_usd"], -kv[1]["in"])):
+        print(
+            f"{mdl}\t{mu['sessions']}\t{mu['turns']:,}\t{mu['fresh']:,}\t{mu['cache']:,}\t"
+            f"{mu['in']:,}\t{mu['out']:,}\t{fmt_usd(mu['cost_usd'])}\t{format_rate_note(mdl)}"
+        )
+
+    print("\n=== BY_WORKSPACE_MODEL_THIS_WEEK ===")
+    print("workspace\tmodel\tsessions\tturns\tfresh_in\tcache_in\ttokens_in\ttokens_out\test_cost_usd")
+    for ws, _ in ws_sorted:
+        models_map = tw["by_ws_model"].get(ws, {})
+        for mdl, mu in sorted(models_map.items(), key=lambda kv: (-kv[1]["cost_usd"], -kv[1]["in"])):
+            print(
+                f"{ws}\t{mdl}\t{mu['sessions']}\t{mu['turns']:,}\t{mu['fresh']:,}\t{mu['cache']:,}\t"
+                f"{mu['in']:,}\t{mu['out']:,}\t{fmt_usd(mu['cost_usd'])}"
+            )
 
     print("\n=== TOP_5_SESSIONS_THIS_WEEK ===")
-    print("date\tid\tworkspace\ttokens_in\ttokens_out\tast_calls\tgrep_sed\tast_score\ttitle")
-    for s in sorted(this_s, key=lambda x: -x["in"])[:5]:
+    print("date\tid\tworkspace\ttokens_in\ttokens_out\test_cost_usd\tast_calls\tgrep_sed\tast_score\ttitle")
+    for s in sorted(this_s, key=lambda x: (-x["cost_usd"], -x["in"]))[:5]:
         sc = str(s["ast_score"]) if s["ast_score"] is not None else ("Missed" if s["is_code"] else "N/A")
-        print(f"{s['date']}\t{s['id'][:8]}\t{s['ws']}\t{s['in']:,}\t{s['out']:,}\t{s['ast_total']}\t{s['code_legacy']}\t{sc}\t{s['title'][:50]}")
+        print(f"{s['date']}\t{s['id'][:8]}\t{s['ws']}\t{s['in']:,}\t{s['out']:,}\t{fmt_usd(s['cost_usd'])}\t{s['ast_total']}\t{s['code_legacy']}\t{sc}\t{sanitize_tsv(s['title'])[:50]}")
 
     print("\n=== TOP_5_REREAD_FILES_THIS_WEEK ===")
     for fn, cnt in tw["hot_files"].most_common(5):
