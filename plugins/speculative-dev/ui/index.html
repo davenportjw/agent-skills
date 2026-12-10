@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
+  <meta name="speculative-csrf" content="__SPECULATIVE_CSRF_TOKEN__">
   <title>Speculative Dev</title>
   <script src="/preload.js"></script>
   <style>
@@ -819,9 +820,14 @@
     }
 
     async function postJson(url, body = {}) {
+      const csrfMeta = document.querySelector('meta[name="speculative-csrf"]');
+      const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': csrfToken,
+        },
         body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
@@ -934,15 +940,11 @@
         const btnVerify = el('button', { className: 'primary', type: 'button', textContent: 'Verify' });
         btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
         actionButtons.push(btnVerify);
+      } else if (proposal.status === 'ready_branch') {
+        const btnAdopt = el('button', { className: 'primary', type: 'button', textContent: 'Adopt' });
+        btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
+        actionButtons.push(btnAdopt);
       }
-
-      const btnAdopt = el('button', {
-        className: proposal.status === 'ready_branch' ? 'primary' : '',
-        type: 'button',
-        textContent: 'Adopt',
-      });
-      btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
-      actionButtons.push(btnAdopt);
 
       const btnDiscard = el('button', { className: 'danger', type: 'button', textContent: 'Discard' });
       btnDiscard.addEventListener('click', () => openDiscardDialog(proposal));
@@ -1072,12 +1074,19 @@
               : `Worktree ready on ${res.branch} (handoff in Details)`,
           );
         } else if (action === 'verify') {
-          showFeedback(
-            res.ok
-              ? `Verified green (${res.verification?.diffLines ?? 0} lines)`
-              : `Flushed red: ${res.verification?.reason || 'verification failed'}`,
-            !res.ok,
-          );
+          if (res.ok) {
+            showFeedback(`Verified green (${res.verification?.diffLines ?? 0} lines)`);
+          } else if (res.outcome === 'empty_diff') {
+            showFeedback(
+              res.verification?.reason || 'No changes in branch yet. Edit files before verifying.',
+              true,
+            );
+          } else {
+            showFeedback(
+              `Flushed red: ${res.verification?.reason || 'verification failed'}`,
+              true,
+            );
+          }
         } else if (action === 'adopt') {
           showFeedback(
             res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted',

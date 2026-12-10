@@ -148,7 +148,7 @@ test('handles HTTP 401 auth errors and HTTP 500 API errors cleanly', async () =>
   }
 });
 
-test('parseDecisionResponse rejects malformed payloads', () => {
+test('parseDecisionResponse rejects malformed payloads and env overrides default URL', () => {
   assert.throws(() => parseDecisionResponse({}), /missing answers/);
   assert.throws(
     () => parseDecisionResponse({ answers: { worth_speculating: {} } }),
@@ -156,6 +156,33 @@ test('parseDecisionResponse rejects malformed payloads', () => {
   );
   const req = buildDecisionRequest(SAMPLE_CANDIDATE);
   assert.equal(req.input.length, 1);
+});
+
+test('SPECULATIVE_DEV_DECISIONS_URL env overrides defaults.json baseUrl', async () => {
+  const mock = await startMockDecisionsServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.77, confidence: 0.77 },
+          execution_lane: { type: 'choice', choice: 'propose_only', confidence: 0.7 },
+          review_tax: { type: 'score', score: 1.0, confidence: 0.6 },
+        },
+        usage: { total_input_tokens: 100, total_output_tokens: 0 },
+      }),
+    );
+  });
+  try {
+    const res = await scoreCandidateWithDecisions(SAMPLE_CANDIDATE, {
+      config: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions' },
+      env: { GEMINI_API_KEY: 'k', SPECULATIVE_DEV_DECISIONS_URL: mock.url },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.decision.pAdopt, 0.77);
+  } finally {
+    await mock.close();
+  }
 });
 
 test('Beta-Binomial prior, low-hit-rate auto-throttle, and EV/budget policy gate', () => {

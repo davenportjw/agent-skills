@@ -39,18 +39,18 @@ export const EXECUTION_LANE_CRITERIA = {
  */
 export function resolveDecisionsAuth(config = {}, env = process.env) {
   const apiKey =
-    config.apiKey ||
     env.SPECULATIVE_DEV_API_KEY ||
+    config.apiKey ||
     env.GEMINI_API_KEY ||
     env.GOOGLE_API_KEY ||
     '';
   const baseUrl =
-    config.baseUrl ||
     env.SPECULATIVE_DEV_DECISIONS_URL ||
+    config.baseUrl ||
     DEFAULT_DECISIONS_URL;
   const model =
-    config.model ||
     env.SPECULATIVE_DEV_DECISIONS_MODEL ||
+    config.model ||
     DEFAULT_DECISIONS_MODEL;
   return { apiKey: String(apiKey).trim(), baseUrl, model };
 }

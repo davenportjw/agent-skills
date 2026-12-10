@@ -7,7 +7,7 @@
  * `spec/<slug>`), diff-size + test verification (Silent Flush), and
  * adopt/discard calibration updates.
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -15,7 +15,7 @@ import {
   resolveDecisionsAuth,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
-import { harvestCandidates, slugify } from './harvester.mjs';
+import { detectTestCommand, harvestCandidates, slugify } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -32,7 +32,22 @@ import {
 } from './ledger.mjs';
 
 const BRIEF_FILENAME = '.speculative-brief.md';
-const TERMINAL_STATUSES = new Set(['adopted', 'discarded', 'flushed_red', 'expired']);
+const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
+const SAFE_HTTP_TEST_COMMANDS = new Set([
+  'npm test',
+  'uv run pytest -q',
+  'go test ./...',
+  'cargo test',
+]);
+
+export function resolveSafeTestCommand(repoRoot, proposalTestHint = '') {
+  const detected = repoRoot ? detectTestCommand(repoRoot) : '';
+  if (detected && SAFE_HTTP_TEST_COMMANDS.has(detected)) return detected;
+  if (proposalTestHint && SAFE_HTTP_TEST_COMMANDS.has(proposalTestHint.trim())) {
+    return proposalTestHint.trim();
+  }
+  return '';
+}
 
 function resolvePaths(options = {}) {
   return {
@@ -290,6 +305,16 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
   }
 
   const diffLines = countChangedLines(worktreePath, options.baseCommit || '');
+  if (diffLines === 0 && options.allowEmptyDiff !== true) {
+    return {
+      ok: false,
+      outcome: 'empty_diff',
+      reason: 'No code changes found in this worktree yet (0 lines changed). Make edits before verifying.',
+      diffLines: 0,
+      maxDiffLines,
+      flushed: false,
+    };
+  }
   if (diffLines > maxDiffLines) {
     const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
     return {
@@ -309,6 +334,146 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
       timeout: testTimeoutMs,
       env: options.env || process.env,
     });
+    const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+    const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
+    if (res.error || res.status !== 0) {
+      const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+      const errDetail = res.error
+        ? res.error.message
+        : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+      return {
+        ok: false,
+        outcome: 'flushed_red',
+        reason: `Verification command failed (${errDetail}); flushed worktree.`,
+        diffLines,
+        maxDiffLines,
+        testExitCode: res.status ?? 1,
+        testOutput: tail,
+        flushed: cleanup.removed,
+      };
+    }
+    return {
+      ok: true,
+      outcome: 'ready_branch',
+      reason: `Tests passed and diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
+      diffLines,
+      maxDiffLines,
+      testExitCode: 0,
+      testOutput: tail,
+      flushed: false,
+    };
+  }
+
+  return {
+    ok: true,
+    outcome: 'ready_branch',
+    reason: `Diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
+    diffLines,
+    maxDiffLines,
+    testExitCode: null,
+    testOutput: '',
+    flushed: false,
+  };
+}
+
+function runCommandAsync(command, cwd, timeoutMs, env) {
+  return new Promise((resolve) => {
+    const child = spawn('/bin/sh', ['-lc', command], {
+      cwd,
+      env: env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on('data', (d) => {
+      if (stdout.length < 32768) stdout += d.toString('utf8');
+    });
+    child.stderr?.on('data', (d) => {
+      if (stderr.length < 32768) stderr += d.toString('utf8');
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ status: 1, stdout, stderr, error: err });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        status: timedOut ? 124 : code ?? 1,
+        stdout,
+        stderr,
+        error: timedOut ? new Error(`Timed out after ${timeoutMs}ms`) : null,
+      });
+    });
+  });
+}
+
+/**
+ * Non-blocking async version of `verifyAndGateWorktree` so HTTP servers remain responsive
+ * while tests run in the isolated worktree.
+ */
+export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
+  const maxDiffLines = Number(options.maxDiffLines ?? 250);
+  const testCommand = typeof options.testCommand === 'string' ? options.testCommand.trim() : '';
+  const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
+
+  if (!worktreePath || !fs.existsSync(worktreePath)) {
+    return {
+      ok: false,
+      outcome: 'flushed_red',
+      reason: `Worktree does not exist: ${worktreePath || '(empty)'}`,
+      diffLines: 0,
+      maxDiffLines,
+      flushed: false,
+    };
+  }
+
+  let repoRoot = options.repoRoot || '';
+  let branch = options.branch || '';
+  try {
+    if (!branch) branch = runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (!repoRoot) {
+      const commonDir = resolveGitCommonDir(worktreePath);
+      repoRoot = path.dirname(commonDir);
+    }
+  } catch {
+    // best-effort discovery
+  }
+
+  const diffLines = countChangedLines(worktreePath, options.baseCommit || '');
+  if (diffLines === 0 && options.allowEmptyDiff !== true) {
+    return {
+      ok: false,
+      outcome: 'empty_diff',
+      reason: 'No code changes found in this worktree yet (0 lines changed). Make edits before verifying.',
+      diffLines: 0,
+      maxDiffLines,
+      flushed: false,
+    };
+  }
+  if (diffLines > maxDiffLines) {
+    const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+    return {
+      ok: false,
+      outcome: 'flushed_red',
+      reason: `Diff size (${diffLines} lines) exceeded maxDiffLines cap (${maxDiffLines}); flushed worktree.`,
+      diffLines,
+      maxDiffLines,
+      flushed: cleanup.removed,
+    };
+  }
+
+  if (testCommand) {
+    const res = await runCommandAsync(testCommand, worktreePath, testTimeoutMs, options.env);
     const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
     const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
     if (res.error || res.status !== 0) {
@@ -400,7 +565,7 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   return briefPath;
 }
 
-async function dispatchAntigravityConversation(prompt, worktreeInfo, config, options = {}) {
+async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, config, options = {}) {
   const env = options.env || process.env;
   const lsAddress = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrfToken = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
@@ -414,13 +579,22 @@ async function dispatchAntigravityConversation(prompt, worktreeInfo, config, opt
       dispatched: false,
       status: 'worktree_ready',
       conversationId: '',
-      error: 'Global fetch unavailable for Antigravity dispatch.',
+      error: 'Automatic dispatch unavailable; use the worktree handoff below.',
     };
   }
 
   const url = `http://${lsAddress}/product.v1.ConversationService/CreateConversation`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Number(options.dispatchTimeoutMs || 10000));
+  const body = {
+    title: `Speculative: ${String(proposal.title || 'branch').slice(0, 72)}`,
+    model: config.budget?.builderModel || 'flash',
+    tags: ['speculative-dev'],
+    prompt: [{ text: prompt }],
+  };
+  if (env.ANTIGRAVITY_PROJECT_ID) {
+    body.projectId = String(env.ANTIGRAVITY_PROJECT_ID).trim();
+  }
   try {
     const res = await fetchFn(url, {
       method: 'POST',
@@ -429,12 +603,7 @@ async function dispatchAntigravityConversation(prompt, worktreeInfo, config, opt
         'Connect-Protocol-Version': '1',
         'x-antigravity-csrf-token': csrfToken,
       },
-      body: JSON.stringify({
-        model: config.budget?.builderModel || 'flash',
-        tags: ['speculative-dev'],
-        workspacePaths: [worktreeInfo.worktreePath],
-        prompt,
-      }),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
     const raw = await res.text();
@@ -449,23 +618,23 @@ async function dispatchAntigravityConversation(prompt, worktreeInfo, config, opt
         dispatched: false,
         status: 'worktree_ready',
         conversationId: '',
-        error: `Antigravity dispatch returned HTTP ${res.status}: ${(parsed?.message || raw).slice(0, 180)}`,
+        error: `Could not auto-start Antigravity builder (HTTP ${res.status}). Use the worktree handoff below.`,
       };
     }
     const conversationId =
-      parsed?.conversationId || parsed?.conversation?.id || parsed?.id || '';
+      parsed?.conversation?.id || parsed?.conversationId || parsed?.id || '';
     return {
       dispatched: true,
       status: 'dispatched',
       conversationId,
       error: '',
     };
-  } catch (err) {
+  } catch {
     return {
       dispatched: false,
       status: 'worktree_ready',
       conversationId: '',
-      error: `Antigravity dispatch failed: ${err?.message || String(err)}`,
+      error: 'Could not reach Antigravity builder service. Use the worktree handoff below.',
     };
   } finally {
     clearTimeout(timer);
@@ -598,7 +767,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
 
   const prompt = buildSpeculativePrompt(proposal, worktreeInfo, config);
   const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, prompt);
-  const dispatch = await dispatchAntigravityConversation(prompt, worktreeInfo, config, options);
+  const dispatch = await dispatchAntigravityConversation(proposal, prompt, worktreeInfo, config, options);
 
   const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
   const nowIso = (options.now || new Date()).toISOString();
@@ -652,39 +821,17 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
   };
 }
 
-/**
- * Verifies a proposal's isolated worktree via `verifyAndGateWorktree` (Silent Flush).
- * Updates proposal to `ready_branch` when green, or `flushed_red` when failing/oversized.
- */
-export function flushWorktreeForProposal(proposalId, options = {}) {
-  const { state, config, statePath } = loadSyncedStateAndConfig(options);
-  const idx = state.proposals.findIndex((p) => p.id === proposalId);
-  if (idx === -1) {
-    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
-  }
-
-  const proposal = state.proposals[idx];
-  const build = proposal.build;
-  if (!build || !build.worktreePath) {
+function finalizeProposalVerification(state, config, statePath, proposalId, idx, proposal, build, verification, options) {
+  if (verification.outcome === 'empty_diff') {
     return {
       ok: false,
-      code: 'NO_WORKTREE',
-      error: `Proposal "${proposalId}" has no isolated worktree to verify.`,
+      outcome: 'empty_diff',
+      verification,
+      proposal,
+      state,
+      view: buildViewPayload(state, config, options.env),
     };
   }
-
-  const testCommand =
-    options.testCommand !== undefined ? options.testCommand : proposal.testHint || '';
-  const maxDiffLines = Number(options.maxDiffLines ?? config.budget?.maxDiffLines ?? 250);
-  const verification = verifyAndGateWorktree(build.worktreePath, {
-    maxDiffLines,
-    testCommand,
-    baseCommit: build.baseCommit,
-    repoRoot: build.repoRoot || proposal.repoPath,
-    branch: build.branch,
-    testTimeoutMs: options.testTimeoutMs,
-    env: options.env,
-  });
 
   if (verification.ok) {
     const nowIso = (options.now || new Date()).toISOString();
@@ -743,17 +890,161 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
 }
 
 /**
- * Marks a proposal as adopted in the calibration ledger and returns handoff details.
+ * Verifies a proposal's isolated worktree via `verifyAndGateWorktree` (Silent Flush).
+ * Updates proposal to `ready_branch` when green, keeps `building` on empty diff,
+ * or marks `flushed_red` when failing/oversized.
+ */
+export function flushWorktreeForProposal(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+
+  const proposal = state.proposals[idx];
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  const build = proposal.build;
+  if (!build || !build.worktreePath) {
+    return {
+      ok: false,
+      code: 'NO_WORKTREE',
+      error: `Proposal "${proposalId}" has no isolated worktree to verify.`,
+    };
+  }
+
+  const testCommand =
+    options.testCommand !== undefined
+      ? options.testCommand
+      : resolveSafeTestCommand(build.repoRoot || proposal.repoPath, proposal.testHint);
+  const maxDiffLines = Number(options.maxDiffLines ?? config.budget?.maxDiffLines ?? 250);
+  const verification = verifyAndGateWorktree(build.worktreePath, {
+    maxDiffLines,
+    testCommand,
+    baseCommit: build.baseCommit,
+    repoRoot: build.repoRoot || proposal.repoPath,
+    branch: build.branch,
+    testTimeoutMs: options.testTimeoutMs,
+    allowEmptyDiff: options.allowEmptyDiff,
+    env: options.env,
+  });
+
+  return finalizeProposalVerification(
+    state,
+    config,
+    statePath,
+    proposalId,
+    idx,
+    proposal,
+    build,
+    verification,
+    options,
+  );
+}
+
+/**
+ * Non-blocking async version of `flushWorktreeForProposal` used by the HTTP sidecar server.
+ */
+export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+
+  const proposal = state.proposals[idx];
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  const build = proposal.build;
+  if (!build || !build.worktreePath) {
+    return {
+      ok: false,
+      code: 'NO_WORKTREE',
+      error: `Proposal "${proposalId}" has no isolated worktree to verify.`,
+    };
+  }
+
+  const testCommand =
+    options.testCommand !== undefined
+      ? options.testCommand
+      : resolveSafeTestCommand(build.repoRoot || proposal.repoPath, proposal.testHint);
+  const maxDiffLines = Number(options.maxDiffLines ?? config.budget?.maxDiffLines ?? 250);
+  const verification = await verifyAndGateWorktreeAsync(build.worktreePath, {
+    maxDiffLines,
+    testCommand,
+    baseCommit: build.baseCommit,
+    repoRoot: build.repoRoot || proposal.repoPath,
+    branch: build.branch,
+    testTimeoutMs: options.testTimeoutMs,
+    allowEmptyDiff: options.allowEmptyDiff,
+    env: options.env,
+  });
+
+  // Re-read latest state in case concurrent actions happened while tests ran
+  const fresh = loadSyncedStateAndConfig(options);
+  const freshIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+  if (freshIdx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const freshProp = fresh.state.proposals[freshIdx];
+  if (TERMINAL_STATUSES.has(freshProp.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${freshProp.status}.`,
+    };
+  }
+  return finalizeProposalVerification(
+    fresh.state,
+    fresh.config,
+    fresh.statePath,
+    proposalId,
+    freshIdx,
+    freshProp,
+    freshProp.build || build,
+    verification,
+    options,
+  );
+}
+
+/**
+ * Marks a verified ready branch as adopted in the calibration ledger and returns handoff details.
+ * Refuses to adopt unbuilt proposals (unless `options.force === true`) or already-resolved proposals.
  */
 export function adoptProposal(proposalId, options = {}) {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const existing = state.proposals.find((p) => p.id === proposalId);
+  if (!existing) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  if (TERMINAL_STATUSES.has(existing.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${existing.status}.`,
+    };
+  }
+  if (existing.status !== 'ready_branch' && options.force !== true) {
+    return {
+      ok: false,
+      code: 'NOT_READY',
+      error: `Proposal "${proposalId}" must be built and verified as a ready branch before adopting.`,
+    };
+  }
   const { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'adopted', {
     reason: options.reason || '',
     tokensUsed: options.tokensUsed,
   });
-  if (!proposal) {
-    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
-  }
   const saved = writeState(nextState, statePath);
   const branch = proposal.build?.branch || '';
   const worktreePath = proposal.build?.worktreePath || '';
@@ -783,6 +1074,13 @@ export function discardProposal(proposalId, options = {}) {
   const existing = state.proposals.find((p) => p.id === proposalId);
   if (!existing) {
     return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  if (TERMINAL_STATUSES.has(existing.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${existing.status}.`,
+    };
   }
 
   let cleanedWorktree = false;

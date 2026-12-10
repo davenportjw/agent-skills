@@ -93,6 +93,20 @@ test('createSpeculativeWorktree isolates branch, updates .git/info/exclude witho
 test('Silent Flush deletes worktree & branch on failing tests and on oversized diff > maxDiffLines', () => {
   const repo = makeTempGitRepo();
   try {
+    // Case 0: empty diff (0 lines changed) is refused without promoting to ready_branch
+    const wtEmpty = createSpeculativeWorktree(repo, 'empty-diff-case');
+    const emptyRes = verifyAndGateWorktree(wtEmpty.worktreePath, {
+      maxDiffLines: 250,
+      testCommand: 'node -e "process.exit(0)"',
+      repoRoot: repo,
+      branch: wtEmpty.branch,
+      baseCommit: wtEmpty.baseCommit,
+    });
+    assert.equal(emptyRes.ok, false);
+    assert.equal(emptyRes.outcome, 'empty_diff');
+    assert.equal(emptyRes.diffLines, 0);
+    assert.equal(fs.existsSync(wtEmpty.worktreePath), true);
+
     // Case 1: failing test command
     const wtFail = createSpeculativeWorktree(repo, 'failing-test-case');
     fs.writeFileSync(path.join(wtFail.worktreePath, 'small.mjs'), 'export const x = 1;\n');
@@ -222,7 +236,15 @@ test('runSpeculativeScan enforces propose vs auto-budget mode, daily caps, fail-
     assert.equal(blocked.ok, false);
     assert.equal(blocked.code, 'BUDGET_EXHAUSTED');
 
-    // Verify built worktree passes Silent Flush -> ready_branch, then Adopt updates stats
+    // Write a real 1-line edit inside the isolated worktree before verifying
+    fs.writeFileSync(path.join(builtProp.build.worktreePath, 'add.test.mjs'), 'console.log("ok");\n');
+
+    // Adopting before verification fails with NOT_READY
+    const preAdopt = adoptProposal(builtProp.id, cfg);
+    assert.equal(preAdopt.ok, false);
+    assert.equal(preAdopt.code, 'NOT_READY');
+
+    // Verify built worktree passes Silent Flush -> ready_branch, then Adopt updates stats once
     const ver = flushWorktreeForProposal(builtProp.id, { ...cfg, testCommand: 'node -e "process.exit(0)"' });
     assert.equal(ver.ok, true);
     assert.equal(ver.outcome, 'ready_branch');
@@ -232,6 +254,16 @@ test('runSpeculativeScan enforces propose vs auto-budget mode, daily caps, fail-
     assert.equal(adopted.branch, builtProp.build.branch);
     assert.match(adopted.nextCommand, /git status/);
     assert.equal(readState(cfg.statePath).stats.adopted, 1);
+
+    // Duplicate adopt or discard after resolution fails with ALREADY_RESOLVED and does not inflate stats
+    const dupAdopt = adoptProposal(builtProp.id, cfg);
+    assert.equal(dupAdopt.ok, false);
+    assert.equal(dupAdopt.code, 'ALREADY_RESOLVED');
+    const dupDiscard = discardProposal(builtProp.id, cfg);
+    assert.equal(dupDiscard.ok, false);
+    assert.equal(dupDiscard.code, 'ALREADY_RESOLVED');
+    assert.equal(readState(cfg.statePath).stats.adopted, 1);
+    assert.equal(readState(cfg.statePath).stats.discarded, 0);
 
     // Force-build second proposal and then Discard -> cleans up worktree and logs reason
     const forced = await launchSpeculativeBuild(otherProp.id, {
@@ -292,6 +324,9 @@ test('launchSpeculativeBuild dispatches real Antigravity CreateConversation when
     assert.equal(capturedReq.headers['x-antigravity-csrf-token'], 'csrf-xyz');
     assert.equal(capturedReq.body.model, 'flash');
     assert.deepEqual(capturedReq.body.tags, ['speculative-dev']);
+    assert.equal(Array.isArray(capturedReq.body.prompt), true);
+    assert.equal(typeof capturedReq.body.prompt[0].text, 'string');
+    assert.equal('workspacePaths' in capturedReq.body, false);
   } finally {
     await new Promise((r) => agyServer.close(r));
     fs.rmSync(repo, { recursive: true, force: true });

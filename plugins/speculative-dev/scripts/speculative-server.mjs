@@ -7,12 +7,24 @@
  * on `127.0.0.1:4778` (and `ANTIGRAVITY_SIDECAR_WEB_PORT` when launched as a
  * managed Antigravity sidecar). Re-reads disk state cleanly so hooks, CLI, and
  * side-pane UI stay synchronized in real time.
+ *
+ * Security hardening for localhost sidecar:
+ *   - No wildcard CORS headers.
+ *   - Strict Host header allowlist (blocks DNS rebinding).
+ *   - Strict same-origin Origin / Sec-Fetch-Site validation.
+ *   - Strict `Content-Type: application/json` enforcement on POST endpoints.
+ *   - Per-launch random CSRF token (`x-speculative-csrf`) required on all
+ *     state-mutating POST routes, injected into served UI HTML via `<meta>`.
+ *   - Arbitrary `testCommand` execution over HTTP is forbidden; `/verify` only
+ *     runs auto-detected allowlisted repo test commands non-blockingly.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findGitRootFast } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -25,7 +37,7 @@ import {
 import {
   adoptProposal,
   discardProposal,
-  flushWorktreeForProposal,
+  flushWorktreeForProposalAsync,
   launchSpeculativeBuild,
   runSpeculativeScan,
   setSpeculativeMode,
@@ -35,6 +47,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 export const UI_INDEX_PATH = path.join(PLUGIN_ROOT, 'ui', 'index.html');
 const MAX_BODY_BYTES = 256 * 1024;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -74,6 +87,7 @@ function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store, no-cache, must-revalidate',
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(JSON.stringify(payload));
 }
@@ -86,11 +100,40 @@ function statMtimeMs(filePath) {
   }
 }
 
+function safeTokenEqual(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function parseHostHeader(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return null;
+  if (raw.startsWith('[')) {
+    const idx = raw.indexOf(']');
+    if (idx === -1) return null;
+    const host = raw.slice(0, idx + 1);
+    const rest = raw.slice(idx + 1);
+    const port = rest.startsWith(':') ? Number(rest.slice(1)) : 80;
+    return { host, port };
+  }
+  const colon = raw.lastIndexOf(':');
+  if (colon === -1) return { host: raw, port: 80 };
+  return { host: raw.slice(0, colon), port: Number(raw.slice(colon + 1)) };
+}
+
 export function createSpeculativeServer(options = {}) {
   const statePath = options.statePath || DEFAULT_STATE_PATH;
   const userConfigPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
   const defaultsPath = options.defaultsPath;
   const env = options.env || process.env;
+  const csrfToken = options.csrfToken || crypto.randomBytes(24).toString('hex');
+  const allowedExtraPorts = new Set(
+    (Array.isArray(options.allowedPorts) ? options.allowedPorts : [])
+      .map((p) => Number(p))
+      .filter((p) => Number.isFinite(p) && p > 0),
+  );
   const sseClients = new Set();
 
   function getFreshView() {
@@ -170,16 +213,67 @@ export function createSpeculativeServer(options = {}) {
   };
 
   let server;
+
+  function getAllowedPorts(req) {
+    const ports = new Set(allowedExtraPorts);
+    const serverPort = server?.address?.()?.port;
+    if (serverPort) ports.add(Number(serverPort));
+    const socketPort = req.socket?.localPort;
+    if (socketPort) ports.add(Number(socketPort));
+    if (Number(options.port) > 0) ports.add(Number(options.port));
+    return ports;
+  }
+
+  function isHostAllowed(req) {
+    const parsed = parseHostHeader(req.headers.host);
+    if (!parsed || !LOOPBACK_HOSTS.has(parsed.host)) return false;
+    const allowedPorts = getAllowedPorts(req);
+    if (allowedPorts.size > 0 && !allowedPorts.has(parsed.port)) return false;
+    return true;
+  }
+
+  function isOriginAllowed(req) {
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site') return false;
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try {
+      const u = new URL(origin);
+      if (u.protocol !== 'http:') return false;
+      const host = u.hostname === '::1' ? '[::1]' : u.hostname.toLowerCase();
+      if (!LOOPBACK_HOSTS.has(host)) return false;
+      const port = Number(u.port || 80);
+      const allowedPorts = getAllowedPorts(req);
+      return allowedPorts.size === 0 || allowedPorts.has(port);
+    } catch {
+      return false;
+    }
+  }
+
+  function hasJsonContentType(req) {
+    return /^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || '').trim());
+  }
+
+  function hasValidCsrf(req) {
+    return safeTokenEqual(req.headers['x-speculative-csrf'], csrfToken);
+  }
+
   const requestHandler = async (req, res) => {
+    if (!isHostAllowed(req)) {
+      sendJson(res, 403, { ok: false, error: 'Forbidden host header' });
+      return;
+    }
+
+    if (!isOriginAllowed(req)) {
+      sendJson(res, 403, { ok: false, error: 'Forbidden cross-origin request' });
+      return;
+    }
+
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
     if (req.method === 'OPTIONS') {
-      res.writeHead(204);
+      res.writeHead(405, { Allow: 'GET, POST' });
       res.end();
       return;
     }
@@ -202,6 +296,7 @@ export function createSpeculativeServer(options = {}) {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.write(`data: ${JSON.stringify(getFreshView())}\n\n`);
         sseClients.add(res);
@@ -209,6 +304,37 @@ export function createSpeculativeServer(options = {}) {
           sseClients.delete(res);
         });
         return;
+      }
+
+      if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
+        sendJson(res, 200, {
+          response: { conversationMetadata: { metadata: { projectId: '' } } },
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/api/')) {
+        if (!hasJsonContentType(req)) {
+          sendJson(res, 415, {
+            ok: false,
+            error: 'Content-Type must be application/json.',
+          });
+          return;
+        }
+        // Read-only disk refresh endpoint called by local CLI/hooks; mutating routes require CSRF token.
+        if (pathname === '/api/notify') {
+          await readJsonBody(req).catch(() => ({}));
+          const view = broadcast(getFreshView());
+          sendJson(res, 200, { ok: true, view });
+          return;
+        }
+        if (!hasValidCsrf(req)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'Missing or invalid x-speculative-csrf token.',
+          });
+          return;
+        }
       }
 
       if (req.method === 'POST' && pathname === '/api/mode') {
@@ -240,9 +366,27 @@ export function createSpeculativeServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/scan') {
         const body = await readJsonBody(req);
+        let workspaceRoot = options.workspaceRoot || env.SPECULATIVE_DEV_WORKSPACE || '';
+        if (body.workspaceRoot !== undefined && body.workspaceRoot !== '') {
+          if (typeof body.workspaceRoot !== 'string' || body.workspaceRoot.includes('\0')) {
+            sendJson(res, 400, { ok: false, error: 'Invalid workspaceRoot.' });
+            return;
+          }
+          const resolvedWs = path.resolve(body.workspaceRoot);
+          if (!fs.existsSync(resolvedWs) || !fs.statSync(resolvedWs).isDirectory()) {
+            sendJson(res, 400, { ok: false, error: 'workspaceRoot directory does not exist.' });
+            return;
+          }
+          const gitRoot = findGitRootFast(resolvedWs);
+          if (!gitRoot) {
+            sendJson(res, 400, { ok: false, error: 'workspaceRoot must be inside a git repository.' });
+            return;
+          }
+          workspaceRoot = gitRoot;
+        }
         const result = await runSpeculativeScan({
           ...runnerOpts,
-          workspaceRoot: typeof body.workspaceRoot === 'string' ? body.workspaceRoot : options.workspaceRoot,
+          workspaceRoot,
           brainDir: options.brainDir,
           autoBuild: body.autoBuild,
           dispatchConversation: body.dispatchConversation,
@@ -258,23 +402,22 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
-      if (req.method === 'POST' && pathname === '/api/notify') {
-        await readJsonBody(req).catch(() => ({}));
-        const view = broadcast(getFreshView());
-        sendJson(res, 200, { ok: true, view });
-        return;
-      }
-
       const proposalMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard)$/);
       if (req.method === 'POST' && proposalMatch) {
-        const proposalId = decodeURIComponent(proposalMatch[1]);
+        let proposalId;
+        try {
+          proposalId = decodeURIComponent(proposalMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Malformed proposal ID encoding.' });
+          return;
+        }
         const action = proposalMatch[2];
         const body = await readJsonBody(req);
 
         if (action === 'build') {
           const result = await launchSpeculativeBuild(proposalId, {
             ...runnerOpts,
-            force: body.force !== undefined ? Boolean(body.force) : true,
+            force: Boolean(body.force),
             dispatchConversation: body.dispatchConversation,
           });
           if (!result.ok) {
@@ -298,13 +441,23 @@ export function createSpeculativeServer(options = {}) {
         }
 
         if (action === 'verify') {
-          const result = flushWorktreeForProposal(proposalId, {
+          if (body.testCommand !== undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Custom testCommand is not permitted over HTTP. Use CLI for custom verification commands.',
+            });
+            return;
+          }
+          const result = await flushWorktreeForProposalAsync(proposalId, {
             ...runnerOpts,
-            testCommand: typeof body.testCommand === 'string' ? body.testCommand : undefined,
             maxDiffLines: body.maxDiffLines !== undefined ? Number(body.maxDiffLines) : undefined,
           });
           if (result.code === 'NOT_FOUND') {
             sendJson(res, 404, result);
+            return;
+          }
+          if (result.code === 'ALREADY_RESOLVED') {
+            sendJson(res, 409, result);
             return;
           }
           if (result.code === 'NO_WORKTREE') {
@@ -328,7 +481,13 @@ export function createSpeculativeServer(options = {}) {
             reason: typeof body.reason === 'string' ? body.reason : '',
           });
           if (!result.ok) {
-            sendJson(res, 404, result);
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED' || result.code === 'NOT_READY'
+                  ? 409
+                  : 400;
+            sendJson(res, status, result);
             return;
           }
           broadcast(result.view);
@@ -349,7 +508,9 @@ export function createSpeculativeServer(options = {}) {
             reason: typeof body.reason === 'string' ? body.reason : '',
           });
           if (!result.ok) {
-            sendJson(res, 404, result);
+            const status =
+              result.code === 'NOT_FOUND' ? 404 : result.code === 'ALREADY_RESOLVED' ? 409 : 400;
+            sendJson(res, status, result);
             return;
           }
           broadcast(result.view);
@@ -381,23 +542,24 @@ export function createSpeculativeServer(options = {}) {
         } catch {
           // use fallback shim
         }
-        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+        });
         res.end(js);
         return;
       }
 
-      if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
-        sendJson(res, 200, {
-          response: { conversationMetadata: { metadata: { projectId: '' } } },
-        });
-        return;
-      }
-
       if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-        const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+        const rawHtml = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+        const html = rawHtml.replace(
+          '__SPECULATIVE_CSRF_TOKEN__',
+          csrfToken,
+        );
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(html);
         return;
@@ -435,6 +597,7 @@ export function createSpeculativeServer(options = {}) {
 
   return {
     server,
+    csrfToken,
     requestHandler,
     broadcast,
     getView: getFreshView,
@@ -462,7 +625,14 @@ if (isMain) {
   const port = Number(process.env.SPECULATIVE_DEV_PORT || config.port || 4778);
   const sidecarWebPort = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0);
   const host = process.env.SPECULATIVE_DEV_HOST || '127.0.0.1';
-  const { server, requestHandler } = createSpeculativeServer({ port, statePath, userConfigPath });
+  const allowedPorts = [port];
+  if (sidecarWebPort && sidecarWebPort !== port) allowedPorts.push(sidecarWebPort);
+  const { server, requestHandler } = createSpeculativeServer({
+    port,
+    statePath,
+    userConfigPath,
+    allowedPorts,
+  });
 
   if (sidecarWebPort && sidecarWebPort !== port) {
     const webServer = http.createServer(requestHandler);

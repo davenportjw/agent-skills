@@ -222,10 +222,15 @@ export function upsertProposals(state, scoredCandidates) {
   };
 }
 
+const TERMINAL_PROPOSAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
+
 export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) {
   const idx = state.proposals.findIndex((p) => p.id === proposalId);
-  if (idx === -1) return { state, proposal: null };
+  if (idx === -1) return { state, proposal: null, alreadyResolved: false };
   const prev = state.proposals[idx];
+  if (TERMINAL_PROPOSAL_STATUSES.has(prev.status)) {
+    return { state, proposal: null, alreadyResolved: true, previousStatus: prev.status };
+  }
   const tokenEstimate = Number(detail.tokensUsed ?? prev.build?.tokensUsed ?? prev.decision?.usage?.inputTokens ?? 0);
   const nextProposals = [...state.proposals];
   const updated = {

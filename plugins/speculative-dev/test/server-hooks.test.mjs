@@ -185,26 +185,101 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
       }, 3000);
     });
 
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'x-speculative-csrf': srv.csrfToken,
+    };
+
     // Wait briefly for initial SSE frame, then flip mode
     await new Promise((r) => setTimeout(r, 80));
     const modeRes = await fetch(`${baseUrl}/api/mode`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ mode: 'auto-budget' }),
     });
     assert.equal(modeRes.status, 200);
     const modeJson = await modeRes.json();
     assert.equal(modeJson.mode, 'auto-budget');
+    assert.equal(modeRes.headers.get('access-control-allow-origin'), null);
 
     await ssePromise;
     assert.ok(sseFrames.length >= 2);
     assert.equal(sseFrames[0].mode, 'propose');
     assert.equal(sseFrames[sseFrames.length - 1].mode, 'auto-budget');
 
+    // Security checks:
+    // 1. Missing CSRF token -> 403
+    const noCsrf = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'propose' }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // 2. Non-JSON Content-Type (e.g. text/plain CSRF bypass) -> 415
+    const textPlain = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', 'x-speculative-csrf': srv.csrfToken },
+      body: JSON.stringify({ mode: 'propose' }),
+    });
+    assert.equal(textPlain.status, 415);
+
+    // 3. Cross-origin Origin header -> 403
+    const crossOrigin = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: { ...authHeaders, Origin: 'http://127.0.0.1:4799' },
+      body: JSON.stringify({ mode: 'propose' }),
+    });
+    assert.equal(crossOrigin.status, 403);
+
+    // 4. Spoofed Host header (DNS rebinding) -> 403
+    const spoofedHostStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: srv.server.address().port,
+          path: '/api/state',
+          method: 'GET',
+          headers: { Host: 'evil.example.com' },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(spoofedHostStatus, 403);
+
+    // 5. Custom testCommand over HTTP /verify is forbidden -> 400
+    const customCmd = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/verify`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ testCommand: 'id > /tmp/should-never-run' }),
+    });
+    assert.equal(customCmd.status, 400);
+
+    // 6. Malformed URI encoding returns 400 (not 500)
+    const badUri = await fetch(`${baseUrl}/api/proposals/%E0%A4%A/adopt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    assert.equal(badUri.status, 400);
+
+    // 7. Adopting an unbuilt proposal returns 409 Conflict
+    const unbuiltAdopt = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/adopt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    assert.equal(unbuiltAdopt.status, 409);
+
     // Invalid mode -> 400
     const badMode = await fetch(`${baseUrl}/api/mode`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ mode: 'yolo' }),
     });
     assert.equal(badMode.status, 400);
@@ -212,22 +287,29 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     // POST /api/budget
     const budRes = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ dailySpeculativeBuilds: 4, maxDiffLines: 180 }),
     }).then((r) => r.json());
     assert.equal(budRes.ok, true);
     assert.equal(budRes.budget.buildsCap, 4);
     assert.equal(budRes.budget.maxDiffLines, 180);
 
-    // POST /api/proposals/:id/discard
+    // POST /api/proposals/:id/discard -> 200, second discard -> 409
     const discRes = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/discard`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ reason: 'Not needed yet' }),
     }).then((r) => r.json());
     assert.equal(discRes.ok, true);
     assert.equal(discRes.view.activeProposals.length, 0);
     assert.equal(discRes.view.stats.discarded, 1);
+
+    const dupDisc = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/discard`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ reason: 'Again' }),
+    });
+    assert.equal(dupDisc.status, 409);
 
     // CLI status & stats smoke test against same temp files
     let cliOut = '';
@@ -240,10 +322,14 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.equal(parsedCli.mode, 'auto-budget');
     assert.equal(parsedCli.budget.buildsCap, 4);
 
-    // GET / serves clean offline UI HTML following Modern Web Guidance
+    // GET / serves clean offline UI HTML with injected CSRF meta tag
     const html = await fetch(`${baseUrl}/`).then((r) => r.text());
-    assert.equal(html, fs.readFileSync(UI_INDEX_PATH, 'utf8'));
+    assert.equal(
+      html,
+      fs.readFileSync(UI_INDEX_PATH, 'utf8').replace('__SPECULATIVE_CSRF_TOKEN__', srv.csrfToken),
+    );
     assert.match(html, /<meta name="color-scheme" content="light dark">/);
+    assert.match(html, new RegExp(`<meta name="speculative-csrf" content="${srv.csrfToken}">`));
     assert.match(html, /type="checkbox" switch/);
     assert.match(html, /<details[\s>]/);
     assert.match(html, /src="\/preload\.js"/);

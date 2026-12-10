@@ -371,7 +371,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut('Missing proposal id. Usage: speculative-cli.mjs adopt <id>');
       return 1;
     }
-    const res = adoptProposal(id, { ...runnerOpts, reason: flags.reason || '' });
+    const res = adoptProposal(id, {
+      ...runnerOpts,
+      reason: flags.reason || '',
+      force: Boolean(flags.force),
+    });
     if (!res.ok) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
