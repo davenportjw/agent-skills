@@ -497,6 +497,16 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
     `Candidate title: ${candidate.title}`,
     `Category: ${candidate.category || 'follow_up'}`,
     `Source signal: ${candidate.sourceKind || 'conversation'}`,
+    candidate.angle ? `Synthesis angle: ${candidate.angle}` : '',
+    candidate.branchContext ? `Branch context: ${candidate.branchContext}` : '',
+    candidate.activeBranches?.length
+      ? `Active repo branches: ${candidate.activeBranches.slice(0, 6).join(', ')}`
+      : '',
+    candidate.linkedSessionIds?.length
+      ? `Cross-session references: ${candidate.linkedSessionIds.length} sessions (${candidate.linkedSessionIds.join(', ')})`
+      : '',
+    candidate.rationale ? `Rationale: ${candidate.rationale}` : '',
+    candidate.implementationSketch ? `Implementation sketch: ${candidate.implementationSketch}` : '',
     candidate.evidence ? `Evidence excerpt:\n${candidate.evidence}` : '',
     candidate.files?.length ? `Referenced files: ${candidate.files.join(', ')}` : '',
     candidate.testHint ? `Detected verification command: ${candidate.testHint}` : 'Detected verification command: none',
@@ -522,9 +532,9 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
           'Is this candidate branch a genuine, high-signal next step that the developer is likely to adopt rather than discard?',
         criteria: {
           true_description:
-            'Directly grounded in an unresolved request, deferred task, failing check, or clear follow-up from the developer.',
+            'Directly grounded in an unresolved request, deferred task, active branch momentum/edge-case hardening, or a concrete cross-session pattern backed by real files and tests.',
           false_description:
-            'Already done, vague brainstorm, low-priority busywork, or likely to annoy the developer as review noise.',
+            'Already done, vague brainstorm, non-code git ops (push/commit), low-priority busywork, or likely to annoy the developer as review noise.',
         },
       },
       execution_lane: {

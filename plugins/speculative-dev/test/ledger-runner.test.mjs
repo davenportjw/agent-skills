@@ -534,3 +534,171 @@ test('runSpeculativeScan preserves concurrent discard, history, and mode changes
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });
+
+test('runSpeculativeScan integrates creative ideator with gemini-decision-1, contextHash caching, and worktree brief enrichment', async () => {
+  const repo = makeTempGitRepo();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ideate-brain-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    const repoName = path.basename(repo);
+    const tx1 = path.join(brainDir, 'sess-1111', '.system_generated', 'logs', 'transcript.jsonl');
+    const tx2 = path.join(brainDir, 'sess-2222', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(tx1), { recursive: true });
+    fs.mkdirSync(path.dirname(tx2), { recursive: true });
+    fs.writeFileSync(
+      tx1,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Investigate add.mjs edge cases',
+        created_at: new Date().toISOString(),
+      }) + '\n',
+    );
+    fs.writeFileSync(
+      tx2,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Check add.mjs overflow handling across callers',
+        created_at: new Date().toISOString(),
+      }) + '\n',
+    );
+
+    let ideatorCalls = 0;
+    let decisionCalls = 0;
+    const ideatorFetchImpl = async () => {
+      ideatorCalls += 1;
+      const body = {
+        model: 'gemini-4-hydrogen',
+        steps: [
+          {
+            type: 'model_output',
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ideas: [
+                    {
+                      title: 'Add fuzz tests for add helper overflow boundaries',
+                      repoName,
+                      angle: 'cross_session_pattern',
+                      rationale: 'Both sess-1111 and sess-2222 probed edge-case arithmetic in add.mjs.',
+                      implementationSketch: 'Add property-style test cases for NaN, Infinity, and MAX_SAFE_INTEGER.',
+                      files: ['add.mjs'],
+                      linkedSessionIds: ['sess-111', 'sess-222'],
+                      branchContext: 'main',
+                    },
+                  ],
+                }),
+              },
+            ],
+          },
+        ],
+        usage: { total_input_tokens: 320, total_output_tokens: 90 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    };
+    const decisionsFetchImpl = async () => {
+      decisionCalls += 1;
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.89, confidence: 0.89 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.3, propose_only: 0.65, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.8, confidence: 0.75 },
+        },
+        usage: { total_input_tokens: 110, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    // 1. First scan runs ideator + scores synthesized idea through gemini-decision-1
+    const first = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetchImpl,
+      ideatorFetchImpl,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(ideatorCalls, 1);
+    assert.equal(first.ideatorCount, 1);
+    assert.equal(decisionCalls, 1);
+    assert.equal(first.state.dailyUsage.ideatorCalls, 1);
+    assert.equal(first.state.dailyUsage.tokensUsed, 320 + 90 + 110);
+    assert.ok(first.state.lastIdeatorContextHash);
+
+    const prop = first.state.proposals[0];
+    assert.equal(prop.angle, 'cross_session_pattern');
+    assert.match(prop.rationale, /probed edge-case arithmetic/i);
+    assert.match(prop.implementationSketch, /MAX_SAFE_INTEGER/);
+    assert.deepEqual(prop.linkedSessionIds, ['sess-111', 'sess-222']);
+
+    // 2. Second scan with unchanged contextHash skips redundant ideator call
+    const second = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      reuseExistingScores: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetchImpl,
+      ideatorFetchImpl,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(ideatorCalls, 1, 'Unchanged contextHash should skip redundant ideator API call');
+
+    // 3. Worktree brief includes rationale & implementationSketch when launched
+    const build = await launchSpeculativeBuild(prop.id, {
+      ...cfg,
+      force: true,
+      dispatchConversation: false,
+    });
+    assert.equal(build.ok, true);
+    const brief = fs.readFileSync(path.join(build.worktreePath, '.speculative-brief.md'), 'utf8');
+    assert.match(brief, /Why this matters:/);
+    assert.match(brief, /Implementation sketch:/);
+    assert.match(brief, /Related sessions: sess-111, sess-222/);
+
+    // 4. Speculative worktree bases on proposal.branchContext when that branch exists (even while primary is on main)
+    execFileSync('git', ['checkout', '-b', 'feat/queue-hardening'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'queue.mjs'), 'export const queue = true;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'Add queue module'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', 'main'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(fs.existsSync(path.join(repo, 'queue.mjs')), false);
+
+    const branchCand = makeCandidate({
+      title: 'Add unit tests for queue hardening branch',
+      repoPath: repo,
+      repoName,
+      branchContext: 'feat/queue-hardening',
+    });
+    const branchScan = await runSpeculativeScan({
+      ...cfg,
+      candidates: [branchCand],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetchImpl,
+    });
+    const branchProp = branchScan.state.proposals.find((p) => p.fingerprint === branchCand.fingerprint);
+    const branchBuild = await launchSpeculativeBuild(branchProp.id, {
+      ...cfg,
+      force: true,
+      dispatchConversation: false,
+    });
+    assert.equal(branchBuild.ok, true);
+    assert.equal(branchBuild.proposal.build.baseBranch, 'feat/queue-hardening');
+    assert.equal(
+      fs.existsSync(path.join(branchBuild.worktreePath, 'queue.mjs')),
+      true,
+      'Speculative worktree must include unmerged files from its validated branchContext',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});

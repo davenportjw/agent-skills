@@ -119,7 +119,7 @@ function printStatus(view) {
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds ${view.budget.buildsUsed}/${view.budget.buildsCap}, decisions ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap}, tokens ${view.budget.tokensUsed}/${view.budget.tokensCap}, max diff ${view.budget.maxDiffLines} lines`,
+    `Daily budget: builds ${view.budget.buildsUsed}/${view.budget.buildsCap}, decisions ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap}, ideation ${view.budget.ideatorCallsUsed ?? 0}/${view.budget.ideatorCallsCap ?? 12}, tokens ${view.budget.tokensUsed}/${view.budget.tokensCap}, max diff ${view.budget.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed`,
   ];
   if (view.lastScanAt) {
@@ -603,6 +603,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const patch = {};
     if (flags.builds !== undefined) patch.dailySpeculativeBuilds = flags.builds;
     if (flags.decisions !== undefined) patch.dailyDecisionCalls = flags.decisions;
+    if (flags.ideator !== undefined) patch.dailyIdeatorCalls = flags.ideator;
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
     if (flags.model !== undefined) patch.builderModel = flags.model;
@@ -613,7 +614,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(view.budget, null, 2)
-            : `Builds: ${view.budget.buildsUsed}/${view.budget.buildsCap} | Decisions: ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap} | Tokens: ${view.budget.tokensUsed}/${view.budget.tokensCap} | Max diff: ${view.budget.maxDiffLines} lines`,
+            : `Builds: ${view.budget.buildsUsed}/${view.budget.buildsCap} | Decisions: ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap} | Ideation: ${view.budget.ideatorCallsUsed ?? 0}/${view.budget.ideatorCallsCap ?? 12} | Tokens: ${view.budget.tokensUsed}/${view.budget.tokensCap} | Max diff: ${view.budget.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -625,7 +626,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: res.budget }, null, 2)
-            : `Updated budget: builds=${res.budget.buildsCap}, decisions=${res.budget.decisionCallsCap}, tokens=${res.budget.tokensCap}, maxDiffLines=${res.budget.maxDiffLines}`,
+            : `Updated budget: builds=${res.budget.buildsCap}, decisions=${res.budget.decisionCallsCap}, ideation=${res.budget.ideatorCallsCap}, tokens=${res.budget.tokensCap}, maxDiffLines=${res.budget.maxDiffLines}`,
         );
       }
       return 0;

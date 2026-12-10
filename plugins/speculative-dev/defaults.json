@@ -12,8 +12,18 @@
     "minAutoConfidence": 0.78,
     "maxAutoReviewTax": 1.25
   },
+  "ideator": {
+    "enabled": true,
+    "model": "gemini-4-hydrogen",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta/interactions",
+    "thinkingLevel": "low",
+    "timeoutMs": 35000,
+    "maxIdeasPerScan": 3,
+    "maxSessionsContext": 8
+  },
   "budget": {
     "dailyDecisionCalls": 40,
+    "dailyIdeatorCalls": 12,
     "dailySpeculativeBuilds": 2,
     "dailyTokenEstimateCap": 150000,
     "maxDiffLines": 250,
@@ -27,7 +37,7 @@
   },
   "harvester": {
     "maxSessionsPerScan": 12,
-    "maxCandidatesPerScan": 6,
+    "maxCandidatesPerScan": 8,
     "lookbackHours": 72,
     "scanCooldownMinutes": 3,
     "autoScanOnStop": true,

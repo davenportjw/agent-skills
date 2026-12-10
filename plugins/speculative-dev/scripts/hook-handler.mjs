@@ -152,7 +152,7 @@ export function isHeadlessHook(info = {}, env = process.env) {
   );
 }
 
-function notifySidecarBestEffort(port, timeoutMs = 250, payload = {}) {
+function notifySidecarBestEffort(port, timeoutMs = 600, payload = {}) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result = { notified: false, scanScheduled: false }) => {
@@ -337,7 +337,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     let notifyRes = { notified: false, scanScheduled: false };
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
-      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 250), {
+      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
         event: 'stop',
         conversationId: info.conversationId,
         workspaceRoot: info.workspaceRoot,

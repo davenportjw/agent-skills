@@ -5,7 +5,7 @@ description: Scans recent coding sessions and repo TODOs for grounded next steps
 
 # Speculate (`speculative-dev`) Skill
 
-**Speculative Dev** applies CPU branch prediction to coding agents: it harvests grounded next steps from recent sessions and repo TODOs, scores each candidate in a single zero-output-token forward pass with **`gemini-decision-1`**, and enforces strict worktree isolation plus a Silent Flush verification gate.
+**Speculative Dev** applies CPU branch prediction to coding agents: it harvests recent IDE (`~/.gemini/antigravity/brain`) and CLI (`~/.gemini/antigravity-cli/brain`) sessions plus active git branch/worktree diffs, optionally synthesizes grounded cross-session and branch-momentum ideas via **`gemini-4-hydrogen`** (`POST /v1beta/interactions`, `store: false`, secret-scrubbed, opt-out via `"ideator": { "enabled": false }`), scores every candidate with **`gemini-decision-1`**, and enforces strict worktree isolation (branching off the proposal's validated active branch when present) plus a Silent Flush verification gate.
 
 - **Default mode (`propose`)**: Ranks proposals and waits for human input before creating any branch.
 - **Opt-in mode (`auto-budget`)**: Automatically builds high-confidence, low-review-tax branches inside isolated `<repo>/.worktrees/spec-<slug>` worktrees up to daily caps, and auto-throttles if empirical hit rate drops below the floor.
@@ -74,8 +74,8 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth c
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Tune daily safety caps
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 40 --tokens 150000 --max-diff 250
+# Tune daily safety caps (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 40 --ideator 12 --tokens 150000 --max-diff 250
 
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats

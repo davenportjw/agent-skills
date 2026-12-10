@@ -18,6 +18,21 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+export const DEFAULT_CLI_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+
+export function resolveBrainDirs(options = {}) {
+  if (Array.isArray(options.brainDirs) && options.brainDirs.length > 0) {
+    return Array.from(new Set(options.brainDirs.map((d) => String(d || '').trim()).filter(Boolean)));
+  }
+  if (typeof options.brainDir === 'string' && options.brainDir.trim()) {
+    return [options.brainDir.trim()];
+  }
+  const envDirs = String(options.env?.SPECULATIVE_DEV_BRAIN_DIRS || process.env.SPECULATIVE_DEV_BRAIN_DIRS || '').trim();
+  if (envDirs) {
+    return Array.from(new Set(envDirs.split(path.delimiter).map((d) => d.trim()).filter(Boolean)));
+  }
+  return [DEFAULT_BRAIN_DIR, DEFAULT_CLI_BRAIN_DIR];
+}
 
 const DEFERRED_PATTERNS = [
   {
@@ -48,10 +63,20 @@ const DEFERRED_CUE_RE =
 const ASSISTANT_OFFER_RE =
   /\b(?:want me to|would you like me to|shall I|should I|if you'?d like,?\s+I can|I can also|next,?\s+we can)\s+([^.!?\n]{16,180})/gi;
 
+const NON_BUILDABLE_ACTION_RE =
+  /^(?:(?:git\s+)?push\b|commit\s+(?:and\s+push|this|these|the\s+changes)\b|open\s+a\s+pr\b|create\s+a\s+(?:pr|pull\s+request)\b|deploy\b|publish\s+to\s+prod\b|restart\s+the\s+sidecar\b|delete\s+the\s+worktree\b)/i;
+
+export function isNonBuildableGitAction(text) {
+  return NON_BUILDABLE_ACTION_RE.test(String(text || '').trim());
+}
+
 const NON_ACTION_START_RE =
   /^(?:\d+\s+(?:days?|hours?|mins?|minutes?|seconds?|weeks?|months?|years?|%|px|ms)\b|(?:or|and|but|if|then|than|of|in|on|at|for|with|is|are|was|were|that|this|it|its|as|so|because|while|when|where|from|about|into|rounds?\s+of|there(?:'s|\s+is|\s+are)?)\b|https?:\/\/|[,;:)\]])/i;
 
 const SLASH_ONLY_RE = /^\/[a-z0-9:_-]+(?:\s+[a-z0-9:_-]{1,20})?$/i;
+
+const SELF_SESSION_RE =
+  /^\s*(?:#\s*ROLE BANNER|You are the \*\*INDEPENDENT OPPOSITE-FAMILY CONTEXT-ZERO VERIFIER\*\*|Speculative task:[\s\S]{0,400}Worktree path:)/i;
 
 const FILE_REF_RE = /(?:^|[\s(`'"])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
 
@@ -78,10 +103,16 @@ export function parseTranscriptFile(transcriptPath) {
   const userTurns = [];
   const assistantTurns = [];
   const referencedFiles = new Set();
-  const workspaceHints = new Set();
+  const repoHintCounts = new Map();
   let inputTokens = 0;
   let outputTokens = 0;
   let latestAt = '';
+
+  const bumpRepoHint = (dirPath) => {
+    const primary = resolvePrimaryRepoRoot(dirPath);
+    if (!primary) return;
+    repoHintCounts.set(primary, (repoHintCounts.get(primary) || 0) + 1);
+  };
 
   for (const line of lines) {
     let step;
@@ -107,14 +138,16 @@ export function parseTranscriptFile(transcriptPath) {
       if (Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
           const argStr = typeof tc?.args === 'string' ? tc.args : JSON.stringify(tc?.args || {});
-          const absMatch = argStr.match(/\/Users\/[^"'\s\\]+|\/home\/[^"'\s\\]+/g);
+          const absMatch = argStr.match(
+            /\/Users\/[^"'\s\\]+|\/home\/[^"'\s\\]+|\/(?:private\/)?var\/folders\/[^"'\s\\]+|\/tmp\/[^"'\s\\]+/g,
+          );
           if (absMatch) {
             for (const p of absMatch) {
               const cleaned = p.replace(/\\"/g, '').replace(/[",}]+$/, '');
               if (cleaned.includes('/.gemini/')) continue;
               referencedFiles.add(cleaned);
               const gitRoot = findGitRootFast(cleaned);
-              if (gitRoot) workspaceHints.add(gitRoot);
+              if (gitRoot) bumpRepoHint(gitRoot);
             }
           }
         }
@@ -124,20 +157,28 @@ export function parseTranscriptFile(transcriptPath) {
       if (wsMatch) {
         for (const m of wsMatch) {
           const dir = m.replace(/^--workspace\s+/, '').trim();
-          if (dir && fs.existsSync(dir)) workspaceHints.add(dir);
+          if (dir && fs.existsSync(dir)) {
+            const gitRoot = findGitRootFast(dir) || dir;
+            bumpRepoHint(gitRoot);
+          }
         }
       }
     }
   }
 
   if (userTurns.length === 0) return null; // skip subagent/headless transcripts with no explicit user turns
+  if (SELF_SESSION_RE.test(userTurns[0].text || '')) return null; // skip self-referential verifier & speculative build sessions
+  const workspaceHints = Array.from(repoHintCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([repo]) => repo);
   return {
     transcriptPath,
     conversationId: inferConversationId(transcriptPath),
     userTurns,
     assistantTurns,
     referencedFiles: Array.from(referencedFiles).slice(0, 25),
-    workspaceHints: Array.from(workspaceHints),
+    workspaceHints,
+    repoHintCounts: Object.fromEntries(repoHintCounts),
     tokens: { input: inputTokens, output: outputTokens },
     latestAt,
   };
@@ -145,6 +186,8 @@ export function parseTranscriptFile(transcriptPath) {
 
 function inferConversationId(transcriptPath) {
   const parts = path.resolve(transcriptPath).split(path.sep);
+  const sysIdx = parts.lastIndexOf('.system_generated');
+  if (sysIdx >= 1 && parts[sysIdx - 1]) return parts[sysIdx - 1];
   const brainIdx = parts.lastIndexOf('brain');
   if (brainIdx >= 0 && parts[brainIdx + 1]) return parts[brainIdx + 1];
   return crypto.createHash('sha1').update(transcriptPath).digest('hex').slice(0, 12);
@@ -156,6 +199,63 @@ function collectPaths(text, set) {
   while ((m = FILE_REF_RE.exec(text)) !== null) {
     if (m[1] && !m[1].startsWith('http')) set.add(m[1]);
   }
+}
+
+function safeRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export function resolvePrimaryRepoRoot(repoPath) {
+  if (!repoPath) return '';
+  const resolved = path.resolve(repoPath);
+  const dotGit = path.join(resolved, '.git');
+  try {
+    if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const m = content.match(/^gitdir:\s*(.+)$/m);
+      if (m && m[1]) {
+        const gitDir = path.resolve(resolved, m[1].trim());
+        const wtMarker = `${path.sep}.git${path.sep}worktrees${path.sep}`;
+        const idx = gitDir.indexOf(wtMarker);
+        if (idx > 0) {
+          const primary = gitDir.slice(0, idx);
+          if (fs.existsSync(path.join(primary, '.git'))) {
+            return safeRealpath(primary);
+          }
+        }
+      }
+    }
+  } catch {
+    // fall through to path pattern check
+  }
+  const wtMatch = resolved.match(/^(.+)[/\\]\.worktrees[/\\][^/\\]+$/);
+  if (wtMatch && fs.existsSync(path.join(wtMatch[1], '.git'))) {
+    return safeRealpath(wtMatch[1]);
+  }
+  return safeRealpath(resolved);
+}
+
+export function resolveTranscriptRepo(parsed, trackedWorkspaceRoot = '', fallbackWorkspace = '') {
+  const trackedPrimary = trackedWorkspaceRoot
+    ? resolvePrimaryRepoRoot(findGitRootFast(trackedWorkspaceRoot) || trackedWorkspaceRoot)
+    : '';
+  const hints = Array.isArray(parsed?.workspaceHints) ? parsed.workspaceHints : [];
+  const counts = parsed?.repoHintCounts || {};
+  const dominant = hints[0] ? resolvePrimaryRepoRoot(hints[0]) : '';
+  if (dominant) {
+    if (!trackedPrimary) return dominant;
+    if (dominant === trackedPrimary) return trackedPrimary;
+    const domCount = Number(counts[dominant] || 0);
+    const trackedCount = Number(counts[trackedPrimary] || 0);
+    if (domCount >= 3 && domCount >= trackedCount * 2) {
+      return dominant;
+    }
+  }
+  return trackedPrimary || dominant || (fallbackWorkspace ? resolvePrimaryRepoRoot(fallbackWorkspace) : '');
 }
 
 const gitRootCache = new Map();
@@ -222,7 +322,7 @@ export function hasUserTurnFast(transcriptPath) {
  * Lightweight mtime-only scan of recent brain transcript files for ambient change detection.
  */
 export function scanBrainActivity(options = {}) {
-  const brainDir = options.brainDir || DEFAULT_BRAIN_DIR;
+  const brainDirs = resolveBrainDirs(options);
   const lookbackHours = Number(options.lookbackHours ?? 72);
   const cutoffMs = (options.nowMs ?? Date.now()) - lookbackHours * 3600 * 1000;
   const byConversation = new Map();
@@ -250,7 +350,8 @@ export function scanBrainActivity(options = {}) {
     }
   }
 
-  if (fs.existsSync(brainDir)) {
+  for (const brainDir of brainDirs) {
+    if (!fs.existsSync(brainDir)) continue;
     let dirs = [];
     try {
       dirs = fs.readdirSync(brainDir, { withFileTypes: true });
@@ -322,21 +423,37 @@ export function discoverRecentTranscripts(options = {}) {
   return userTranscripts;
 }
 
-/**
- * Inspects a git repo for recent commits, test runner hint, and TODO/FIXME markers in recently changed files.
- */
-export function inspectRepoContext(repoPath) {
-  if (!repoPath || !fs.existsSync(repoPath)) {
-    return { repoPath, repoName: '', recentCommits: [], testHint: '', todoCandidates: [] };
+const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.[a-z0-9]+$/i;
+
+function parseWorktreeList(repoPath) {
+  const lines = runGitLines(repoPath, ['worktree', 'list', '--porcelain']);
+  const worktrees = [];
+  let cur = null;
+  const resolvedRoot = safeRealpath(repoPath);
+  for (const line of lines) {
+    if (line.startsWith('worktree ')) {
+      if (cur) worktrees.push(cur);
+      const wtPath = line.slice('worktree '.length).trim();
+      const canonicalWt = safeRealpath(wtPath);
+      cur = {
+        name: path.basename(canonicalWt),
+        path: canonicalWt,
+        branch: '',
+        isPrimary: canonicalWt === resolvedRoot,
+        isSpeculative: canonicalWt.includes(`${path.sep}.worktrees${path.sep}spec-`),
+      };
+    } else if (cur && line.startsWith('branch refs/heads/')) {
+      cur.branch = line.slice('branch refs/heads/'.length).trim();
+    } else if (cur && line === 'detached') {
+      cur.branch = '(detached)';
+    }
   }
-  const repoName = path.basename(repoPath);
-  const recentCommits = runGitLines(repoPath, ['log', '-n', '8', '--pretty=format:%h %s']);
-  const diffFiles = runGitLines(repoPath, ['diff', '--name-only', 'HEAD~5..HEAD']);
-  const logFiles =
-    diffFiles.length > 0
-      ? diffFiles
-      : runGitLines(repoPath, ['log', '-n', '5', '--name-only', '--pretty=format:']);
-  const dirtyFiles = runGitLines(repoPath, ['status', '--porcelain'])
+  if (cur) worktrees.push(cur);
+  return worktrees.slice(0, 8);
+}
+
+function parsePorcelainFiles(lines) {
+  return lines
     .map((line) =>
       line
         .replace(/^[MARCUD?!]{1,2}\s+/, '')
@@ -345,14 +462,167 @@ export function inspectRepoContext(repoPath) {
         .pop()
         .replace(/^"|"$/g, ''),
     )
-    .filter(Boolean);
+    .filter((f) => f && !f.startsWith('.worktrees/') && !f.startsWith('node_modules/'));
+}
+
+function computeUntestedFiles(files, docExtRe) {
+  const hasAnyTestChange = files.some((f) => TEST_FILE_RE.test(f));
+  return files
+    .filter((f) => !docExtRe.test(f) && !TEST_FILE_RE.test(f))
+    .filter((f) => {
+      if (!hasAnyTestChange) return true;
+      const stem = path.basename(f, path.extname(f)).toLowerCase();
+      return !files.some(
+        (tf) => TEST_FILE_RE.test(tf) && tf.toLowerCase().includes(stem),
+      );
+    })
+    .slice(0, 8);
+}
+
+/**
+ * Inspects a git repo for branch topology, active worktrees, per-branch diffs, untested recent files,
+ * recent commits, test runner hint, and TODO/FIXME markers in recently changed files.
+ */
+export function inspectRepoContext(repoPath) {
+  if (!repoPath || !fs.existsSync(repoPath)) {
+    return {
+      repoPath,
+      repoName: '',
+      currentBranch: '',
+      defaultBranch: '',
+      headSha: '',
+      activeBranches: [],
+      worktrees: [],
+      branchDiffs: [],
+      dirtyFiles: [],
+      changedFiles: [],
+      untestedChangedFiles: [],
+      branchAheadCommits: [],
+      branchDiffStat: '',
+      recentCommitStats: '',
+      recentCommits: [],
+      testHint: '',
+      todoCandidates: [],
+    };
+  }
+  const repoName = path.basename(repoPath);
+  const currentBranch = runGitLines(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD'])[0] || '';
+  const headSha = runGitLines(repoPath, ['rev-parse', '--short', 'HEAD'])[0] || '';
+  const activeBranches = runGitLines(repoPath, [
+    'for-each-ref',
+    '--sort=-committerdate',
+    '--count=10',
+    '--format=%(refname:short)\t%(committerdate:relative)\t%(subject)',
+    'refs/heads',
+  ]).map((line) => {
+    const [name = '', updated = '', ...subj] = line.split('\t');
+    return { name, updated, subject: subj.join('\t').slice(0, 90) };
+  });
+  const branchNames = new Set(activeBranches.map((b) => b.name));
+  const defaultBranch = branchNames.has('main')
+    ? 'main'
+    : branchNames.has('master')
+      ? 'master'
+      : currentBranch;
+  const rawWorktrees = parseWorktreeList(repoPath);
+  const worktrees = rawWorktrees.map(({ path: _wtPath, ...rest }) => rest);
+  const recentCommits = runGitLines(repoPath, ['log', '-n', '8', '--pretty=format:%h %s']);
+  const diffFiles = runGitLines(repoPath, ['diff', '--name-only', 'HEAD~5..HEAD']);
+  const logFiles =
+    diffFiles.length > 0
+      ? diffFiles
+      : runGitLines(repoPath, ['log', '-n', '5', '--name-only', '--pretty=format:']);
+  const dirtyFiles = parsePorcelainFiles(runGitLines(repoPath, ['status', '--porcelain']));
   const changedFiles = Array.from(new Set([...dirtyFiles, ...logFiles]))
     .filter((f) => !f.startsWith('.worktrees/') && !f.startsWith('node_modules/'))
     .slice(0, 20);
+
+  const DOC_EXT_RE = /\.(?:md|mdx|txt|rst|json|jsonl|lock|svg|png|jpg|jpeg|webp)$/i;
+
+  const onFeatureBranch =
+    Boolean(currentBranch) &&
+    Boolean(defaultBranch) &&
+    currentBranch !== defaultBranch &&
+    currentBranch !== 'HEAD';
+  const branchAheadCommits = onFeatureBranch
+    ? runGitLines(repoPath, ['log', '--oneline', '-n', '8', `${defaultBranch}..HEAD`])
+    : [];
+  const rawBranchStat = onFeatureBranch
+    ? runGitLines(repoPath, ['diff', '--stat', `${defaultBranch}...HEAD`])
+    : runGitLines(repoPath, ['diff', '--stat']);
+  const branchDiffStat = rawBranchStat.slice(0, 14).join('\n');
+  const recentCommitStats = runGitLines(repoPath, ['log', '-n', '5', '--stat', '--oneline'])
+    .slice(0, 24)
+    .join('\n');
+
+  // Inspect active non-default branches & non-primary worktrees so the ideator sees real unmerged
+  // work even when the primary checkout stays on `main`.
+  const worktreeByBranch = new Map();
+  for (const wt of rawWorktrees) {
+    if (!wt.isPrimary && wt.branch && wt.branch !== '(detached)') {
+      worktreeByBranch.set(wt.branch, wt);
+    }
+  }
+  const branchCandidates = [];
+  const seenBranch = new Set();
+  const pushBranch = (name) => {
+    if (!name || name === defaultBranch || name === 'HEAD' || name === '(detached)') return;
+    if (seenBranch.has(name) || !branchNames.has(name)) return;
+    seenBranch.add(name);
+    branchCandidates.push(name);
+  };
+  for (const wt of rawWorktrees) {
+    if (!wt.isPrimary && !wt.isSpeculative) pushBranch(wt.branch);
+  }
+  for (const b of activeBranches) {
+    if (!b.name.startsWith('spec/')) pushBranch(b.name);
+  }
+  const branchDiffs = [];
+  if (defaultBranch) {
+    for (const bName of branchCandidates.slice(0, 4)) {
+      const aheadCommits = runGitLines(repoPath, [
+        'log',
+        '--oneline',
+        '-n',
+        '6',
+        `${defaultBranch}..refs/heads/${bName}`,
+      ]);
+      const diffStatLines = runGitLines(repoPath, [
+        'diff',
+        '--stat',
+        `${defaultBranch}...refs/heads/${bName}`,
+      ]);
+      const branchChanged = runGitLines(repoPath, [
+        'diff',
+        '--name-only',
+        `${defaultBranch}...refs/heads/${bName}`,
+      ]).filter((f) => !f.startsWith('.worktrees/') && !f.startsWith('node_modules/'));
+      const wt = worktreeByBranch.get(bName);
+      const wtDirty =
+        wt && wt.path && fs.existsSync(wt.path)
+          ? parsePorcelainFiles(runGitLines(wt.path, ['status', '--porcelain'])).slice(0, 10)
+          : [];
+      if (aheadCommits.length === 0 && diffStatLines.length === 0 && wtDirty.length === 0) {
+        continue;
+      }
+      const allBranchFiles = Array.from(new Set([...wtDirty, ...branchChanged])).slice(0, 20);
+      branchDiffs.push({
+        branch: bName,
+        worktreeName: wt?.name || '',
+        aheadCommits,
+        diffStat: diffStatLines.slice(0, 10).join('\n'),
+        changedFiles: allBranchFiles,
+        untestedFiles: computeUntestedFiles(allBranchFiles, DOC_EXT_RE),
+        dirtyFiles: wtDirty,
+      });
+    }
+  }
+
+  const untestedChangedFiles = computeUntestedFiles(changedFiles, DOC_EXT_RE);
+
   const testHint = detectTestCommand(repoPath);
   const todoCandidates = [];
 
-  const DOC_EXT_RE = /\.(?:md|mdx|txt|rst|json|jsonl|lock|svg|png|jpg|jpeg|webp)$/i;
   for (const rel of changedFiles) {
     if (DOC_EXT_RE.test(rel)) continue;
     const abs = path.join(repoPath, rel);
@@ -386,7 +656,25 @@ export function inspectRepoContext(repoPath) {
     if (todoCandidates.length >= 3) break;
   }
 
-  return { repoPath, repoName, recentCommits, testHint, todoCandidates };
+  return {
+    repoPath,
+    repoName,
+    currentBranch,
+    defaultBranch,
+    headSha,
+    activeBranches,
+    worktrees,
+    branchDiffs,
+    dirtyFiles: dirtyFiles.slice(0, 15),
+    changedFiles,
+    untestedChangedFiles,
+    branchAheadCommits,
+    branchDiffStat,
+    recentCommitStats,
+    recentCommits,
+    testHint,
+    todoCandidates,
+  };
 }
 
 export function detectTestCommand(repoPath) {
@@ -500,7 +788,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
       let offerMatch;
       while ((offerMatch = ASSISTANT_OFFER_RE.exec(tail)) !== null) {
         const offer = cleanSnippet(offerMatch[1]).replace(/\s+(?:right now|now|next)\??$/i, '').replace(/\?+$/, '');
-        if (offer.length < 16) continue;
+        if (offer.length < 16 || isNonBuildableGitAction(offer)) continue;
         pushCandidate(
           offer,
           'next_step',
@@ -554,7 +842,9 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
  */
 export function harvestCandidates(options = {}) {
   const maxCandidates = Number(options.maxCandidates ?? 6);
-  const workspaceRoot = options.workspaceRoot ? findGitRootFast(options.workspaceRoot) || options.workspaceRoot : '';
+  const workspaceRoot = options.workspaceRoot
+    ? resolvePrimaryRepoRoot(findGitRootFast(options.workspaceRoot) || options.workspaceRoot)
+    : '';
   const excludeFingerprints = new Set(
     options.excludeFingerprints instanceof Set
       ? options.excludeFingerprints
@@ -581,8 +871,8 @@ export function harvestCandidates(options = {}) {
   for (const item of transcripts) {
     const parsed = parseTranscriptFile(item.transcriptPath);
     if (!parsed) continue;
-    const targetRepo = item.workspaceRoot || parsed.workspaceHints[0] || workspaceRoot;
-    if (workspaceRoot && targetRepo && path.resolve(targetRepo) !== path.resolve(workspaceRoot)) {
+    const targetRepo = resolveTranscriptRepo(parsed, item.workspaceRoot, workspaceRoot);
+    if (workspaceRoot && targetRepo && safeRealpath(targetRepo) !== safeRealpath(workspaceRoot)) {
       continue;
     }
     const repoCtx = getRepo(targetRepo);
@@ -596,7 +886,7 @@ export function harvestCandidates(options = {}) {
   const todoRepoRoot =
     workspaceRoot ||
     (options.preferredWorkspaceRoot
-      ? findGitRootFast(options.preferredWorkspaceRoot) || options.preferredWorkspaceRoot
+      ? resolvePrimaryRepoRoot(findGitRootFast(options.preferredWorkspaceRoot) || options.preferredWorkspaceRoot)
       : '');
   if (todoRepoRoot && candidates.length < maxCandidates) {
     const repoCtx = getRepo(todoRepoRoot);
@@ -607,6 +897,136 @@ export function harvestCandidates(options = {}) {
   }
 
   return candidates.slice(0, maxCandidates);
+}
+
+function trimText(s, maxLen = 220) {
+  const cleaned = String(s || '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 3).trimEnd()}...`;
+}
+
+/**
+ * Builds a structured cross-session + git branch topology snapshot across recent
+ * IDE & CLI conversations and active repositories for creative speculative ideation.
+ */
+export function buildCrossSessionSnapshot(options = {}) {
+  const maxSessions = Number(options.maxSessionsContext ?? options.maxSessions ?? 8);
+  const workspaceRoot = options.workspaceRoot
+    ? resolvePrimaryRepoRoot(findGitRootFast(options.workspaceRoot) || options.workspaceRoot)
+    : '';
+  const preferredRoot = options.preferredWorkspaceRoot
+    ? resolvePrimaryRepoRoot(findGitRootFast(options.preferredWorkspaceRoot) || options.preferredWorkspaceRoot)
+    : '';
+  const transcripts = options.transcripts || discoverRecentTranscripts({
+    ...options,
+    maxSessions,
+  });
+
+  const repoMap = new Map();
+  const ensureRepo = (rp) => {
+    if (!rp || !fs.existsSync(rp)) return null;
+    const primary = resolvePrimaryRepoRoot(findGitRootFast(rp) || rp);
+    if (!primary || !fs.existsSync(path.join(primary, '.git'))) return null;
+    if (!repoMap.has(primary) && repoMap.size < 5) {
+      repoMap.set(primary, inspectRepoContext(primary));
+    }
+    return repoMap.get(primary) || null;
+  };
+
+  if (workspaceRoot) ensureRepo(workspaceRoot);
+  if (preferredRoot) ensureRepo(preferredRoot);
+
+  const sessions = [];
+  const fileSessions = new Map(); // repoPath|relFile -> Set(convId)
+  const repoSessions = new Map(); // repoPath -> Set(convId)
+  const hashParts = [];
+
+  for (const item of transcripts.slice(0, maxSessions)) {
+    const parsed = parseTranscriptFile(item.transcriptPath);
+    if (!parsed) continue;
+    const targetRepo = resolveTranscriptRepo(parsed, item.workspaceRoot, workspaceRoot);
+    if (workspaceRoot && targetRepo && path.resolve(targetRepo) !== path.resolve(workspaceRoot)) {
+      continue;
+    }
+    const repoCtx = ensureRepo(targetRepo);
+    const repoPath = repoCtx?.repoPath || targetRepo || '';
+    const repoName = repoCtx?.repoName || (repoPath ? path.basename(repoPath) : 'workspace');
+    const relFiles = relativeFiles(parsed.referencedFiles, repoPath);
+    const userGoals = parsed.userTurns
+      .filter((t) => !SLASH_ONLY_RE.test(String(t.text || '').trim()))
+      .slice(-3)
+      .map((t) => trimText(t.text, 200))
+      .filter(Boolean);
+    const lastAssistant = parsed.assistantTurns[parsed.assistantTurns.length - 1];
+    const assistantSummary = lastAssistant ? trimText(lastAssistant.text, 280) : '';
+
+    const shortId = parsed.conversationId.slice(0, 8);
+    sessions.push({
+      conversationId: parsed.conversationId,
+      shortId,
+      repoPath,
+      repoName,
+      latestAt: parsed.latestAt || (item.mtimeMs ? new Date(item.mtimeMs).toISOString() : ''),
+      mtimeMs: item.mtimeMs || 0,
+      turnCount: parsed.userTurns.length,
+      userGoals,
+      assistantSummary,
+      files: relFiles,
+    });
+    hashParts.push(`s:${parsed.conversationId}:${Math.round(item.mtimeMs || 0)}`);
+
+    if (repoPath) {
+      if (!repoSessions.has(repoPath)) repoSessions.set(repoPath, new Set());
+      repoSessions.get(repoPath).add(shortId);
+      for (const f of relFiles) {
+        const key = `${repoPath}|${f}`;
+        if (!fileSessions.has(key)) fileSessions.set(key, new Set());
+        fileSessions.get(key).add(shortId);
+      }
+    }
+  }
+
+  const repos = Array.from(repoMap.values());
+  for (const r of repos) {
+    const branchSig = (r.branchDiffs || [])
+      .map((bd) => `${bd.branch}:${bd.aheadCommits?.[0] || ''}:${bd.dirtyFiles?.length || 0}`)
+      .join(',');
+    hashParts.push(
+      `r:${r.repoName}:${r.currentBranch}:${r.headSha}:${r.dirtyFiles.length}:${r.activeBranches.map((b) => b.name).join(',')}:${r.worktrees.map((w) => w.branch).join(',')}:${branchSig}`,
+    );
+  }
+
+  const crossSessionThemes = [];
+  for (const [rp, sessSet] of repoSessions.entries()) {
+    if (sessSet.size < 2) continue;
+    const sharedFiles = [];
+    for (const [fk, fSet] of fileSessions.entries()) {
+      if (fk.startsWith(`${rp}|`) && fSet.size >= 2) {
+        sharedFiles.push(fk.slice(rp.length + 1));
+      }
+    }
+    const repoCtx = repoMap.get(rp);
+    crossSessionThemes.push({
+      repoPath: rp,
+      repoName: repoCtx?.repoName || path.basename(rp),
+      sessionIds: Array.from(sessSet),
+      sessionCount: sessSet.size,
+      sharedFiles: sharedFiles.slice(0, 8),
+    });
+  }
+
+  const contextHash = crypto
+    .createHash('sha1')
+    .update(hashParts.sort().join('\n'))
+    .digest('hex')
+    .slice(0, 16);
+
+  return {
+    sessions,
+    repos,
+    crossSessionThemes,
+    contextHash,
+  };
 }
 
 export function makeCandidate(input) {
@@ -630,6 +1050,16 @@ export function makeCandidate(input) {
     evidence: input.evidence || '',
     testHint: input.testHint || '',
     recentCommits: Array.isArray(input.recentCommits) ? input.recentCommits.slice(0, 5) : [],
+    ...(input.angle ? { angle: input.angle } : {}),
+    ...(input.rationale ? { rationale: input.rationale } : {}),
+    ...(input.implementationSketch ? { implementationSketch: input.implementationSketch } : {}),
+    ...(Array.isArray(input.linkedSessionIds) && input.linkedSessionIds.length > 0
+      ? { linkedSessionIds: input.linkedSessionIds.slice(0, 6) }
+      : {}),
+    ...(input.branchContext ? { branchContext: input.branchContext } : {}),
+    ...(Array.isArray(input.activeBranches) && input.activeBranches.length > 0
+      ? { activeBranches: input.activeBranches.slice(0, 6) }
+      : {}),
   };
 }
 

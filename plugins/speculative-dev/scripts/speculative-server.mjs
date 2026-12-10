@@ -306,6 +306,9 @@ export function createSpeculativeServer(options = {}) {
     defaultsPath,
     env,
     fetchImpl: options.fetchImpl,
+    ideatorFetchImpl: options.ideatorFetchImpl,
+    ideator: options.ideator,
+    brainDirs: options.brainDirs,
     readKeychainImpl: options.readKeychainImpl,
     execFileSyncImpl: options.execFileSyncImpl,
     platform: options.platform,
@@ -341,6 +344,7 @@ export function createSpeculativeServer(options = {}) {
       const beforeState = readState(statePath);
       const activity = scanBrainActivity({
         brainDir: options.brainDir,
+        brainDirs: options.brainDirs,
         trackedSessions: beforeState.sessions,
         lookbackHours: config.harvester?.lookbackHours,
         nowMs,
@@ -358,18 +362,8 @@ export function createSpeculativeServer(options = {}) {
         reuseExistingScores: true,
         dispatchConversation: options.dispatchConversation,
       });
-      const afterActivity = scanBrainActivity({
-        brainDir: options.brainDir,
-        trackedSessions: result.state.sessions,
-        lookbackHours: config.harvester?.lookbackHours,
-        nowMs: Date.now(),
-      });
-      for (const item of afterActivity) {
-        const prev = seenTranscriptMtimes.get(item.conversationId) || 0;
-        if (item.mtimeMs > prev) seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
-      }
       ambientState.lastAmbientScanAt = new Date().toISOString();
-      ambientState.lastScanSummary = `harvested=${result.harvestedCount} scored=${result.scoredCount} reused=${result.reusedScoreCount ?? 0} active=${result.view.activeProposals.length}`;
+      ambientState.lastScanSummary = `harvested=${result.harvestedCount} creative=${result.ideatorCount ?? 0} scored=${result.scoredCount} reused=${result.reusedScoreCount ?? 0} active=${result.view.activeProposals.length}`;
       log(`[speculative-dev] ambient scan (${reason}): ${ambientState.lastScanSummary}`);
       broadcast(getFreshView());
       return result;
@@ -410,6 +404,18 @@ export function createSpeculativeServer(options = {}) {
     const budget = getBudgetSnapshot(state, config);
     if (budget.decisionCallsRemaining <= 0) return false;
 
+    if (ambientInFlight) {
+      const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
+      if (force || (reason === 'stop_hook' && conversationId && convPrevMs === 0)) {
+        pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force: true };
+        return true;
+      }
+      if (reason === 'brain_watcher') {
+        pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force: false };
+        return true;
+      }
+    }
+
     const nowMs = Date.now();
     const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 3) * 60_000);
     if (!force && cooldownMs > 0) {
@@ -449,9 +455,12 @@ export function createSpeculativeServer(options = {}) {
       return true;
     }
 
-    setImmediate(() => {
-      void executeAmbientScan({ reason, workspaceRoot, conversationId });
-    });
+    clearTimeout(ambientLaunchTimer);
+    ambientLaunchTimer = setTimeout(() => {
+      ambientLaunchTimer = null;
+      if (!closed) void executeAmbientScan({ reason, workspaceRoot, conversationId });
+    }, 60);
+    ambientLaunchTimer.unref?.();
     return true;
   }
 
@@ -463,6 +472,7 @@ export function createSpeculativeServer(options = {}) {
     const state = readState(statePath);
     const activity = scanBrainActivity({
       brainDir: options.brainDir,
+      brainDirs: options.brainDirs,
       trackedSessions: state.sessions,
       lookbackHours: config.harvester?.lookbackHours,
       nowMs,
@@ -510,6 +520,7 @@ export function createSpeculativeServer(options = {}) {
 
   let ambientStartupTimer = null;
   let ambientPollTimer = null;
+  let ambientLaunchTimer = null;
   if (ambientEnabled) {
     log(
       `[speculative-dev] ambient listener enabled (poll=${Math.round(ambientPollIntervalMs / 1000)}s, settle=${Math.round(ambientSettleMs / 1000)}s)`,
@@ -836,6 +847,7 @@ export function createSpeculativeServer(options = {}) {
             ...runnerOpts,
             workspaceRoot,
             brainDir: options.brainDir,
+            forceIdeate: true,
             autoBuild: body.autoBuild,
             dispatchConversation: body.dispatchConversation,
           });
@@ -846,6 +858,7 @@ export function createSpeculativeServer(options = {}) {
         sendJson(res, 200, {
           ok: true,
           harvestedCount: result.harvestedCount,
+          ideatorCount: result.ideatorCount ?? 0,
           scoredCount: result.scoredCount,
           autoBuiltCount: result.autoBuiltCount,
           view,
@@ -1052,6 +1065,7 @@ export function createSpeculativeServer(options = {}) {
     ambientState.listening = false;
     clearTimeout(debounceTimer);
     clearTimeout(ambientStartupTimer);
+    clearTimeout(ambientLaunchTimer);
     clearInterval(ambientPollTimer);
     clearInterval(statTimer);
     clearInterval(keepaliveTimer);

@@ -1,0 +1,601 @@
+/**
+ * Creative Branch-Aware & Cross-Session Speculative Ideator
+ * =========================================================
+ *
+ * Uses Gemini Interactions API (`gemini-4-hydrogen` with strict JSON Schema
+ * structured output, `store: false`, zero external npm dependencies) to
+ * synthesize grounded, creative speculative branch proposals by looking across:
+ *   1. Active git branches, worktrees, branch diffs, and untested changed files
+ *   2. Multiple recent IDE & CLI coding sessions and cross-session themes
+ *   3. Past adopt/discard calibration history (avoiding already-rejected noise)
+ *
+ * Every synthesized idea is grounded to a real repository from the snapshot and
+ * still passed through `gemini-decision-1` (`decisions-client.mjs`) for
+ * calibrated P(adopt) / review-tax gating before entering the inbox.
+ */
+import {
+  formatUnconfiguredDecisionsError,
+  resolveDecisionsAuth,
+} from './decisions-client.mjs';
+import { isNonBuildableGitAction, makeCandidate } from './harvester.mjs';
+
+export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_IDEATOR_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+export const DEFAULT_API_REVISION = '2026-05-20';
+export const VALID_ANGLES = new Set([
+  'branch_momentum',
+  'cross_session_pattern',
+  'creative_leverage',
+]);
+
+export const IDEATOR_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    ideas: {
+      type: 'array',
+      maxItems: 5,
+      items: {
+        type: 'object',
+        properties: {
+          title: {
+            type: 'string',
+            description: 'Concrete, plain-English branch title (<= 80 chars, no markdown backticks).',
+          },
+          repoName: {
+            type: 'string',
+            description: 'Exact repository name from the provided active repositories list.',
+          },
+          angle: {
+            type: 'string',
+            enum: ['branch_momentum', 'cross_session_pattern', 'creative_leverage'],
+            description: 'Whether this idea extends active branch work, connects 2+ sessions, or adds creative leverage.',
+          },
+          rationale: {
+            type: 'string',
+            description: '1-2 crisp sentences explaining what branch activity or sessions this connects and why it pays off.',
+          },
+          implementationSketch: {
+            type: 'string',
+            description: 'Concrete 1-2 sentence plan for a small (<=250 line) verifiable branch in an isolated worktree.',
+          },
+          files: {
+            type: 'array',
+            maxItems: 6,
+            items: { type: 'string' },
+            description: 'Relative file paths in the target repo that this branch would touch.',
+          },
+          linkedSessionIds: {
+            type: 'array',
+            maxItems: 4,
+            items: { type: 'string' },
+            description: '8-char session IDs from the provided sessions list that inspired this idea.',
+          },
+          branchContext: {
+            type: 'string',
+            description: 'Active branch or worktree name this builds on, or empty string.',
+          },
+        },
+        required: ['title', 'repoName', 'angle', 'rationale', 'implementationSketch'],
+      },
+    },
+  },
+  required: ['ideas'],
+};
+
+const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bsk-(?:proj-|live-|test-)?[0-9A-Za-z_-]{20,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b/g,
+  /\bgithub_pat_[0-9A-Za-z_]{20,}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi,
+  /((?:api[_-]?key|secret|token|password|passwd|auth[_-]?token)\s*[:=]\s*["']?)([^\s"'`,;]{12,})/gi,
+];
+
+export function scrubSecrets(text) {
+  let out = String(text || '');
+  for (const re of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.source.startsWith('((?:api')) {
+      out = out.replace(re, '$1[REDACTED]');
+    } else {
+      out = out.replace(re, '[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function redactSecret(text, secret) {
+  let out = scrubSecrets(text);
+  if (secret && secret.length >= 4) {
+    out = out.split(secret).join('[REDACTED]');
+  }
+  return out;
+}
+
+function truncateAtWord(text, maxLen) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen - 3);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > maxLen * 0.6 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\s]+$/, '')}...`;
+}
+
+function cleanIdeaTitle(raw) {
+  const cleaned = String(raw || '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[.;:\s]+$/, '');
+  return truncateAtWord(cleaned, 84);
+}
+
+/**
+ * Formats the multi-repo branch topology + cross-session digest into a focused
+ * prompt for `gemini-4-hydrogen`.
+ */
+export function buildIdeatorPrompt(snapshot, options = {}) {
+  const maxIdeas = Math.max(1, Math.min(5, Number(options.maxIdeas ?? 3)));
+  const maxDiffLines = Number(options.maxDiffLines ?? 250);
+  const existingTitles = Array.isArray(options.existingTitles) ? options.existingTitles.slice(0, 15) : [];
+  const droppedTitles = Array.isArray(options.droppedTitles) ? options.droppedTitles.slice(0, 15) : [];
+  const recentDiscards = Array.isArray(options.historySummary?.recentDiscardReasons)
+    ? options.historySummary.recentDiscardReasons.slice(0, 8)
+    : [];
+
+  const sections = [];
+
+  if (Array.isArray(snapshot?.repos) && snapshot.repos.length > 0) {
+    const repoBlocks = snapshot.repos.map((r) => {
+      const lines = [
+        `### Repo: ${r.repoName}`,
+        `- Current branch: ${r.currentBranch || 'unknown'} (default: ${r.defaultBranch || 'main'}, tests: ${r.testHint || 'none detected'})`,
+      ];
+      if (Array.isArray(r.activeBranches) && r.activeBranches.length > 0) {
+        lines.push(
+          `- Recent branches: ${r.activeBranches
+            .slice(0, 6)
+            .map((b) => `${b.name} (${b.updated}: ${b.subject})`)
+            .join('; ')}`,
+        );
+      }
+      const extraWorktrees = (r.worktrees || []).filter((w) => !w.isPrimary);
+      if (extraWorktrees.length > 0) {
+        lines.push(
+          `- Active worktrees: ${extraWorktrees
+            .map((w) => `${w.name} [${w.branch || 'detached'}${w.isSpeculative ? ', speculative' : ''}]`)
+            .join(', ')}`,
+        );
+      }
+      if (Array.isArray(r.branchAheadCommits) && r.branchAheadCommits.length > 0) {
+        lines.push(`- Commits ahead of ${r.defaultBranch}: ${r.branchAheadCommits.slice(0, 6).join(' | ')}`);
+      }
+      if (r.branchDiffStat) {
+        lines.push(`- Active branch/WIP diff stat:\n${r.branchDiffStat}`);
+      }
+      if (Array.isArray(r.branchDiffs) && r.branchDiffs.length > 0) {
+        const bdLines = r.branchDiffs.map((bd) => {
+          const parts = [`  * Branch \`${bd.branch}\`${bd.worktreeName ? ` (worktree: ${bd.worktreeName})` : ''}`];
+          if (bd.aheadCommits?.length) parts.push(`    Commits ahead: ${bd.aheadCommits.slice(0, 4).join(' | ')}`);
+          if (bd.dirtyFiles?.length) parts.push(`    Worktree dirty WIP: ${bd.dirtyFiles.slice(0, 6).join(', ')}`);
+          if (bd.untestedFiles?.length) parts.push(`    Untested branch files: ${bd.untestedFiles.slice(0, 5).join(', ')}`);
+          if (bd.diffStat) parts.push(`    Diff stat:\n    ${bd.diffStat.replace(/\n/g, '\n    ')}`);
+          return parts.join('\n');
+        });
+        lines.push(`- Unmerged active feature/worktree branch diffs:\n${bdLines.join('\n')}`);
+      }
+      if (Array.isArray(r.dirtyFiles) && r.dirtyFiles.length > 0) {
+        lines.push(`- Dirty/untracked WIP files: ${r.dirtyFiles.slice(0, 10).join(', ')}`);
+      }
+      if (Array.isArray(r.untestedChangedFiles) && r.untestedChangedFiles.length > 0) {
+        lines.push(`- Recently changed code files without matching test edits: ${r.untestedChangedFiles.join(', ')}`);
+      }
+      if (r.recentCommitStats) {
+        lines.push(`- Recent commit activity:\n${r.recentCommitStats}`);
+      } else if (Array.isArray(r.recentCommits) && r.recentCommits.length > 0) {
+        lines.push(`- Recent commits: ${r.recentCommits.slice(0, 5).join(' | ')}`);
+      }
+      return lines.join('\n');
+    });
+    sections.push(`## Active Repositories & Branch Topology\n${repoBlocks.join('\n\n')}`);
+  }
+
+  if (Array.isArray(snapshot?.crossSessionThemes) && snapshot.crossSessionThemes.length > 0) {
+    const themeLines = snapshot.crossSessionThemes.map((t) => {
+      const filesText =
+        t.sharedFiles.length > 0 ? ` | overlapping files: ${t.sharedFiles.join(', ')}` : '';
+      return `- ${t.repoName}: ${t.sessionCount} recent sessions (${t.sessionIds.join(', ')})${filesText}`;
+    });
+    sections.push(`## Cross-Session Continuity Signals\n${themeLines.join('\n')}`);
+  }
+
+  if (Array.isArray(snapshot?.sessions) && snapshot.sessions.length > 0) {
+    const sessionLines = snapshot.sessions.map((s) => {
+      const goals = s.userGoals.length > 0 ? scrubSecrets(s.userGoals.join(' / ')) : '(none)';
+      const filesText = s.files.length > 0 ? ` | files: ${s.files.slice(0, 6).join(', ')}` : '';
+      const lastText = s.assistantSummary ? `\n  Last outcome: ${scrubSecrets(s.assistantSummary)}` : '';
+      return `- [${s.shortId}] repo=${s.repoName} (${s.turnCount} turns)${filesText}\n  User goals: ${goals}${lastText}`;
+    });
+    sections.push(`## Recent Coding Sessions (IDE + CLI, newest first)\n${sessionLines.join('\n')}`);
+  }
+
+  const avoidLines = [];
+  if (existingTitles.length > 0) {
+    avoidLines.push(`Already in inbox/history: ${existingTitles.join('; ')}`);
+  }
+  if (recentDiscards.length > 0) {
+    avoidLines.push(
+      `Recently discarded by developer (avoid similar patterns): ${recentDiscards
+        .map((d) => `${d.title}${d.reason ? ` (${d.reason})` : ''}`)
+        .join('; ')}`,
+    );
+  }
+  if (droppedTitles.length > 0) {
+    avoidLines.push(`Already filtered out: ${droppedTitles.join('; ')}`);
+  }
+  if (avoidLines.length > 0) {
+    sections.push(`## Avoid Repeating\n${avoidLines.join('\n')}`);
+  }
+
+  sections.push(
+    [
+      '## Task',
+      `Propose up to ${maxIdeas} concrete, creative, high-leverage speculative code branches (each verifiable in <= ${maxDiffLines} changed lines inside an isolated git worktree).`,
+      'Go BEYOND echoing literal TODOs — synthesize what the developer is actively building across branches and sessions:',
+      '1. `branch_momentum`: a sharp next slice, edge-case guard, stress test, or missing sibling handler directly implied by what an active branch/worktree or recent commit series is doing right now.',
+      '2. `cross_session_pattern`: an idea that connects dots across 2+ sessions (e.g. recurring friction hit across chats, an invariant/fix solved in one repo or module that has the same gap in another active repo, or an unfinished multi-session arc).',
+      '3. `creative_leverage`: a non-obvious, high-payoff small ergonomics/reliability upgrade grounded in the actual files and branch direction.',
+      '',
+      'Strict rules:',
+      '- Every `repoName` MUST match one of the `### Repo:` names above verbatim.',
+      '- If setting `branchContext`, ONLY use an exact live branch name listed under that repo\'s `Current branch`, `Recent branches`, or `Unmerged active feature/worktree branch diffs`. Never cite deleted or merged branch names from old transcripts; leave `branchContext` empty if the idea targets the default branch.',
+      '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"). Every idea must be a real code/test branch.',
+      '- Never propose vague busywork ("improve docs", "clean up code", "add logging"). Name concrete files, behaviors, or failure modes.',
+      '- Include real 8-char `linkedSessionIds` from the sessions list whenever an idea draws from specific sessions.',
+      '- If there is not enough grounded signal for a genuinely strong idea, return fewer ideas (or an empty array).',
+    ].join('\n'),
+  );
+
+  return sections.join('\n\n');
+}
+
+/**
+ * Builds the exact `POST /v1beta/interactions` request payload.
+ */
+export function buildIdeatorRequest(snapshot, options = {}) {
+  const model = options.model || DEFAULT_IDEATOR_MODEL;
+  const thinkingLevel = String(options.thinkingLevel || 'low').trim().toLowerCase();
+  const input = buildIdeatorPrompt(snapshot, options);
+  return {
+    model,
+    system_instruction:
+      'You are a staff software engineer running ambient speculative branch ideation for an active developer. Return strictly valid JSON matching the schema. Ground every idea in real repositories, branches, and sessions from the prompt.',
+    input,
+    store: false,
+    ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: IDEATOR_RESPONSE_SCHEMA,
+    },
+  };
+}
+
+/**
+ * Extracts and validates the JSON payload + token usage from a Gemini Interactions response.
+ */
+export function parseIdeatorResponse(body) {
+  if (!body || typeof body !== 'object') {
+    throw new Error('Malformed Gemini Ideator response: empty body');
+  }
+  let rawText = '';
+  if (Array.isArray(body.steps)) {
+    const modelSteps = body.steps.filter((s) => s && s.type === 'model_output' && Array.isArray(s.content));
+    const lastStep = modelSteps[modelSteps.length - 1];
+    if (lastStep) {
+      rawText = lastStep.content
+        .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+        .map((c) => c.text)
+        .join('');
+    }
+  }
+  if (!rawText && Array.isArray(body.outputs)) {
+    rawText = body.outputs
+      .filter((o) => o && o.type === 'text' && typeof o.text === 'string')
+      .map((o) => o.text)
+      .join('');
+  }
+  if (!rawText && typeof body.output_text === 'string') {
+    rawText = body.output_text;
+  }
+  if (!rawText.trim()) {
+    throw new Error('Malformed Gemini Ideator response: missing text output');
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('Malformed Gemini Ideator response: output was not valid JSON');
+  }
+  if (!parsed || !Array.isArray(parsed.ideas)) {
+    throw new Error('Malformed Gemini Ideator response: missing ideas array');
+  }
+
+  const usage = {
+    inputTokens: Number(
+      body.usage?.total_input_tokens ?? body.usage?.totalInputTokens ?? body.usage?.input_tokens ?? 0,
+    ),
+    outputTokens: Number(
+      body.usage?.total_output_tokens ?? body.usage?.totalOutputTokens ?? body.usage?.output_tokens ?? 0,
+    ),
+  };
+
+  return {
+    model: body.model || DEFAULT_IDEATOR_MODEL,
+    ideas: parsed.ideas,
+    usage,
+  };
+}
+
+function angleToSourceKind(angle) {
+  if (angle === 'cross_session_pattern') return 'cross_session_synthesis';
+  if (angle === 'branch_momentum') return 'branch_momentum';
+  return 'creative_synthesis';
+}
+
+function angleToCategory(angle) {
+  if (angle === 'cross_session_pattern') return 'cross_session';
+  if (angle === 'branch_momentum') return 'branch_momentum';
+  return 'creative_leverage';
+}
+
+/**
+ * Grounds raw model ideas against real repositories and sessions from the snapshot,
+ * dropping hallucinated repos, non-code git ops, and duplicate/excluded fingerprints.
+ */
+export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
+  if (!Array.isArray(rawIdeas) || rawIdeas.length === 0) return [];
+  const repoByLower = new Map();
+  for (const r of snapshot?.repos || []) {
+    if (r?.repoName && r?.repoPath) {
+      repoByLower.set(r.repoName.toLowerCase(), r);
+    }
+  }
+  if (repoByLower.size === 0) return [];
+
+  const validSessionIds = new Set((snapshot?.sessions || []).map((s) => s.shortId));
+  const excludeFingerprints = new Set(
+    options.excludeFingerprints instanceof Set
+      ? options.excludeFingerprints
+      : Array.isArray(options.excludeFingerprints)
+        ? options.excludeFingerprints
+        : [],
+  );
+  const maxIdeas = Math.max(1, Math.min(6, Number(options.maxIdeas ?? 3)));
+
+  const grounded = [];
+  const seenFingerprints = new Set();
+
+  for (const raw of rawIdeas) {
+    if (!raw || typeof raw !== 'object') continue;
+    const title = cleanIdeaTitle(raw.title);
+    if (title.length < 16 || isNonBuildableGitAction(title)) continue;
+
+    const repoNameKey = String(raw.repoName || '').trim().toLowerCase();
+    const repoCtx = repoByLower.get(repoNameKey);
+    if (!repoCtx) continue; // never allow hallucinated repos
+
+    const angle = VALID_ANGLES.has(raw.angle) ? raw.angle : 'creative_leverage';
+    const rationale = truncateAtWord(raw.rationale || '', 420);
+    const implementationSketch = truncateAtWord(raw.implementationSketch || '', 420);
+    if (!rationale || !implementationSketch) continue;
+
+    const linkedSessionIds = Array.isArray(raw.linkedSessionIds)
+      ? Array.from(
+          new Set(
+            raw.linkedSessionIds
+              .map((id) => String(id || '').trim().slice(0, 8))
+              .filter((id) => validSessionIds.has(id)),
+          ),
+        ).slice(0, 4)
+      : [];
+
+    const validBranches = new Set();
+    if (repoCtx.currentBranch && repoCtx.currentBranch !== 'HEAD') {
+      validBranches.add(repoCtx.currentBranch);
+    }
+    for (const b of repoCtx.activeBranches || []) {
+      if (b?.name) validBranches.add(b.name);
+    }
+    for (const w of repoCtx.worktrees || []) {
+      if (w?.branch && w.branch !== '(detached)') validBranches.add(w.branch);
+    }
+    for (const bd of repoCtx.branchDiffs || []) {
+      if (bd?.branch) validBranches.add(bd.branch);
+    }
+
+    const rawBranch = String(raw.branchContext || '').trim().replace(/^refs\/heads\//, '').slice(0, 80);
+    const branchContext = rawBranch && validBranches.has(rawBranch) ? rawBranch : '';
+    const files = Array.isArray(raw.files)
+      ? raw.files
+          .map((f) => String(f || '').trim())
+          .filter((f) => f && !f.startsWith('/') && !f.includes('..') && f.length <= 160)
+          .slice(0, 6)
+      : [];
+
+    const evidenceParts = [`Why: ${rationale}`];
+    if (branchContext) evidenceParts.push(`Branch: ${branchContext}`);
+    if (linkedSessionIds.length > 0) {
+      evidenceParts.push(`Linked sessions: ${linkedSessionIds.join(', ')}`);
+    }
+    evidenceParts.push(`Sketch: ${implementationSketch}`);
+
+    const candidate = makeCandidate({
+      title,
+      category: angleToCategory(angle),
+      sourceKind: angleToSourceKind(angle),
+      conversationId: linkedSessionIds[0] || '',
+      repoPath: repoCtx.repoPath,
+      repoName: repoCtx.repoName,
+      files,
+      evidence: evidenceParts.join('\n'),
+      testHint: repoCtx.testHint || '',
+      recentCommits: repoCtx.recentCommits || [],
+      angle,
+      rationale,
+      implementationSketch,
+      linkedSessionIds,
+      branchContext,
+      activeBranches: (repoCtx.activeBranches || []).map((b) => b.name),
+    });
+
+    if (seenFingerprints.has(candidate.fingerprint) || excludeFingerprints.has(candidate.fingerprint)) {
+      continue;
+    }
+    seenFingerprints.add(candidate.fingerprint);
+    grounded.push(candidate);
+    if (grounded.length >= maxIdeas) break;
+  }
+
+  return grounded;
+}
+
+/**
+ * Generates grounded creative & cross-session speculative branch candidates using
+ * the Gemini Interactions API (`gemini-4-hydrogen`). Fails closed without fabricating ideas.
+ */
+export async function generateCreativeCandidates(snapshot, options = {}) {
+  const ideatorConfig = options.ideatorConfig || {};
+  const decisionsConfig = options.decisionsConfig || {};
+  const env = options.env || process.env;
+
+  if (ideatorConfig.enabled === false) {
+    return {
+      ok: true,
+      status: 'disabled',
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  if (!snapshot || ((snapshot.sessions?.length || 0) === 0 && (snapshot.repos?.length || 0) === 0)) {
+    return {
+      ok: true,
+      status: 'empty_context',
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
+  if (!auth.apiKey) {
+    return {
+      ok: false,
+      status: 'unconfigured',
+      error: formatUnconfiguredDecisionsError(auth.keychainService),
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return {
+      ok: false,
+      status: 'error',
+      error: 'Global fetch is unavailable in this Node runtime.',
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const baseUrl =
+    String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
+  const model =
+    String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
+  const maxIdeas = Number(options.maxIdeas ?? ideatorConfig.maxIdeasPerScan ?? 3);
+  const timeoutMs = Number(ideatorConfig.timeoutMs) || 35000;
+  const thinkingLevel =
+    options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'low';
+
+  const payload = buildIdeatorRequest(snapshot, {
+    model,
+    thinkingLevel,
+    maxIdeas,
+    maxDiffLines: options.maxDiffLines,
+    existingTitles: options.existingTitles,
+    droppedTitles: options.droppedTitles,
+    historySummary: options.historySummary,
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+
+  try {
+    const res = await fetchFn(baseUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': auth.apiKey,
+        'Api-Revision': DEFAULT_API_REVISION,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try {
+      parsedBody = text ? JSON.parse(text) : null;
+    } catch {
+      parsedBody = null;
+    }
+    if (!res.ok) {
+      const msg = redactSecret(
+        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
+        auth.apiKey,
+      );
+      return {
+        ok: false,
+        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
+        httpStatus: res.status,
+        error: `Gemini Ideator failed (${res.status}): ${msg}`,
+        ideas: [],
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    }
+
+    const decoded = parseIdeatorResponse(parsedBody);
+    const ideas = groundIdeatorCandidates(decoded.ideas, snapshot, {
+      excludeFingerprints: options.excludeFingerprints,
+      maxIdeas,
+    });
+    return {
+      ok: true,
+      status: 'ok',
+      model: decoded.model,
+      latencyMs: Math.round(Date.now() - started),
+      ideas,
+      usage: decoded.usage,
+    };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: isAbort ? 'timeout' : 'network_error',
+      error: isAbort
+        ? `Gemini Ideator timed out after ${timeoutMs}ms`
+        : `Gemini Ideator request failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}

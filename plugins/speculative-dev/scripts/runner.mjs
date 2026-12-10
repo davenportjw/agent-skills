@@ -16,7 +16,13 @@ import {
   resolveDecisionsAuth,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
-import { detectTestCommand, harvestCandidates, slugify } from './harvester.mjs';
+import {
+  buildCrossSessionSnapshot,
+  detectTestCommand,
+  harvestCandidates,
+  slugify,
+} from './harvester.mjs';
+import { generateCreativeCandidates } from './ideator.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -176,7 +182,7 @@ export function removeSpeculativeWorktree(repoRoot, worktreePath, branch = '') {
  * Ensures `.worktrees/` is in `<gitCommonDir>/info/exclude` without touching `.gitignore`.
  * Never mutates the primary checkout.
  */
-export function createSpeculativeWorktree(repoPath, slug) {
+export function createSpeculativeWorktree(repoPath, slug, options = {}) {
   if (!repoPath || !fs.existsSync(repoPath)) {
     throw new Error(`Repository path does not exist: ${repoPath || '(empty)'}`);
   }
@@ -190,7 +196,18 @@ export function createSpeculativeWorktree(repoPath, slug) {
   const gitCommonDir = resolveGitCommonDir(repoRoot);
   ensureWorktreesExcluded(gitCommonDir);
 
-  const baseCommit = runGit(repoRoot, ['rev-parse', 'HEAD']);
+  const requestedBase = typeof options.baseRef === 'string'
+    ? options.baseRef.trim().replace(/^refs\/heads\//, '')
+    : '';
+  const hasValidBaseBranch =
+    Boolean(requestedBase) &&
+    !/[\s~^:?*[\]\\]/.test(requestedBase) &&
+    branchExists(repoRoot, requestedBase);
+  const startPoint = hasValidBaseBranch ? `refs/heads/${requestedBase}` : 'HEAD';
+  const baseBranch = hasValidBaseBranch
+    ? requestedBase
+    : runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const baseCommit = runGit(repoRoot, ['rev-parse', startPoint]);
   const cleanSlug = slugify(slug || 'branch');
   const worktreesDir = path.join(repoRoot, '.worktrees');
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -211,11 +228,12 @@ export function createSpeculativeWorktree(repoPath, slug) {
     throw new Error(`Unable to allocate unique speculative worktree for slug "${cleanSlug}"`);
   }
 
-  runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD'], 30000);
+  runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, startPoint], 30000);
   return {
     repoRoot,
     worktreePath,
     branch,
+    baseBranch,
     baseCommit,
   };
 }
@@ -540,9 +558,15 @@ function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     : 'Verification: run the repo test suite for touched files.\n';
   return [
     `Speculative task: ${proposal.title}`,
-    `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch})`,
+    `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
     `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
     `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
+    proposal.branchContext ? `Branch context: ${proposal.branchContext}` : '',
+    proposal.linkedSessionIds?.length
+      ? `Related sessions: ${proposal.linkedSessionIds.join(', ')}`
+      : '',
+    proposal.rationale ? `Why this matters: ${proposal.rationale}` : '',
+    proposal.implementationSketch ? `Implementation sketch: ${proposal.implementationSketch}` : '',
     filesLine.trim(),
     testLine.trim(),
     proposal.evidence ? `Grounded evidence:\n${proposal.evidence}` : '',
@@ -558,7 +582,7 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
     `- **Proposal ID:** \`${proposal.id}\``,
-    `- **Branch:** \`${worktreeInfo.branch}\``,
+    `- **Branch:** \`${worktreeInfo.branch}\`${worktreeInfo.baseBranch ? ` (based on \`${worktreeInfo.baseBranch}\`)` : ''}`,
     `- **Worktree:** \`${worktreeInfo.worktreePath}\``,
     `- **Diff cap:** ${Number(config.budget?.maxDiffLines ?? 250)} lines`,
     proposal.testHint ? `- **Verification:** \`${proposal.testHint}\`` : '',
@@ -687,6 +711,7 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
   const sanitized = {};
   const numericFields = [
     ['dailyDecisionCalls', 0, 5000],
+    ['dailyIdeatorCalls', 0, 500],
     ['dailySpeculativeBuilds', 0, 100],
     ['dailyTokenEstimateCap', 0, 10_000_000],
     ['maxDiffLines', 10, 5000],
@@ -772,7 +797,9 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
 
   let worktreeInfo;
   try {
-    worktreeInfo = createSpeculativeWorktree(targetRepo, proposal.slug || proposal.title);
+    worktreeInfo = createSpeculativeWorktree(targetRepo, proposal.slug || proposal.title, {
+      baseRef: options.baseRef || proposal.branchContext || '',
+    });
   } catch (err) {
     return {
       ok: false,
@@ -795,6 +822,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       repoRoot: worktreeInfo.repoRoot,
       worktreePath: worktreeInfo.worktreePath,
       branch: worktreeInfo.branch,
+      baseBranch: worktreeInfo.baseBranch,
       baseCommit: worktreeInfo.baseCommit,
       briefPath,
       dispatchStatus: dispatch.status,
@@ -1160,25 +1188,127 @@ export async function runSpeculativeScan(options = {}) {
     }
   }
 
-  const candidates = Array.isArray(options.candidates)
-    ? options.candidates
-    : harvestCandidates({
-        workspaceRoot: options.workspaceRoot || '',
-        preferredWorkspaceRoot: options.preferredWorkspaceRoot || '',
-        brainDir: options.brainDir,
-        trackedSessions: state.sessions,
-        lookbackHours: config.harvester?.lookbackHours,
-        maxSessions: config.harvester?.maxSessionsPerScan,
-        maxCandidates: config.harvester?.maxCandidatesPerScan,
-        transcripts: options.transcripts,
-        excludeFingerprints,
-      });
-
   const historySummary = buildFeedbackSummary(state);
   const initialBudget = getBudgetSnapshot(state, config);
   let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
+  let ideatorCallsRemaining = initialBudget.ideatorCallsRemaining;
   let tokensRemaining = initialBudget.tokensRemaining;
   const buildsRemaining = initialBudget.buildsRemaining;
+
+  let deltaIdeatorCalls = 0;
+  let deltaTokensUsed = 0;
+  let ideatorCount = 0;
+  let nextIdeatorAt = state.lastIdeatorAt || null;
+  let nextIdeatorContextHash = state.lastIdeatorContextHash || '';
+  let nextIdeatorStatus = state.lastIdeatorStatus || 'idle';
+  let nextIdeatorError = state.lastIdeatorError || '';
+
+  let candidates;
+  if (Array.isArray(options.candidates)) {
+    candidates = options.candidates;
+  } else {
+    const maxCandidates = Number(config.harvester?.maxCandidatesPerScan ?? 8);
+    const literalCandidates = harvestCandidates({
+      workspaceRoot: options.workspaceRoot || '',
+      preferredWorkspaceRoot: options.preferredWorkspaceRoot || '',
+      brainDir: options.brainDir,
+      brainDirs: options.brainDirs,
+      trackedSessions: state.sessions,
+      lookbackHours: config.harvester?.lookbackHours,
+      maxSessions: config.harvester?.maxSessionsPerScan,
+      maxCandidates,
+      transcripts: options.transcripts,
+      excludeFingerprints,
+    });
+
+    let creativeCandidates = [];
+    const ideatorAllowedByCaller =
+      options.ideator === true ||
+      typeof options.ideatorFetchImpl === 'function' ||
+      (options.ideator !== false && typeof options.fetchImpl !== 'function');
+    const ideatorEnabled = config.ideator?.enabled !== false && ideatorAllowedByCaller;
+
+    if (ideatorEnabled && ideatorCallsRemaining > 0 && tokensRemaining > 0) {
+      const snapshot = buildCrossSessionSnapshot({
+        workspaceRoot: options.workspaceRoot || '',
+        preferredWorkspaceRoot: options.preferredWorkspaceRoot || '',
+        brainDir: options.brainDir,
+        brainDirs: options.brainDirs,
+        trackedSessions: state.sessions,
+        lookbackHours: config.harvester?.lookbackHours,
+        maxSessionsContext: config.ideator?.maxSessionsContext ?? 8,
+        transcripts: options.transcripts,
+      });
+      const contextChanged =
+        options.forceIdeate === true ||
+        !state.lastIdeatorContextHash ||
+        snapshot.contextHash !== state.lastIdeatorContextHash;
+
+      if (contextChanged && (snapshot.sessions.length > 0 || snapshot.repos.length > 0)) {
+        const existingTitles = state.proposals.slice(0, 15).map((p) => p.title);
+        const droppedTitles = Object.values(state.droppedFingerprints || {})
+          .slice(0, 15)
+          .map((d) => d.title)
+          .filter(Boolean);
+        const ideatorExclude = new Set([
+          ...excludeFingerprints,
+          ...state.proposals.map((p) => p.fingerprint),
+          ...literalCandidates.map((c) => c.fingerprint),
+        ]);
+        const ideaRes = await generateCreativeCandidates(snapshot, {
+          ideatorConfig: config.ideator,
+          decisionsConfig: config.decisions,
+          env: options.env,
+          fetchImpl: options.fetchImpl,
+          ideatorFetchImpl: options.ideatorFetchImpl,
+          readKeychainImpl: options.readKeychainImpl,
+          execFileSyncImpl: options.execFileSyncImpl,
+          platform: options.platform,
+          maxIdeas: config.ideator?.maxIdeasPerScan ?? 3,
+          maxDiffLines: config.budget?.maxDiffLines ?? 250,
+          existingTitles,
+          droppedTitles,
+          historySummary,
+          excludeFingerprints: ideatorExclude,
+        });
+        nextIdeatorStatus = ideaRes.status || (ideaRes.ok ? 'ok' : 'error');
+        nextIdeatorError = ideaRes.ok ? '' : ideaRes.error || '';
+        if (
+          ideaRes.status !== 'unconfigured' &&
+          ideaRes.status !== 'disabled' &&
+          ideaRes.status !== 'empty_context'
+        ) {
+          deltaIdeatorCalls += 1;
+          ideatorCallsRemaining = Math.max(0, ideatorCallsRemaining - 1);
+          const ideaTokens =
+            Number(ideaRes.usage?.inputTokens || 0) + Number(ideaRes.usage?.outputTokens || 0);
+          deltaTokensUsed += ideaTokens;
+          tokensRemaining = Math.max(0, tokensRemaining - ideaTokens);
+          nextIdeatorAt = now.toISOString();
+        }
+        if (ideaRes.ok && ideaRes.status === 'ok') {
+          creativeCandidates = ideaRes.ideas || [];
+          ideatorCount = creativeCandidates.length;
+          nextIdeatorContextHash = snapshot.contextHash;
+        }
+      }
+    }
+
+    // Interleave creative + literal candidates so creative branch/cross-session ideas
+    // aren't crowded out when literal TODOs or offers fill the scan cap.
+    const merged = [];
+    const seen = new Set();
+    const maxLen = Math.max(creativeCandidates.length, literalCandidates.length);
+    for (let i = 0; i < maxLen && merged.length < maxCandidates; i += 1) {
+      for (const c of [creativeCandidates[i], literalCandidates[i]]) {
+        if (!c || seen.has(c.fingerprint)) continue;
+        seen.add(c.fingerprint);
+        merged.push(c);
+        if (merged.length >= maxCandidates) break;
+      }
+    }
+    candidates = merged;
+  }
 
   const scoredCandidates = [];
   let scoredCount = 0;
@@ -1187,7 +1317,6 @@ export async function runSpeculativeScan(options = {}) {
   let errorCount = 0;
   let firstError = '';
   let deltaDecisionCalls = 0;
-  let deltaTokensUsed = 0;
 
   for (const candidate of candidates) {
     const existing = existingByFingerprint.get(candidate.fingerprint);
@@ -1285,12 +1414,18 @@ export async function runSpeculativeScan(options = {}) {
     dailyUsage: {
       ...latest.state.dailyUsage,
       decisionCalls: Number(latest.state.dailyUsage.decisionCalls || 0) + deltaDecisionCalls,
+      ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
       tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaTokensUsed,
     },
     stats: {
       ...latest.state.stats,
       decisionCallsTotal: Number(latest.state.stats.decisionCallsTotal || 0) + deltaDecisionCalls,
+      ideatorCallsTotal: Number(latest.state.stats.ideatorCallsTotal || 0) + deltaIdeatorCalls,
     },
+    lastIdeatorAt: nextIdeatorAt,
+    lastIdeatorContextHash: nextIdeatorContextHash,
+    lastIdeatorStatus: nextIdeatorStatus,
+    lastIdeatorError: nextIdeatorError,
   };
 
   state = upsertProposals(mergedState, scoredCandidates, { now });
@@ -1361,6 +1496,7 @@ export async function runSpeculativeScan(options = {}) {
   return {
     ok: true,
     harvestedCount: candidates.length,
+    ideatorCount,
     scoredCount,
     reusedScoreCount,
     autoBuiltCount: autoBuilt.length,

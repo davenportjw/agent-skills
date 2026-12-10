@@ -50,6 +50,7 @@ export function loadConfig(options = {}) {
     mode: user.mode === 'auto-budget' ? 'auto-budget' : defaults.mode || 'propose',
     port: Number(process.env.SPECULATIVE_DEV_PORT || user.port || defaults.port || 4778),
     decisions: { ...(defaults.decisions || {}), ...(user.decisions || {}) },
+    ideator: { ...(defaults.ideator || {}), ...(user.ideator || {}) },
     budget: { ...(defaults.budget || {}), ...(user.budget || {}) },
     calibration: { ...(defaults.calibration || {}), ...(user.calibration || {}) },
     harvester: { ...(defaults.harvester || {}), ...(user.harvester || {}) },
@@ -62,6 +63,7 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     ...current,
     ...patch,
     decisions: { ...(current.decisions || {}), ...(patch.decisions || {}) },
+    ideator: { ...(current.ideator || {}), ...(patch.ideator || {}) },
     budget: { ...(current.budget || {}), ...(patch.budget || {}) },
     calibration: { ...(current.calibration || {}), ...(patch.calibration || {}) },
     harvester: { ...(current.harvester || {}), ...(patch.harvester || {}) },
@@ -118,6 +120,10 @@ export function emptyState(now = new Date()) {
     lastScanByWorkspace: {},
     lastScanStatus: 'idle',
     lastScanError: '',
+    lastIdeatorAt: null,
+    lastIdeatorContextHash: '',
+    lastIdeatorStatus: 'idle',
+    lastIdeatorError: '',
     onboardingNotifiedAt: null,
     sessions: [],
     proposals: [],
@@ -125,6 +131,7 @@ export function emptyState(now = new Date()) {
     dailyUsage: {
       date: todayKey(now),
       decisionCalls: 0,
+      ideatorCalls: 0,
       speculativeBuilds: 0,
       tokensUsed: 0,
       tokensAdopted: 0,
@@ -138,6 +145,7 @@ export function emptyState(now = new Date()) {
       expired: 0,
       dropped: 0,
       decisionCallsTotal: 0,
+      ideatorCallsTotal: 0,
     },
     history: [],
   };
@@ -183,6 +191,7 @@ export function getBudgetSnapshot(state, config) {
   const cap = config.budget || {};
   const usage = state.dailyUsage || {};
   const decisionCap = Number(cap.dailyDecisionCalls ?? 40);
+  const ideatorCap = Number(cap.dailyIdeatorCalls ?? 12);
   const buildCap = Number(cap.dailySpeculativeBuilds ?? 2);
   const tokenCap = Number(cap.dailyTokenEstimateCap ?? 150000);
   return {
@@ -190,6 +199,9 @@ export function getBudgetSnapshot(state, config) {
     decisionCallsUsed: Number(usage.decisionCalls || 0),
     decisionCallsCap: decisionCap,
     decisionCallsRemaining: Math.max(0, decisionCap - Number(usage.decisionCalls || 0)),
+    ideatorCallsUsed: Number(usage.ideatorCalls || 0),
+    ideatorCallsCap: ideatorCap,
+    ideatorCallsRemaining: Math.max(0, ideatorCap - Number(usage.ideatorCalls || 0)),
     buildsUsed: Number(usage.speculativeBuilds || 0),
     buildsCap: buildCap,
     buildsRemaining: Math.max(0, buildCap - Number(usage.speculativeBuilds || 0)),
@@ -248,6 +260,13 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           ...existing,
           title: item.title,
           evidence: item.evidence,
+          ...(item.angle ? { angle: item.angle } : {}),
+          ...(item.rationale ? { rationale: item.rationale } : {}),
+          ...(item.implementationSketch ? { implementationSketch: item.implementationSketch } : {}),
+          ...(Array.isArray(item.linkedSessionIds) && item.linkedSessionIds.length > 0
+            ? { linkedSessionIds: item.linkedSessionIds }
+            : {}),
+          ...(item.branchContext ? { branchContext: item.branchContext } : {}),
           decision: item.decision || existing.decision,
           decisionStatus: item.decisionStatus || existing.decisionStatus,
           decisionError: item.decisionError || '',
@@ -388,6 +407,12 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     resolvedProposals,
     sessionsTracked: state.sessions.length,
     droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,
+    ideator: {
+      enabled: config.ideator?.enabled !== false,
+      lastAt: state.lastIdeatorAt || null,
+      lastStatus: state.lastIdeatorStatus || 'idle',
+      lastError: state.lastIdeatorError || '',
+    },
     ...(options.ambient ? { ambient: options.ambient } : {}),
   };
 }

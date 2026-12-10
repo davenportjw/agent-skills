@@ -5,12 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  buildCrossSessionSnapshot,
   detectTestCommand,
   discoverRecentTranscripts,
   extractCandidatesFromTranscript,
   harvestCandidates,
   inspectRepoContext,
   parseTranscriptFile,
+  resolvePrimaryRepoRoot,
 } from '../scripts/harvester.mjs';
 
 function makeTempGitRepo() {
@@ -224,5 +226,169 @@ test('extractCandidatesFromTranscript captures closing offers and numbered lists
     assert.ok(filtered.length >= 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inspectRepoContext captures branch topology, worktrees, and untested changes; buildCrossSessionSnapshot spans multi-brain dirs', () => {
+  const repoA = makeTempGitRepo();
+  const repoB = makeTempGitRepo();
+  const ideBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ide-brain-'));
+  const cliBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-cli-brain-'));
+  const wtDir = path.join(repoA, '.worktrees', 'feat-branch-test');
+
+  try {
+    // Create an active feature branch + worktree + untested file edit on repoA
+    execFileSync('git', ['checkout', '-b', 'feat/branch-momentum'], { cwd: repoA, stdio: 'ignore' });
+    fs.writeFileSync(
+      path.join(repoA, 'src', 'queue.mjs'),
+      'export function enqueue(x) { return x; }\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: repoA, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'Add queue module'], { cwd: repoA, stdio: 'ignore' });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/side-wt', wtDir, 'main'], {
+      cwd: repoA,
+      stdio: 'ignore',
+    });
+
+    const ctx = inspectRepoContext(repoA);
+    assert.equal(ctx.currentBranch, 'feat/branch-momentum');
+    assert.equal(ctx.defaultBranch, 'main');
+    assert.ok(ctx.activeBranches.some((b) => b.name === 'feat/branch-momentum'));
+    assert.ok(ctx.worktrees.some((w) => w.branch === 'feat/side-wt'));
+    assert.ok(ctx.branchAheadCommits.some((c) => /Add queue module/.test(c)));
+    assert.ok(ctx.branchDiffStat.includes('src/queue.mjs'));
+    assert.ok(ctx.untestedChangedFiles.includes('src/queue.mjs'));
+
+    // Session 1 (IDE brain): workspace reported as repoB, but tool calls overwhelmingly edited repoA (dominant repo attribution!)
+    // Also includes a non-buildable "push to origin/main" offer which should be filtered out.
+    const tx1 = path.join(ideBrain, 'sess-ide-1111', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(tx1), { recursive: true });
+    fs.writeFileSync(
+      tx1,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: 'Harden src/queue.mjs retry behavior.',
+          created_at: new Date().toISOString(),
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: 'Done! Want me to push feat/branch-momentum to origin/main right now?',
+          tool_calls: [
+            { name: 'read_file', args: { Path: path.join(repoA, 'src', 'queue.mjs') } },
+            { name: 'edit_file', args: { Path: path.join(repoA, 'src', 'queue.mjs') } },
+            { name: 'read_file', args: { Path: path.join(repoA, 'src', 'worker.mjs') } },
+          ],
+          created_at: new Date().toISOString(),
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Session 2 (CLI brain): also touches repoA/src/queue.mjs -> creates cross-session theme!
+    const tx2 = path.join(cliBrain, 'sess-cli-2222', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(tx2), { recursive: true });
+    fs.writeFileSync(
+      tx2,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: 'Audit backpressure in src/queue.mjs.',
+          created_at: new Date().toISOString(),
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: 'Checked backpressure paths.',
+          tool_calls: [
+            { name: 'read_file', args: { Path: path.join(repoA, 'src', 'queue.mjs') } },
+          ],
+          created_at: new Date().toISOString(),
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Non-buildable "push" offer is filtered out of literal extraction
+    const parsed1 = parseTranscriptFile(tx1);
+    const literalCands = extractCandidatesFromTranscript(parsed1, ctx);
+    assert.equal(literalCands.some((c) => /^push\b/i.test(c.title)), false);
+
+    // buildCrossSessionSnapshot discovers BOTH IDE & CLI brains, attributes session 1 to repoA, and clusters shared files
+    const snapshot = buildCrossSessionSnapshot({
+      brainDirs: [ideBrain, cliBrain],
+      trackedSessions: [
+        { conversationId: 'sess-ide-1111', workspaceRoot: repoB, transcriptPath: tx1 },
+      ],
+      maxSessionsContext: 6,
+    });
+    assert.equal(snapshot.sessions.length, 2);
+    const s1 = snapshot.sessions.find((s) => s.conversationId === 'sess-ide-1111');
+    assert.equal(s1.repoName, path.basename(repoA), 'Dominant tool-call repo should win over mismatched workspaceRoot');
+    assert.equal(snapshot.crossSessionThemes.length, 1);
+    assert.equal(snapshot.crossSessionThemes[0].sessionCount, 2);
+    assert.ok(snapshot.crossSessionThemes[0].sharedFiles.includes('src/queue.mjs'));
+    assert.ok(snapshot.contextHash.length === 16);
+
+    // Primary stays on `main`, while non-primary linked worktree holds unmerged work (commits + dirty WIP)
+    const extWtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ext-wt-'));
+    fs.rmSync(extWtDir, { recursive: true, force: true });
+    try {
+      execFileSync('git', ['checkout', 'main'], { cwd: repoA, stdio: 'ignore' });
+      execFileSync('git', ['worktree', 'add', '-b', 'feat/ext-swarm', extWtDir, 'main'], {
+        cwd: repoA,
+        stdio: 'ignore',
+      });
+      fs.writeFileSync(path.join(extWtDir, 'src', 'ext.mjs'), 'export const ext = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: extWtDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'Add ext helper in worktree'], { cwd: extWtDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(extWtDir, 'src', 'wip.mjs'), 'export const wip = true;\n');
+
+      // resolvePrimaryRepoRoot maps linked worktrees outside .worktrees/ back to primary via .git gitdir pointer
+      assert.equal(resolvePrimaryRepoRoot(extWtDir), fs.realpathSync(repoA));
+
+      const mainCtx = inspectRepoContext(repoA);
+      assert.equal(mainCtx.currentBranch, 'main');
+      assert.ok(mainCtx.worktrees.some((w) => w.isPrimary === true), 'Primary worktree must be marked isPrimary on macOS /var');
+      const extDiff = mainCtx.branchDiffs.find((b) => b.branch === 'feat/ext-swarm');
+      assert.ok(extDiff, 'inspectRepoContext must capture unmerged non-primary worktree branch diffs');
+      assert.ok(extDiff.aheadCommits.some((c) => /Add ext helper/.test(c)));
+      assert.ok(extDiff.diffStat.includes('src/ext.mjs'));
+      assert.ok(extDiff.untestedFiles.includes('src/ext.mjs'));
+      assert.ok(extDiff.dirtyFiles.includes('src/wip.mjs'));
+    } finally {
+      try {
+        execFileSync('git', ['worktree', 'remove', '--force', extWtDir], { cwd: repoA, stdio: 'ignore' });
+      } catch {}
+      fs.rmSync(extWtDir, { recursive: true, force: true });
+    }
+
+    // Self-referential cross-review verifier & speculative build transcripts are skipped
+    const verifierTx = path.join(ideBrain, 'verifier-conv', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(verifierTx), { recursive: true });
+    fs.writeFileSync(
+      verifierTx,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: '# ROLE BANNER (READ FIRST)\nYou are the **INDEPENDENT OPPOSITE-FAMILY CONTEXT-ZERO VERIFIER** reviewing work.',
+      }) + '\n',
+    );
+    assert.equal(parseTranscriptFile(verifierTx), null);
+
+    const specBuildTx = path.join(ideBrain, 'spec-build-conv', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(specBuildTx), { recursive: true });
+    fs.writeFileSync(
+      specBuildTx,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Speculative task: Add tests\n\nWorktree path: /tmp/repo/.worktrees/spec-add-tests (branch: spec/add-tests)',
+      }) + '\n',
+    );
+    assert.equal(parseTranscriptFile(specBuildTx), null);
+  } finally {
+    try {
+      execFileSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: repoA, stdio: 'ignore' });
+    } catch {}
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(repoB, { recursive: true, force: true });
+    fs.rmSync(ideBrain, { recursive: true, force: true });
+    fs.rmSync(cliBrain, { recursive: true, force: true });
   }
 });

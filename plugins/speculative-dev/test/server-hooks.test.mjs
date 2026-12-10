@@ -300,15 +300,23 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     });
     assert.equal(badMode.status, 400);
 
-    // POST /api/budget
+    // POST /api/budget (including dailyIdeatorCalls)
     const budRes = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ dailySpeculativeBuilds: 4, maxDiffLines: 180 }),
+      body: JSON.stringify({ dailySpeculativeBuilds: 4, dailyIdeatorCalls: 18, maxDiffLines: 180 }),
     }).then((r) => r.json());
     assert.equal(budRes.ok, true);
     assert.equal(budRes.budget.buildsCap, 4);
+    assert.equal(budRes.budget.ideatorCallsCap, 18);
     assert.equal(budRes.budget.maxDiffLines, 180);
+
+    const badIdeatorBud = await fetch(`${baseUrl}/api/budget`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ dailyIdeatorCalls: 999 }),
+    });
+    assert.equal(badIdeatorBud.status, 400);
 
     // POST /api/proposals/:id/discard -> 200, second discard -> 409
     const discRes = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/discard`, {
@@ -361,6 +369,11 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /X-Sidecar-Background-Poll/);
     assert.match(html, /window\.sidecar\?\.fetch/);
     assert.match(html, /\/api\/state/);
+    assert.match(html, /id="cap-ideator"/);
+    assert.match(html, /card-rationale/);
+    assert.match(html, /cross-session/);
+    assert.match(html, /branch momentum/);
+    assert.doesNotMatch(html, /gemini-4-hydrogen/);
     assert.doesNotMatch(html, /new\s+EventSource\s*\(/);
     assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|gstatic|googleapis)/i);
     assert.doesNotMatch(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?<h[1-6]/i);
@@ -1545,5 +1558,102 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
     fs.rmSync(brainDir, { recursive: true, force: true });
     fs.rmSync(repoA, { recursive: true, force: true });
     fs.rmSync(repoB, { recursive: true, force: true });
+  }
+});
+
+test('Ambient daemon queues a new conversation stop arriving mid-scan instead of dropping it behind minGap', async () => {
+  const paths = makeTempPaths();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-midscan-brain-'));
+  const tx1 = path.join(brainDir, 'conv-first', '.system_generated', 'logs', 'transcript.jsonl');
+  const tx2 = path.join(brainDir, 'conv-second', '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(tx1), { recursive: true });
+  fs.mkdirSync(path.dirname(tx2), { recursive: true });
+  fs.writeFileSync(
+    tx1,
+    JSON.stringify({
+      type: 'USER_INPUT',
+      content: 'Next we should add schema checks for config parsing.',
+      created_at: new Date().toISOString(),
+    }) + '\n',
+  );
+
+  let releaseFirst;
+  let firstEntered;
+  const firstEnteredPromise = new Promise((r) => { firstEntered = r; });
+  let callNum = 0;
+  const slowDecisions = async () => {
+    callNum += 1;
+    if (callNum === 1) {
+      firstEntered();
+      await new Promise((r) => { releaseFirst = r; });
+    }
+    const payload = {
+      model: 'gemini-decision-1',
+      answers: {
+        worth_speculating: { type: 'noul', noul: 0.86, confidence: 0.86 },
+        execution_lane: {
+          type: 'choice',
+          choice: 'propose_only',
+          confidence: 0.75,
+          probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+        },
+        review_tax: { type: 'score', score: 0.8, confidence: 0.8 },
+      },
+      usage: { total_input_tokens: 60, total_output_tokens: 0 },
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+  };
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60000,
+    ambientStartupDelayMs: 60000,
+    ambientSettleMs: 0,
+    env: { GEMINI_API_KEY: 'midscan-test-key' },
+    fetchImpl: slowDecisions,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const port = srv.server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Trigger first scan and wait until it is mid-flight inside Decisions scoring
+    const s1 = srv.triggerAmbientScan({ reason: 'stop_hook', conversationId: 'conv-first' });
+    assert.equal(s1, true);
+    await firstEnteredPromise;
+
+    // 2. While first scan is still running, write conv-second and send its Stop notify
+    fs.writeFileSync(
+      tx2,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Next we should add retry jitter for webhook delivery.',
+        created_at: new Date().toISOString(),
+      }) + '\n',
+    );
+    const midRes = await fetch(`${baseUrl}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'stop', conversationId: 'conv-second', triggerScan: true }),
+    }).then((r) => r.json());
+    assert.equal(midRes.scanScheduled, true, 'Stop from new conversation mid-scan must queue instead of failing minGap');
+
+    // 3. Release first scan and verify queued second scan picks up conv-second automatically
+    releaseFirst();
+    let view = null;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 40));
+      view = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (view.activeProposals.length >= 2 && !view.ambient?.scanning) break;
+    }
+    assert.equal(view.activeProposals.length, 2);
+    assert.ok(view.activeProposals.some((p) => /retry jitter/i.test(p.title)));
+  } finally {
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
   }
 });
