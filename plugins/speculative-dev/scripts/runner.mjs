@@ -1,0 +1,983 @@
+/**
+ * Speculative Dev Orchestrator, Worktree Isolation & Silent Flush Gate
+ * ====================================================================
+ *
+ * Drives end-to-end speculative scanning, Gemini Decisions API scoring,
+ * isolated git worktree creation (`<repo>/.worktrees/spec-<slug>` on
+ * `spec/<slug>`), diff-size + test verification (Silent Flush), and
+ * adopt/discard calibration updates.
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  evaluateBranchPrediction,
+  resolveDecisionsAuth,
+  scoreCandidateWithDecisions,
+} from './decisions-client.mjs';
+import { harvestCandidates, slugify } from './harvester.mjs';
+import {
+  DEFAULT_STATE_PATH,
+  DEFAULT_USER_CONFIG_PATH,
+  buildFeedbackSummary,
+  buildViewPayload,
+  getBudgetSnapshot,
+  loadConfig,
+  readJsonSafe,
+  readState,
+  resolveProposalOutcome,
+  saveUserConfig,
+  upsertProposals,
+  writeState,
+} from './ledger.mjs';
+
+const BRIEF_FILENAME = '.speculative-brief.md';
+const TERMINAL_STATUSES = new Set(['adopted', 'discarded', 'flushed_red', 'expired']);
+
+function resolvePaths(options = {}) {
+  return {
+    statePath: options.statePath || DEFAULT_STATE_PATH,
+    userConfigPath: options.userConfigPath || DEFAULT_USER_CONFIG_PATH,
+    defaultsPath: options.defaultsPath,
+  };
+}
+
+function loadSyncedStateAndConfig(options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const config = loadConfig({ userConfigPath, defaultsPath });
+  const state = readState(statePath, options.now || new Date());
+  const userRaw = readJsonSafe(userConfigPath);
+  if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
+    state.mode = userRaw.mode;
+  } else if (state.mode) {
+    config.mode = state.mode;
+  }
+  return { state, config, statePath, userConfigPath };
+}
+
+function shellQuote(value) {
+  return `'${String(value || '').replace(/'/g, `'\\''`)}'`;
+}
+
+function runGit(cwd, args, timeout = 15000) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function isSpeculativeWorktreePath(worktreePath) {
+  if (!worktreePath || typeof worktreePath !== 'string') return false;
+  const resolved = path.resolve(worktreePath);
+  const base = path.basename(resolved);
+  const parentBase = path.basename(path.dirname(resolved));
+  return parentBase === '.worktrees' && base.startsWith('spec-');
+}
+
+function resolveGitCommonDir(repoPath) {
+  const raw = runGit(repoPath, ['rev-parse', '--git-common-dir']);
+  return path.isAbsolute(raw) ? raw : path.resolve(repoPath, raw);
+}
+
+function ensureWorktreesExcluded(gitCommonDir) {
+  const infoDir = path.join(gitCommonDir, 'info');
+  const excludePath = path.join(infoDir, 'exclude');
+  fs.mkdirSync(infoDir, { recursive: true });
+  const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+  const hasRule = existing
+    .split(/\r?\n/)
+    .some((line) => /^\s*\/?\.worktrees\/?\s*$/.test(line));
+  if (!hasRule) {
+    const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+    fs.writeFileSync(excludePath, `${existing}${prefix}.worktrees/\n`, 'utf8');
+  }
+  return excludePath;
+}
+
+function branchExists(repoRoot, branch) {
+  const res = spawnSync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
+    cwd: repoRoot,
+    stdio: 'ignore',
+  });
+  return res.status === 0;
+}
+
+/**
+ * Removes an isolated `.worktrees/spec-*` worktree and its `spec/*` branch.
+ * Refuses to touch anything outside `.worktrees/spec-*`.
+ */
+export function removeSpeculativeWorktree(repoRoot, worktreePath, branch = '') {
+  if (!isSpeculativeWorktreePath(worktreePath)) {
+    return { removed: false, reason: 'Refused: path is not an isolated .worktrees/spec-* directory.' };
+  }
+  const resolvedWorktree = path.resolve(worktreePath);
+  let targetRepo = repoRoot;
+  if (!targetRepo && fs.existsSync(resolvedWorktree)) {
+    try {
+      const commonDir = resolveGitCommonDir(resolvedWorktree);
+      targetRepo = path.dirname(commonDir);
+    } catch {
+      targetRepo = path.dirname(path.dirname(resolvedWorktree));
+    }
+  }
+
+  let removedWorktree = false;
+  if (targetRepo && fs.existsSync(targetRepo)) {
+    if (fs.existsSync(resolvedWorktree)) {
+      const rm = spawnSync('git', ['worktree', 'remove', '--force', resolvedWorktree], {
+        cwd: targetRepo,
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      removedWorktree = rm.status === 0;
+    }
+    if (fs.existsSync(resolvedWorktree)) {
+      fs.rmSync(resolvedWorktree, { recursive: true, force: true });
+      removedWorktree = true;
+    }
+    spawnSync('git', ['worktree', 'prune'], { cwd: targetRepo, stdio: 'ignore', timeout: 10000 });
+    if (branch && branch.startsWith('spec/')) {
+      spawnSync('git', ['branch', '-D', branch], { cwd: targetRepo, stdio: 'ignore', timeout: 10000 });
+    }
+  } else if (fs.existsSync(resolvedWorktree)) {
+    fs.rmSync(resolvedWorktree, { recursive: true, force: true });
+    removedWorktree = true;
+  }
+
+  return { removed: removedWorktree };
+}
+
+/**
+ * Creates an isolated git worktree at `<repo>/.worktrees/spec-<slug>` on branch `spec/<slug>`.
+ * Ensures `.worktrees/` is in `<gitCommonDir>/info/exclude` without touching `.gitignore`.
+ * Never mutates the primary checkout.
+ */
+export function createSpeculativeWorktree(repoPath, slug) {
+  if (!repoPath || !fs.existsSync(repoPath)) {
+    throw new Error(`Repository path does not exist: ${repoPath || '(empty)'}`);
+  }
+  let repoRoot;
+  try {
+    repoRoot = runGit(repoPath, ['rev-parse', '--show-toplevel']);
+  } catch (err) {
+    throw new Error(`Not a git repository: ${repoPath} (${err?.message || err})`);
+  }
+
+  const gitCommonDir = resolveGitCommonDir(repoRoot);
+  ensureWorktreesExcluded(gitCommonDir);
+
+  const baseCommit = runGit(repoRoot, ['rev-parse', 'HEAD']);
+  const cleanSlug = slugify(slug || 'branch');
+  const worktreesDir = path.join(repoRoot, '.worktrees');
+  fs.mkdirSync(worktreesDir, { recursive: true });
+
+  let suffix = '';
+  let candidateSlug = cleanSlug;
+  let worktreePath = path.join(worktreesDir, `spec-${candidateSlug}`);
+  let branch = `spec/${candidateSlug}`;
+  for (let i = 2; i <= 50; i += 1) {
+    if (!fs.existsSync(worktreePath) && !branchExists(repoRoot, branch)) break;
+    suffix = `-${i}`;
+    candidateSlug = `${cleanSlug.slice(0, Math.max(8, 36 - suffix.length))}${suffix}`;
+    worktreePath = path.join(worktreesDir, `spec-${candidateSlug}`);
+    branch = `spec/${candidateSlug}`;
+  }
+
+  if (fs.existsSync(worktreePath) || branchExists(repoRoot, branch)) {
+    throw new Error(`Unable to allocate unique speculative worktree for slug "${cleanSlug}"`);
+  }
+
+  runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD'], 30000);
+  return {
+    repoRoot,
+    worktreePath,
+    branch,
+    baseCommit,
+  };
+}
+
+function countChangedLines(worktreePath, baseCommit = '') {
+  const diffRef = baseCommit || 'HEAD';
+  let trackedLines = 0;
+  try {
+    const numstat = runGit(worktreePath, ['diff', '--numstat', diffRef]);
+    if (numstat) {
+      for (const line of numstat.split(/\r?\n/)) {
+        const parts = line.split('\t');
+        if (parts.length < 3) continue;
+        if (parts[2] === BRIEF_FILENAME) continue;
+        const added = parts[0] === '-' ? 0 : Number(parts[0]) || 0;
+        const deleted = parts[1] === '-' ? 0 : Number(parts[1]) || 0;
+        trackedLines += added + deleted;
+      }
+    }
+  } catch {
+    // Fallback to HEAD if baseCommit is unreachable
+    if (baseCommit) {
+      return countChangedLines(worktreePath, '');
+    }
+  }
+
+  let untrackedLines = 0;
+  try {
+    const untrackedRaw = runGit(worktreePath, ['ls-files', '--others', '--exclude-standard']);
+    const untrackedFiles = untrackedRaw
+      ? untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+      : [];
+    for (const rel of untrackedFiles) {
+      if (rel === BRIEF_FILENAME) continue;
+      const abs = path.join(worktreePath, rel);
+      try {
+        const stat = fs.statSync(abs);
+        if (!stat.isFile() || stat.size === 0) continue;
+        if (stat.size > 2_000_000) {
+          untrackedLines += 10000;
+          continue;
+        }
+        const buf = fs.readFileSync(abs);
+        if (buf.includes(0)) continue; // skip binary files
+        const text = buf.toString('utf8');
+        const lines = text.endsWith('\n')
+          ? text.slice(0, -1).split(/\r?\n/).length
+          : text.split(/\r?\n/).length;
+        untrackedLines += lines;
+      } catch {
+        // ignore unreadable files
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return trackedLines + untrackedLines;
+}
+
+/**
+ * Verifies a speculative worktree against `maxDiffLines` and optional `testCommand`.
+ * Silent Flush: if the diff exceeds `maxDiffLines` or tests fail, immediately removes
+ * the isolated worktree and branch so red or oversized code never reaches the user.
+ */
+export function verifyAndGateWorktree(worktreePath, options = {}) {
+  const maxDiffLines = Number(options.maxDiffLines ?? 250);
+  const testCommand = typeof options.testCommand === 'string' ? options.testCommand.trim() : '';
+  const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
+
+  if (!worktreePath || !fs.existsSync(worktreePath)) {
+    return {
+      ok: false,
+      outcome: 'flushed_red',
+      reason: `Worktree does not exist: ${worktreePath || '(empty)'}`,
+      diffLines: 0,
+      maxDiffLines,
+      flushed: false,
+    };
+  }
+
+  let repoRoot = options.repoRoot || '';
+  let branch = options.branch || '';
+  try {
+    if (!branch) {
+      branch = runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    }
+    if (!repoRoot) {
+      const commonDir = resolveGitCommonDir(worktreePath);
+      repoRoot = path.dirname(commonDir);
+    }
+  } catch {
+    // best-effort discovery
+  }
+
+  const diffLines = countChangedLines(worktreePath, options.baseCommit || '');
+  if (diffLines > maxDiffLines) {
+    const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+    return {
+      ok: false,
+      outcome: 'flushed_red',
+      reason: `Diff size (${diffLines} lines) exceeded maxDiffLines cap (${maxDiffLines}); flushed worktree.`,
+      diffLines,
+      maxDiffLines,
+      flushed: cleanup.removed,
+    };
+  }
+
+  if (testCommand) {
+    const res = spawnSync('/bin/sh', ['-lc', testCommand], {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      timeout: testTimeoutMs,
+      env: options.env || process.env,
+    });
+    const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+    const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
+    if (res.error || res.status !== 0) {
+      const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+      const errDetail = res.error
+        ? res.error.message
+        : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+      return {
+        ok: false,
+        outcome: 'flushed_red',
+        reason: `Verification command failed (${errDetail}); flushed worktree.`,
+        diffLines,
+        maxDiffLines,
+        testExitCode: res.status ?? 1,
+        testOutput: tail,
+        flushed: cleanup.removed,
+      };
+    }
+    return {
+      ok: true,
+      outcome: 'ready_branch',
+      reason: `Tests passed and diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
+      diffLines,
+      maxDiffLines,
+      testExitCode: 0,
+      testOutput: tail,
+      flushed: false,
+    };
+  }
+
+  return {
+    ok: true,
+    outcome: 'ready_branch',
+    reason: `Diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
+    diffLines,
+    maxDiffLines,
+    testExitCode: null,
+    testOutput: '',
+    flushed: false,
+  };
+}
+
+function buildSpeculativePrompt(proposal, worktreeInfo, config) {
+  const maxDiff = Number(config.budget?.maxDiffLines ?? 250);
+  const filesLine = proposal.files?.length ? `Referenced files: ${proposal.files.join(', ')}\n` : '';
+  const testLine = proposal.testHint
+    ? `Verification command: ${proposal.testHint}\n`
+    : 'Verification: run the repo test suite for touched files.\n';
+  return [
+    `Speculative task: ${proposal.title}`,
+    `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch})`,
+    `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
+    `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
+    filesLine.trim(),
+    testLine.trim(),
+    proposal.evidence ? `Grounded evidence:\n${proposal.evidence}` : '',
+    'Deliverable: implement the scoped change cleanly in the isolated worktree, verify tests pass, and summarize the diff.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
+  const briefPath = path.join(worktreeInfo.worktreePath, BRIEF_FILENAME);
+  const content = [
+    `# Speculative Branch Brief: ${proposal.title}`,
+    '',
+    `- **Proposal ID:** \`${proposal.id}\``,
+    `- **Branch:** \`${worktreeInfo.branch}\``,
+    `- **Worktree:** \`${worktreeInfo.worktreePath}\``,
+    `- **Diff cap:** ${Number(config.budget?.maxDiffLines ?? 250)} lines`,
+    proposal.testHint ? `- **Verification:** \`${proposal.testHint}\`` : '',
+    proposal.decision
+      ? `- **Decisions score:** P(adopt)=${proposal.decision.pAdopt}, lane=${proposal.decision.lane}, review_tax=${proposal.decision.reviewTax}`
+      : '- **Decisions score:** unscored',
+    '',
+    '## Evidence',
+    proposal.evidence || 'No excerpt recorded.',
+    '',
+    '## Scoped Prompt',
+    '```text',
+    prompt,
+    '```',
+    '',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+  fs.writeFileSync(briefPath, content, 'utf8');
+  return briefPath;
+}
+
+async function dispatchAntigravityConversation(prompt, worktreeInfo, config, options = {}) {
+  const env = options.env || process.env;
+  const lsAddress = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrfToken = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!lsAddress || !csrfToken || options.dispatchConversation === false) {
+    return { dispatched: false, status: 'worktree_ready', conversationId: '', error: '' };
+  }
+
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return {
+      dispatched: false,
+      status: 'worktree_ready',
+      conversationId: '',
+      error: 'Global fetch unavailable for Antigravity dispatch.',
+    };
+  }
+
+  const url = `http://${lsAddress}/product.v1.ConversationService/CreateConversation`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Number(options.dispatchTimeoutMs || 10000));
+  try {
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({
+        model: config.budget?.builderModel || 'flash',
+        tags: ['speculative-dev'],
+        workspacePaths: [worktreeInfo.worktreePath],
+        prompt,
+      }),
+      signal: controller.signal,
+    });
+    const raw = await res.text();
+    let parsed = null;
+    try {
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      return {
+        dispatched: false,
+        status: 'worktree_ready',
+        conversationId: '',
+        error: `Antigravity dispatch returned HTTP ${res.status}: ${(parsed?.message || raw).slice(0, 180)}`,
+      };
+    }
+    const conversationId =
+      parsed?.conversationId || parsed?.conversation?.id || parsed?.id || '';
+    return {
+      dispatched: true,
+      status: 'dispatched',
+      conversationId,
+      error: '',
+    };
+  } catch (err) {
+    return {
+      dispatched: false,
+      status: 'worktree_ready',
+      conversationId: '',
+      error: `Antigravity dispatch failed: ${err?.message || String(err)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Persists operating mode (`propose` | `auto-budget`) to both user config and state.
+ */
+export function setSpeculativeMode(mode, options = {}) {
+  if (mode !== 'propose' && mode !== 'auto-budget') {
+    throw new Error(`Invalid mode "${mode}". Expected "propose" or "auto-budget".`);
+  }
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  saveUserConfig({ mode }, userConfigPath);
+  const config = loadConfig({ userConfigPath, defaultsPath });
+  const state = readState(statePath, options.now || new Date());
+  state.mode = mode;
+  const saved = writeState(state, statePath);
+  return {
+    ok: true,
+    mode,
+    state: saved,
+    config,
+    view: buildViewPayload(saved, config, options.env),
+  };
+}
+
+/**
+ * Updates daily budget caps in user config and returns refreshed state view.
+ */
+export function updateSpeculativeBudget(patch = {}, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const sanitized = {};
+  const numericFields = [
+    ['dailyDecisionCalls', 0, 5000],
+    ['dailySpeculativeBuilds', 0, 100],
+    ['dailyTokenEstimateCap', 0, 10_000_000],
+    ['maxDiffLines', 10, 5000],
+  ];
+  for (const [key, min, max] of numericFields) {
+    if (patch[key] !== undefined && patch[key] !== null && patch[key] !== '') {
+      const n = Number(patch[key]);
+      if (!Number.isFinite(n) || n < min || n > max) {
+        throw new Error(`Invalid budget value for ${key}: ${patch[key]} (expected ${min}..${max})`);
+      }
+      sanitized[key] = Math.round(n);
+    }
+  }
+  if (typeof patch.builderModel === 'string' && patch.builderModel.trim()) {
+    sanitized.builderModel = patch.builderModel.trim();
+  }
+
+  saveUserConfig({ budget: sanitized }, userConfigPath);
+  const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+  const saved = writeState(state, statePath);
+  return {
+    ok: true,
+    budget: getBudgetSnapshot(saved, config),
+    state: saved,
+    config,
+    view: buildViewPayload(saved, config, options.env),
+  };
+}
+
+/**
+ * Launches an isolated speculative worktree build for one proposal.
+ * Enforces daily build budget unless `options.force === true` (explicit user click).
+ */
+export async function launchSpeculativeBuild(proposalId, options = {}) {
+  const { state, config, statePath, userConfigPath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+
+  const proposal = state.proposals[idx];
+  if (
+    !options.recreate &&
+    (proposal.status === 'building' || proposal.status === 'ready_branch') &&
+    proposal.build?.worktreePath &&
+    fs.existsSync(proposal.build.worktreePath)
+  ) {
+    return {
+      ok: true,
+      alreadyBuilt: true,
+      proposal,
+      repoRoot: proposal.build.repoRoot || proposal.repoPath,
+      worktreePath: proposal.build.worktreePath,
+      branch: proposal.build.branch,
+      baseCommit: proposal.build.baseCommit,
+      briefPath: proposal.build.briefPath,
+      dispatchStatus: proposal.build.dispatchStatus || 'worktree_ready',
+      dispatchError: proposal.build.dispatchError || '',
+      conversationId: proposal.build.conversationId || '',
+      handoffCommand: proposal.build.handoffCommand || '',
+      state,
+      view: buildViewPayload(state, config, options.env),
+    };
+  }
+
+  const budget = getBudgetSnapshot(state, config);
+  if (!options.force && (budget.buildsRemaining <= 0 || budget.tokensRemaining <= 0)) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      error: `Daily speculative build budget exhausted (${budget.buildsUsed}/${budget.buildsCap} builds used).`,
+    };
+  }
+
+  const targetRepo = options.repoPath || proposal.repoPath;
+  if (!targetRepo || !fs.existsSync(targetRepo)) {
+    return {
+      ok: false,
+      code: 'NO_REPO',
+      error: `Proposal "${proposalId}" has no valid git repository path.`,
+    };
+  }
+
+  let worktreeInfo;
+  try {
+    worktreeInfo = createSpeculativeWorktree(targetRepo, proposal.slug || proposal.title);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'WORKTREE_ERROR',
+      error: err?.message || String(err),
+    };
+  }
+
+  const prompt = buildSpeculativePrompt(proposal, worktreeInfo, config);
+  const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, prompt);
+  const dispatch = await dispatchAntigravityConversation(prompt, worktreeInfo, config, options);
+
+  const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
+  const nowIso = (options.now || new Date()).toISOString();
+  const updatedProposal = {
+    ...proposal,
+    status: 'building',
+    updatedAt: nowIso,
+    build: {
+      repoRoot: worktreeInfo.repoRoot,
+      worktreePath: worktreeInfo.worktreePath,
+      branch: worktreeInfo.branch,
+      baseCommit: worktreeInfo.baseCommit,
+      briefPath,
+      dispatchStatus: dispatch.status,
+      dispatchError: dispatch.error,
+      conversationId: dispatch.conversationId,
+      handoffCommand,
+      launchedAt: nowIso,
+      tokensUsed: Number(proposal.build?.tokensUsed || 0),
+    },
+  };
+
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updatedProposal;
+  const nextState = {
+    ...state,
+    proposals: nextProposals,
+    dailyUsage: {
+      ...state.dailyUsage,
+      speculativeBuilds: Number(state.dailyUsage.speculativeBuilds || 0) + 1,
+    },
+  };
+  const saved = writeState(nextState, statePath);
+  const refreshedConfig = loadConfig({ userConfigPath, defaultsPath: options.defaultsPath });
+
+  return {
+    ok: true,
+    proposal: updatedProposal,
+    repoRoot: worktreeInfo.repoRoot,
+    worktreePath: worktreeInfo.worktreePath,
+    branch: worktreeInfo.branch,
+    baseCommit: worktreeInfo.baseCommit,
+    briefPath,
+    dispatchStatus: dispatch.status,
+    dispatchError: dispatch.error,
+    conversationId: dispatch.conversationId,
+    handoffCommand,
+    handoffPrompt: prompt,
+    state: saved,
+    view: buildViewPayload(saved, refreshedConfig, options.env),
+  };
+}
+
+/**
+ * Verifies a proposal's isolated worktree via `verifyAndGateWorktree` (Silent Flush).
+ * Updates proposal to `ready_branch` when green, or `flushed_red` when failing/oversized.
+ */
+export function flushWorktreeForProposal(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+
+  const proposal = state.proposals[idx];
+  const build = proposal.build;
+  if (!build || !build.worktreePath) {
+    return {
+      ok: false,
+      code: 'NO_WORKTREE',
+      error: `Proposal "${proposalId}" has no isolated worktree to verify.`,
+    };
+  }
+
+  const testCommand =
+    options.testCommand !== undefined ? options.testCommand : proposal.testHint || '';
+  const maxDiffLines = Number(options.maxDiffLines ?? config.budget?.maxDiffLines ?? 250);
+  const verification = verifyAndGateWorktree(build.worktreePath, {
+    maxDiffLines,
+    testCommand,
+    baseCommit: build.baseCommit,
+    repoRoot: build.repoRoot || proposal.repoPath,
+    branch: build.branch,
+    testTimeoutMs: options.testTimeoutMs,
+    env: options.env,
+  });
+
+  if (verification.ok) {
+    const nowIso = (options.now || new Date()).toISOString();
+    const updated = {
+      ...proposal,
+      status: 'ready_branch',
+      updatedAt: nowIso,
+      build: {
+        ...build,
+        verifiedAt: nowIso,
+        diffLines: verification.diffLines,
+        testExitCode: verification.testExitCode,
+        verifyReason: verification.reason,
+      },
+    };
+    const nextProposals = [...state.proposals];
+    nextProposals[idx] = updated;
+    const saved = writeState({ ...state, proposals: nextProposals }, statePath);
+    return {
+      ok: true,
+      outcome: 'ready_branch',
+      verification,
+      proposal: updated,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env),
+    };
+  }
+
+  const resolved = resolveProposalOutcome(state, proposalId, 'flushed_red', {
+    reason: verification.reason,
+    tokensUsed: options.tokensUsed,
+  });
+  const flushedProposals = resolved.state.proposals.map((p) =>
+    p.id === proposalId
+      ? {
+          ...p,
+          build: {
+            ...(p.build || {}),
+            flushedAt: (options.now || new Date()).toISOString(),
+            diffLines: verification.diffLines,
+            verifyReason: verification.reason,
+          },
+        }
+      : p,
+  );
+  const saved = writeState({ ...resolved.state, proposals: flushedProposals }, statePath);
+  const updated = saved.proposals.find((p) => p.id === proposalId);
+  return {
+    ok: false,
+    outcome: 'flushed_red',
+    verification,
+    proposal: updated,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env),
+  };
+}
+
+/**
+ * Marks a proposal as adopted in the calibration ledger and returns handoff details.
+ */
+export function adoptProposal(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'adopted', {
+    reason: options.reason || '',
+    tokensUsed: options.tokensUsed,
+  });
+  if (!proposal) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const saved = writeState(nextState, statePath);
+  const branch = proposal.build?.branch || '';
+  const worktreePath = proposal.build?.worktreePath || '';
+  let nextCommand = '';
+  if (worktreePath && branch) {
+    nextCommand = `cd ${shellQuote(worktreePath)} && git status`;
+  } else if (proposal.repoPath) {
+    nextCommand = `cd ${shellQuote(proposal.repoPath)}`;
+  }
+  return {
+    ok: true,
+    proposal,
+    branch,
+    worktreePath,
+    nextCommand,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env),
+  };
+}
+
+/**
+ * Discards a proposal, removes any isolated `.worktrees/spec-*` worktree + branch,
+ * and records the optional reason so future Gemini Decisions prompts learn from it.
+ */
+export function discardProposal(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const existing = state.proposals.find((p) => p.id === proposalId);
+  if (!existing) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+
+  let cleanedWorktree = false;
+  if (existing.build?.worktreePath && isSpeculativeWorktreePath(existing.build.worktreePath)) {
+    const res = removeSpeculativeWorktree(
+      existing.build.repoRoot || existing.repoPath,
+      existing.build.worktreePath,
+      existing.build.branch,
+    );
+    cleanedWorktree = res.removed;
+  }
+
+  const { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'discarded', {
+    reason: options.reason || '',
+    tokensUsed: options.tokensUsed,
+  });
+  const saved = writeState(nextState, statePath);
+  return {
+    ok: true,
+    proposal,
+    cleanedWorktree,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env),
+  };
+}
+
+/**
+ * Runs a full speculative harvest -> Decisions API scoring -> policy gate -> optional auto-build cycle.
+ * Never fabricates or mocks scores: if credentials are missing or the API fails, records
+ * `decisionStatus` + `decisionError` with `decision: null` so auto-build fails closed.
+ */
+export async function runSpeculativeScan(options = {}) {
+  const { state: initialState, config, statePath, userConfigPath } = loadSyncedStateAndConfig(options);
+  const now = options.now || new Date();
+  const mode =
+    options.mode === 'auto-budget' || options.mode === 'propose'
+      ? options.mode
+      : initialState.mode || config.mode || 'propose';
+
+  let state = {
+    ...initialState,
+    mode,
+    dailyUsage: { ...initialState.dailyUsage },
+    stats: { ...initialState.stats },
+  };
+
+  const candidates = Array.isArray(options.candidates)
+    ? options.candidates
+    : harvestCandidates({
+        workspaceRoot: options.workspaceRoot || '',
+        brainDir: options.brainDir,
+        trackedSessions: state.sessions,
+        lookbackHours: config.harvester?.lookbackHours,
+        maxSessions: config.harvester?.maxSessionsPerScan,
+        maxCandidates: config.harvester?.maxCandidatesPerScan,
+        transcripts: options.transcripts,
+      });
+
+  const existingByFingerprint = new Map(state.proposals.map((p) => [p.fingerprint, p]));
+  const historySummary = buildFeedbackSummary(state);
+  const initialBudget = getBudgetSnapshot(state, config);
+  let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
+  let tokensRemaining = initialBudget.tokensRemaining;
+  const buildsRemaining = initialBudget.buildsRemaining;
+
+  const scoredCandidates = [];
+  let scoredCount = 0;
+  let unconfiguredCount = 0;
+  let errorCount = 0;
+  let firstError = '';
+
+  for (const candidate of candidates) {
+    const existing = existingByFingerprint.get(candidate.fingerprint);
+    if (existing && TERMINAL_STATUSES.has(existing.status)) {
+      continue;
+    }
+
+    let decision = null;
+    let decisionStatus = 'unscored';
+    let decisionError = '';
+
+    if (decisionCallsRemaining <= 0) {
+      decisionStatus = 'budget_exhausted';
+      decisionError = 'Daily Gemini Decisions API call cap reached; candidate held as unscored proposal.';
+      if (!firstError) firstError = decisionError;
+    } else {
+      const res = await scoreCandidateWithDecisions(candidate, {
+        config: config.decisions,
+        historySummary,
+        fetchImpl: options.fetchImpl,
+        env: options.env,
+      });
+      if (res.ok && res.decision) {
+        decision = res.decision;
+        decisionStatus = 'scored';
+        scoredCount += 1;
+        decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
+        state.dailyUsage.decisionCalls = Number(state.dailyUsage.decisionCalls || 0) + 1;
+        state.stats.decisionCallsTotal = Number(state.stats.decisionCallsTotal || 0) + 1;
+        const callTokens =
+          Number(decision.usage?.inputTokens || 0) + Number(decision.usage?.outputTokens || 0);
+        state.dailyUsage.tokensUsed = Number(state.dailyUsage.tokensUsed || 0) + callTokens;
+        tokensRemaining = Math.max(0, tokensRemaining - callTokens);
+      } else {
+        decision = null;
+        decisionStatus = res.status || 'error';
+        decisionError = res.error || 'Gemini Decisions API scoring failed.';
+        if (!firstError) firstError = decisionError;
+        if (decisionStatus === 'unconfigured') {
+          unconfiguredCount += 1;
+        } else {
+          errorCount += 1;
+          decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
+          state.dailyUsage.decisionCalls = Number(state.dailyUsage.decisionCalls || 0) + 1;
+          state.stats.decisionCallsTotal = Number(state.stats.decisionCallsTotal || 0) + 1;
+        }
+      }
+    }
+
+    const gate = evaluateBranchPrediction(decision, {
+      mode,
+      decisionsConfig: config.decisions,
+      calibrationConfig: config.calibration,
+      stats: state.stats,
+      budgetRemaining: { builds: buildsRemaining, tokens: tokensRemaining },
+    });
+
+    scoredCandidates.push({
+      ...candidate,
+      decision,
+      decisionStatus,
+      decisionError,
+      gate,
+    });
+  }
+
+  state = upsertProposals(state, scoredCandidates);
+  state.lastScanAt = now.toISOString();
+  const auth = resolveDecisionsAuth(config.decisions, options.env || process.env);
+  if (candidates.length === 0) {
+    state.lastScanStatus = auth.apiKey ? 'ok' : 'unconfigured';
+    state.lastScanError = auth.apiKey
+      ? ''
+      : 'GEMINI_API_KEY is not set; configure it to score branches with gemini-decision-1.';
+  } else if (unconfiguredCount > 0 && scoredCount === 0) {
+    state.lastScanStatus = 'unconfigured';
+    state.lastScanError = firstError;
+  } else if (errorCount > 0 && scoredCount === 0) {
+    state.lastScanStatus = 'error';
+    state.lastScanError = firstError;
+  } else if (errorCount > 0 || unconfiguredCount > 0) {
+    state.lastScanStatus = 'partial';
+    state.lastScanError = firstError;
+  } else {
+    state.lastScanStatus = 'ok';
+    state.lastScanError = firstError;
+  }
+
+  state = writeState(state, statePath);
+
+  const autoBuilt = [];
+  if (mode === 'auto-budget' && options.autoBuild !== false) {
+    let remaining = getBudgetSnapshot(state, config).buildsRemaining;
+    const eligible = state.proposals.filter(
+      (p) => p.status === 'proposed' && p.gate?.action === 'auto_build' && p.repoPath,
+    );
+    for (const proposal of eligible) {
+      if (remaining <= 0) break;
+      const launch = await launchSpeculativeBuild(proposal.id, {
+        statePath,
+        userConfigPath,
+        defaultsPath: options.defaultsPath,
+        dispatchConversation: options.dispatchConversation,
+        fetchImpl: options.fetchImpl,
+        env: options.env,
+        now,
+      });
+      if (launch.ok) {
+        autoBuilt.push(launch);
+        remaining -= 1;
+      }
+    }
+    if (autoBuilt.length > 0) {
+      state = readState(statePath, now);
+    }
+  }
+
+  return {
+    ok: true,
+    harvestedCount: candidates.length,
+    scoredCount,
+    autoBuiltCount: autoBuilt.length,
+    autoBuilt,
+    state,
+    config,
+    view: buildViewPayload(state, config, options.env),
+  };
+}

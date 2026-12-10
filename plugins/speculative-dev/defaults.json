@@ -1,0 +1,32 @@
+{
+  "mode": "propose",
+  "port": 4778,
+  "decisions": {
+    "model": "gemini-decision-1",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta/decisions",
+    "timeoutMs": 15000,
+    "minProposeConfidence": 0.45,
+    "minAutoConfidence": 0.78,
+    "maxAutoReviewTax": 1.25
+  },
+  "budget": {
+    "dailyDecisionCalls": 40,
+    "dailySpeculativeBuilds": 2,
+    "dailyTokenEstimateCap": 150000,
+    "maxDiffLines": 250,
+    "builderModel": "flash"
+  },
+  "calibration": {
+    "priorAlpha": 2,
+    "priorBeta": 2,
+    "minResolvedForThrottle": 5,
+    "minHitRateForAuto": 0.35
+  },
+  "harvester": {
+    "maxSessionsPerScan": 12,
+    "maxCandidatesPerScan": 6,
+    "lookbackHours": 72,
+    "scanCooldownMinutes": 15,
+    "autoScanOnStop": true
+  }
+}

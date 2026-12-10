@@ -44,6 +44,12 @@
       "source": "./plugins/weekly-agent-telemetry",
       "description": "Local Antigravity session telemetry, 6-dimension A-F weekly grading report, and before/after FIX_LINEAGE_EVALUATION attribution for spec/hook/shell changes.",
       "version": "1.0.0"
+    },
+    {
+      "name": "speculative-dev",
+      "source": "./plugins/speculative-dev",
+      "description": "Speculative branch prediction and isolated worktree inbox powered by Gemini Decisions API (gemini-decision-1), with propose-only default, auto-budget toggle, Beta-Binomial calibration throttling, Silent Flush gate, and Right Auxiliary Pane sidecar.",
+      "version": "1.0.0"
     }
   ]
 }

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="#0F172A" stroke="#38BDF8" stroke-width="4"/>
+  <!-- Main trunk -->
+  <path d="M40 94V36" stroke="#E2E8F0" stroke-width="7" stroke-linecap="round"/>
+  <!-- Verified speculative branch -->
+  <path d="M40 72C40 54 84 58 84 40" stroke="#10B981" stroke-width="7" stroke-linecap="round"/>
+  <!-- Secondary dashed proposal branch -->
+  <path d="M40 84C54 84 68 80 84 80" stroke="#64748B" stroke-width="5" stroke-linecap="round" stroke-dasharray="6 8"/>
+  <!-- Nodes -->
+  <circle cx="40" cy="94" r="8" fill="#E2E8F0"/>
+  <circle cx="40" cy="36" r="8" fill="#38BDF8"/>
+  <circle cx="84" cy="40" r="10" fill="#10B981"/>
+  <path d="M79.5 40.2l3 3.1 6-6.2" stroke="#0F172A" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="84" cy="80" r="6" fill="#0F172A" stroke="#94A3B8" stroke-width="3.5"/>
+</svg>

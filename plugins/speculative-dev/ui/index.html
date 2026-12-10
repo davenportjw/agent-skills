@@ -1,0 +1,1235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Speculative Dev</title>
+  <script src="/preload.js"></script>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      /* Raw color tokens */
+      --bg-light: #f8f9fa;
+      --bg-dark: #13151a;
+      --surface-light: #ffffff;
+      --surface-dark: #1c1f26;
+      --surface-subtle-light: #f1f3f4;
+      --surface-subtle-dark: #252932;
+      --fg-light: #1f2328;
+      --fg-dark: #e6edf3;
+      --muted-light: #59636e;
+      --muted-dark: #9aa4b2;
+      --border-light: #dadce0;
+      --border-dark: #303642;
+      --accent-light: #1a73e8;
+      --accent-dark: #6ea8fe;
+      --accent-fg-light: #ffffff;
+      --accent-fg-dark: #0b1220;
+      --ok-light: #137333;
+      --ok-dark: #6dd58c;
+      --ok-bg-light: #e6f4ea;
+      --ok-bg-dark: rgba(109, 213, 140, 0.14);
+      --warn-light: #b06000;
+      --warn-dark: #fdd663;
+      --warn-bg-light: #fef7e0;
+      --warn-bg-dark: rgba(253, 214, 99, 0.14);
+      --err-light: #c5221f;
+      --err-dark: #f28b82;
+      --err-bg-light: #fce8e6;
+      --err-bg-dark: rgba(242, 139, 130, 0.14);
+      --focus-light: #1a73e8;
+      --focus-dark: #8ab4f8;
+
+      /* Fallback defaults for browsers without light-dark() */
+      --fallback-bg: var(--bg-light);
+      --fallback-surface: var(--surface-light);
+      --fallback-subtle: var(--surface-subtle-light);
+      --fallback-fg: var(--fg-light);
+      --fallback-muted: var(--muted-light);
+      --fallback-border: var(--border-light);
+      --fallback-accent: var(--accent-light);
+      --fallback-accent-fg: var(--accent-fg-light);
+      --fallback-ok: var(--ok-light);
+      --fallback-ok-bg: var(--ok-bg-light);
+      --fallback-warn: var(--warn-light);
+      --fallback-warn-bg: var(--warn-bg-light);
+      --fallback-err: var(--err-light);
+      --fallback-err-bg: var(--err-bg-light);
+      --fallback-focus: var(--focus-light);
+
+      @media (prefers-color-scheme: dark) {
+        --fallback-bg: var(--bg-dark);
+        --fallback-surface: var(--surface-dark);
+        --fallback-subtle: var(--surface-subtle-dark);
+        --fallback-fg: var(--fg-dark);
+        --fallback-muted: var(--muted-dark);
+        --fallback-border: var(--border-dark);
+        --fallback-accent: var(--accent-dark);
+        --fallback-accent-fg: var(--accent-fg-dark);
+        --fallback-ok: var(--ok-dark);
+        --fallback-ok-bg: var(--ok-bg-dark);
+        --fallback-warn: var(--warn-dark);
+        --fallback-warn-bg: var(--warn-bg-dark);
+        --fallback-err: var(--err-dark);
+        --fallback-err-bg: var(--err-bg-dark);
+        --fallback-focus: var(--focus-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --fallback-bg: light-dark(var(--bg-light), var(--bg-dark));
+        --fallback-surface: light-dark(var(--surface-light), var(--surface-dark));
+        --fallback-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+        --fallback-fg: light-dark(var(--fg-light), var(--fg-dark));
+        --fallback-muted: light-dark(var(--muted-light), var(--muted-dark));
+        --fallback-border: light-dark(var(--border-light), var(--border-dark));
+        --fallback-accent: light-dark(var(--accent-light), var(--accent-dark));
+        --fallback-accent-fg: light-dark(var(--accent-fg-light), var(--accent-fg-dark));
+        --fallback-ok: light-dark(var(--ok-light), var(--ok-dark));
+        --fallback-ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
+        --fallback-warn: light-dark(var(--warn-light), var(--warn-dark));
+        --fallback-warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
+        --fallback-err: light-dark(var(--err-light), var(--err-dark));
+        --fallback-err-bg: light-dark(var(--err-bg-light), var(--err-bg-dark));
+        --fallback-focus: light-dark(var(--focus-light), var(--focus-dark));
+      }
+
+      /* Integrate Antigravity AUX_PANE theme tokens when present */
+      --ui-bg: var(--background, var(--fallback-bg));
+      --ui-card: var(--card, var(--fallback-surface));
+      --ui-subtle: var(--secondary, var(--fallback-subtle));
+      --ui-fg: var(--foreground, var(--fallback-fg));
+      --ui-muted: var(--muted-foreground, var(--fallback-muted));
+      --ui-border: var(--border, var(--fallback-border));
+      --ui-accent: var(--fallback-accent);
+      --ui-accent-fg: var(--fallback-accent-fg);
+      --ui-ok: var(--fallback-ok);
+      --ui-ok-bg: var(--fallback-ok-bg);
+      --ui-warn: var(--fallback-warn);
+      --ui-warn-bg: var(--fallback-warn-bg);
+      --ui-err: var(--fallback-err);
+      --ui-err-bg: var(--fallback-err-bg);
+      --ui-focus: var(--fallback-focus);
+
+      accent-color: var(--ui-accent);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .canvas {
+      max-width: 720px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--ui-border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .sync-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .sync-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ui-ok);
+      flex-shrink: 0;
+    }
+
+    .sync-dot[data-state="offline"] {
+      background: var(--ui-warn);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Native accessible switch control with progressive fallback for Chromium/Firefox */
+    .mode-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-fg);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    input[type="checkbox"][switch] {
+      accent-color: var(--ui-accent);
+      margin: 0;
+      cursor: pointer;
+    }
+
+    input[type="checkbox"][switch]:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 3px;
+    }
+
+    input[type="checkbox"][switch].is-switch-fallback {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 34px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--ui-border);
+      position: relative;
+      vertical-align: middle;
+      flex-shrink: 0;
+      border: 1px solid transparent;
+    }
+
+    input[type="checkbox"][switch].is-switch-fallback::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    }
+
+    input[type="checkbox"][switch].is-switch-fallback:checked {
+      background: var(--ui-accent);
+    }
+
+    input[type="checkbox"][switch].is-switch-fallback:checked::after {
+      transform: translateX(14px);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      input[type="checkbox"][switch].is-switch-fallback,
+      input[type="checkbox"][switch].is-switch-fallback::after {
+        transition: background-color 0.16s ease, transform 0.16s ease;
+      }
+    }
+
+    button {
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--ui-subtle);
+    }
+
+    button:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 2px;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    button.primary {
+      background: var(--ui-accent);
+      color: var(--ui-accent-fg);
+      border-color: transparent;
+    }
+
+    button.primary:hover:not(:disabled) {
+      filter: brightness(1.06);
+      background: var(--ui-accent);
+    }
+
+    button.danger {
+      color: var(--ui-err);
+    }
+
+    .summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 12px;
+      font-size: 12px;
+      color: var(--ui-muted);
+    }
+
+    .notice {
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+      font-size: 12px;
+    }
+
+    .notice.error {
+      background: var(--ui-err-bg);
+      color: var(--ui-err);
+    }
+
+    .notice.info {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    .notice[hidden] {
+      display: none;
+    }
+
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card {
+      background: var(--ui-card);
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      word-break: break-word;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    .pill.ready {
+      background: var(--ui-ok-bg);
+      color: var(--ui-ok);
+    }
+
+    .pill.building {
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+    }
+
+    .pill.unscored {
+      background: var(--ui-subtle);
+      color: var(--ui-muted);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Native details/summary disclosure per Modern Web Guidance */
+    details {
+      border-top: 1px solid var(--ui-border);
+      padding-top: 8px;
+    }
+
+    details.panel {
+      background: var(--ui-card);
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    summary::-webkit-details-marker {
+      display: none;
+    }
+
+    summary:hover {
+      color: var(--ui-fg);
+    }
+
+    summary:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    summary::before {
+      content: "";
+      inline-size: 10px;
+      block-size: 10px;
+      flex-shrink: 0;
+      background-color: currentColor;
+      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+
+    details[open] > summary::before {
+      rotate: 0deg;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      summary::before {
+        transition: rotate 0.18s ease;
+      }
+      details::details-content {
+        transition: block-size 0.22s ease, content-visibility 0.22s ease;
+        transition-behavior: allow-discrete;
+      }
+    }
+
+    details::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    details:not([open])::details-content {
+      block-size: 0;
+    }
+
+    .detail-body {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .evidence-box {
+      margin: 0;
+      padding: 8px;
+      border-radius: 6px;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 6px 12px;
+    }
+
+    .kv-item {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .kv-label {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .kv-val {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .lane-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .lane-row {
+      display: grid;
+      grid-template-columns: 92px 1fr 38px;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bar-track {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--ui-subtle);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--ui-accent);
+    }
+
+    .budget-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px;
+      align-items: end;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .field input {
+      font: inherit;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      width: 100%;
+    }
+
+    .field input:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 1px;
+    }
+
+    .empty-state {
+      padding: 20px 14px;
+      text-align: center;
+      border: 1px dashed var(--ui-border);
+      border-radius: 10px;
+      color: var(--ui-muted);
+      font-size: 12.5px;
+    }
+
+    .resolved-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .resolved-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 11.5px;
+      padding-top: 6px;
+      border-top: 1px solid var(--ui-border);
+    }
+
+    .resolved-title {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .resolved-outcome {
+      color: var(--ui-muted);
+      flex-shrink: 0;
+    }
+
+    dialog {
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      padding: 14px;
+      width: min(360px, calc(100vw - 24px));
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.45);
+    }
+
+    .dialog-title {
+      margin: 0 0 6px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <main class="canvas">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Speculative Dev</h1>
+        <span class="sync-status" id="sync-status" aria-live="polite">
+          <span class="sync-dot" id="sync-dot" data-state="synced"></span>
+          <span id="sync-label">Connecting</span>
+        </span>
+      </div>
+      <div class="controls">
+        <label class="mode-toggle" for="mode-switch">
+          <input id="mode-switch" type="checkbox" switch>
+          <span>Auto-build</span>
+        </label>
+        <button id="btn-scan" class="primary" type="button">Scan now</button>
+      </div>
+    </header>
+
+    <div class="summary-bar">
+      <span id="mode-summary">Propose only — reviews ideas before touching code</span>
+      <span id="budget-inline" class="mono">0/2 builds · 0/40 calls</span>
+    </div>
+
+    <div id="api-notice" class="notice" role="status" hidden></div>
+    <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
+
+    <section aria-label="Speculative proposals">
+      <div id="proposals-list" class="list"></div>
+    </section>
+
+    <details class="panel" data-detail-key="budget-settings">
+      <summary>Budget &amp; calibration</summary>
+      <div class="detail-body">
+        <div class="kv-grid" id="calibration-grid"></div>
+        <form id="budget-form" class="budget-form">
+          <label class="field">
+            Daily builds
+            <input id="cap-builds" name="dailySpeculativeBuilds" type="number" min="0" max="100" required>
+          </label>
+          <label class="field">
+            Decision calls
+            <input id="cap-decisions" name="dailyDecisionCalls" type="number" min="0" max="5000" required>
+          </label>
+          <label class="field">
+            Token cap
+            <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="10000000" step="1000" required>
+          </label>
+          <label class="field">
+            Max diff lines
+            <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
+          </label>
+          <button id="btn-save-budget" type="submit">Save budget</button>
+        </form>
+        <div id="resolved-section" hidden>
+          <div class="kv-label" style="margin-bottom: 4px;">Recent outcomes</div>
+          <ul id="resolved-list" class="resolved-list"></ul>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <dialog id="discard-dialog" aria-labelledby="discard-dialog-title">
+    <form method="dialog" id="discard-form">
+      <h2 id="discard-dialog-title" class="dialog-title">Discard proposal</h2>
+      <p id="discard-target-title" class="meta-row" style="margin: 0 0 10px;"></p>
+      <label class="field">
+        Reason (optional, improves future scoring)
+        <input id="discard-reason" type="text" placeholder="e.g. Already handled, wrong priority" maxlength="160">
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="btn-discard-cancel">Cancel</button>
+        <button type="submit" class="danger" id="btn-discard-confirm">Discard</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    const modeSwitch = document.getElementById('mode-switch');
+    const btnScan = document.getElementById('btn-scan');
+    const syncDot = document.getElementById('sync-dot');
+    const syncLabel = document.getElementById('sync-label');
+    const modeSummary = document.getElementById('mode-summary');
+    const budgetInline = document.getElementById('budget-inline');
+    const apiNotice = document.getElementById('api-notice');
+    const feedbackBanner = document.getElementById('feedback-banner');
+    const proposalsList = document.getElementById('proposals-list');
+    const calibrationGrid = document.getElementById('calibration-grid');
+    const budgetForm = document.getElementById('budget-form');
+    const resolvedSection = document.getElementById('resolved-section');
+    const resolvedList = document.getElementById('resolved-list');
+    const discardDialog = document.getElementById('discard-dialog');
+    const discardForm = document.getElementById('discard-form');
+    const discardTargetTitle = document.getElementById('discard-target-title');
+    const discardReasonInput = document.getElementById('discard-reason');
+    const btnDiscardCancel = document.getElementById('btn-discard-cancel');
+
+    // Progressive switch enhancement for browsers without native <input switch>
+    const supportsNativeSwitch = 'switch' in HTMLInputElement.prototype;
+    if (!supportsNativeSwitch) {
+      modeSwitch.classList.add('is-switch-fallback');
+      modeSwitch.setAttribute('role', 'switch');
+      modeSwitch.setAttribute('aria-checked', String(modeSwitch.checked));
+    }
+
+    let currentView = null;
+    let pendingDiscardId = '';
+    let feedbackTimer = null;
+    let budgetDirty = false;
+    const openDetailsKeys = new Set();
+
+    document.addEventListener('toggle', (ev) => {
+      const el = ev.target;
+      if (!(el instanceof HTMLDetailsElement)) return;
+      const key = el.getAttribute('data-detail-key');
+      if (!key) return;
+      if (el.open) openDetailsKeys.add(key);
+      else openDetailsKeys.delete(key);
+    }, { capture: true });
+
+    for (const input of budgetForm.querySelectorAll('input')) {
+      input.addEventListener('input', () => { budgetDirty = true; });
+    }
+
+    function showFeedback(text, isError = false) {
+      clearTimeout(feedbackTimer);
+      feedbackBanner.textContent = text;
+      feedbackBanner.className = isError ? 'notice error' : 'notice info';
+      feedbackBanner.hidden = false;
+      feedbackTimer = setTimeout(() => {
+        feedbackBanner.hidden = true;
+      }, 6500);
+    }
+
+    function formatPct(value) {
+      if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'n/a';
+      return `${Math.round(Number(value) * 100)}%`;
+    }
+
+    function statusMeta(proposal) {
+      if (proposal.status === 'ready_branch') {
+        return { label: 'Ready branch', cls: 'pill ready' };
+      }
+      if (proposal.status === 'building') {
+        const ds = proposal.build?.dispatchStatus;
+        return {
+          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
+          cls: 'pill building',
+        };
+      }
+      if (!proposal.decision) {
+        return { label: 'Unscored', cls: 'pill unscored' };
+      }
+      return { label: 'Proposed', cls: 'pill' };
+    }
+
+    function el(tag, props = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(props)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'textContent') node.textContent = v;
+        else if (k.startsWith('data-') || k === 'type' || k === 'title') node.setAttribute(k, v);
+        else node[k] = v;
+      }
+      for (const child of children) {
+        if (child === null || child === undefined) continue;
+        node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+      }
+      return node;
+    }
+
+    async function postJson(url, body = {}) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Request failed (${res.status})`);
+      }
+      return data;
+    }
+
+    function buildDecisionBreakdown(proposal) {
+      const wrap = el('div', { className: 'detail-body' });
+      if (proposal.evidence) {
+        wrap.append(el('pre', { className: 'evidence-box', textContent: proposal.evidence }));
+      }
+      if (proposal.decision) {
+        const d = proposal.decision;
+        const g = proposal.gate || {};
+        const kv = el('div', { className: 'kv-grid' }, [
+          el('div', { className: 'kv-item' }, [
+            el('span', { className: 'kv-label', textContent: 'Calibrated P(adopt)' }),
+            el('span', {
+              className: 'kv-val',
+              textContent: `${formatPct(g.effectivePAdopt ?? d.pAdopt)} (raw ${formatPct(d.pAdopt)})`,
+            }),
+          ]),
+          el('div', { className: 'kv-item' }, [
+            el('span', { className: 'kv-label', textContent: 'Review tax (0-3)' }),
+            el('span', { className: 'kv-val', textContent: `${Number(d.reviewTax).toFixed(2)} / 3` }),
+          ]),
+          el('div', { className: 'kv-item' }, [
+            el('span', { className: 'kv-label', textContent: 'Expected value' }),
+            el('span', {
+              className: 'kv-val',
+              textContent:
+                g.expectedValue !== null && g.expectedValue !== undefined
+                  ? `${g.expectedValue >= 0 ? '+' : ''}${Number(g.expectedValue).toFixed(3)}`
+                  : 'n/a',
+            }),
+          ]),
+        ]);
+        wrap.append(kv);
+
+        const probs = d.laneProbabilities || {};
+        const lanes = ['auto_build', 'propose_only', 'skip'];
+        if (lanes.some((k) => typeof probs[k] === 'number')) {
+          const bars = el('div', { className: 'lane-bars' });
+          for (const lane of lanes) {
+            const val = Number(probs[lane] || 0);
+            const fill = el('div', { className: 'bar-fill' });
+            fill.style.width = `${Math.max(0, Math.min(100, Math.round(val * 100)))}%`;
+            bars.append(
+              el('div', { className: 'lane-row' }, [
+                el('span', { textContent: lane }),
+                el('div', { className: 'bar-track' }, [fill]),
+                el('span', { textContent: formatPct(val) }),
+              ]),
+            );
+          }
+          wrap.append(bars);
+        }
+
+        if (g.reason) {
+          wrap.append(el('div', { className: 'meta-row', textContent: g.reason }));
+        }
+      } else if (proposal.decisionError) {
+        wrap.append(el('div', { className: 'meta-row', textContent: proposal.decisionError }));
+      }
+
+      if (proposal.build?.branch) {
+        const lines = [
+          `Branch: ${proposal.build.branch}`,
+          `Worktree: ${proposal.build.worktreePath}`,
+        ];
+        if (typeof proposal.build.diffLines === 'number') {
+          lines.push(`Diff size: ${proposal.build.diffLines} lines`);
+        }
+        if (proposal.build.handoffCommand) {
+          lines.push(`Handoff: ${proposal.build.handoffCommand}`);
+        }
+        if (proposal.build.dispatchError) {
+          lines.push(`Dispatch note: ${proposal.build.dispatchError}`);
+        }
+        wrap.append(el('pre', { className: 'evidence-box', textContent: lines.join('\n') }));
+      }
+
+      if (Array.isArray(proposal.files) && proposal.files.length > 0) {
+        wrap.append(
+          el('div', { className: 'meta-row mono', textContent: `Files: ${proposal.files.join(', ')}` }),
+        );
+      }
+      return wrap;
+    }
+
+    function renderProposalCard(proposal) {
+      const badge = statusMeta(proposal);
+      const pVal = proposal.gate?.effectivePAdopt ?? proposal.decision?.pAdopt ?? null;
+      const metaItems = [];
+      if (proposal.repoName) metaItems.push(proposal.repoName);
+      if (pVal !== null) metaItems.push(`P(adopt) ${formatPct(pVal)}`);
+      if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
+      if (proposal.decision) metaItems.push(`tax ${Number(proposal.decision.reviewTax).toFixed(1)}/3`);
+      if (proposal.build?.branch) metaItems.push(proposal.build.branch);
+
+      const actionButtons = [];
+      if (proposal.status === 'proposed') {
+        const btnBuild = el('button', { className: 'primary', type: 'button', textContent: 'Build branch' });
+        btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
+        actionButtons.push(btnBuild);
+      } else if (proposal.status === 'building') {
+        const btnVerify = el('button', { className: 'primary', type: 'button', textContent: 'Verify' });
+        btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
+        actionButtons.push(btnVerify);
+      }
+
+      const btnAdopt = el('button', {
+        className: proposal.status === 'ready_branch' ? 'primary' : '',
+        type: 'button',
+        textContent: 'Adopt',
+      });
+      btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
+      actionButtons.push(btnAdopt);
+
+      const btnDiscard = el('button', { className: 'danger', type: 'button', textContent: 'Discard' });
+      btnDiscard.addEventListener('click', () => openDiscardDialog(proposal));
+      actionButtons.push(btnDiscard);
+
+      const detailKey = `proposal:${proposal.id}`;
+      const details = el('details', { 'data-detail-key': detailKey }, [
+        el('summary', { textContent: 'Evidence & scoring' }),
+        buildDecisionBreakdown(proposal),
+      ]);
+      if (openDetailsKeys.has(detailKey)) details.open = true;
+
+      return el('article', { className: 'card' }, [
+        el('div', { className: 'card-head' }, [
+          el('h2', { className: 'card-title', textContent: proposal.title }),
+          el('span', { className: badge.cls, textContent: badge.label }),
+        ]),
+        el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
+        el('div', { className: 'actions' }, actionButtons),
+        details,
+      ]);
+    }
+
+    function renderView(view) {
+      if (!view) return;
+      currentView = view;
+
+      const isAuto = view.mode === 'auto-budget';
+      modeSwitch.checked = isAuto;
+      if (!supportsNativeSwitch) {
+        modeSwitch.setAttribute('aria-checked', String(isAuto));
+      }
+
+      modeSummary.textContent = isAuto
+        ? 'Auto-budget — builds high-confidence branches in isolated worktrees'
+        : 'Propose only — scores ideas before touching any branch';
+
+      const b = view.budget || {};
+      budgetInline.textContent =
+        `${b.buildsUsed ?? 0}/${b.buildsCap ?? 2} builds · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 40} calls`;
+
+      if (!view.decisionsConfigured) {
+        apiNotice.className = 'notice';
+        apiNotice.textContent =
+          'GEMINI_API_KEY is not set. Proposals appear unscored and auto-build stays paused until configured.';
+        apiNotice.hidden = false;
+      } else if (view.lastScanError) {
+        apiNotice.className = 'notice error';
+        apiNotice.textContent = view.lastScanError;
+        apiNotice.hidden = false;
+      } else {
+        apiNotice.hidden = true;
+      }
+
+      proposalsList.replaceChildren();
+      const active = Array.isArray(view.activeProposals) ? view.activeProposals : [];
+      if (active.length === 0) {
+        proposalsList.append(
+          el('div', {
+            className: 'empty-state',
+            textContent: 'No active proposals. Click Scan now to inspect recent sessions and repo TODOs.',
+          }),
+        );
+      } else {
+        for (const p of active) {
+          proposalsList.append(renderProposalCard(p));
+        }
+      }
+
+      const cal = view.calibration || {};
+      const stats = view.stats || {};
+      calibrationGrid.replaceChildren(
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-label', textContent: 'Adopted' }),
+          el('span', { className: 'kv-val', textContent: String(stats.adopted ?? 0) }),
+        ]),
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-label', textContent: 'Discarded / Flushed' }),
+          el('span', {
+            className: 'kv-val',
+            textContent: `${stats.discarded ?? 0} / ${stats.flushedRed ?? 0}`,
+          }),
+        ]),
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-label', textContent: 'Empirical prior' }),
+          el('span', { className: 'kv-val', textContent: formatPct(cal.posteriorMean) }),
+        ]),
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-label', textContent: 'Hit rate' }),
+          el('span', { className: 'kv-val', textContent: formatPct(cal.observedHitRate) }),
+        ]),
+      );
+
+      if (!budgetDirty) {
+        document.getElementById('cap-builds').value = b.buildsCap ?? 2;
+        document.getElementById('cap-decisions').value = b.decisionCallsCap ?? 40;
+        document.getElementById('cap-tokens').value = b.tokensCap ?? 150000;
+        document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
+      }
+
+      const resolved = Array.isArray(view.resolvedProposals) ? view.resolvedProposals : [];
+      resolvedList.replaceChildren();
+      if (resolved.length > 0) {
+        resolvedSection.hidden = false;
+        for (const r of resolved.slice(0, 8)) {
+          resolvedList.append(
+            el('li', { className: 'resolved-row' }, [
+              el('span', { className: 'resolved-title', textContent: r.title }),
+              el('span', { className: 'resolved-outcome', textContent: r.status.replace('_', ' ') }),
+            ]),
+          );
+        }
+      } else {
+        resolvedSection.hidden = true;
+      }
+    }
+
+    async function runProposalAction(proposalId, action, button) {
+      if (button) button.disabled = true;
+      try {
+        const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, {});
+        if (res.view) renderView(res.view);
+        if (action === 'build') {
+          showFeedback(
+            res.dispatchStatus === 'dispatched'
+              ? `Dispatched build on ${res.branch}`
+              : `Worktree ready on ${res.branch} (handoff in Details)`,
+          );
+        } else if (action === 'verify') {
+          showFeedback(
+            res.ok
+              ? `Verified green (${res.verification?.diffLines ?? 0} lines)`
+              : `Flushed red: ${res.verification?.reason || 'verification failed'}`,
+            !res.ok,
+          );
+        } else if (action === 'adopt') {
+          showFeedback(
+            res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted',
+          );
+        }
+      } catch (err) {
+        showFeedback(err.message || `Failed to ${action} proposal`, true);
+      } finally {
+        if (button) button.disabled = false;
+      }
+    }
+
+    function openDiscardDialog(proposal) {
+      pendingDiscardId = proposal.id;
+      discardTargetTitle.textContent = proposal.title;
+      discardReasonInput.value = '';
+      if (typeof discardDialog.showModal === 'function') {
+        discardDialog.showModal();
+      } else {
+        submitDiscard();
+      }
+    }
+
+    async function submitDiscard() {
+      const id = pendingDiscardId;
+      if (!id) return;
+      const reason = discardReasonInput.value.trim();
+      pendingDiscardId = '';
+      try {
+        const res = await postJson(`/api/proposals/${encodeURIComponent(id)}/discard`, { reason });
+        if (res.view) renderView(res.view);
+        showFeedback(res.cleanedWorktree ? 'Discarded and removed worktree' : 'Proposal discarded');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to discard proposal', true);
+      }
+    }
+
+    btnDiscardCancel.addEventListener('click', () => {
+      pendingDiscardId = '';
+      discardDialog.close();
+    });
+
+    discardForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      discardDialog.close();
+      await submitDiscard();
+    });
+
+    modeSwitch.addEventListener('change', async () => {
+      const targetMode = modeSwitch.checked ? 'auto-budget' : 'propose';
+      if (!supportsNativeSwitch) {
+        modeSwitch.setAttribute('aria-checked', String(modeSwitch.checked));
+      }
+      modeSwitch.disabled = true;
+      try {
+        const res = await postJson('/api/mode', { mode: targetMode });
+        if (res.view) renderView(res.view);
+        showFeedback(`Mode switched to ${targetMode}`);
+      } catch (err) {
+        modeSwitch.checked = !modeSwitch.checked;
+        showFeedback(err.message || 'Failed to change mode', true);
+      } finally {
+        modeSwitch.disabled = false;
+      }
+    });
+
+    btnScan.addEventListener('click', async () => {
+      btnScan.disabled = true;
+      const prevText = btnScan.textContent;
+      btnScan.textContent = 'Scanning...';
+      try {
+        const res = await postJson('/api/scan', {});
+        if (res.view) renderView(res.view);
+        showFeedback(
+          `Scan complete: ${res.harvestedCount ?? 0} candidates, ${res.scoredCount ?? 0} scored`,
+        );
+      } catch (err) {
+        showFeedback(err.message || 'Scan failed', true);
+      } finally {
+        btnScan.textContent = prevText;
+        btnScan.disabled = false;
+      }
+    });
+
+    budgetForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('btn-save-budget');
+      btn.disabled = true;
+      try {
+        const res = await postJson('/api/budget', {
+          dailySpeculativeBuilds: Number(document.getElementById('cap-builds').value),
+          dailyDecisionCalls: Number(document.getElementById('cap-decisions').value),
+          dailyTokenEstimateCap: Number(document.getElementById('cap-tokens').value),
+          maxDiffLines: Number(document.getElementById('cap-diff').value),
+        });
+        budgetDirty = false;
+        if (res.view) renderView(res.view);
+        showFeedback('Budget limits saved');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to save budget', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    function setConnState(online) {
+      syncDot.dataset.state = online ? 'synced' : 'offline';
+      syncLabel.textContent = online ? 'Synced' : 'Reconnecting';
+    }
+
+    async function loadInitial() {
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) {
+          const view = await res.json();
+          renderView(view);
+        }
+      } catch {
+        setConnState(false);
+      }
+    }
+
+    let sse = null;
+    let reconnectMs = 1000;
+    function connectSse() {
+      if (sse) {
+        try { sse.close(); } catch {}
+      }
+      sse = new EventSource('/api/events');
+      sse.onopen = () => {
+        reconnectMs = 1000;
+        setConnState(true);
+      };
+      sse.onmessage = (ev) => {
+        try {
+          const view = JSON.parse(ev.data);
+          renderView(view);
+          setConnState(true);
+        } catch {
+          // ignore malformed frame
+        }
+      };
+      sse.onerror = () => {
+        setConnState(false);
+        try { sse.close(); } catch {}
+        setTimeout(connectSse, reconnectMs);
+        reconnectMs = Math.min(10000, reconnectMs * 2);
+      };
+    }
+
+    loadInitial();
+    connectSse();
+  </script>
+</body>
+</html>

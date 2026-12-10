@@ -1,0 +1,21 @@
+{
+  "description": "Speculative Dev Inbox sidecar showing calibrated gemini-decision-1 branch proposals, ready worktrees, mode toggle, and daily budget controls.",
+  "display_name": "Speculative Dev",
+  "command": "node",
+  "args": ["../../scripts/speculative-server.mjs"],
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Speculative Dev",
+    "views": [
+      {
+        "title": "Speculative Inbox",
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      }
+    ]
+  },
+  "env": {
+    "SPECULATIVE_DEV_PORT": "4778"
+  }
+}

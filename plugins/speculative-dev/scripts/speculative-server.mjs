@@ -1,0 +1,493 @@
+#!/usr/bin/env node
+/**
+ * Speculative Dev Sidecar HTTP + SSE Server
+ * =========================================
+ *
+ * Serves the Right Auxiliary Pane Inbox UI (`ui/index.html`) and JSON/SSE API
+ * on `127.0.0.1:4778` (and `ANTIGRAVITY_SIDECAR_WEB_PORT` when launched as a
+ * managed Antigravity sidecar). Re-reads disk state cleanly so hooks, CLI, and
+ * side-pane UI stay synchronized in real time.
+ */
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  DEFAULT_STATE_PATH,
+  DEFAULT_USER_CONFIG_PATH,
+  PLUGIN_ROOT,
+  buildViewPayload,
+  loadConfig,
+  readJsonSafe,
+  readState,
+} from './ledger.mjs';
+import {
+  adoptProposal,
+  discardProposal,
+  flushWorktreeForProposal,
+  launchSpeculativeBuild,
+  runSpeculativeScan,
+  setSpeculativeMode,
+  updateSpeculativeBudget,
+} from './runner.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+export const UI_INDEX_PATH = path.join(PLUGIN_ROOT, 'ui', 'index.html');
+const MAX_BODY_BYTES = 256 * 1024;
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    let bytes = 0;
+    req.on('data', (chunk) => {
+      bytes += chunk.length;
+      if (bytes > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      raw += chunk;
+    });
+    req.on('end', () => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(Object.assign(new Error('JSON body must be an object'), { statusCode: 400 }));
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON request body'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function statMtimeMs(filePath) {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+export function createSpeculativeServer(options = {}) {
+  const statePath = options.statePath || DEFAULT_STATE_PATH;
+  const userConfigPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
+  const defaultsPath = options.defaultsPath;
+  const env = options.env || process.env;
+  const sseClients = new Set();
+
+  function getFreshView() {
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    const state = readState(statePath);
+    const userRaw = readJsonSafe(userConfigPath);
+    if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
+      state.mode = userRaw.mode;
+    }
+    return buildViewPayload(state, config, env);
+  }
+
+  let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+
+  function broadcast(view = getFreshView()) {
+    lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+    const frame = `data: ${JSON.stringify(view)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+    return view;
+  }
+
+  let debounceTimer = null;
+  function checkExternalChange() {
+    const nextSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+    if (nextSig !== lastDiskSig) {
+      lastDiskSig = nextSig;
+      if (sseClients.size > 0) {
+        broadcast(getFreshView());
+      }
+    }
+  }
+
+  let fsWatcher = null;
+  try {
+    const watchDir = path.dirname(statePath);
+    if (fs.existsSync(watchDir)) {
+      const stateBase = path.basename(statePath);
+      const configBase = path.basename(userConfigPath);
+      fsWatcher = fs.watch(watchDir, (_eventType, filename) => {
+        if (filename && filename !== stateBase && filename !== configBase) return;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(checkExternalChange, 40);
+        debounceTimer.unref?.();
+      });
+      fsWatcher.on?.('error', () => {});
+    }
+  } catch {
+    fsWatcher = null;
+  }
+
+  const statTimer = setInterval(checkExternalChange, 500);
+  statTimer.unref?.();
+
+  const keepaliveTimer = setInterval(() => {
+    for (const res of sseClients) {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }, 25000);
+  keepaliveTimer.unref?.();
+
+  const runnerOpts = {
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    env,
+    fetchImpl: options.fetchImpl,
+  };
+
+  let server;
+  const requestHandler = async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      if (req.method === 'GET' && pathname === '/healthz') {
+        const addr = server?.address?.();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : Number(options.port || 4778);
+        sendJson(res, 200, { ok: true, service: 'speculative-dev', port: boundPort });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/state') {
+        sendJson(res, 200, getFreshView());
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        });
+        res.write(`data: ${JSON.stringify(getFreshView())}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => {
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mode') {
+        const body = await readJsonBody(req);
+        if (body.mode !== 'propose' && body.mode !== 'auto-budget') {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Invalid mode. Expected "propose" or "auto-budget".',
+          });
+          return;
+        }
+        const result = setSpeculativeMode(body.mode, runnerOpts);
+        broadcast(result.view);
+        sendJson(res, 200, { ok: true, mode: result.mode, view: result.view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/budget') {
+        const body = await readJsonBody(req);
+        try {
+          const result = updateSpeculativeBudget(body, runnerOpts);
+          broadcast(result.view);
+          sendJson(res, 200, { ok: true, budget: result.budget, view: result.view });
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err?.message || 'Invalid budget payload' });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/scan') {
+        const body = await readJsonBody(req);
+        const result = await runSpeculativeScan({
+          ...runnerOpts,
+          workspaceRoot: typeof body.workspaceRoot === 'string' ? body.workspaceRoot : options.workspaceRoot,
+          brainDir: options.brainDir,
+          autoBuild: body.autoBuild,
+          dispatchConversation: body.dispatchConversation,
+        });
+        broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          harvestedCount: result.harvestedCount,
+          scoredCount: result.scoredCount,
+          autoBuiltCount: result.autoBuiltCount,
+          view: result.view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/notify') {
+        await readJsonBody(req).catch(() => ({}));
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, { ok: true, view });
+        return;
+      }
+
+      const proposalMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard)$/);
+      if (req.method === 'POST' && proposalMatch) {
+        const proposalId = decodeURIComponent(proposalMatch[1]);
+        const action = proposalMatch[2];
+        const body = await readJsonBody(req);
+
+        if (action === 'build') {
+          const result = await launchSpeculativeBuild(proposalId, {
+            ...runnerOpts,
+            force: body.force !== undefined ? Boolean(body.force) : true,
+            dispatchConversation: body.dispatchConversation,
+          });
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND' ? 404 : result.code === 'BUDGET_EXHAUSTED' ? 429 : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
+            branch: result.branch,
+            worktreePath: result.worktreePath,
+            dispatchStatus: result.dispatchStatus,
+            dispatchError: result.dispatchError,
+            handoffCommand: result.handoffCommand,
+            view: result.view,
+          });
+          return;
+        }
+
+        if (action === 'verify') {
+          const result = flushWorktreeForProposal(proposalId, {
+            ...runnerOpts,
+            testCommand: typeof body.testCommand === 'string' ? body.testCommand : undefined,
+            maxDiffLines: body.maxDiffLines !== undefined ? Number(body.maxDiffLines) : undefined,
+          });
+          if (result.code === 'NOT_FOUND') {
+            sendJson(res, 404, result);
+            return;
+          }
+          if (result.code === 'NO_WORKTREE') {
+            sendJson(res, 400, result);
+            return;
+          }
+          broadcast(result.view);
+          sendJson(res, 200, {
+            ok: result.ok,
+            outcome: result.outcome,
+            verification: result.verification,
+            proposal: result.proposal,
+            view: result.view,
+          });
+          return;
+        }
+
+        if (action === 'adopt') {
+          const result = adoptProposal(proposalId, {
+            ...runnerOpts,
+            reason: typeof body.reason === 'string' ? body.reason : '',
+          });
+          if (!result.ok) {
+            sendJson(res, 404, result);
+            return;
+          }
+          broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
+            branch: result.branch,
+            worktreePath: result.worktreePath,
+            nextCommand: result.nextCommand,
+            view: result.view,
+          });
+          return;
+        }
+
+        if (action === 'discard') {
+          const result = discardProposal(proposalId, {
+            ...runnerOpts,
+            reason: typeof body.reason === 'string' ? body.reason : '',
+          });
+          if (!result.ok) {
+            sendJson(res, 404, result);
+            return;
+          }
+          broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
+            cleanedWorktree: result.cleanedWorktree,
+            view: result.view,
+          });
+          return;
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/preload.js') {
+        const sdkPreload = path.join(
+          os.homedir(),
+          '.gemini',
+          'antigravity',
+          'lib',
+          'node_modules',
+          'sidecar_sdk',
+          'preload.js',
+        );
+        let js = `window.sidecar = window.sidecar || { ui: { toggleAuxPane(r) { window.parent.postMessage({ type: 'toggle-aux-pane', payload: r }, '*'); } } };`;
+        try {
+          if (fs.existsSync(sdkPreload)) {
+            js = fs.readFileSync(sdkPreload, 'utf8');
+          }
+        } catch {
+          // use fallback shim
+        }
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.end(js);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
+        sendJson(res, 200, {
+          response: { conversationMetadata: { metadata: { projectId: '' } } },
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+        const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Not Found' });
+    } catch (err) {
+      const status = Number(err?.statusCode) || 500;
+      sendJson(res, status, { ok: false, error: err?.message || 'Internal Server Error' });
+    }
+  };
+
+  server = http.createServer(requestHandler);
+
+  function cleanup() {
+    clearTimeout(debounceTimer);
+    clearInterval(statTimer);
+    clearInterval(keepaliveTimer);
+    try {
+      fsWatcher?.close?.();
+    } catch {
+      // ignore
+    }
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+  }
+
+  server.on('close', cleanup);
+
+  return {
+    server,
+    requestHandler,
+    broadcast,
+    getView: getFreshView,
+    close: () =>
+      new Promise((resolve) => {
+        cleanup();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(path.resolve(process.argv[1]))).href;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+})();
+
+if (isMain) {
+  const statePath = process.env.SPECULATIVE_DEV_STATE_PATH || undefined;
+  const userConfigPath = process.env.SPECULATIVE_DEV_CONFIG_PATH || undefined;
+  const config = loadConfig({ userConfigPath });
+  const port = Number(process.env.SPECULATIVE_DEV_PORT || config.port || 4778);
+  const sidecarWebPort = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0);
+  const host = process.env.SPECULATIVE_DEV_HOST || '127.0.0.1';
+  const { server, requestHandler } = createSpeculativeServer({ port, statePath, userConfigPath });
+
+  if (sidecarWebPort && sidecarWebPort !== port) {
+    const webServer = http.createServer(requestHandler);
+    webServer.on('error', (err) => {
+      console.error('[speculative-dev] Aux Pane Web UI server error:', err);
+    });
+    webServer.listen(sidecarWebPort, host, () => {
+      console.log(
+        `[speculative-dev] Antigravity Aux Pane Web UI listening on http://${host}:${sidecarWebPort}`,
+      );
+    });
+  }
+
+  server.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      if (sidecarWebPort && sidecarWebPort !== port) {
+        return;
+      }
+      process.exit(0);
+    }
+    console.error('[speculative-dev] Server error:', err);
+    process.exit(1);
+  });
+
+  server.listen(port, host, () => {
+    console.log(`[speculative-dev] Inbox sidecar listening on http://${host}:${port}`);
+  });
+}

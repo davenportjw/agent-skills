@@ -1,0 +1,11 @@
+{
+  "name": "@agent-skills/speculative-dev",
+  "version": "1.0.0",
+  "description": "Speculative branch prediction and isolated worktree inbox for Google Antigravity using gemini-decision-1.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node ./scripts/speculative-server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

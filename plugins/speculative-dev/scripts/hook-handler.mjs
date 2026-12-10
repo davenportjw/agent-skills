@@ -1,0 +1,345 @@
+#!/usr/bin/env node
+/**
+ * Speculative Dev — Antigravity Lifecycle Hook Handler
+ * ====================================================
+ *
+ * Wired by `hooks.json`:
+ *   node ./scripts/hook-handler.mjs session-start
+ *   node ./scripts/hook-handler.mjs stop
+ *
+ * Contract:
+ *   - Reads JSON from stdin, writes strict protojson to stdout, never logs
+ *     plain text to stdout, and always exits 0.
+ *   - Filters out Antigravity subagents (`lastUserInput === ""` on Stop, or
+ *     `isSubagent === true` / `parentConversationId`) and headless runs.
+ *   - `session-start`: fast disk read; if readyBranches > 0 or proposed > 0,
+ *     emits `{ injectSteps: [{ systemMessage: { systemMessage } }] }` (never
+ *     setting `systemMessage.metadata`). Empty inbox emits `{}`.
+ *   - `stop`: records session observation to disk, best-effort notifies the
+ *     local sidecar on `127.0.0.1:${port}/api/notify`, and spawns a detached
+ *     background scan when `autoScanOnStop` is enabled, cooldown elapsed, and
+ *     Gemini Decisions API credentials are configured. Emits `{ decision: "allow" }`.
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveDecisionsAuth } from './decisions-client.mjs';
+import {
+  DEFAULT_STATE_PATH,
+  DEFAULT_USER_CONFIG_PATH,
+  loadConfig,
+  readJsonSafe,
+  readState,
+  recordSessionObservation,
+  writeState,
+} from './ledger.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLI_SCRIPT = path.join(__dirname, 'speculative-cli.mjs');
+
+export function parseHookStdin(rawStdin = '', eventArg = '') {
+  const trimmed = String(rawStdin || '').trim();
+  let payload = {};
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed;
+      }
+    } catch {
+      payload = {};
+    }
+  }
+
+  const ev = String(eventArg || payload.hookEventName || payload.hook_event_name || '')
+    .toLowerCase()
+    .trim();
+  const isSessionStart = ev === 'session-start' || ev === 'sessionstart';
+
+  const artifactDirectoryPath =
+    typeof payload.artifactDirectoryPath === 'string' ? payload.artifactDirectoryPath.trim() : '';
+
+  const conversationId =
+    (typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '') ||
+    (typeof payload.session_id === 'string' ? payload.session_id.trim() : '') ||
+    (typeof payload.threadId === 'string' ? payload.threadId.trim() : '') ||
+    (artifactDirectoryPath ? path.basename(artifactDirectoryPath) : '');
+
+  const workspaceRoot =
+    (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string'
+      ? payload.workspacePaths[0].trim()
+      : '') ||
+    (typeof payload.cwd === 'string' ? payload.cwd.trim() : '');
+
+  let transcriptPath =
+    typeof payload.transcript_path === 'string'
+      ? payload.transcript_path.trim()
+      : typeof payload.transcriptPath === 'string'
+        ? payload.transcriptPath.trim()
+        : '';
+
+  if (!transcriptPath && artifactDirectoryPath) {
+    const candidate = path.join(artifactDirectoryPath, '.system_generated', 'logs', 'transcript.jsonl');
+    if (fs.existsSync(candidate)) transcriptPath = candidate;
+  }
+  if (!transcriptPath && conversationId) {
+    const candidate = path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity',
+      'brain',
+      conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (fs.existsSync(candidate)) transcriptPath = candidate;
+  }
+
+  const lastUserInput =
+    typeof payload.lastUserInput === 'string' ? payload.lastUserInput : undefined;
+
+  const isSubagent =
+    payload.isSubagent === true ||
+    (typeof payload.parentConversationId === 'string' && payload.parentConversationId.trim() !== '') ||
+    ev === 'subagent-stop' ||
+    ev === 'subagentstop' ||
+    (!isSessionStart &&
+      typeof payload.lastUserInput === 'string' &&
+      payload.lastUserInput.trim() === '');
+
+  return {
+    event: ev,
+    conversationId,
+    workspaceRoot,
+    artifactDirectoryPath,
+    transcriptPath,
+    lastUserInput,
+    isSubagent,
+    payload,
+  };
+}
+
+export function isHeadlessHook(info = {}, env = process.env) {
+  const e = env || {};
+  const isTruthy = (v) => v === true || /^(1|true|yes|on)$/i.test(String(v || '').trim());
+  if (
+    isTruthy(e.SPECULATIVE_DEV_DISABLE) ||
+    isTruthy(e.SPECULATIVE_DEV_HEADLESS) ||
+    isTruthy(e.AGY_HEADLESS) ||
+    isTruthy(e.ANTIGRAVITY_HEADLESS)
+  ) {
+    return true;
+  }
+  const p = info.payload || {};
+  return (
+    isTruthy(p.headless) ||
+    isTruthy(p.isHeadless) ||
+    isTruthy(p.printMode) ||
+    isTruthy(p.nonInteractive) ||
+    String(p.mode || '').trim().toLowerCase() === 'print'
+  );
+}
+
+function notifySidecarBestEffort(port, timeoutMs = 150) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    try {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/notify',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': 2 },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          res.resume();
+          finish();
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        finish();
+      });
+      req.on('error', finish);
+      req.end('{}');
+    } catch {
+      finish();
+    }
+    setTimeout(finish, timeoutMs + 30).unref?.();
+  });
+}
+
+function shouldSpawnBackgroundScan(state, config, env, nowMs) {
+  if (!config.harvester?.autoScanOnStop) return false;
+  const auth = resolveDecisionsAuth(config.decisions, env);
+  if (!auth.apiKey) return false;
+  const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
+  if (state.lastScanAt) {
+    const lastMs = Date.parse(state.lastScanAt);
+    if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownMin * 60_000) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}) {
+  const env = options.env || process.env;
+  const statePath = options.statePath || DEFAULT_STATE_PATH;
+  const userConfigPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
+  const defaultsPath = options.defaultsPath;
+  const now = options.now || new Date();
+  const info = parseHookStdin(rawStdin, eventArg);
+  const headless = isHeadlessHook(info, env);
+  const ev = info.event || String(eventArg || '').toLowerCase().trim();
+
+  const config = loadConfig({ userConfigPath, defaultsPath });
+  const userRaw = readJsonSafe(userConfigPath);
+  const state = readState(statePath, now);
+  if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
+    state.mode = userRaw.mode;
+  }
+
+  if (ev === 'session-start' || ev === 'sessionstart') {
+    if (headless || info.isSubagent) {
+      return { stdout: {}, spawnedScan: false };
+    }
+    const readyBranches = state.proposals.filter((p) => p.status === 'ready_branch').length;
+    const proposed = state.proposals.filter((p) => p.status === 'proposed').length;
+    if (readyBranches === 0 && proposed === 0) {
+      return { stdout: {}, spawnedScan: false };
+    }
+    const parts = [];
+    if (readyBranches > 0) {
+      parts.push(`${readyBranches} ready ${readyBranches === 1 ? 'branch' : 'branches'}`);
+    }
+    if (proposed > 0) {
+      parts.push(`${proposed} ${proposed === 1 ? 'proposal' : 'proposals'}`);
+    }
+    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}). [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+    return {
+      stdout: {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: msg,
+            },
+          },
+        ],
+      },
+      spawnedScan: false,
+    };
+  }
+
+  if (ev === 'stop' || ev === 'subagent-stop' || ev === 'subagentstop') {
+    if (headless || info.isSubagent) {
+      return { stdout: { decision: 'allow' }, spawnedScan: false };
+    }
+
+    let nextState = state;
+    if (info.conversationId || info.workspaceRoot || info.transcriptPath) {
+      nextState = recordSessionObservation(state, {
+        conversationId: info.conversationId || `session_${now.getTime()}`,
+        workspaceRoot: info.workspaceRoot,
+        transcriptPath: info.transcriptPath,
+        lastUserInput: info.lastUserInput || '',
+      });
+      writeState(nextState, statePath);
+    }
+
+    if (options.notify !== false) {
+      const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
+      await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 150));
+    }
+
+    let spawnedScan = false;
+    if (
+      options.allowSpawn !== false &&
+      shouldSpawnBackgroundScan(nextState, config, env, now.getTime())
+    ) {
+      const spawnFn = options.spawnFn || spawn;
+      const args = [CLI_SCRIPT, 'scan', '--quiet'];
+      if (info.workspaceRoot) args.push('--workspace', info.workspaceRoot);
+      if (options.statePath) args.push('--state', options.statePath);
+      if (options.userConfigPath) args.push('--config', options.userConfigPath);
+      try {
+        const child = spawnFn(process.execPath, args, {
+          detached: true,
+          stdio: 'ignore',
+          env,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+        spawnedScan = true;
+      } catch {
+        spawnedScan = false;
+      }
+    }
+
+    return { stdout: { decision: 'allow' }, spawnedScan };
+  }
+
+  return { stdout: {}, spawnedScan: false };
+}
+
+function readStdinAll() {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) {
+      resolve('');
+      return;
+    }
+    let data = '';
+    const timer = setTimeout(() => resolve(data), 1500);
+    timer.unref?.();
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      data += chunk;
+    });
+    process.stdin.on('end', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    process.stdin.on('error', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+  });
+}
+
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(path.resolve(process.argv[1]))).href;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+})();
+
+if (isMain) {
+  const eventArg = process.argv[2] || '';
+  const fallback = eventArg.toLowerCase() === 'stop' ? { decision: 'allow' } : {};
+  try {
+    const rawStdin = await readStdinAll();
+    const result = await handleHookEvent(eventArg, rawStdin, {
+      statePath: process.env.SPECULATIVE_DEV_STATE_PATH || undefined,
+      userConfigPath: process.env.SPECULATIVE_DEV_CONFIG_PATH || undefined,
+    });
+    process.stdout.write(`${JSON.stringify(result.stdout || fallback)}\n`);
+  } catch {
+    process.stdout.write(`${JSON.stringify(fallback)}\n`);
+  }
+  process.exit(0);
+}
