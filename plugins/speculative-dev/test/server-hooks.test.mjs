@@ -773,6 +773,106 @@ test('CLI auth status/set/clear works safely via piped stdin and shimmed keychai
     assert.equal(parsedSet.verification.ok, true);
     assert.equal(parsedSet.verification.source, 'keychain');
 
+    // 3b. auth set --verify ALWAYS tests the newly saved Keychain key, ignoring stale/valid env keys and GEMINI_NO_KEYRING=1
+    // Case A: stale GEMINI_API_KEY in env + valid piped key -> verifies piped key (succeeds) and warns about env override
+    let staleEnvOut = '';
+    let sentKeyA = '';
+    const staleEnvCode = await runCli(
+      ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { staleEnvOut += s; },
+        stderr: () => {},
+        stdin: Readable.from([`${secret}\n`]),
+        env: { GEMINI_API_KEY: 'STALE-ENV-KEY-SHOULD-NOT-BE-TESTED' },
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        fetchImpl: async (_url, init) => {
+          sentKeyA = init.headers['x-goog-api-key'];
+          return {
+            ok: sentKeyA === secret,
+            status: sentKeyA === secret ? 200 : 401,
+            text: async () =>
+              JSON.stringify(
+                sentKeyA === secret
+                  ? { model: 'gemini-decision-1', answers: { worth_speculating: { type: 'noul', noul: 0.9 } } }
+                  : { error: { message: 'bad key' } },
+              ),
+          };
+        },
+        notify: false,
+      },
+    );
+    assert.equal(staleEnvCode, 0);
+    assert.equal(sentKeyA, secret);
+    const parsedStale = JSON.parse(staleEnvOut);
+    assert.equal(parsedStale.ok, true);
+    assert.equal(parsedStale.verification.source, 'keychain');
+    assert.match(parsedStale.warning, /environment variable.*overrides OS Keychain/i);
+
+    // Case B: valid GEMINI_API_KEY in env + invalid piped key -> MUST FAIL (never falsely pass via env)
+    let badPipedErr = '';
+    let sentKeyB = '';
+    const badPipedCode = await runCli(
+      ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: () => {},
+        stderr: (s) => { badPipedErr += s; },
+        stdin: Readable.from(['INVALID-PIPED-KEY-999\n']),
+        env: { GEMINI_API_KEY: secret },
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        fetchImpl: async (_url, init) => {
+          sentKeyB = init.headers['x-goog-api-key'];
+          return {
+            ok: sentKeyB === secret,
+            status: sentKeyB === secret ? 200 : 401,
+            text: async () => JSON.stringify({ error: { message: 'API key not valid' } }),
+          };
+        },
+        notify: false,
+      },
+    );
+    assert.equal(badPipedCode, 1);
+    assert.equal(sentKeyB, 'INVALID-PIPED-KEY-999');
+    const parsedBadPiped = JSON.parse(badPipedErr);
+    assert.equal(parsedBadPiped.ok, false);
+    assert.equal(parsedBadPiped.verification.source, 'keychain');
+    assert.match(parsedBadPiped.warning, /environment variable.*overrides OS Keychain/i);
+
+    // Case C: GEMINI_NO_KEYRING=1 in env + valid piped key -> verifies Keychain key and warns about opt-out
+    let noKeyringOut = '';
+    let sentKeyC = '';
+    const noKeyringCode = await runCli(
+      ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { noKeyringOut += s; },
+        stderr: () => {},
+        stdin: Readable.from([`${secret}\n`]),
+        env: { GEMINI_NO_KEYRING: '1' },
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        fetchImpl: async (_url, init) => {
+          sentKeyC = init.headers['x-goog-api-key'];
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                model: 'gemini-decision-1',
+                answers: { worth_speculating: { type: 'noul', noul: 0.88 } },
+              }),
+          };
+        },
+        notify: false,
+      },
+    );
+    assert.equal(noKeyringCode, 0);
+    assert.equal(sentKeyC, secret);
+    const parsedNoKeyring = JSON.parse(noKeyringOut);
+    assert.equal(parsedNoKeyring.ok, true);
+    assert.equal(parsedNoKeyring.verification.source, 'keychain');
+    assert.match(parsedNoKeyring.warning, /disabled/i);
+
     // 4. auth clear removes key
     let clearOut = '';
     const clearCode = await runCli(

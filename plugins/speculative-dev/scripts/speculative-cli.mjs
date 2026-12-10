@@ -298,7 +298,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   if (command === 'auth') {
     if (flags.key !== undefined || flags['api-key'] !== undefined) {
       const msg =
-        'Passing API keys via CLI flags (--key / --api-key) is disabled so secrets never enter shell history or process lists. Run "speculative-cli.mjs auth set" interactively or pipe the key via stdin.';
+        'Passing API keys via CLI flags (--key / --api-key) is disabled so secrets stay out of shell history and command logs. Run "speculative-cli.mjs auth set" interactively or pipe the key via stdin.';
       errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
       return 1;
     }
@@ -365,7 +365,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (sub === 'set') {
       if (args.length > 1) {
         const msg =
-          'Passing an API key as a positional argument is disabled so secrets never enter shell history or process lists. Run "speculative-cli.mjs auth set" interactively or pipe the key via stdin.';
+          'Passing an API key as a positional argument is disabled so secrets stay out of shell history and command logs. Run "speculative-cli.mjs auth set" interactively or pipe the key via stdin.';
         errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
         return 1;
       }
@@ -409,6 +409,27 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
 
+      const effectiveAuth = resolveDecisionsAuth(
+        config.decisions || {},
+        env,
+        hasAuthOpts ? authOpts : undefined,
+      );
+      const keychainOptedOut =
+        config.decisions?.useKeychain === false ||
+        /^(1|true)$/i.test(String(env.GEMINI_NO_KEYRING ?? '').trim()) ||
+        /^(1|true)$/i.test(String(env.SPECULATIVE_DEV_NO_KEYCHAIN ?? '').trim());
+      let overrideWarning = '';
+      if (effectiveAuth.source === 'env') {
+        overrideWarning =
+          'Note: an environment variable (SPECULATIVE_DEV_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY) currently overrides OS Keychain in this shell.';
+      } else if (effectiveAuth.source === 'config') {
+        overrideWarning =
+          'Note: decisions.apiKey in speculative-dev.json currently overrides OS Keychain.';
+      } else if (keychainOptedOut) {
+        overrideWarning =
+          'Note: OS Keychain lookup is currently disabled in this shell or config (GEMINI_NO_KEYRING / SPECULATIVE_DEV_NO_KEYCHAIN / useKeychain: false).';
+      }
+
       if (flags.verify) {
         const verifyRes = await verifyDecisionsConnection({
           config: {
@@ -417,6 +438,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             keychainAccount: saveRes.account || account,
           },
           env,
+          forceKeychain: true,
           fetchImpl: io.fetchImpl,
           readKeychainImpl: io.readKeychainImpl,
           execFileSyncImpl: io.execFileSyncImpl,
@@ -429,12 +451,18 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             service: saveRes.service,
             account: saveRes.account,
             verification: verifyRes,
+            ...(overrideWarning ? { warning: overrideWarning } : {}),
             error: verifyRes.error,
           };
           errOut(
             flags.json
               ? JSON.stringify(payload, null, 2)
-              : `Saved Gemini API key to OS Keychain (service: ${saveRes.service}), but verification failed: ${verifyRes.error}`,
+              : [
+                  `Saved Gemini API key to OS Keychain (service: ${saveRes.service}), but verification failed: ${verifyRes.error}`,
+                  overrideWarning,
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
           );
           return 1;
         }
@@ -448,11 +476,18 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                     service: saveRes.service,
                     account: saveRes.account,
                     verification: verifyRes,
+                    ...(overrideWarning ? { warning: overrideWarning } : {}),
                   },
                   null,
                   2,
                 )
-              : `Saved Gemini API key to OS Keychain (service: ${saveRes.service}${saveRes.account ? `, account: ${saveRes.account}` : ''}).\nVerified ${verifyRes.model} via ${verifyRes.source} (${verifyRes.latencyMs}ms).`,
+              : [
+                  `Saved Gemini API key to OS Keychain (service: ${saveRes.service}${saveRes.account ? `, account: ${saveRes.account}` : ''}).`,
+                  `Verified ${verifyRes.model} via ${verifyRes.source} (${verifyRes.latencyMs}ms).`,
+                  overrideWarning,
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
           );
         }
         return 0;
@@ -467,11 +502,17 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                   saved: true,
                   service: saveRes.service,
                   account: saveRes.account,
+                  ...(overrideWarning ? { warning: overrideWarning } : {}),
                 },
                 null,
                 2,
               )
-            : `Saved Gemini API key to OS Keychain (service: ${saveRes.service}${saveRes.account ? `, account: ${saveRes.account}` : ''}).`,
+            : [
+                `Saved Gemini API key to OS Keychain (service: ${saveRes.service}${saveRes.account ? `, account: ${saveRes.account}` : ''}).`,
+                overrideWarning,
+              ]
+                .filter(Boolean)
+                .join('\n'),
         );
       }
       return 0;

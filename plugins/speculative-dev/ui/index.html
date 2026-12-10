@@ -771,11 +771,9 @@
       <pre class="setup-cmd-box"><code id="setup-command">node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify</code></pre>
       <div class="actions">
         <a id="link-get-key" class="btn-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get API key</a>
-        <span class="copy-wrap">
-          <button id="btn-copy-setup" type="button" command="--copy" commandfor="setup-command">Copy command</button>
-          <span id="copy-setup-status" class="copy-status" role="status"></span>
-        </span>
+        <button id="btn-copy-setup" type="button" command="--copy" commandfor="setup-command" data-status-target="copy-setup-status">Copy command</button>
         <button id="btn-check-key" type="button">Check key</button>
+        <span id="copy-setup-status" class="copy-status" role="status"></span>
       </div>
     </section>
 
@@ -1298,7 +1296,8 @@
     }
 
     function reportCopy(button, ok) {
-      const tip = button.nextElementSibling;
+      const targetId = button.getAttribute('data-status-target');
+      const tip = (targetId && document.getElementById(targetId)) || button.nextElementSibling;
       clearTimeout(copyTimers.get(button));
       button.removeAttribute('data-copied');
       button.removeAttribute('data-failed');

@@ -682,9 +682,20 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
  * using resolved credentials. Never leaks secrets and respects `fetchImpl` injection.
  */
 export async function verifyDecisionsConnection(options = {}) {
+  let effectiveConfig = options.config || {};
+  let effectiveEnv = options.env || process.env;
+  if (options.forceKeychain === true) {
+    effectiveConfig = { ...effectiveConfig, apiKey: '', useKeychain: true };
+    effectiveEnv = { ...effectiveEnv };
+    delete effectiveEnv.SPECULATIVE_DEV_API_KEY;
+    delete effectiveEnv.GEMINI_API_KEY;
+    delete effectiveEnv.GOOGLE_API_KEY;
+    delete effectiveEnv.GEMINI_NO_KEYRING;
+    delete effectiveEnv.SPECULATIVE_DEV_NO_KEYCHAIN;
+  }
   const { apiKey, source, baseUrl, model, keychainService } = resolveDecisionsAuth(
-    options.config || {},
-    options.env || process.env,
+    effectiveConfig,
+    effectiveEnv,
     options,
   );
   if (!apiKey) {

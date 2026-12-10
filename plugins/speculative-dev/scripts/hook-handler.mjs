@@ -242,7 +242,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       );
       if (!auth.apiKey) {
         showOnboardingNotice = true;
-        writeState({ ...state, onboardingNotifiedAt: now.toISOString() }, statePath);
+        const latestState = readState(statePath, now);
+        writeState({ ...latestState, onboardingNotifiedAt: now.toISOString() }, statePath);
       }
     }
 
