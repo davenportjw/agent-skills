@@ -19,28 +19,33 @@ Most coding sessions leave obvious, small follow-ups behind ("next we should add
 
 > **Fail-closed transparency:** If no Gemini API key is available (via env vars or OS Keychain `service="gemini-api"`), or if the Decisions API fails, `speculative-dev` never fabricates scores. Candidates appear explicitly marked unscored and auto-building stays paused.
 
-## Install
+## Install & Key Setup
 
-### Google Antigravity
+### 1. Install the Plugin (Google Antigravity)
 
 ```bash
 git clone https://github.com/davenportjw/agent-skills.git
 ln -sfn "$(pwd)/agent-skills/plugins/speculative-dev" ~/.gemini/config/plugins/speculative-dev
 ```
 
-Store your Gemini API key in OS Keychain (`service="gemini-api"`), which `speculative-dev` reads automatically (sharing the same Keychain entry as `gemini-api configure`):
+### 2. Get a Gemini API Key & Store It in OS Keychain
+
+1. Create or copy a Gemini API key from **Google AI Studio**: https://aistudio.google.com/apikey (`gemini-decision-1` scores each candidate in a single forward pass with **0 output tokens**).
+2. Save and verify the key privately in your OS Keychain (`service="gemini-api"`, compatible with `gemini-api configure`):
 
 ```bash
-# Preferred (via gemini-api CLI)
-gemini-api configure --api-key "<YOUR_API_KEY>"
+# Prompts cleanly without echoing characters, saves to OS Keychain, and verifies gemini-decision-1
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
 
-# Or directly in macOS Keychain
-security add-generic-password -U -s gemini-api -a "$USER" -w "<YOUR_API_KEY>"
+# Or pipe from stdin in scripts (never pass keys via CLI flags)
+printf '%s' "$GEMINI_API_KEY" | node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
 ```
 
-On Linux, `speculative-dev` uses `secret-tool lookup service gemini-api`. Credential precedence is: `SPECULATIVE_DEV_API_KEY` > `GEMINI_API_KEY` > `GOOGLE_API_KEY` > `decisions.apiKey` > OS Keychain (`service="gemini-api"`). To disable Keychain lookup, set `GEMINI_NO_KEYRING=1` (or `SPECULATIVE_DEV_NO_KEYCHAIN=1`) or `"decisions": { "useKeychain": false }` in `~/.config/agent-skills/speculative-dev.json`. Avoid storing raw keys in plaintext JSON files.
+> **Security:** Never paste raw API keys into chat logs, pass them on CLI flags (such as `--key`), or save them in plaintext JSON files. `auth set` stores the secret directly in macOS Keychain (`security add-generic-password -U`) or Linux Secret Service (`secret-tool store` via stdin).
 
-Restart Antigravity and run `/speculate` or open the **Speculative Inbox** sidecar pane (`http://127.0.0.1:4778`).
+Credential precedence is: `SPECULATIVE_DEV_API_KEY` > `GEMINI_API_KEY` > `GOOGLE_API_KEY` > `decisions.apiKey` > OS Keychain (`service="gemini-api"`). To disable Keychain lookup, set `GEMINI_NO_KEYRING=1` (or `SPECULATIVE_DEV_NO_KEYCHAIN=1`) or `"decisions": { "useKeychain": false }` in `~/.config/agent-skills/speculative-dev.json`.
+
+Restart Antigravity and run `/speculate` or open the **Speculative Inbox** sidecar pane (`http://127.0.0.1:4778`). If no key is configured yet, the inbox displays a one-click setup card with the AI Studio link, a copyable `auth set --verify` command, and a **Check key** refresh button.
 
 ### Claude Code Marketplace
 
@@ -54,6 +59,11 @@ claude plugin install speculative-dev@davenportjw-agent-skills
 ```bash
 # Check mode, budget, and active inbox
 node plugins/speculative-dev/scripts/speculative-cli.mjs status
+
+# Manage Gemini API key in OS Keychain
+node plugins/speculative-dev/scripts/speculative-cli.mjs auth status --json
+node plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
+node plugins/speculative-dev/scripts/speculative-cli.mjs auth clear
 
 # Scan current repo + recent sessions
 node plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd)"
@@ -87,6 +97,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/mode` — `{ "mode": "propose" | "auto-budget" }`
 - `POST /api/budget` — Update daily caps (`dailySpeculativeBuilds`, `dailyDecisionCalls`, `dailyTokenEstimateCap`, `maxDiffLines`)
 - `POST /api/scan` — Run harvest + Decisions scoring
+- `POST /api/auth/refresh` — Clear Keychain cache, re-check auth, and broadcast SSE
 - `POST /api/notify` — Refresh from disk & broadcast SSE
 - `POST /api/proposals/:id/build` — Create isolated worktree (+ dispatch Antigravity conversation when in an active Antigravity shell)
 - `POST /api/proposals/:id/verify` — Run Silent Flush diff-size + test gate

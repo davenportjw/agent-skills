@@ -258,12 +258,40 @@
       font-size: 12px;
       font-weight: 500;
       padding: 6px 11px;
+      min-inline-size: 24px;
+      min-block-size: 28px;
       border-radius: 6px;
       border: 1px solid var(--ui-border);
       background: var(--ui-card);
       color: var(--ui-fg);
       cursor: pointer;
       white-space: nowrap;
+    }
+
+    .btn-link {
+      display: inline-flex;
+      align-items: center;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 11px;
+      min-inline-size: 24px;
+      min-block-size: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .btn-link:hover {
+      background: var(--ui-subtle);
+    }
+
+    .btn-link:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 2px;
     }
 
     button:hover:not(:disabled) {
@@ -328,8 +356,63 @@
       color: var(--ui-fg);
     }
 
-    .notice[hidden] {
+    .notice[hidden],
+    .card[hidden],
+    section[hidden] {
       display: none;
+    }
+
+    .setup-card {
+      gap: 8px;
+    }
+
+    .setup-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-muted);
+    }
+
+    .setup-cmd-box {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      overflow-x: auto;
+      white-space: pre;
+      user-select: all;
+    }
+
+    .copy-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .copy-status {
+      font-size: 11px;
+      color: var(--ui-muted);
+      opacity: 0;
+    }
+
+    .copy-status:not(:empty) {
+      opacity: 1;
+    }
+
+    .copy-status[data-state="ok"] {
+      color: var(--ui-ok);
+    }
+
+    .copy-status[data-state="err"] {
+      color: var(--ui-err);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .copy-status {
+        transition: opacity 0.15s ease;
+      }
     }
 
     .list {
@@ -678,6 +761,24 @@
       </span>
     </div>
 
+    <section id="setup-card" class="card setup-card" aria-labelledby="setup-card-title" hidden>
+      <div class="card-head">
+        <h2 id="setup-card-title" class="card-title">Connect Gemini API key</h2>
+      </div>
+      <p class="setup-desc" id="setup-card-desc">
+        Run this in your terminal to save a key to OS Keychain without pasting secrets into chat. Auto-build stays paused until connected.
+      </p>
+      <pre class="setup-cmd-box"><code id="setup-command">node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify</code></pre>
+      <div class="actions">
+        <a id="link-get-key" class="btn-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get API key</a>
+        <span class="copy-wrap">
+          <button id="btn-copy-setup" type="button" command="--copy" commandfor="setup-command">Copy command</button>
+          <span id="copy-setup-status" class="copy-status" role="status"></span>
+        </span>
+        <button id="btn-check-key" type="button">Check key</button>
+      </div>
+    </section>
+
     <div id="api-notice" class="notice" role="status" hidden></div>
     <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
 
@@ -739,6 +840,8 @@
     const modeSummary = document.getElementById('mode-summary');
     const budgetInline = document.getElementById('budget-inline');
     const authSource = document.getElementById('auth-source');
+    const setupCard = document.getElementById('setup-card');
+    const btnCheckKey = document.getElementById('btn-check-key');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
     const proposalsList = document.getElementById('proposals-list');
@@ -1008,16 +1111,15 @@
         : 'Decisions API key not configured';
 
       if (!view.decisionsConfigured) {
-        const svc = view.decisionsKeychainService || 'gemini-api';
-        apiNotice.className = 'notice';
-        apiNotice.textContent =
-          `Decisions API key not configured. Store your key in macOS Keychain (service "${svc}", e.g. gemini-api configure) or set GEMINI_API_KEY. Proposals appear unscored and auto-build stays paused until configured.`;
-        apiNotice.hidden = false;
+        setupCard.hidden = false;
+        apiNotice.hidden = true;
       } else if (view.lastScanError) {
+        setupCard.hidden = true;
         apiNotice.className = 'notice error';
         apiNotice.textContent = view.lastScanError;
         apiNotice.hidden = false;
       } else {
+        setupCard.hidden = true;
         apiNotice.hidden = true;
       }
 
@@ -1172,6 +1274,115 @@
         showFeedback(err.message || 'Failed to change mode', true);
       } finally {
         modeSwitch.disabled = false;
+      }
+    });
+
+    const copyTimers = new WeakMap();
+    let lastCopyAnnouncement = '';
+
+    function legacyCopy(text) {
+      const previousFocus = document.activeElement;
+      const field = Object.assign(document.createElement('textarea'), { value: text });
+      field.setAttribute('readonly', '');
+      field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+      document.body.append(field);
+      field.select();
+      try {
+        return document.execCommand('copy');
+      } catch {
+        return false;
+      } finally {
+        field.remove();
+        previousFocus?.focus?.({ preventScroll: true });
+      }
+    }
+
+    function reportCopy(button, ok) {
+      const tip = button.nextElementSibling;
+      clearTimeout(copyTimers.get(button));
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      let message = ok ? 'Copied' : 'Copy failed';
+      if (message === lastCopyAnnouncement) message += '\u00A0';
+      lastCopyAnnouncement = message;
+      if (tip) {
+        tip.textContent = '';
+        tip.dataset.state = ok ? 'ok' : 'err';
+      }
+      void button.offsetWidth;
+      button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+      requestAnimationFrame(() => {
+        if (tip) tip.textContent = message;
+      });
+      copyTimers.set(
+        button,
+        setTimeout(() => {
+          button.removeAttribute('data-copied');
+          button.removeAttribute('data-failed');
+          if (tip) {
+            tip.textContent = '';
+            delete tip.dataset.state;
+          }
+        }, 2000),
+      );
+    }
+
+    async function copyTargetText(button, target) {
+      if (!target) return;
+      const text = (target.matches('input, textarea') ? target.value : target.innerText || target.textContent || '').trim();
+      if (!text) return;
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          throw new Error('Clipboard API unavailable');
+        }
+        await navigator.clipboard.writeText(text);
+        reportCopy(button, true);
+      } catch {
+        if (legacyCopy(text)) {
+          reportCopy(button, true);
+        } else {
+          reportCopy(button, false);
+        }
+      }
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener(
+        'command',
+        (event) => {
+          if (event.command === '--copy') {
+            copyTargetText(event.source, event.target);
+          }
+        },
+        true,
+      );
+    } else {
+      document.addEventListener('click', (event) => {
+        if (event.defaultPrevented) return;
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute('commandfor'));
+        if (target) copyTargetText(button, target);
+      });
+    }
+
+    btnCheckKey.addEventListener('click', async () => {
+      btnCheckKey.disabled = true;
+      const prevText = btnCheckKey.textContent;
+      btnCheckKey.textContent = 'Checking...';
+      try {
+        const res = await postJson('/api/auth/refresh', {});
+        if (res.view) renderView(res.view);
+        if (res.decisionsConfigured) {
+          showFeedback(`Connected via ${formatAuthSource(res.view)}`);
+        } else {
+          showFeedback('No Gemini API key detected yet. Run the command in your terminal, then check again.', true);
+        }
+      } catch (err) {
+        showFeedback(err.message || 'Failed to check key', true);
+      } finally {
+        btnCheckKey.textContent = prevText;
+        btnCheckKey.disabled = false;
       }
     });
 

@@ -14,7 +14,7 @@
   },
   "disabled": false,
   "suggestedPrompts": [
-    "Run /speculate to scan my recent sessions and rank speculative next steps",
+    "Set up my Gemini API key in Keychain and run my first speculative scan",
     "Review my Speculative Dev inbox and switch between propose-only and auto-budget mode",
     "Check my Speculative Dev calibration stats, daily budget caps, and ready branches"
   ]

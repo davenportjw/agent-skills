@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { clearKeychainCache } from '../scripts/decisions-client.mjs';
 import { handleHookEvent } from '../scripts/hook-handler.mjs';
 import { readState, writeState } from '../scripts/ledger.mjs';
 import { runCli } from '../scripts/speculative-cli.mjs';
@@ -13,6 +15,7 @@ import { UI_INDEX_PATH, createSpeculativeServer } from '../scripts/speculative-s
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.resolve(__dirname, '..', 'scripts', 'hook-handler.mjs');
+const CLI_SCRIPT = path.resolve(__dirname, '..', 'scripts', 'speculative-cli.mjs');
 
 function makeTempPaths() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-srv-'));
@@ -26,10 +29,10 @@ function makeTempPaths() {
 test('SessionStart and Stop hooks enforce strict protojson stdout, filter subagents, and respect cooldown', async () => {
   const paths = makeTempPaths();
   try {
-    // 1. Empty inbox SessionStart emits {}
+    // 1. Empty configured inbox SessionStart emits {}
     const emptyStart = await handleHookEvent('session-start', JSON.stringify({ conversationId: 'c1' }), {
       ...paths,
-      env: {},
+      env: { GEMINI_API_KEY: 'key' },
     });
     assert.deepEqual(emptyStart.stdout, {});
 
@@ -346,6 +349,13 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /type="checkbox" switch/);
     assert.match(html, /<details[\s>]/);
     assert.match(html, /src="\/preload\.js"/);
+    assert.match(html, /id="setup-card"/);
+    assert.match(html, /https:\/\/aistudio\.google\.com\/apikey/);
+    assert.match(html, /rel="noopener noreferrer"/);
+    assert.match(html, /command="--copy"/);
+    assert.match(html, /commandfor="setup-command"/);
+    assert.match(html, /id="btn-check-key"/);
+    assert.match(html, /\/api\/auth\/refresh/);
     assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|gstatic|googleapis)/i);
     assert.doesNotMatch(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?<h[1-6]/i);
 
@@ -504,6 +514,361 @@ test('Keychain auth integrates with /api/state, SSE, CLI, and Stop hook without 
     assert.equal(spawned.length, 1);
   } finally {
     await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('SessionStart emits one-time onboarding notice when unconfigured and suppresses subsequent sessions', async () => {
+  const paths = makeTempPaths();
+  try {
+    // 1. Headless and subagent sessions never emit onboarding notice or consume onboardingNotifiedAt
+    const headlessStart = await handleHookEvent(
+      'session-start',
+      JSON.stringify({ conversationId: 'hl-1', headless: true }),
+      { ...paths, env: { GEMINI_NO_KEYRING: '1' } },
+    );
+    assert.deepEqual(headlessStart.stdout, {});
+    assert.equal(readState(paths.statePath).onboardingNotifiedAt, null);
+
+    const subStart = await handleHookEvent(
+      'session-start',
+      JSON.stringify({ conversationId: 'sub-1', isSubagent: true }),
+      { ...paths, env: { GEMINI_NO_KEYRING: '1' } },
+    );
+    assert.deepEqual(subStart.stdout, {});
+    assert.equal(readState(paths.statePath).onboardingNotifiedAt, null);
+
+    // 2. First real unconfigured SessionStart emits concise notice and persists onboardingNotifiedAt
+    const firstStart = await handleHookEvent(
+      'session-start',
+      JSON.stringify({ conversationId: 'u-1' }),
+      { ...paths, env: { GEMINI_NO_KEYRING: '1' } },
+    );
+    assert.ok(Array.isArray(firstStart.stdout.injectSteps));
+    const sysMsg = firstStart.stdout.injectSteps[0].systemMessage;
+    assert.match(sysMsg.systemMessage, /\/speculate/);
+    assert.match(sysMsg.systemMessage, /sidecar:\/\/speculative-dev\/speculative-daemon\//);
+    assert.equal('metadata' in sysMsg, false);
+    const savedState = readState(paths.statePath);
+    assert.equal(typeof savedState.onboardingNotifiedAt, 'string');
+    assert.ok(savedState.onboardingNotifiedAt.length > 0);
+
+    // 3. Second SessionStart with same state suppresses onboarding notice
+    const secondStart = await handleHookEvent(
+      'session-start',
+      JSON.stringify({ conversationId: 'u-2' }),
+      { ...paths, env: { GEMINI_NO_KEYRING: '1' } },
+    );
+    assert.deepEqual(secondStart.stdout, {});
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/auth/refresh enforces CSRF, clears keychain cache immediately, and broadcasts SSE', async () => {
+  clearKeychainCache();
+  const paths = makeTempPaths();
+  const secret = 'AIzaSyRefreshedKeychainSecret888';
+  let keychainPresent = false;
+  const fakeExec = (_cmd, args) => {
+    if (args[0] === 'find-generic-password') {
+      if (!keychainPresent) throw new Error('item not found');
+      return `${secret}\n`;
+    }
+    return '';
+  };
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: {},
+    platform: 'darwin',
+    execFileSyncImpl: fakeExec,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // 1. Initial /api/state caches unconfigured state
+    const st1 = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(st1.decisionsConfigured, false);
+    assert.equal(st1.decisionsAuthSource, 'none');
+
+    // 2. Missing CSRF -> 403
+    const noCsrf = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // 3. Key is saved externally; cached /api/state still shows false until refresh
+    keychainPresent = true;
+    const stCached = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(stCached.decisionsConfigured, false);
+
+    // 4. Connect SSE, call POST /api/auth/refresh -> immediately flips to connected & broadcasts SSE
+    const sseFrames = [];
+    const ssePromise = new Promise((resolve, reject) => {
+      const req = http.get(`${baseUrl}/api/events`, (res) => {
+        let buf = '';
+        res.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const parts = buf.split('\n\n');
+          buf = parts.pop();
+          for (const frame of parts) {
+            if (frame.startsWith('data: ')) {
+              sseFrames.push(JSON.parse(frame.slice(6)));
+              if (sseFrames.length >= 2) {
+                req.destroy();
+                resolve();
+              }
+            }
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (sseFrames.length >= 2) resolve();
+        else reject(err);
+      });
+      setTimeout(() => {
+        req.destroy();
+        resolve();
+      }, 3000);
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    const refreshRaw = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: '{}',
+    });
+    assert.equal(refreshRaw.status, 200);
+    const refreshText = await refreshRaw.text();
+    assert.equal(refreshText.includes(secret), false);
+    const refreshJson = JSON.parse(refreshText);
+    assert.equal(refreshJson.ok, true);
+    assert.equal(refreshJson.decisionsConfigured, true);
+    assert.equal(refreshJson.decisionsAuthSource, 'keychain');
+    assert.equal(refreshJson.view.decisionsConfigured, true);
+
+    await ssePromise;
+    assert.ok(sseFrames.length >= 2);
+    assert.equal(sseFrames[sseFrames.length - 1].decisionsConfigured, true);
+    assert.equal(sseFrames[sseFrames.length - 1].decisionsAuthSource, 'keychain');
+
+    // Subsequent /api/state reflects refreshed cache
+    const st2 = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(st2.decisionsConfigured, true);
+    assert.equal(st2.decisionsAuthSource, 'keychain');
+  } finally {
+    clearKeychainCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI auth status/set/clear works safely via piped stdin and shimmed keychain binary without touching real Keychain', async () => {
+  clearKeychainCache();
+  const paths = makeTempPaths();
+  const secret = 'AIzaSyCliAuthTestSecret456';
+  let inMemoryStored = '';
+
+  const fakeExec = (cmd, args, opts) => {
+    if (cmd === 'security' && args[0] === 'add-generic-password') {
+      inMemoryStored = args[args.indexOf('-w') + 1];
+      return '';
+    }
+    if (cmd === 'security' && args[0] === 'find-generic-password') {
+      if (!inMemoryStored) throw new Error('not found');
+      return `${inMemoryStored}\n`;
+    }
+    if (cmd === 'security' && args[0] === 'delete-generic-password') {
+      inMemoryStored = '';
+      return '';
+    }
+    if (cmd === 'secret-tool' && args[0] === 'store') {
+      inMemoryStored = opts.input;
+      return '';
+    }
+    if (cmd === 'secret-tool' && args[0] === 'lookup') {
+      if (!inMemoryStored) throw new Error('not found');
+      return `${inMemoryStored}\n`;
+    }
+    if (cmd === 'secret-tool' && args[0] === 'clear') {
+      inMemoryStored = '';
+      return '';
+    }
+    throw new Error(`unexpected command: ${cmd}`);
+  };
+
+  try {
+    // 1. Rejects --key flag in argv without echoing secret
+    let errFlag = '';
+    const badFlagCode = await runCli(
+      ['auth', 'set', '--key', secret, '--state', paths.statePath, '--config', paths.userConfigPath],
+      { stdout: () => {}, stderr: (s) => { errFlag += s; }, env: {}, notify: false },
+    );
+    assert.equal(badFlagCode, 1);
+    assert.equal(errFlag.includes(secret), false);
+    assert.match(errFlag, /disabled/i);
+
+    // 2. auth status --json reports getKeyUrl and unconfigured
+    let statusOut = '';
+    const stCode = await runCli(
+      ['auth', 'status', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { statusOut += s; },
+        stderr: () => {},
+        env: {},
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        notify: false,
+      },
+    );
+    assert.equal(stCode, 0);
+    const parsedStatus = JSON.parse(statusOut);
+    assert.equal(parsedStatus.configured, false);
+    assert.equal(parsedStatus.source, 'none');
+    assert.equal(parsedStatus.keychainService, 'gemini-api');
+    assert.equal(parsedStatus.model, 'gemini-decision-1');
+    assert.equal(parsedStatus.getKeyUrl, 'https://aistudio.google.com/apikey');
+
+    // 3. auth set --verify via piped stdin saves key and runs 1-question verification without echoing secret
+    let setOut = '';
+    let setErr = '';
+    const setCode = await runCli(
+      ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { setOut += s; },
+        stderr: (s) => { setErr += s; },
+        stdin: Readable.from([`${secret}\n`]),
+        env: {},
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init.headers['x-goog-api-key'], secret);
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                model: 'gemini-decision-1',
+                answers: { worth_speculating: { type: 'noul', noul: 0.84 } },
+              }),
+          };
+        },
+        notify: false,
+      },
+    );
+    assert.equal(setCode, 0, setErr);
+    assert.equal(setOut.includes(secret), false);
+    assert.equal(setErr.includes(secret), false);
+    const parsedSet = JSON.parse(setOut);
+    assert.equal(parsedSet.ok, true);
+    assert.equal(parsedSet.saved, true);
+    assert.equal(parsedSet.verification.ok, true);
+    assert.equal(parsedSet.verification.source, 'keychain');
+
+    // 4. auth clear removes key
+    let clearOut = '';
+    const clearCode = await runCli(
+      ['auth', 'clear', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { clearOut += s; },
+        stderr: () => {},
+        env: {},
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        notify: false,
+      },
+    );
+    assert.equal(clearCode, 0);
+    assert.equal(JSON.parse(clearOut).cleared, true);
+    assert.equal(inMemoryStored, '');
+
+    // 5. Subprocess piped CLI test with fake `security` / `secret-tool` shim in temp PATH (NEVER touches host keychain)
+    const binDir = path.join(paths.dir, 'fake-bin');
+    const storeFile = path.join(paths.dir, 'fake-keychain.txt');
+    fs.mkdirSync(binDir, { recursive: true });
+    const shimName = process.platform === 'linux' ? 'secret-tool' : 'security';
+    const shimPath = path.join(binDir, shimName);
+    const shimScript =
+      process.platform === 'linux'
+        ? `#!/bin/sh
+if [ "$1" = "store" ]; then
+  cat > "${storeFile}"
+  exit 0
+elif [ "$1" = "lookup" ]; then
+  [ -f "${storeFile}" ] || exit 1
+  cat "${storeFile}"
+  exit 0
+elif [ "$1" = "clear" ]; then
+  rm -f "${storeFile}"
+  exit 0
+fi
+exit 1
+`
+        : `#!/bin/sh
+if [ "$1" = "add-generic-password" ]; then
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-w" ]; then
+      printf '%s' "$arg" > "${storeFile}"
+      exit 0
+    fi
+    prev="$arg"
+  done
+  exit 1
+elif [ "$1" = "find-generic-password" ]; then
+  [ -f "${storeFile}" ] || exit 44
+  cat "${storeFile}"
+  exit 0
+elif [ "$1" = "delete-generic-password" ]; then
+  rm -f "${storeFile}"
+  exit 0
+fi
+exit 1
+`;
+    fs.writeFileSync(shimPath, shimScript, { mode: 0o755 });
+
+    const subEnv = {
+      PATH: `${binDir}:${process.env.PATH || ''}`,
+      HOME: paths.dir,
+      USER: 'testuser',
+      SPECULATIVE_DEV_PORT: '9',
+      SPECULATIVE_DEV_STATE_PATH: paths.statePath,
+      SPECULATIVE_DEV_CONFIG_PATH: paths.userConfigPath,
+    };
+
+    const subSetOut = execFileSync(process.execPath, [CLI_SCRIPT, 'auth', 'set', '--json'], {
+      input: `${secret}\n`,
+      encoding: 'utf8',
+      env: subEnv,
+    });
+    assert.equal(subSetOut.includes(secret), false);
+    assert.equal(JSON.parse(subSetOut).saved, true);
+    assert.equal(fs.readFileSync(storeFile, 'utf8'), secret);
+
+    const subStatusOut = execFileSync(process.execPath, [CLI_SCRIPT, 'auth', 'status', '--json'], {
+      encoding: 'utf8',
+      env: subEnv,
+    });
+    assert.equal(subStatusOut.includes(secret), false);
+    assert.equal(JSON.parse(subStatusOut).configured, true);
+    assert.equal(JSON.parse(subStatusOut).source, 'keychain');
+
+    const subClearOut = execFileSync(process.execPath, [CLI_SCRIPT, 'auth', 'clear', '--json'], {
+      encoding: 'utf8',
+      env: subEnv,
+    });
+    assert.equal(JSON.parse(subClearOut).cleared, true);
+    assert.equal(fs.existsSync(storeFile), false);
+  } finally {
+    clearKeychainCache();
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });

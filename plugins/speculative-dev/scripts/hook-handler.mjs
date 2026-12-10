@@ -14,7 +14,10 @@
  *     `isSubagent === true` / `parentConversationId`) and headless runs.
  *   - `session-start`: fast disk read; if readyBranches > 0 or proposed > 0,
  *     emits `{ injectSteps: [{ systemMessage: { systemMessage } }] }` (never
- *     setting `systemMessage.metadata`). Empty inbox emits `{}`.
+ *     setting `systemMessage.metadata`). On a fresh unconfigured install
+ *     (`!decisionsConfigured && !state.onboardingNotifiedAt`), emits a one-time
+ *     onboarding notice and persists `onboardingNotifiedAt` so subsequent
+ *     sessions stay quiet. Empty configured inbox emits `{}`.
  *   - `stop`: records session observation to disk, best-effort notifies the
  *     local sidecar on `127.0.0.1:${port}/api/notify`, and spawns a detached
  *     background scan when `autoScanOnStop` is enabled, cooldown elapsed, and
@@ -219,9 +222,50 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     }
     const readyBranches = state.proposals.filter((p) => p.status === 'ready_branch').length;
     const proposed = state.proposals.filter((p) => p.status === 'proposed').length;
-    if (readyBranches === 0 && proposed === 0) {
-      return { stdout: {}, spawnedScan: false };
+    const authOpts = {};
+    if (typeof options.readKeychainImpl === 'function') {
+      authOpts.readKeychainImpl = options.readKeychainImpl;
     }
+    if (typeof options.execFileSyncImpl === 'function') {
+      authOpts.execFileSyncImpl = options.execFileSyncImpl;
+    }
+    if (typeof options.platform === 'string') {
+      authOpts.platform = options.platform;
+    }
+
+    let showOnboardingNotice = false;
+    if (!state.onboardingNotifiedAt) {
+      const auth = resolveDecisionsAuth(
+        config.decisions || {},
+        env,
+        Object.keys(authOpts).length > 0 ? authOpts : undefined,
+      );
+      if (!auth.apiKey) {
+        showOnboardingNotice = true;
+        writeState({ ...state, onboardingNotifiedAt: now.toISOString() }, statePath);
+      }
+    }
+
+    if (readyBranches === 0 && proposed === 0) {
+      if (!showOnboardingNotice) {
+        return { stdout: {}, spawnedScan: false };
+      }
+      const msg =
+        'Speculative Dev: Connect a Gemini API key in OS Keychain to score follow-ups with gemini-decision-1. Run `/speculate` or open [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).';
+      return {
+        stdout: {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: msg,
+              },
+            },
+          ],
+        },
+        spawnedScan: false,
+      };
+    }
+
     const parts = [];
     if (readyBranches > 0) {
       parts.push(`${readyBranches} ready ${readyBranches === 1 ? 'branch' : 'branches'}`);
@@ -229,7 +273,10 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     if (proposed > 0) {
       parts.push(`${proposed} ${proposed === 1 ? 'proposal' : 'proposals'}`);
     }
-    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}). [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+    const onboardingSuffix = showOnboardingNotice
+      ? ' Connect a Gemini API key via `/speculate` to enable scoring.'
+      : '';
+    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}).${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
     return {
       stdout: {
         injectSteps: [

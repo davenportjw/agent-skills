@@ -5,12 +5,15 @@ import {
   buildDecisionRequest,
   clearKeychainCache,
   computeEmpiricalPrior,
+  deleteKeychainSecret,
   evaluateBranchPrediction,
   parseDecisionResponse,
   readKeychainSecret,
   readKeychainSecretCached,
   resolveDecisionsAuth,
   scoreCandidateWithDecisions,
+  verifyDecisionsConnection,
+  writeKeychainSecret,
 } from '../scripts/decisions-client.mjs';
 
 function startMockDecisionsServer(handler) {
@@ -493,6 +496,241 @@ test('scoreCandidateWithDecisions uses keychain key and redacts echoed secret on
     assert.equal(res.status, 'auth_error');
     assert.equal(res.error.includes(secret), false);
     assert.match(res.error, /\[REDACTED\]/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('writeKeychainSecret and deleteKeychainSecret support darwin/linux, validate inputs, clear cache, and redact errors', () => {
+  clearKeychainCache();
+  try {
+    const calls = [];
+    const secret = 'AIzaSyFakeKeychainWriteSecret777';
+    let stored = '';
+    const fakeExec = (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      if (cmd === 'security' && args[0] === 'find-generic-password') {
+        if (!stored) throw new Error('item not found');
+        return `${stored}\n`;
+      }
+      if (cmd === 'security' && args[0] === 'add-generic-password') {
+        stored = args[args.indexOf('-w') + 1];
+        return '';
+      }
+      if (cmd === 'security' && args[0] === 'delete-generic-password') {
+        stored = '';
+        return '';
+      }
+      if (cmd === 'secret-tool' && args[0] === 'store') {
+        stored = opts.input;
+        return '';
+      }
+      if (cmd === 'secret-tool' && args[0] === 'clear') {
+        stored = '';
+        return '';
+      }
+      return '';
+    };
+
+    // Prime cache with empty lookup
+    assert.equal(
+      readKeychainSecretCached({
+        service: 'gemini-api',
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        ttlMs: 60_000,
+      }),
+      '',
+    );
+
+    // 1. darwin write uses `security add-generic-password -U ...`, clears cache, never returns secret
+    const dWrite = writeKeychainSecret({
+      apiKey: secret,
+      service: 'gemini-api',
+      account: 'alice',
+      platform: 'darwin',
+      execFileSyncImpl: fakeExec,
+    });
+    assert.deepEqual(dWrite, { ok: true, service: 'gemini-api', account: 'alice' });
+    assert.equal(JSON.stringify(dWrite).includes(secret), false);
+    const writeCall = calls.find((c) => c.cmd === 'security' && c.args[0] === 'add-generic-password');
+    assert.deepEqual(writeCall.args, [
+      'add-generic-password',
+      '-U',
+      '-s',
+      'gemini-api',
+      '-a',
+      'alice',
+      '-w',
+      secret,
+    ]);
+    assert.deepEqual(writeCall.opts.stdio, ['ignore', 'ignore', 'pipe']);
+    assert.equal(writeCall.opts.timeout, 3000);
+
+    // Cache was cleared on write, so immediate cached read sees new secret
+    assert.equal(
+      readKeychainSecretCached({
+        service: 'gemini-api',
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        ttlMs: 60_000,
+      }),
+      secret,
+    );
+
+    // 2. darwin delete uses `security delete-generic-password`, clears cache
+    const dDel = deleteKeychainSecret({
+      service: 'gemini-api',
+      account: 'alice',
+      platform: 'darwin',
+      execFileSyncImpl: fakeExec,
+    });
+    assert.deepEqual(dDel, { ok: true, service: 'gemini-api', account: 'alice' });
+    const delCall = calls.find((c) => c.cmd === 'security' && c.args[0] === 'delete-generic-password');
+    assert.deepEqual(delCall.args, ['delete-generic-password', '-s', 'gemini-api', '-a', 'alice']);
+    assert.equal(
+      readKeychainSecretCached({
+        service: 'gemini-api',
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        ttlMs: 60_000,
+      }),
+      '',
+    );
+
+    // 3. linux write passes secret via stdin (never argv) and delete uses `secret-tool clear`
+    const lWrite = writeKeychainSecret({
+      apiKey: secret,
+      service: 'gemini-api',
+      account: 'bob',
+      platform: 'linux',
+      execFileSyncImpl: fakeExec,
+    });
+    assert.deepEqual(lWrite, { ok: true, service: 'gemini-api', account: 'bob' });
+    const linuxWriteCall = calls.find((c) => c.cmd === 'secret-tool' && c.args[0] === 'store');
+    assert.deepEqual(linuxWriteCall.args, [
+      'store',
+      '--label=Gemini API Key (speculative-dev)',
+      'service',
+      'gemini-api',
+      'account',
+      'bob',
+    ]);
+    assert.equal(linuxWriteCall.args.includes(secret), false);
+    assert.equal(linuxWriteCall.opts.input, secret);
+    assert.deepEqual(linuxWriteCall.opts.stdio, ['pipe', 'ignore', 'pipe']);
+
+    const lDel = deleteKeychainSecret({
+      service: 'gemini-api',
+      account: 'bob',
+      platform: 'linux',
+      execFileSyncImpl: fakeExec,
+    });
+    assert.deepEqual(lDel, { ok: true, service: 'gemini-api', account: 'bob' });
+    const linuxDelCall = calls.find((c) => c.cmd === 'secret-tool' && c.args[0] === 'clear');
+    assert.deepEqual(linuxDelCall.args, ['clear', 'service', 'gemini-api', 'account', 'bob']);
+
+    // 4. Invalid API keys (empty, spaces, newlines, control chars) and bad service/account are rejected without invoking exec
+    const beforeInvalid = calls.length;
+    for (const bad of [
+      { apiKey: '' },
+      { apiKey: '   ' },
+      { apiKey: 'key with space' },
+      { apiKey: 'key\nnewline' },
+      { apiKey: 'key\x00nul' },
+      { apiKey: secret, service: '' },
+      { apiKey: secret, service: '-s' },
+      { apiKey: secret, account: '-a' },
+      { apiKey: secret, platform: 'win32' },
+    ]) {
+      const r = writeKeychainSecret({
+        platform: 'darwin',
+        execFileSyncImpl: fakeExec,
+        ...bad,
+      });
+      assert.equal(r.ok, false);
+      assert.equal(r.error.includes(secret), false);
+    }
+    assert.equal(calls.length, beforeInvalid);
+
+    // 5. Errors redact any accidental secret echo in stderr or message
+    const failedWrite = writeKeychainSecret({
+      apiKey: secret,
+      service: 'gemini-api',
+      account: 'alice',
+      platform: 'darwin',
+      execFileSyncImpl: () => {
+        const err = new Error(`Command failed: security add-generic-password -w ${secret}`);
+        err.stderr = Buffer.from(`security failed for secret ${secret}\n`);
+        throw err;
+      },
+    });
+    assert.equal(failedWrite.ok, false);
+    assert.equal(failedWrite.error.includes(secret), false);
+    assert.match(failedWrite.error, /\[REDACTED\]/);
+  } finally {
+    clearKeychainCache();
+  }
+});
+
+test('verifyDecisionsConnection sends 1-question health check, handles errors, and respects fetchImpl', async () => {
+  const secret = 'AIzaSyVerifySecret99999';
+  let capturedBody = null;
+  let capturedHeaders = null;
+  const mock = await startMockDecisionsServer((req, res, body) => {
+    capturedHeaders = req.headers;
+    capturedBody = body;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.91, confidence: 0.91 },
+        },
+        usage: { total_input_tokens: 40, total_output_tokens: 0 },
+      }),
+    );
+  });
+
+  try {
+    // 1. Live HTTP test server success
+    const okRes = await verifyDecisionsConnection({
+      config: { baseUrl: mock.url },
+      env: {},
+      readKeychainImpl: () => secret,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.source, 'keychain');
+    assert.equal(okRes.model, 'gemini-decision-1');
+    assert.equal(typeof okRes.latencyMs, 'number');
+    assert.equal(okRes.error, '');
+    assert.equal(JSON.stringify(okRes).includes(secret), false);
+    assert.equal(capturedHeaders['x-goog-api-key'], secret);
+    assert.deepEqual(Object.keys(capturedBody.questions), ['worth_speculating']);
+
+    // 2. Unconfigured fails closed
+    const unconf = await verifyDecisionsConnection({
+      config: { baseUrl: mock.url },
+      env: { GEMINI_NO_KEYRING: '1' },
+    });
+    assert.equal(unconf.ok, false);
+    assert.equal(unconf.source, 'none');
+    assert.match(unconf.error, /GEMINI_API_KEY/);
+
+    // 3. Injected fetchImpl 401 redacts echoed secret
+    const badAuth = await verifyDecisionsConnection({
+      config: { baseUrl: 'https://example.invalid/v1beta/decisions' },
+      env: { GEMINI_API_KEY: secret },
+      fetchImpl: async () => ({
+        ok: false,
+        status: 401,
+        text: async () => JSON.stringify({ error: { message: `Rejected ${secret}` } }),
+      }),
+    });
+    assert.equal(badAuth.ok, false);
+    assert.equal(badAuth.source, 'env');
+    assert.equal(badAuth.error.includes(secret), false);
+    assert.match(badAuth.error, /\[REDACTED\]/);
   } finally {
     await mock.close();
   }

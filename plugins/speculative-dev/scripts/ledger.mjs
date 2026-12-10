@@ -78,6 +78,7 @@ export function emptyState(now = new Date()) {
     lastScanAt: null,
     lastScanStatus: 'idle',
     lastScanError: '',
+    onboardingNotifiedAt: null,
     sessions: [],
     proposals: [],
     dailyUsage: {
@@ -113,6 +114,10 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     ...base,
     ...parsed,
     mode: parsed.mode === 'auto-budget' ? 'auto-budget' : 'propose',
+    onboardingNotifiedAt:
+      typeof parsed.onboardingNotifiedAt === 'string' && parsed.onboardingNotifiedAt.trim()
+        ? parsed.onboardingNotifiedAt
+        : null,
     sessions: Array.isArray(parsed.sessions) ? parsed.sessions.slice(-50) : [],
     proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
     dailyUsage: usage,

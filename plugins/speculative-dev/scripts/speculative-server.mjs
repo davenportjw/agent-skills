@@ -24,6 +24,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { clearKeychainCache } from './decisions-client.mjs';
 import { findGitRootFast } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
@@ -136,10 +137,17 @@ export function createSpeculativeServer(options = {}) {
   );
   const sseClients = new Set();
   const activeVerifications = new Set();
-  const authOpts =
-    typeof options.readKeychainImpl === 'function'
-      ? { readKeychainImpl: options.readKeychainImpl }
-      : undefined;
+  const authOpts = {};
+  if (typeof options.readKeychainImpl === 'function') {
+    authOpts.readKeychainImpl = options.readKeychainImpl;
+  }
+  if (typeof options.execFileSyncImpl === 'function') {
+    authOpts.execFileSyncImpl = options.execFileSyncImpl;
+  }
+  if (typeof options.platform === 'string') {
+    authOpts.platform = options.platform;
+  }
+  const hasAuthOpts = Object.keys(authOpts).length > 0;
 
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
@@ -148,7 +156,7 @@ export function createSpeculativeServer(options = {}) {
     if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
       state.mode = userRaw.mode;
     }
-    return buildViewPayload(state, config, env, authOpts);
+    return buildViewPayload(state, config, env, hasAuthOpts ? authOpts : undefined);
   }
 
   let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
@@ -330,6 +338,7 @@ export function createSpeculativeServer(options = {}) {
         // Read-only disk refresh endpoint called by local CLI/hooks; mutating routes require CSRF token.
         if (pathname === '/api/notify') {
           await readJsonBody(req).catch(() => ({}));
+          clearKeychainCache();
           const view = broadcast(getFreshView());
           sendJson(res, 200, { ok: true, view });
           return;
@@ -341,6 +350,19 @@ export function createSpeculativeServer(options = {}) {
           });
           return;
         }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/refresh') {
+        await readJsonBody(req);
+        clearKeychainCache();
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          decisionsConfigured: view.decisionsConfigured,
+          decisionsAuthSource: view.decisionsAuthSource,
+          view,
+        });
+        return;
       }
 
       if (req.method === 'POST' && pathname === '/api/mode') {

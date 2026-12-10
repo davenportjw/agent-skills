@@ -5,6 +5,7 @@
  *
  * Commands:
  *   status                                         Show inbox, mode, and daily budget
+ *   auth [status|set|clear]                        Inspect, save, verify, or remove Keychain key
  *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-1
  *   mode [propose|auto-budget]                     Show or change operating mode
  *   budget [--builds N] [--decisions N]            Show or update daily safety caps
@@ -22,6 +23,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  DEFAULT_GET_KEY_URL,
+  DEFAULT_KEYCHAIN_SERVICE,
+  deleteKeychainSecret,
+  resolveDecisionsAuth,
+  verifyDecisionsConnection,
+  writeKeychainSecret,
+} from './decisions-client.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -51,7 +60,7 @@ export function parseArgs(argv = []) {
       continue;
     }
     const key = arg.slice(2);
-    if (['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'help'].includes(key)) {
+    if (['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'verify', 'help'].includes(key)) {
       flags[key] = true;
       continue;
     }
@@ -109,7 +118,7 @@ function printStatus(view) {
   const serviceName = view.decisionsKeychainService || 'gemini-api';
   const lines = [
     `Speculative Dev (${view.mode})`,
-    `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
+    `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
     `Daily budget: builds ${view.budget.buildsUsed}/${view.budget.buildsCap}, decisions ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap}, tokens ${view.budget.tokensUsed}/${view.budget.tokensCap}, max diff ${view.budget.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed`,
   ];
@@ -148,12 +157,94 @@ function printStats(view) {
   ].join('\n');
 }
 
+function readSecretFromStream(stdinStream, promptStream, { header = '', label = '' } = {}) {
+  return new Promise((resolve, reject) => {
+    const isTty = Boolean(stdinStream && stdinStream.isTTY);
+    if (isTty && typeof stdinStream.setRawMode === 'function') {
+      if (header && promptStream) promptStream.write(`${header}\n`);
+      if (label && promptStream) promptStream.write(label);
+      const wasRaw = Boolean(stdinStream.isRaw);
+      let value = '';
+      stdinStream.setRawMode(true);
+      stdinStream.resume();
+      stdinStream.setEncoding('utf8');
+      const cleanup = () => {
+        stdinStream.removeListener('data', onData);
+        stdinStream.removeListener('error', onError);
+        stdinStream.removeListener('end', onEnd);
+        try {
+          stdinStream.setRawMode(wasRaw);
+        } catch {
+          // ignore
+        }
+        stdinStream.pause();
+      };
+      const onError = (err) => {
+        cleanup();
+        reject(err);
+      };
+      const onEnd = () => {
+        cleanup();
+        if (promptStream) promptStream.write('\n');
+        resolve(value.replace(/[\r\n]+$/, ''));
+      };
+      const onData = (chunk) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        for (const ch of text) {
+          if (ch === '\u0003') {
+            cleanup();
+            if (promptStream) promptStream.write('\n');
+            reject(Object.assign(new Error('Cancelled by user.'), { code: 'ABORTED' }));
+            return;
+          }
+          if (ch === '\r' || ch === '\n') {
+            cleanup();
+            if (promptStream) promptStream.write('\n');
+            resolve(value);
+            return;
+          }
+          if (ch === '\u007f' || ch === '\b') {
+            if (value.length > 0) value = value.slice(0, -1);
+            continue;
+          }
+          value += ch;
+        }
+      };
+      stdinStream.on('data', onData);
+      stdinStream.on('error', onError);
+      stdinStream.on('end', onEnd);
+      return;
+    }
+
+    if (!stdinStream) {
+      resolve('');
+      return;
+    }
+    let raw = '';
+    if (typeof stdinStream.setEncoding === 'function') {
+      stdinStream.setEncoding('utf8');
+    }
+    stdinStream.on('data', (chunk) => {
+      raw += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    });
+    stdinStream.on('end', () => {
+      resolve(raw.replace(/[\r\n]+$/, ''));
+    });
+    stdinStream.on('error', reject);
+    stdinStream.resume?.();
+  });
+}
+
 function usageText() {
   return [
     'Usage: speculative-cli.mjs <command> [options]',
     '',
     'Commands:',
     '  status                                         Show mode, budget, and active proposals',
+    '  auth status                                    Show Decisions API key configuration status',
+    '  auth set [--service S] [--account A] [--verify]',
+    '                                                 Save Gemini API key to OS Keychain (TTY or stdin)',
+    '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
     '  scan [--workspace <dir>] [--quiet]             Harvest candidates and score via gemini-decision-1',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
     '  budget [--builds N] [--decisions N]            Show or update daily caps',
@@ -176,10 +267,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   const env = io.env || process.env;
   const statePath = flags.state || env.SPECULATIVE_DEV_STATE_PATH || DEFAULT_STATE_PATH;
   const userConfigPath = flags.config || env.SPECULATIVE_DEV_CONFIG_PATH || DEFAULT_USER_CONFIG_PATH;
-  const authOpts =
-    typeof io.readKeychainImpl === 'function'
-      ? { readKeychainImpl: io.readKeychainImpl }
-      : undefined;
+  const authOpts = {};
+  if (typeof io.readKeychainImpl === 'function') authOpts.readKeychainImpl = io.readKeychainImpl;
+  if (typeof io.execFileSyncImpl === 'function') authOpts.execFileSyncImpl = io.execFileSyncImpl;
+  if (typeof io.platform === 'string') authOpts.platform = io.platform;
+  const hasAuthOpts = Object.keys(authOpts).length > 0;
   const runnerOpts = {
     statePath,
     userConfigPath,
@@ -200,8 +292,230 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
       state.mode = userRaw.mode;
     }
-    return { view: buildViewPayload(state, config, env, authOpts), config, state };
+    return { view: buildViewPayload(state, config, env, hasAuthOpts ? authOpts : undefined), config, state };
   };
+
+  if (command === 'auth') {
+    if (flags.key !== undefined || flags['api-key'] !== undefined) {
+      const msg =
+        'Passing API keys via CLI flags (--key / --api-key) is disabled so secrets never enter shell history or process lists. Run "speculative-cli.mjs auth set" interactively or pipe the key via stdin.';
+      errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+      return 1;
+    }
+
+    const sub = args[0] || 'status';
+    const config = loadConfig({ userConfigPath });
+
+    if (sub === 'status') {
+      const auth = resolveDecisionsAuth(
+        config.decisions || {},
+        env,
+        hasAuthOpts ? authOpts : undefined,
+      );
+      const payload = {
+        configured: Boolean(auth.apiKey),
+        source: auth.source,
+        keychainService: auth.keychainService,
+        model: auth.model,
+        getKeyUrl: DEFAULT_GET_KEY_URL,
+      };
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(JSON.stringify(payload, null, 2));
+        } else {
+          const lines = [
+            'Gemini Decisions API Auth',
+            `  Configured: ${payload.configured ? `yes (${payload.source})` : 'no'}`,
+            `  Model: ${payload.model}`,
+            `  Keychain service: ${payload.keychainService}`,
+            `  Get a key: ${payload.getKeyUrl}`,
+          ];
+          if (!payload.configured) {
+            lines.push(
+              '  Setup: node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify',
+            );
+          }
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+
+    if (flags.service === true) {
+      const msg = 'Missing value for --service.';
+      errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+      return 1;
+    }
+    if (flags.account === true) {
+      const msg = 'Missing value for --account.';
+      errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+      return 1;
+    }
+
+    const service =
+      (typeof flags.service === 'string' && flags.service) ||
+      env.SPECULATIVE_DEV_KEYCHAIN_SERVICE ||
+      config.decisions?.keychainService ||
+      DEFAULT_KEYCHAIN_SERVICE;
+    const account =
+      typeof flags.account === 'string'
+        ? flags.account
+        : env.SPECULATIVE_DEV_KEYCHAIN_ACCOUNT || config.decisions?.keychainAccount || '';
+
+    if (sub === 'set') {
+      if (args.length > 1) {
+        const msg =
+          'Passing an API key as a positional argument is disabled so secrets never enter shell history or process lists. Run "speculative-cli.mjs auth set" interactively or pipe the key via stdin.';
+        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+        return 1;
+      }
+
+      let apiKey = '';
+      try {
+        if (typeof io.readSecret === 'function') {
+          apiKey = String(await io.readSecret());
+        } else {
+          const stdinStream = io.stdin !== undefined ? io.stdin : process.stdin;
+          const promptStream = io.promptOut !== undefined ? io.promptOut : process.stderr;
+          apiKey = await readSecretFromStream(stdinStream, promptStream, {
+            header: `Save Gemini API key to OS Keychain (service: ${service})\nGet a key at: ${DEFAULT_GET_KEY_URL}`,
+            label: 'Enter Gemini API key (input hidden): ',
+          });
+        }
+      } catch (err) {
+        const msg = err?.message || 'Failed to read API key.';
+        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+        return 1;
+      }
+
+      const writeFn =
+        typeof io.writeKeychainImpl === 'function' ? io.writeKeychainImpl : writeKeychainSecret;
+      const saveRes = writeFn({
+        apiKey,
+        service,
+        account,
+        platform: io.platform,
+        execFileSyncImpl: io.execFileSyncImpl,
+      });
+
+      if (!saveRes.ok) {
+        errOut(
+          flags.json
+            ? JSON.stringify({ ok: false, error: saveRes.error }, null, 2)
+            : saveRes.error,
+        );
+        return 1;
+      }
+
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+
+      if (flags.verify) {
+        const verifyRes = await verifyDecisionsConnection({
+          config: {
+            ...(config.decisions || {}),
+            keychainService: saveRes.service,
+            keychainAccount: saveRes.account || account,
+          },
+          env,
+          fetchImpl: io.fetchImpl,
+          readKeychainImpl: io.readKeychainImpl,
+          execFileSyncImpl: io.execFileSyncImpl,
+          platform: io.platform,
+        });
+        if (!verifyRes.ok) {
+          const payload = {
+            ok: false,
+            saved: true,
+            service: saveRes.service,
+            account: saveRes.account,
+            verification: verifyRes,
+            error: verifyRes.error,
+          };
+          errOut(
+            flags.json
+              ? JSON.stringify(payload, null, 2)
+              : `Saved Gemini API key to OS Keychain (service: ${saveRes.service}), but verification failed: ${verifyRes.error}`,
+          );
+          return 1;
+        }
+        if (!flags.quiet) {
+          out(
+            flags.json
+              ? JSON.stringify(
+                  {
+                    ok: true,
+                    saved: true,
+                    service: saveRes.service,
+                    account: saveRes.account,
+                    verification: verifyRes,
+                  },
+                  null,
+                  2,
+                )
+              : `Saved Gemini API key to OS Keychain (service: ${saveRes.service}${saveRes.account ? `, account: ${saveRes.account}` : ''}).\nVerified ${verifyRes.model} via ${verifyRes.source} (${verifyRes.latencyMs}ms).`,
+          );
+        }
+        return 0;
+      }
+
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  saved: true,
+                  service: saveRes.service,
+                  account: saveRes.account,
+                },
+                null,
+                2,
+              )
+            : `Saved Gemini API key to OS Keychain (service: ${saveRes.service}${saveRes.account ? `, account: ${saveRes.account}` : ''}).`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === 'clear') {
+      const deleteFn =
+        typeof io.deleteKeychainImpl === 'function' ? io.deleteKeychainImpl : deleteKeychainSecret;
+      const delRes = deleteFn({
+        service,
+        account,
+        platform: io.platform,
+        execFileSyncImpl: io.execFileSyncImpl,
+      });
+      if (!delRes.ok) {
+        errOut(
+          flags.json ? JSON.stringify({ ok: false, error: delRes.error }, null, 2) : delRes.error,
+        );
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  cleared: true,
+                  service: delRes.service,
+                  account: delRes.account,
+                },
+                null,
+                2,
+              )
+            : `Removed Gemini API key from OS Keychain (service: ${delRes.service}${delRes.account ? `, account: ${delRes.account}` : ''}).`,
+        );
+      }
+      return 0;
+    }
+
+    const msg = `Unknown auth subcommand "${sub}". Expected: status, set, or clear.`;
+    errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+    return 1;
+  }
 
   if (command === 'status') {
     const { view } = getView();

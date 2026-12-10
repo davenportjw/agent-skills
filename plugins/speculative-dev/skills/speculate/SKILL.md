@@ -18,24 +18,36 @@ Include this pill when presenting inbox results so the user can open the Right A
 
 ## 2. Standard `/speculate` Workflow
 
-1. **Inspect or scan**:
-   ```bash
-   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd)" --json
-   ```
-   Or check current status without scanning:
+1. **Check key & prompt user if missing**:
+   Run status first:
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs status --json
    ```
-   `speculative-dev` automatically resolves credentials from env (`SPECULATIVE_DEV_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), config, or OS Keychain (`service="gemini-api"`, matching `gemini-api configure`) and reports `decisionsAuthSource` (`env` | `config` | `keychain` | `none`). If `decisionsConfigured` is `false`, tell the user plainly to store their key in macOS Keychain (`gemini-api configure` or `security add-generic-password -U -s gemini-api -a "$USER" -w`) or set `GEMINI_API_KEY`; candidates remain unscored and auto-build stays paused.
+   `speculative-dev` automatically resolves credentials from env (`SPECULATIVE_DEV_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), config, or OS Keychain (`service="gemini-api"`, matching `gemini-api configure`) and reports `decisionsAuthSource` (`env` | `config` | `keychain` | `none`).
 
-2. **Review active proposals with `ask_question`**:
+   If `decisionsConfigured` is `false`, use `ask_question` before scanning to guide the user through setup with these options:
+   - `(Recommended) Save my Gemini API key to OS Keychain now` — Give the user this private terminal command:
+     ```bash
+     node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
+     ```
+     Explicitly remind the user **never to paste raw API keys into chat logs** or pass keys on CLI flags. Wait for them to confirm they ran it, then re-verify with `status --json` (or `auth status --json`).
+   - `Get a Gemini API key from Google AI Studio first` — Share `https://aistudio.google.com/apikey`, explain that `gemini-decision-1` scores branch candidates in a single forward pass with **0 output tokens**, and then provide the private `auth set --verify` command above.
+   - `Use GEMINI_API_KEY in my shell environment` — Explain how to export `GEMINI_API_KEY` in their shell profile and re-check `status --json`.
+   - `Scan unscored signals only (keep auto-build off)` — Proceed to scan in fail-closed mode where candidates stay unscored and auto-building remains paused.
+
+2. **Scan & inspect**:
+   ```bash
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd)" --json
+   ```
+
+3. **Review active proposals with `ask_question`**:
    Present the top ranked candidates (showing `P(adopt)`, `execution_lane`, `review_tax`, and grounded evidence) using `ask_question` so the user can pick one of:
    - Build an isolated worktree branch (`build <id>`)
    - Adopt an existing ready branch (`adopt <id>`)
    - Discard noise with a short reason (`discard <id> --reason "..."`)
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
-3. **Build & Silent-Flush verify**:
+4. **Build & Silent-Flush verify**:
    ```bash
    # Create isolated worktree (<repo>/.worktrees/spec-<slug>) + brief / dispatch
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs build <id> --force
@@ -44,15 +56,20 @@ Include this pill when presenting inbox results so the user can open the Right A
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs verify <id> --test-cmd "<cmd>"
    ```
 
-4. **Resolve outcome (feeds Beta-Binomial calibration)**:
+5. **Resolve outcome (feeds Beta-Binomial calibration)**:
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs adopt <id>
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs discard <id> --reason "Already handled"
    ```
 
-## 3. Mode, Budget & Calibration Commands
+## 3. Auth, Mode, Budget & Calibration Commands
 
 ```bash
+# Check Decisions API key status, save to OS Keychain (TTY prompt or piped stdin), or clear
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth status --json
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth clear
+
 # Switch modes (persisted to ~/.config/agent-skills/speculative-dev.json and state)
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget

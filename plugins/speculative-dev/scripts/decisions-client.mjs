@@ -16,12 +16,15 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import os from 'node:os';
 
 export const DEFAULT_DECISIONS_MODEL = 'gemini-decision-1';
 export const DEFAULT_DECISIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+export const DEFAULT_GET_KEY_URL = 'https://aistudio.google.com/apikey';
 export const DEFAULT_KEYCHAIN_SERVICE = 'gemini-api';
 export const DEFAULT_KEYCHAIN_CACHE_TTL_MS = 60_000;
 export const DEFAULT_KEYCHAIN_TIMEOUT_MS = 1500;
+export const DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS = 3000;
 
 const MAX_KEYCHAIN_CACHE_ENTRIES = 64;
 const keychainCache = new Map();
@@ -66,8 +69,47 @@ function trimNonEmpty(value) {
 
 function redactSecret(text, secret) {
   const str = String(text || '');
-  if (!secret || secret.length < 4) return str;
+  if (!secret || typeof secret !== 'string') return str;
+  if (secret.length < 4) return str;
   return str.split(secret).join('[REDACTED]');
+}
+
+function isValidApiKeyForStorage(apiKey) {
+  if (typeof apiKey !== 'string') return false;
+  if (apiKey.length === 0 || apiKey.length > 4096) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(apiKey)) return false;
+  return true;
+}
+
+function resolveDefaultDarwinAccount() {
+  try {
+    const username = os.userInfo()?.username;
+    if (isSafeKeychainIdentifier(username, { allowEmpty: false })) {
+      return username.trim();
+    }
+  } catch {
+    // fallback below
+  }
+  const envUser = process.env.USER || process.env.LOGNAME || '';
+  if (isSafeKeychainIdentifier(envUser, { allowEmpty: false })) {
+    return envUser.trim();
+  }
+  return '';
+}
+
+function extractExecErrorText(err, secret = '') {
+  const stderr =
+    err?.stderr && typeof err.stderr === 'string'
+      ? err.stderr.trim()
+      : Buffer.isBuffer(err?.stderr)
+        ? err.stderr.toString('utf8').trim()
+        : '';
+  const raw = stderr || err?.message || String(err || 'Keychain command failed');
+  let firstLine = raw.split(/\r?\n/)[0].trim();
+  // Defense in depth: never echo `-w <secret>` argv values even for short strings.
+  firstLine = firstLine.replace(/(-w\s+)\S+/g, '$1[REDACTED]');
+  if (!secret) return firstLine;
+  return secret.length >= 4 ? redactSecret(firstLine, secret) : firstLine;
 }
 
 /**
@@ -78,14 +120,177 @@ export function formatUnconfiguredDecisionsError(keychainService = DEFAULT_KEYCH
   const svc = isSafeKeychainIdentifier(keychainService)
     ? keychainService.trim()
     : DEFAULT_KEYCHAIN_SERVICE;
-  return `Gemini Decisions API key not configured. Store it in macOS Keychain (gemini-api configure, or security add-generic-password -s ${svc} -a "$USER" -w "<API_KEY>") or set GEMINI_API_KEY to score branches with gemini-decision-1.`;
+  return `Gemini Decisions API key not configured. Run "speculative-cli.mjs auth set --verify" to store it in OS Keychain (service "${svc}", compatible with gemini-api configure) or set GEMINI_API_KEY to score branches with gemini-decision-1.`;
 }
 
 /**
- * Clears the in-memory OS Keychain lookup cache (primarily for tests).
+ * Clears the in-memory OS Keychain lookup cache (for tests and immediate refresh after write/delete).
  */
 export function clearKeychainCache() {
   keychainCache.clear();
+}
+
+/**
+ * Stores a Gemini API key in the OS Keychain / Keystore without passing secrets through a shell.
+ * Calls `clearKeychainCache()` on success and never logs or returns the secret.
+ */
+export function writeKeychainSecret({
+  apiKey,
+  service = DEFAULT_KEYCHAIN_SERVICE,
+  account = '',
+  platform = process.platform,
+  execFileSyncImpl = execFileSync,
+  timeoutMs = DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS,
+} = {}) {
+  if (!isValidApiKeyForStorage(apiKey)) {
+    return {
+      ok: false,
+      error: 'Invalid API key: must be a non-empty string without whitespace, newlines, or control characters.',
+    };
+  }
+  if (!isSafeKeychainIdentifier(service, { allowEmpty: false })) {
+    return { ok: false, error: 'Invalid Keychain service name.' };
+  }
+  if (!isSafeKeychainIdentifier(account, { allowEmpty: true })) {
+    return { ok: false, error: 'Invalid Keychain account name.' };
+  }
+
+  const safeService = service.trim();
+  const safeAccount = typeof account === 'string' ? account.trim() : '';
+  const parsedTimeout = Number(timeoutMs);
+  const timeout =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0
+      ? parsedTimeout
+      : DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS;
+
+  if (platform === 'darwin') {
+    const resolvedAccount = safeAccount || resolveDefaultDarwinAccount();
+    if (!isSafeKeychainIdentifier(resolvedAccount, { allowEmpty: false })) {
+      return { ok: false, error: 'Unable to determine a valid macOS Keychain account name.' };
+    }
+    try {
+      execFileSyncImpl(
+        'security',
+        ['add-generic-password', '-U', '-s', safeService, '-a', resolvedAccount, '-w', apiKey],
+        {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          timeout,
+        },
+      );
+      clearKeychainCache();
+      return { ok: true, service: safeService, account: resolvedAccount };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Failed to store key in macOS Keychain: ${extractExecErrorText(err, apiKey)}`,
+      };
+    }
+  }
+
+  if (platform === 'linux') {
+    const args = [
+      'store',
+      '--label=Gemini API Key (speculative-dev)',
+      'service',
+      safeService,
+      ...(safeAccount ? ['account', safeAccount] : []),
+    ];
+    try {
+      execFileSyncImpl('secret-tool', args, {
+        input: apiKey,
+        stdio: ['pipe', 'ignore', 'pipe'],
+        timeout,
+      });
+      clearKeychainCache();
+      return { ok: true, service: safeService, account: safeAccount };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Failed to store key with secret-tool: ${extractExecErrorText(err, apiKey)}`,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    error: `OS Keychain storage is not supported on platform "${platform}". Set GEMINI_API_KEY in your shell environment instead.`,
+  };
+}
+
+/**
+ * Deletes a stored Gemini API key from the OS Keychain / Keystore.
+ * Calls `clearKeychainCache()` on success.
+ */
+export function deleteKeychainSecret({
+  service = DEFAULT_KEYCHAIN_SERVICE,
+  account = '',
+  platform = process.platform,
+  execFileSyncImpl = execFileSync,
+  timeoutMs = DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS,
+} = {}) {
+  if (!isSafeKeychainIdentifier(service, { allowEmpty: false })) {
+    return { ok: false, error: 'Invalid Keychain service name.' };
+  }
+  if (!isSafeKeychainIdentifier(account, { allowEmpty: true })) {
+    return { ok: false, error: 'Invalid Keychain account name.' };
+  }
+
+  const safeService = service.trim();
+  const safeAccount = typeof account === 'string' ? account.trim() : '';
+  const parsedTimeout = Number(timeoutMs);
+  const timeout =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0
+      ? parsedTimeout
+      : DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS;
+
+  if (platform === 'darwin') {
+    const args = [
+      'delete-generic-password',
+      '-s',
+      safeService,
+      ...(safeAccount ? ['-a', safeAccount] : []),
+    ];
+    try {
+      execFileSyncImpl('security', args, {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        timeout,
+      });
+      clearKeychainCache();
+      return { ok: true, service: safeService, account: safeAccount };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Failed to remove key from macOS Keychain: ${extractExecErrorText(err)}`,
+      };
+    }
+  }
+
+  if (platform === 'linux') {
+    const args = [
+      'clear',
+      'service',
+      safeService,
+      ...(safeAccount ? ['account', safeAccount] : []),
+    ];
+    try {
+      execFileSyncImpl('secret-tool', args, {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        timeout,
+      });
+      clearKeychainCache();
+      return { ok: true, service: safeService, account: safeAccount };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Failed to remove key with secret-tool: ${extractExecErrorText(err)}`,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    error: `OS Keychain removal is not supported on platform "${platform}".`,
+  };
 }
 
 /**
@@ -463,6 +668,126 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
     return {
       ok: false,
       status: isAbort ? 'timeout' : 'network_error',
+      error: isAbort
+        ? `Gemini Decisions API timed out after ${timeoutMs}ms`
+        : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), apiKey)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Sends a minimal 1-question (`worth_speculating`) `gemini-decision-1` health check
+ * using resolved credentials. Never leaks secrets and respects `fetchImpl` injection.
+ */
+export async function verifyDecisionsConnection(options = {}) {
+  const { apiKey, source, baseUrl, model, keychainService } = resolveDecisionsAuth(
+    options.config || {},
+    options.env || process.env,
+    options,
+  );
+  if (!apiKey) {
+    return {
+      ok: false,
+      source,
+      model,
+      latencyMs: 0,
+      error: formatUnconfiguredDecisionsError(keychainService),
+    };
+  }
+
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return {
+      ok: false,
+      source,
+      model,
+      latencyMs: 0,
+      error: 'Global fetch is unavailable in this Node runtime.',
+    };
+  }
+
+  const payload = {
+    model,
+    input: [
+      {
+        type: 'text',
+        text: 'Health check: Developer asked to add a focused unit test for an existing helper.',
+      },
+    ],
+    questions: {
+      worth_speculating: {
+        type: 'noul',
+        instructions: 'Is this a grounded coding follow-up?',
+        criteria: {
+          true_description: 'Concrete follow-up requested by the developer.',
+          false_description: 'Unrelated noise.',
+        },
+      },
+    },
+  };
+
+  const timeoutMs = Number(options.config?.timeoutMs) || 15000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+
+  try {
+    const res = await fetchFn(baseUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    const latencyMs = Math.round(Date.now() - started);
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const msg = redactSecret(
+        parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
+        apiKey,
+      );
+      return {
+        ok: false,
+        source,
+        model,
+        latencyMs,
+        error: `Gemini Decisions API failed (${res.status}): ${msg}`,
+      };
+    }
+    const worth = parsed?.answers?.worth_speculating;
+    if (!worth || typeof worth.noul !== 'number') {
+      return {
+        ok: false,
+        source,
+        model: parsed?.model || model,
+        latencyMs,
+        error: 'Malformed Gemini Decisions response: missing worth_speculating.noul',
+      };
+    }
+    return {
+      ok: true,
+      source,
+      model: parsed.model || model,
+      latencyMs,
+      error: '',
+    };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      source,
+      model,
+      latencyMs: Math.round(Date.now() - started),
       error: isAbort
         ? `Gemini Decisions API timed out after ${timeoutMs}ms`
         : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), apiKey)}`,
