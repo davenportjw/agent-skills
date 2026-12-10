@@ -70,17 +70,58 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
   return next;
 }
 
+const DROPPED_TTL_MS = 72 * 3600 * 1000;
+const MAX_DROPPED_FINGERPRINTS = 200;
+const MAX_WORKSPACE_SCANS = 50;
+
+export function pruneDroppedFingerprints(raw, nowMs = Date.now()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [fp, meta] of Object.entries(raw)) {
+    if (!fp || !meta || typeof meta !== 'object') continue;
+    const ts = Date.parse(meta.at || '');
+    if (!Number.isFinite(ts)) continue;
+    if (nowMs - ts > DROPPED_TTL_MS) continue;
+    entries.push([fp, { at: meta.at, title: String(meta.title || '').slice(0, 120), reason: String(meta.reason || '').slice(0, 160) }, ts]);
+  }
+  entries.sort((a, b) => b[2] - a[2]);
+  const out = {};
+  for (const [fp, meta] of entries.slice(0, MAX_DROPPED_FINGERPRINTS)) {
+    out[fp] = meta;
+  }
+  return out;
+}
+
+function pruneLastScanByWorkspace(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [ws, iso] of Object.entries(raw)) {
+    if (!ws || typeof iso !== 'string') continue;
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) continue;
+    entries.push([ws, iso, ts]);
+  }
+  entries.sort((a, b) => b[2] - a[2]);
+  const out = {};
+  for (const [ws, iso] of entries.slice(0, MAX_WORKSPACE_SCANS)) {
+    out[ws] = iso;
+  }
+  return out;
+}
+
 export function emptyState(now = new Date()) {
   return {
     version: 1,
     mode: 'propose',
     updatedAt: now.toISOString(),
     lastScanAt: null,
+    lastScanByWorkspace: {},
     lastScanStatus: 'idle',
     lastScanError: '',
     onboardingNotifiedAt: null,
     sessions: [],
     proposals: [],
+    droppedFingerprints: {},
     dailyUsage: {
       date: todayKey(now),
       decisionCalls: 0,
@@ -114,12 +155,14 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     ...base,
     ...parsed,
     mode: parsed.mode === 'auto-budget' ? 'auto-budget' : 'propose',
+    lastScanByWorkspace: pruneLastScanByWorkspace(parsed.lastScanByWorkspace),
     onboardingNotifiedAt:
       typeof parsed.onboardingNotifiedAt === 'string' && parsed.onboardingNotifiedAt.trim()
         ? parsed.onboardingNotifiedAt
         : null,
     sessions: Array.isArray(parsed.sessions) ? parsed.sessions.slice(-50) : [],
     proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
+    droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
     stats: { ...base.stats, ...(parsed.stats || {}) },
     history: Array.isArray(parsed.history) ? parsed.history.slice(-100) : [],
@@ -172,20 +215,34 @@ export function recordSessionObservation(state, session) {
   return { ...state, sessions: existing.slice(-50) };
 }
 
-export function upsertProposals(state, scoredCandidates) {
+const TERMINAL_PROPOSAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
+
+export function upsertProposals(state, scoredCandidates, options = {}) {
   const byFingerprint = new Map(state.proposals.map((p) => [p.fingerprint, p]));
-  const terminalStatuses = new Set(['adopted', 'discarded', 'flushed_red', 'expired']);
   const nextStats = { ...state.stats };
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const droppedFingerprints = { ...(state.droppedFingerprints || {}) };
 
   for (const item of scoredCandidates) {
     const existing = byFingerprint.get(item.fingerprint);
-    if (existing && terminalStatuses.has(existing.status)) {
+    if (existing && TERMINAL_PROPOSAL_STATUSES.has(existing.status)) {
       continue;
     }
     if (item.gate?.action === 'drop') {
-      if (!existing) nextStats.dropped += 1;
+      if (!existing && !droppedFingerprints[item.fingerprint]) {
+        nextStats.dropped += 1;
+      }
+      if (!existing) {
+        droppedFingerprints[item.fingerprint] = {
+          at: nowIso,
+          title: item.title || '',
+          reason: item.gate?.reason || 'Below threshold',
+        };
+      }
       continue;
     }
+    delete droppedFingerprints[item.fingerprint];
     const merged = existing
       ? {
           ...existing,
@@ -195,13 +252,13 @@ export function upsertProposals(state, scoredCandidates) {
           decisionStatus: item.decisionStatus || existing.decisionStatus,
           decisionError: item.decisionError || '',
           gate: item.gate || existing.gate,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         }
       : {
           ...item,
           status: item.status || 'proposed',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
         };
     byFingerprint.set(item.fingerprint, merged);
   }
@@ -224,10 +281,9 @@ export function upsertProposals(state, scoredCandidates) {
     ...state,
     proposals: proposals.slice(0, 60),
     stats: nextStats,
+    droppedFingerprints: pruneDroppedFingerprints(droppedFingerprints, now.getTime()),
   };
 }
-
-const TERMINAL_PROPOSAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
 
 export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) {
   const idx = state.proposals.findIndex((p) => p.id === proposalId);
@@ -331,5 +387,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     activeProposals,
     resolvedProposals,
     sessionsTracked: state.sessions.length,
+    droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,
+    ...(options.ambient ? { ambient: options.ambient } : {}),
   };
 }

@@ -29,7 +29,9 @@
     "maxSessionsPerScan": 12,
     "maxCandidatesPerScan": 6,
     "lookbackHours": 72,
-    "scanCooldownMinutes": 15,
-    "autoScanOnStop": true
+    "scanCooldownMinutes": 3,
+    "autoScanOnStop": true,
+    "ambientEnabled": true,
+    "ambientPollIntervalMs": 20000
   }
 }

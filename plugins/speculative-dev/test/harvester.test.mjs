@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   detectTestCommand,
+  discoverRecentTranscripts,
   extractCandidatesFromTranscript,
   harvestCandidates,
   inspectRepoContext,
@@ -128,5 +129,100 @@ test('harvestCandidates deduplicates overlapping signals across transcripts and 
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('discoverRecentTranscripts deduplicates transcript_full vs transcript and skips subagent noise before maxSessions', () => {
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-harv-sub-'));
+  try {
+    // Create 1 real user conversation with BOTH transcript.jsonl and transcript_full.jsonl
+    const userLogs = path.join(brainDir, 'real-user-conv', '.system_generated', 'logs');
+    fs.mkdirSync(userLogs, { recursive: true });
+    const compactPath = path.join(userLogs, 'transcript.jsonl');
+    const fullPath = path.join(userLogs, 'transcript_full.jsonl');
+    const userLine = JSON.stringify({
+      type: 'USER_INPUT',
+      content: 'Next we should add connection pool metrics to the server.',
+      created_at: new Date().toISOString(),
+    }) + '\n';
+    fs.writeFileSync(compactPath, userLine);
+    fs.writeFileSync(fullPath, userLine);
+
+    // Create 10 newer subagent transcripts (no USER_INPUT) that previously crowded out real conversations
+    const baseSec = Math.floor(Date.now() / 1000) + 10;
+    for (let i = 0; i < 10; i += 1) {
+      const subTx = path.join(brainDir, `subagent-${i}`, '.system_generated', 'logs', 'transcript.jsonl');
+      fs.mkdirSync(path.dirname(subTx), { recursive: true });
+      fs.writeFileSync(
+        subTx,
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'Subagent brief' }) + '\n',
+      );
+      fs.utimesSync(subTx, baseSec + i, baseSec + i);
+    }
+
+    const discovered = discoverRecentTranscripts({
+      brainDir,
+      maxSessions: 4,
+      trackedSessions: [
+        {
+          conversationId: 'real-user-conv',
+          transcriptPath: fullPath,
+          workspaceRoot: '/tmp/my-repo',
+        },
+      ],
+    });
+    assert.equal(discovered.length, 1);
+    assert.equal(discovered[0].conversationId, 'real-user-conv');
+    assert.equal(path.basename(discovered[0].transcriptPath), 'transcript.jsonl');
+    assert.equal(discovered[0].workspaceRoot, '/tmp/my-repo');
+  } finally {
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('extractCandidatesFromTranscript captures closing offers and numbered lists while rejecting mid-sentence fragments', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-harv-qual-'));
+  try {
+    const txPath = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: '/compact',
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content:
+            'Keep this scheduled for the next 3 days, or (d) `draft: true` after this rounds of work.',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content:
+            'All set.\n\n**Next steps**\n\n1. Add end-to-end polling checks for the Aux Pane sidecar\n\nWant me to knock out **Section 1 + Section 3** in one clean worktree PR right now?',
+        }),
+      ].join('\n') + '\n',
+    );
+    const parsed = parseTranscriptFile(txPath);
+    const candidates = extractCandidatesFromTranscript(parsed, {
+      repoPath: '/tmp/demo',
+      repoName: 'demo',
+    });
+    assert.ok(candidates.some((c) => /end-to-end polling checks/i.test(c.title)));
+    assert.ok(candidates.some((c) => /Section 1 \+ Section 3/i.test(c.title)));
+    assert.equal(candidates.some((c) => /3 days/i.test(c.title)), false);
+    assert.equal(candidates.some((c) => /rounds of work/i.test(c.title)), false);
+
+    // excludeFingerprints skips already-dropped candidates before applying maxCandidates
+    const excluded = new Set([candidates[0].fingerprint]);
+    const filtered = harvestCandidates({
+      transcripts: [{ conversationId: parsed.conversationId, transcriptPath: txPath, workspaceRoot: '' }],
+      excludeFingerprints: excluded,
+      maxCandidates: 6,
+    });
+    assert.equal(filtered.some((c) => c.fingerprint === candidates[0].fingerprint), false);
+    assert.ok(filtered.length >= 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -349,3 +349,188 @@ test('launchSpeculativeBuild dispatches real Antigravity CreateConversation when
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });
+
+test('runSpeculativeScan remembers dropped fingerprints, reuses existing scores in ambient mode, and prunes expired drops', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  let calls = 0;
+  let scoreToReturn = 0.12;
+  let laneToReturn = 'skip';
+  const mockFetch = async () => {
+    calls += 1;
+    const payload = {
+      model: 'gemini-decision-1',
+      answers: {
+        worth_speculating: { type: 'noul', noul: scoreToReturn, confidence: scoreToReturn },
+        execution_lane: {
+          type: 'choice',
+          choice: laneToReturn,
+          confidence: 0.8,
+          probabilities: { auto_build: 0.05, propose_only: 0.15, skip: 0.8 },
+        },
+        review_tax: { type: 'score', score: 2.4, confidence: 0.7 },
+      },
+      usage: { total_input_tokens: 50, total_output_tokens: 0 },
+    };
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(payload),
+      json: async () => payload,
+    };
+  };
+
+  try {
+    const lowCand = makeCandidate({
+      title: 'Low confidence speculative tweak for demo repo',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      evidence: 'User turn: maybe tweak later',
+    });
+    const highCand = makeCandidate({
+      title: 'Add unit tests for dropped fingerprint caching',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      evidence: 'User turn: next add unit tests for dropped fingerprint caching',
+    });
+
+    // 1. First scan drops lowCand and persists its fingerprint
+    const t0 = new Date('2026-12-10T10:00:00Z');
+    const first = await runSpeculativeScan({
+      ...cfg,
+      candidates: [lowCand],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: mockFetch,
+      now: t0,
+    });
+    assert.equal(first.scoredCount, 1);
+    assert.equal(calls, 1);
+    assert.equal(first.state.stats.dropped, 1);
+    assert.ok(first.state.droppedFingerprints[lowCand.fingerprint]);
+
+    // 2. Second scan skips lowCand (0 wasted API calls) and scores only highCand
+    scoreToReturn = 0.88;
+    laneToReturn = 'propose_only';
+    const second = await runSpeculativeScan({
+      ...cfg,
+      candidates: [lowCand, highCand],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: mockFetch,
+      now: new Date('2026-12-10T10:10:00Z'),
+    });
+    assert.equal(second.scoredCount, 1);
+    assert.equal(calls, 2);
+    assert.equal(second.state.proposals.length, 1);
+    assert.equal(second.state.proposals[0].fingerprint, highCand.fingerprint);
+
+    // 3. Ambient scan with reuseExistingScores makes 0 API calls when only known candidates exist
+    const third = await runSpeculativeScan({
+      ...cfg,
+      candidates: [lowCand, highCand],
+      reuseExistingScores: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: mockFetch,
+      now: new Date('2026-12-10T10:20:00Z'),
+    });
+    assert.equal(third.scoredCount, 0);
+    assert.equal(third.reusedScoreCount, 1);
+    assert.equal(calls, 2);
+
+    // 4. Dropped fingerprints older than 72h are pruned on readState
+    const afterExpiry = readState(cfg.statePath, new Date('2026-12-15T10:00:00Z'));
+    assert.equal(Object.keys(afterExpiry.droppedFingerprints).length, 0);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('runSpeculativeScan preserves concurrent discard, history, and mode changes made while scoring is in flight', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    const c1 = makeCandidate({
+      title: 'Add metrics endpoint for queue depth',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      evidence: 'User turn: next add metrics endpoint',
+    });
+    const c2 = makeCandidate({
+      title: 'Add timeout guard on worker shutdown',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      evidence: 'User turn: next add timeout guard',
+    });
+
+    const makeResp = (score = 0.85) => {
+      const payload = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: score, confidence: score },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.1, propose_only: 0.85, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.8, confidence: 0.7 },
+        },
+        usage: { total_input_tokens: 75, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+    };
+
+    // Seed c1 first so it exists as proposed
+    await runSpeculativeScan({
+      ...cfg,
+      candidates: [c1],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: async () => makeResp(0.82),
+    });
+    const seeded = readState(cfg.statePath).proposals.find((p) => p.fingerprint === c1.fingerprint);
+    assert.ok(seeded);
+    assert.equal(seeded.status, 'proposed');
+
+    // Start a slow scan scoring [c1, c2]; mid-flight, discard c1 and flip mode to auto-budget
+    let releaseFetch;
+    let fetchStarted;
+    const startedPromise = new Promise((r) => { fetchStarted = r; });
+    const slowFetch = async () => {
+      fetchStarted();
+      await new Promise((r) => { releaseFetch = r; });
+      return makeResp(0.86);
+    };
+
+    const scanPromise = runSpeculativeScan({
+      ...cfg,
+      candidates: [c1, c2],
+      env: { GEMINI_API_KEY: 'test-key' },
+      autoBuild: false,
+      fetchImpl: async () => {
+        if (!releaseFetch) return slowFetch();
+        return makeResp(0.86);
+      },
+    });
+
+    await startedPromise;
+    const disc = discardProposal(seeded.id, { ...cfg, reason: 'Already merged' });
+    assert.equal(disc.ok, true);
+    setSpeculativeMode('auto-budget', cfg);
+    releaseFetch();
+
+    const finalRes = await scanPromise;
+    assert.equal(finalRes.ok, true);
+    const persisted = readState(cfg.statePath);
+    const p1 = persisted.proposals.find((p) => p.fingerprint === c1.fingerprint);
+    const p2 = persisted.proposals.find((p) => p.fingerprint === c2.fingerprint);
+    assert.equal(p1.status, 'discarded', 'Concurrent discard must not be clobbered by in-flight scan');
+    assert.equal(persisted.stats.discarded, 1);
+    assert.equal(persisted.history.length, 1);
+    assert.equal(persisted.mode, 'auto-budget', 'Concurrent mode switch must not be clobbered');
+    assert.equal(p2.status, 'proposed');
+    assert.equal(persisted.dailyUsage.decisionCalls, 3);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});

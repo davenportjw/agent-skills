@@ -1139,23 +1139,41 @@ export async function runSpeculativeScan(options = {}) {
   let state = {
     ...initialState,
     mode,
+    lastScanByWorkspace: { ...(initialState.lastScanByWorkspace || {}) },
+    droppedFingerprints: { ...(initialState.droppedFingerprints || {}) },
     dailyUsage: { ...initialState.dailyUsage },
     stats: { ...initialState.stats },
   };
+
+  const existingByFingerprint = new Map(state.proposals.map((p) => [p.fingerprint, p]));
+  const excludeFingerprints = new Set();
+  for (const p of state.proposals) {
+    if (TERMINAL_STATUSES.has(p.status)) {
+      excludeFingerprints.add(p.fingerprint);
+    }
+  }
+  if (options.includeDropped !== true) {
+    for (const fp of Object.keys(state.droppedFingerprints || {})) {
+      if (!existingByFingerprint.has(fp)) {
+        excludeFingerprints.add(fp);
+      }
+    }
+  }
 
   const candidates = Array.isArray(options.candidates)
     ? options.candidates
     : harvestCandidates({
         workspaceRoot: options.workspaceRoot || '',
+        preferredWorkspaceRoot: options.preferredWorkspaceRoot || '',
         brainDir: options.brainDir,
         trackedSessions: state.sessions,
         lookbackHours: config.harvester?.lookbackHours,
         maxSessions: config.harvester?.maxSessionsPerScan,
         maxCandidates: config.harvester?.maxCandidatesPerScan,
         transcripts: options.transcripts,
+        excludeFingerprints,
       });
 
-  const existingByFingerprint = new Map(state.proposals.map((p) => [p.fingerprint, p]));
   const historySummary = buildFeedbackSummary(state);
   const initialBudget = getBudgetSnapshot(state, config);
   let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
@@ -1164,13 +1182,23 @@ export async function runSpeculativeScan(options = {}) {
 
   const scoredCandidates = [];
   let scoredCount = 0;
+  let reusedScoreCount = 0;
   let unconfiguredCount = 0;
   let errorCount = 0;
   let firstError = '';
+  let deltaDecisionCalls = 0;
+  let deltaTokensUsed = 0;
 
   for (const candidate of candidates) {
     const existing = existingByFingerprint.get(candidate.fingerprint);
     if (existing && TERMINAL_STATUSES.has(existing.status)) {
+      continue;
+    }
+    if (
+      !existing &&
+      options.includeDropped !== true &&
+      state.droppedFingerprints?.[candidate.fingerprint]
+    ) {
       continue;
     }
 
@@ -1178,7 +1206,16 @@ export async function runSpeculativeScan(options = {}) {
     let decisionStatus = 'unscored';
     let decisionError = '';
 
-    if (decisionCallsRemaining <= 0) {
+    if (
+      options.reuseExistingScores === true &&
+      existing &&
+      existing.decision &&
+      existing.decisionStatus === 'scored'
+    ) {
+      decision = existing.decision;
+      decisionStatus = 'scored';
+      reusedScoreCount += 1;
+    } else if (decisionCallsRemaining <= 0) {
       decisionStatus = 'budget_exhausted';
       decisionError = 'Daily Gemini Decisions API call cap reached; candidate held as unscored proposal.';
       if (!firstError) firstError = decisionError;
@@ -1195,11 +1232,10 @@ export async function runSpeculativeScan(options = {}) {
         decisionStatus = 'scored';
         scoredCount += 1;
         decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
-        state.dailyUsage.decisionCalls = Number(state.dailyUsage.decisionCalls || 0) + 1;
-        state.stats.decisionCallsTotal = Number(state.stats.decisionCallsTotal || 0) + 1;
+        deltaDecisionCalls += 1;
         const callTokens =
           Number(decision.usage?.inputTokens || 0) + Number(decision.usage?.outputTokens || 0);
-        state.dailyUsage.tokensUsed = Number(state.dailyUsage.tokensUsed || 0) + callTokens;
+        deltaTokensUsed += callTokens;
         tokensRemaining = Math.max(0, tokensRemaining - callTokens);
       } else {
         decision = null;
@@ -1211,8 +1247,7 @@ export async function runSpeculativeScan(options = {}) {
         } else {
           errorCount += 1;
           decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
-          state.dailyUsage.decisionCalls = Number(state.dailyUsage.decisionCalls || 0) + 1;
-          state.stats.decisionCallsTotal = Number(state.stats.decisionCallsTotal || 0) + 1;
+          deltaDecisionCalls += 1;
         }
       }
     }
@@ -1234,10 +1269,43 @@ export async function runSpeculativeScan(options = {}) {
     });
   }
 
-  state = upsertProposals(state, scoredCandidates);
-  state.lastScanAt = now.toISOString();
+  // Re-read the latest persisted state right before merging so concurrent mutations
+  // (e.g., user discarding/adopting a proposal, toggling mode, or Stop hook recording
+  // a session while Decisions API scoring was in flight) are never clobbered.
+  const latest = loadSyncedStateAndConfig({ ...options, now });
+  const effectiveMode =
+    options.mode === 'auto-budget' || options.mode === 'propose'
+      ? options.mode
+      : latest.state.mode || latest.config.mode || mode;
+  let mergedState = {
+    ...latest.state,
+    mode: effectiveMode,
+    lastScanByWorkspace: { ...(latest.state.lastScanByWorkspace || {}) },
+    droppedFingerprints: { ...(latest.state.droppedFingerprints || {}) },
+    dailyUsage: {
+      ...latest.state.dailyUsage,
+      decisionCalls: Number(latest.state.dailyUsage.decisionCalls || 0) + deltaDecisionCalls,
+      tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaTokensUsed,
+    },
+    stats: {
+      ...latest.state.stats,
+      decisionCallsTotal: Number(latest.state.stats.decisionCallsTotal || 0) + deltaDecisionCalls,
+    },
+  };
+
+  state = upsertProposals(mergedState, scoredCandidates, { now });
+  const nowIso = now.toISOString();
+  state.lastScanAt = nowIso;
+  if (options.workspaceRoot) {
+    state.lastScanByWorkspace[path.resolve(options.workspaceRoot)] = nowIso;
+  }
+  for (const c of candidates) {
+    if (c?.repoPath) {
+      state.lastScanByWorkspace[path.resolve(c.repoPath)] = nowIso;
+    }
+  }
   const auth = resolveDecisionsAuth(
-    config.decisions,
+    latest.config.decisions,
     options.env || process.env,
     authOpts(options),
   );
@@ -1246,10 +1314,10 @@ export async function runSpeculativeScan(options = {}) {
     state.lastScanError = auth.apiKey
       ? ''
       : formatUnconfiguredDecisionsError(auth.keychainService);
-  } else if (unconfiguredCount > 0 && scoredCount === 0) {
+  } else if (unconfiguredCount > 0 && scoredCount === 0 && reusedScoreCount === 0) {
     state.lastScanStatus = 'unconfigured';
     state.lastScanError = firstError;
-  } else if (errorCount > 0 && scoredCount === 0) {
+  } else if (errorCount > 0 && scoredCount === 0 && reusedScoreCount === 0) {
     state.lastScanStatus = 'error';
     state.lastScanError = firstError;
   } else if (errorCount > 0 || unconfiguredCount > 0) {
@@ -1263,8 +1331,8 @@ export async function runSpeculativeScan(options = {}) {
   state = writeState(state, statePath);
 
   const autoBuilt = [];
-  if (mode === 'auto-budget' && options.autoBuild !== false) {
-    let remaining = getBudgetSnapshot(state, config).buildsRemaining;
+  if (effectiveMode === 'auto-budget' && options.autoBuild !== false) {
+    let remaining = getBudgetSnapshot(state, latest.config).buildsRemaining;
     const eligible = state.proposals.filter(
       (p) => p.status === 'proposed' && p.gate?.action === 'auto_build' && p.repoPath,
     );
@@ -1294,10 +1362,11 @@ export async function runSpeculativeScan(options = {}) {
     ok: true,
     harvestedCount: candidates.length,
     scoredCount,
+    reusedScoreCount,
     autoBuiltCount: autoBuilt.length,
     autoBuilt,
     state,
-    config,
-    view: buildViewPayload(state, config, options.env, authOpts(options)),
+    config: latest.config,
+    view: buildViewPayload(state, latest.config, options.env, authOpts(options)),
   };
 }

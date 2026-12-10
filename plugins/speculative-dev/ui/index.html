@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <meta name="speculative-csrf" content="__SPECULATIVE_CSRF_TOKEN__">
+  <link rel="icon" href="data:,">
   <title>Speculative Dev</title>
   <script src="/preload.js"></script>
   <style>
@@ -125,7 +126,7 @@
 
     body {
       margin: 0;
-      padding: 12px;
+      padding: 0;
       background: var(--ui-bg);
       color: var(--ui-fg);
       -webkit-font-smoothing: antialiased;
@@ -134,6 +135,7 @@
     .canvas {
       max-width: 720px;
       margin: 0 auto;
+      padding: 12px;
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -177,6 +179,10 @@
       border-radius: 50%;
       background: var(--ui-ok);
       flex-shrink: 0;
+    }
+
+    .sync-dot[data-state="scanning"] {
+      background: var(--ui-accent);
     }
 
     .sync-dot[data-state="offline"] {
@@ -862,6 +868,7 @@
     }
 
     let currentView = null;
+    let lastEtag = '';
     let pendingDiscardId = '';
     let feedbackTimer = null;
     let budgetDirty = false;
@@ -962,6 +969,19 @@
       return '';
     }
 
+    function sidecarFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      const sidecarToken = getSidecarToken();
+      if (sidecarToken && !headers.has('x-sidecar-token')) {
+        headers.set('x-sidecar-token', sidecarToken);
+      }
+      const fetchFn =
+        typeof window.sidecar?.fetch === 'function'
+          ? window.sidecar.fetch.bind(window.sidecar)
+          : window.fetch.bind(window);
+      return fetchFn(url, { ...options, headers });
+    }
+
     async function postJson(url, body = {}) {
       const csrfMeta = document.querySelector('meta[name="speculative-csrf"]');
       const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
@@ -969,11 +989,7 @@
         'Content-Type': 'application/json',
         'x-speculative-csrf': csrfToken,
       };
-      const sidecarToken = getSidecarToken();
-      if (sidecarToken) {
-        headers['x-sidecar-token'] = sidecarToken;
-      }
-      const res = await fetch(url, {
+      const res = await sidecarFetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -981,6 +997,9 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || `Request failed (${res.status})`);
+      }
+      if (data && data.view) {
+        lastEtag = '';
       }
       return data;
     }
@@ -1119,6 +1138,7 @@
     function renderView(view) {
       if (!view) return;
       currentView = view;
+      updateSyncStatus(true, view);
 
       const isAuto = view.mode === 'auto-budget';
       modeSwitch.checked = isAuto;
@@ -1422,6 +1442,8 @@
       btnScan.disabled = true;
       const prevText = btnScan.textContent;
       btnScan.textContent = 'Scanning...';
+      syncDot.dataset.state = 'scanning';
+      syncLabel.textContent = 'Scanning';
       try {
         const res = await postJson('/api/scan', {});
         if (res.view) renderView(res.view);
@@ -1429,6 +1451,7 @@
           `Scan complete: ${res.harvestedCount ?? 0} candidates, ${res.scoredCount ?? 0} scored`,
         );
       } catch (err) {
+        updateSyncStatus(true, currentView);
         showFeedback(err.message || 'Scan failed', true);
       } finally {
         btnScan.textContent = prevText;
@@ -1457,62 +1480,156 @@
       }
     });
 
-    function setConnState(online) {
-      syncDot.dataset.state = online ? 'synced' : 'offline';
-      syncLabel.textContent = online ? 'Synced' : 'Reconnecting';
+    function formatRelativeTime(iso) {
+      if (!iso) return 'never';
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return 'never';
+      const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+      if (diffSec < 60) return `${diffSec}s ago`;
+      const diffMin = Math.round(diffSec / 60);
+      if (diffMin < 60) return `${diffMin}m ago`;
+      const diffHr = Math.round(diffMin / 60);
+      return `${diffHr}h ago`;
     }
 
-    async function loadInitial() {
+    function updateSyncStatus(online, view = currentView) {
+      const syncStatusEl = document.getElementById('sync-status');
+      if (!online) {
+        syncDot.dataset.state = 'offline';
+        syncLabel.textContent = 'Reconnecting';
+        if (syncStatusEl) syncStatusEl.title = 'Reconnecting to Speculative Dev sidecar';
+        return;
+      }
+      const ambient = view?.ambient || {};
+      if (ambient.scanning) {
+        syncDot.dataset.state = 'scanning';
+        syncLabel.textContent = 'Scanning';
+      } else if (ambient.listening && view?.decisionsConfigured) {
+        syncDot.dataset.state = 'synced';
+        syncLabel.textContent = 'Listening';
+      } else {
+        syncDot.dataset.state = 'synced';
+        syncLabel.textContent = 'Synced';
+      }
+      if (syncStatusEl && view) {
+        const parts = [];
+        if (ambient.listening) parts.push('Ambient listener active');
+        if (typeof view.sessionsTracked === 'number') {
+          parts.push(`${view.sessionsTracked} session${view.sessionsTracked === 1 ? '' : 's'} tracked`);
+        }
+        parts.push(`Last scan ${formatRelativeTime(view.lastScanAt)}`);
+        syncStatusEl.title = parts.join(' · ');
+      }
+    }
+
+    const POLL_MS = 2500;
+    const REMOTE_POLL_MS = 5000;
+    const HIDDEN_POLL_MS = 20000;
+    const POLL_TIMEOUT_MS = 10000;
+
+    let pollTimer = null;
+    let pollInFlight = false;
+    let pollController = null;
+    let pollStopped = false;
+    let errorBackoffMs = 3000;
+
+    function nextPollDelayMs() {
+      if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
+      const isRemote = window.__ANTIGRAVITY_SIDECAR_CONFIG__?.remoteHost === true;
+      return isRemote ? REMOTE_POLL_MS : POLL_MS;
+    }
+
+    function scheduleNextPoll(delayMs = nextPollDelayMs()) {
+      if (pollStopped) return;
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => {
+        pollState({ background: true });
+      }, delayMs);
+    }
+
+    async function pollState({ background = true, force = false } = {}) {
+      if (pollStopped || pollInFlight) return;
+      pollInFlight = true;
+      clearTimeout(pollTimer);
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      pollController = controller;
+      const timeoutId = setTimeout(() => {
+        try { controller?.abort(); } catch {}
+      }, POLL_TIMEOUT_MS);
+
       try {
         const headers = {};
-        const sidecarToken = getSidecarToken();
-        if (sidecarToken) {
-          headers['x-sidecar-token'] = sidecarToken;
+        if (background) headers['X-Sidecar-Background-Poll'] = '1';
+        const query = !force && lastEtag ? `?etag=${encodeURIComponent(lastEtag)}` : '';
+        const res = await sidecarFetch(`/api/state${query}`, {
+          method: 'GET',
+          cache: 'no-store',
+          headers,
+          signal: controller?.signal,
+        });
+        if (res.status === 304) {
+          errorBackoffMs = 3000;
+          updateSyncStatus(true);
+          scheduleNextPoll();
+          return;
         }
-        const res = await fetch('/api/state', { cache: 'no-store', headers });
-        if (res.ok) {
-          const view = await res.json();
-          renderView(view);
+        if (!res.ok) {
+          throw new Error(`State request failed (${res.status})`);
         }
+        const etagHeader = (res.headers.get('etag') || '').replace(/^W\//, '').replace(/^"|"$/g, '').trim();
+        const data = await res.json();
+        if (typeof data?.etag === 'string' && data.etag) {
+          lastEtag = data.etag;
+        } else if (etagHeader) {
+          lastEtag = etagHeader;
+        }
+        if (!data?.unchanged) {
+          renderView(data);
+        }
+        errorBackoffMs = 3000;
+        updateSyncStatus(true, data?.unchanged ? currentView : data);
+        scheduleNextPoll();
       } catch {
-        setConnState(false);
-      }
-    }
-
-    let sse = null;
-    let reconnectMs = 1000;
-    function connectSse() {
-      if (sse) {
-        try { sse.close(); } catch {}
-      }
-      const sidecarToken = getSidecarToken();
-      const eventsUrl = sidecarToken
-        ? `/api/events?token=${encodeURIComponent(sidecarToken)}`
-        : '/api/events';
-      sse = new EventSource(eventsUrl);
-      sse.onopen = () => {
-        reconnectMs = 1000;
-        setConnState(true);
-      };
-      sse.onmessage = (ev) => {
-        try {
-          const view = JSON.parse(ev.data);
-          renderView(view);
-          setConnState(true);
-        } catch {
-          // ignore malformed frame
+        if (!pollStopped) {
+          updateSyncStatus(false);
+          const delay = errorBackoffMs;
+          errorBackoffMs = Math.min(10000, errorBackoffMs * 2);
+          scheduleNextPoll(delay);
         }
-      };
-      sse.onerror = () => {
-        setConnState(false);
-        try { sse.close(); } catch {}
-        setTimeout(connectSse, reconnectMs);
-        reconnectMs = Math.min(10000, reconnectMs * 2);
-      };
+      } finally {
+        clearTimeout(timeoutId);
+        if (pollController === controller) pollController = null;
+        pollInFlight = false;
+      }
     }
 
-    loadInitial();
-    connectSse();
+    function stopPolling() {
+      pollStopped = true;
+      clearTimeout(pollTimer);
+      try { pollController?.abort(); } catch {}
+      pollController = null;
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && !pollStopped) {
+        pollState({ background: true });
+      }
+    });
+    window.addEventListener('focus', () => {
+      if (!pollStopped) {
+        pollState({ background: true });
+      }
+    });
+    window.addEventListener('pageshow', (ev) => {
+      if (ev.persisted || pollStopped) {
+        pollStopped = false;
+        pollState({ background: true, force: true });
+      }
+    });
+    window.addEventListener('pagehide', stopPolling);
+    window.addEventListener('beforeunload', stopPolling);
+
+    pollState({ background: false, force: true });
   </script>
 </body>
 </html>

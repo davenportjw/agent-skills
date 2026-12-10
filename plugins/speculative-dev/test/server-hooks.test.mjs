@@ -358,7 +358,10 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /\/api\/auth\/refresh/);
     assert.match(html, /__ANTIGRAVITY_SIDECAR_CONFIG__/);
     assert.match(html, /x-sidecar-token/);
-    assert.match(html, /\/api\/events\?token=/);
+    assert.match(html, /X-Sidecar-Background-Poll/);
+    assert.match(html, /window\.sidecar\?\.fetch/);
+    assert.match(html, /\/api\/state/);
+    assert.doesNotMatch(html, /new\s+EventSource\s*\(/);
     assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|gstatic|googleapis)/i);
     assert.doesNotMatch(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?<h[1-6]/i);
 
@@ -1242,8 +1245,305 @@ test('Antigravity sidecar proxy hosts, origins, SafeContentFrame null origins, a
       body: JSON.stringify({ mode: 'auto-budget' }),
     });
     assert.equal(sidecarOriginNoCsrf.status, 403);
+
+    // 6. ETag polling, HEAD readiness probes, cross-site iframe navigate / preload.js, and /_sidecar metadata stub
+    const firstState = await fetch(`${baseUrl}/api/state`);
+    assert.equal(firstState.status, 200);
+    const etagHeader = firstState.headers.get('etag');
+    assert.ok(etagHeader && etagHeader.length >= 10);
+    const cleanEtag = etagHeader.replace(/^W\//, '').replace(/^"|"$/g, '');
+
+    const notModified = await fetch(`${baseUrl}/api/state`, {
+      headers: { 'If-None-Match': etagHeader },
+    });
+    assert.equal(notModified.status, 304);
+
+    const queryUnchanged = await fetch(`${baseUrl}/api/state?etag=${encodeURIComponent(cleanEtag)}`, {
+      headers: { 'X-Sidecar-Background-Poll': '1' },
+    }).then((r) => r.json());
+    assert.equal(queryUnchanged.unchanged, true);
+    assert.equal(queryUnchanged.etag, cleanEtag);
+
+    const faviconRes = await fetch(`${baseUrl}/favicon.ico`);
+    assert.equal(faviconRes.status, 204);
+
+    for (const headPath of ['/', '/index.html', '/healthz', '/preload.js', '/api/state']) {
+      const hRes = await fetch(`${baseUrl}${headPath}`, { method: 'HEAD' });
+      assert.equal(hRes.status, 200, `HEAD ${headPath} must succeed`);
+      assert.equal(await hRes.text(), '');
+    }
+
+    const crossSitePreload = await fetch(`${baseUrl}/preload.js`, {
+      headers: { 'Sec-Fetch-Site': 'cross-site', Origin: 'null' },
+    });
+    assert.equal(crossSitePreload.status, 200);
+
+    const crossSiteNavigate = await rawRequest({
+      reqPath: '/',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+      },
+    });
+    assert.equal(crossSiteNavigate.status, 200);
+
+    const crossSiteFetchHtml = await rawRequest({
+      reqPath: '/',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'cors',
+      },
+    });
+    assert.equal(crossSiteFetchHtml.status, 403);
+
+    const metaStub = await fetch(`${baseUrl}/_sidecar/get-conversation-metadata`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'null' },
+      body: JSON.stringify({ conversationId: 'conv-1' }),
+    });
+    assert.equal(metaStub.status, 200);
+    assert.equal((await metaStub.json()).response.conversationMetadata.metadata.projectId, '');
+
+    // 7. SSE client cap evicts oldest socket instead of exhausting connection pool
+    const sseSockets = [];
+    let oldestClosed = false;
+    try {
+      for (let i = 0; i < 7; i += 1) {
+        const opened = await new Promise((resolve, reject) => {
+          const req = http.get(`${baseUrl}/api/events`, (res) => {
+            if (i === 0) {
+              res.on('end', () => { oldestClosed = true; });
+              res.on('close', () => { oldestClosed = true; });
+            }
+            res.once('data', () => resolve({ req, res }));
+          });
+          req.on('error', reject);
+        });
+        sseSockets.push(opened);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(oldestClosed, true, '7th SSE connection should evict oldest client');
+    } finally {
+      for (const s of sseSockets) {
+        try { s.req.destroy(); } catch {}
+      }
+    }
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and per-workspace cooldowns', async () => {
+  const paths = makeTempPaths();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ambient-brain-'));
+  const repoA = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ambient-repoA-'));
+  const repoB = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ambient-repoB-'));
+
+  for (const repo of [repoA, repoB]) {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+  }
+
+  let decisionsCalls = 0;
+  const mockFetch = async () => {
+    decisionsCalls += 1;
+    const payload = {
+      model: 'gemini-decision-1',
+      answers: {
+        worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
+        execution_lane: {
+          type: 'choice',
+          choice: 'propose_only',
+          confidence: 0.7,
+          probabilities: { auto_build: 0.25, propose_only: 0.7, skip: 0.05 },
+        },
+        review_tax: { type: 'score', score: 0.9, confidence: 0.8 },
+      },
+      usage: { total_input_tokens: 80, total_output_tokens: 0 },
+    };
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(payload),
+      json: async () => payload,
+    };
+  };
+
+  const txA = path.join(brainDir, 'conv-repo-a', '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(txA), { recursive: true });
+  fs.writeFileSync(
+    txA,
+    [
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Next we should add retry backoff tests for the queue consumer.',
+        created_at: new Date().toISOString(),
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        content: 'Implemented the core queue consumer.',
+        created_at: new Date().toISOString(),
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60000,
+    ambientStartupDelayMs: 60000,
+    ambientSettleMs: 0,
+    env: { GEMINI_API_KEY: 'ambient-test-key' },
+    fetchImpl: mockFetch,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const port = srv.server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Stop hook notifies running daemon, which schedules ambient scan in-process without spawning CLI
+    const spawned = [];
+    const stopA = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'conv-repo-a',
+        lastUserInput: 'Next we should add retry backoff tests for the queue consumer.',
+        workspacePaths: [repoA],
+        transcript_path: txA,
+      }),
+      {
+        ...paths,
+        port,
+        env: { GEMINI_API_KEY: 'ambient-test-key' },
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.deepEqual(stopA.stdout, { decision: 'allow' });
+    assert.equal(stopA.daemonScanScheduled, true);
+    assert.equal(stopA.spawnedScan, false);
+    assert.equal(spawned.length, 0);
+
+    // Wait briefly for in-process ambient scan to finish
+    let stateView = null;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 40));
+      stateView = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (stateView.activeProposals.length >= 1 && !stateView.ambient?.scanning) break;
+    }
+    assert.equal(stateView.ambient?.listening, true);
+    assert.ok(stateView.ambient?.lastAmbientScanAt);
+    assert.equal(stateView.activeProposals.length, 1);
+    assert.equal(stateView.activeProposals[0].decisionStatus, 'scored');
+    assert.match(stateView.activeProposals[0].title, /retry backoff tests/i);
+    assert.equal(decisionsCalls, 1);
+
+    // 1b. POST /api/mode preserves view.ambient.listening === true (no Listening -> Synced flicker)
+    const modePost = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'propose' }),
+    }).then((r) => r.json());
+    assert.equal(modePost.view.ambient?.listening, true);
+
+    // 1c. Generic POST /api/notify { triggerScan: true } obeys cooldown (cannot spam scans)
+    const spamNotify = await fetch(`${baseUrl}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ triggerScan: true }),
+    }).then((r) => r.json());
+    assert.equal(spamNotify.ok, true);
+    assert.equal(spamNotify.scanScheduled, false);
+
+    // 2. Per-workspace cooldown: fallback Stop hook for repo B is NOT blocked by repo A's scan
+    const stopB = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'conv-repo-b',
+        lastUserInput: 'Ship the parser cleanup next',
+        workspacePaths: [repoB],
+      }),
+      {
+        ...paths,
+        notify: false,
+        env: { GEMINI_API_KEY: 'ambient-test-key' },
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(stopB.spawnedScan, true, 'Repo B must not be blocked by Repo A cooldown');
+    assert.equal(spawned.length, 1);
+
+    // 3. Brain watcher ignores subagent-only transcripts, then picks up a brand-new user transcript
+    srv.pollBrainActivity(); // initialize baseline
+    const curCfg = JSON.parse(fs.existsSync(paths.userConfigPath) ? fs.readFileSync(paths.userConfigPath, 'utf8') : '{}');
+    fs.writeFileSync(
+      paths.userConfigPath,
+      JSON.stringify({ ...curCfg, harvester: { ...(curCfg.harvester || {}), scanCooldownMinutes: 0 } }),
+    );
+
+    const subOnlyTx = path.join(brainDir, 'subagent-noise', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(subOnlyTx), { recursive: true });
+    fs.writeFileSync(subOnlyTx, JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'Subagent internal run' }) + '\n');
+    const subSettledMs = Date.now() - 200;
+    fs.utimesSync(subOnlyTx, subSettledMs / 1000, subSettledMs / 1000);
+    const lastBeforeSub = srv.ambientState.lastAmbientScanAt;
+    srv.pollBrainActivity();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(srv.ambientState.lastAmbientScanAt, lastBeforeSub, 'Subagent-only transcript must not trigger ambient scan');
+
+    const txB = path.join(brainDir, 'conv-brain-watch', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(txB), { recursive: true });
+    fs.writeFileSync(
+      txB,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: 'Check the cache layer for stale keys.',
+          created_at: new Date().toISOString(),
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: 'Done auditing.\n\nWant me to add TTL eviction tests for the cache layer right now?',
+          created_at: new Date().toISOString(),
+        }),
+      ].join('\n') + '\n',
+    );
+    // Keep mtime <= nowMs so settleMs=0 immediately treats it as newly modified & settled
+    const settledMs = Date.now() - 200;
+    fs.utimesSync(txB, settledMs / 1000, settledMs / 1000);
+    srv.pollBrainActivity();
+
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 40));
+      stateView = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (stateView.activeProposals.length >= 2 && !stateView.ambient?.scanning) break;
+    }
+    assert.equal(stateView.activeProposals.length, 2);
+    assert.ok(stateView.activeProposals.some((p) => /TTL eviction tests/i.test(p.title)));
+    // Only 1 new Decisions call was made (the first proposal's score was reused!)
+    assert.equal(decisionsCalls, 2);
+  } finally {
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(repoB, { recursive: true, force: true });
   }
 });

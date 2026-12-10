@@ -25,13 +25,14 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { clearKeychainCache } from './decisions-client.mjs';
-import { findGitRootFast } from './harvester.mjs';
+import { clearKeychainCache, resolveDecisionsAuth } from './decisions-client.mjs';
+import { findGitRootFast, hasUserTurnFast, scanBrainActivity } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
   PLUGIN_ROOT,
   buildViewPayload,
+  getBudgetSnapshot,
   loadConfig,
   readJsonSafe,
   readState,
@@ -49,6 +50,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 export const UI_INDEX_PATH = path.join(PLUGIN_ROOT, 'ui', 'index.html');
 const MAX_BODY_BYTES = 256 * 1024;
+const MAX_SSE_CLIENTS = 6;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const SUBDOMAIN_LOCALHOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/;
 const PORT_DIGITS_RE = /^[1-9]\d{0,4}$/;
@@ -88,13 +90,31 @@ function readJsonBody(req) {
   });
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store, no-cache, must-revalidate',
     'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   });
   res.end(JSON.stringify(payload));
+}
+
+function computeViewEtag(view, hasStateFile = true) {
+  const stable = {
+    ...view,
+    updatedAt: hasStateFile ? view.updatedAt : null,
+    ambient: view.ambient ? { ...view.ambient, lastCheckAt: null } : null,
+  };
+  return crypto.createHash('sha1').update(JSON.stringify(stable)).digest('hex').slice(0, 16);
+}
+
+function etagMatchesHeader(ifNoneMatch, etag) {
+  if (typeof ifNoneMatch !== 'string' || !ifNoneMatch.trim()) return false;
+  return ifNoneMatch
+    .split(',')
+    .map((part) => part.trim().replace(/^W\//, '').replace(/^"|"$/g, ''))
+    .some((candidate) => candidate === '*' || candidate === etag);
 }
 
 function statMtimeMs(filePath) {
@@ -152,6 +172,7 @@ export function createSpeculativeServer(options = {}) {
   const userConfigPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
   const defaultsPath = options.defaultsPath;
   const env = options.env || process.env;
+  const log = typeof options.log === 'function' ? options.log : () => {};
   const csrfToken = options.csrfToken || crypto.randomBytes(24).toString('hex');
   const sidecarUiToken = String(options.sidecarUiToken ?? env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '').trim();
   const sseClients = new Set();
@@ -168,6 +189,40 @@ export function createSpeculativeServer(options = {}) {
   }
   const hasAuthOpts = Object.keys(authOpts).length > 0;
 
+  const initialCfg = loadConfig({ userConfigPath, defaultsPath });
+  const ambientEnabled =
+    options.ambient === true ||
+    (options.ambient !== false &&
+      options.ambientDefault === true &&
+      initialCfg.harvester?.ambientEnabled !== false &&
+      !/^(1|true)$/i.test(String(env.SPECULATIVE_DEV_DISABLE_AMBIENT || '').trim()));
+  const ambientPollIntervalMs = Math.max(
+    100,
+    Number(options.ambientPollIntervalMs ?? initialCfg.harvester?.ambientPollIntervalMs ?? 20_000),
+  );
+  const ambientSettleMs = Math.max(0, Number(options.ambientSettleMs ?? 15_000));
+  const ambientStartupDelayMs = Math.max(0, Number(options.ambientStartupDelayMs ?? 3_000));
+
+  const ambientState = {
+    enabled: Boolean(ambientEnabled),
+    listening: Boolean(ambientEnabled),
+    scanning: false,
+    pollIntervalMs: ambientPollIntervalMs,
+    lastCheckAt: null,
+    lastAmbientScanAt: null,
+    lastTriggerReason: '',
+    lastScanSummary: '',
+  };
+
+  let closed = false;
+  let ambientInFlight = false;
+  let pendingAmbientTrigger = null;
+  let brainBaselineInitialized = false;
+  let lastGlobalAmbientMs = 0;
+  const seenTranscriptMtimes = new Map();
+  const lastAmbientRunByKey = new Map();
+  const lastAmbientRunByConv = new Map();
+
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
     const state = readState(statePath);
@@ -175,14 +230,23 @@ export function createSpeculativeServer(options = {}) {
     if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
       state.mode = userRaw.mode;
     }
-    return buildViewPayload(state, config, env, hasAuthOpts ? authOpts : undefined);
+    return buildViewPayload(state, config, env, {
+      ...(hasAuthOpts ? authOpts : {}),
+      ambient: { ...ambientState },
+    });
+  }
+
+  function withAmbient(view) {
+    if (!view || typeof view !== 'object') return getFreshView();
+    return { ...view, ambient: { ...ambientState } };
   }
 
   let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
 
   function broadcast(view = getFreshView()) {
     lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
-    const frame = `data: ${JSON.stringify(view)}\n\n`;
+    const enriched = withAmbient(view);
+    const frame = `data: ${JSON.stringify(enriched)}\n\n`;
     for (const res of sseClients) {
       try {
         res.write(frame);
@@ -190,7 +254,7 @@ export function createSpeculativeServer(options = {}) {
         sseClients.delete(res);
       }
     }
-    return view;
+    return enriched;
   }
 
   let debounceTimer = null;
@@ -243,7 +307,220 @@ export function createSpeculativeServer(options = {}) {
     env,
     fetchImpl: options.fetchImpl,
     readKeychainImpl: options.readKeychainImpl,
+    execFileSyncImpl: options.execFileSyncImpl,
+    platform: options.platform,
   };
+
+  function resolveSafeOptionalWorkspace(rawWorkspace) {
+    if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim() || rawWorkspace.includes('\0')) {
+      return '';
+    }
+    try {
+      const resolved = path.resolve(rawWorkspace.trim());
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) return '';
+      return findGitRootFast(resolved) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function executeAmbientScan({ reason = 'ambient', workspaceRoot = '', conversationId = '' } = {}) {
+    if (closed || ambientInFlight) return null;
+    ambientInFlight = true;
+    ambientState.scanning = true;
+    ambientState.lastTriggerReason = reason;
+    const nowMs = Date.now();
+    lastGlobalAmbientMs = nowMs;
+    const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
+    if (safeWs) lastAmbientRunByKey.set(safeWs, nowMs);
+    if (conversationId) lastAmbientRunByConv.set(conversationId, nowMs);
+    if (sseClients.size > 0) broadcast(getFreshView());
+
+    try {
+      const config = loadConfig({ userConfigPath, defaultsPath });
+      const beforeState = readState(statePath);
+      const activity = scanBrainActivity({
+        brainDir: options.brainDir,
+        trackedSessions: beforeState.sessions,
+        lookbackHours: config.harvester?.lookbackHours,
+        nowMs,
+      });
+      for (const item of activity) {
+        const prev = seenTranscriptMtimes.get(item.conversationId) || 0;
+        if (item.mtimeMs > prev) seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
+      }
+
+      const result = await runSpeculativeScan({
+        ...runnerOpts,
+        workspaceRoot: '',
+        preferredWorkspaceRoot: safeWs,
+        brainDir: options.brainDir,
+        reuseExistingScores: true,
+        dispatchConversation: options.dispatchConversation,
+      });
+      const afterActivity = scanBrainActivity({
+        brainDir: options.brainDir,
+        trackedSessions: result.state.sessions,
+        lookbackHours: config.harvester?.lookbackHours,
+        nowMs: Date.now(),
+      });
+      for (const item of afterActivity) {
+        const prev = seenTranscriptMtimes.get(item.conversationId) || 0;
+        if (item.mtimeMs > prev) seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
+      }
+      ambientState.lastAmbientScanAt = new Date().toISOString();
+      ambientState.lastScanSummary = `harvested=${result.harvestedCount} scored=${result.scoredCount} reused=${result.reusedScoreCount ?? 0} active=${result.view.activeProposals.length}`;
+      log(`[speculative-dev] ambient scan (${reason}): ${ambientState.lastScanSummary}`);
+      broadcast(getFreshView());
+      return result;
+    } catch (err) {
+      ambientState.lastScanSummary = `error: ${err?.message || 'scan failed'}`;
+      log(`[speculative-dev] ambient scan (${reason}) failed: ${err?.message || err}`);
+      return null;
+    } finally {
+      ambientInFlight = false;
+      ambientState.scanning = false;
+      if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+      if (pendingAmbientTrigger && !closed) {
+        const next = pendingAmbientTrigger;
+        pendingAmbientTrigger = null;
+        setImmediate(() => {
+          triggerAmbientScan(next);
+        });
+      }
+    }
+  }
+
+  function triggerAmbientScan({
+    reason = 'ambient',
+    workspaceRoot = '',
+    conversationId = '',
+    force = false,
+  } = {}) {
+    if (!ambientEnabled || closed) return false;
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    if (!force && config.harvester?.autoScanOnStop === false) return false;
+    const auth = resolveDecisionsAuth(
+      config.decisions || {},
+      env,
+      hasAuthOpts ? authOpts : undefined,
+    );
+    if (!auth.apiKey) return false;
+    const state = readState(statePath);
+    const budget = getBudgetSnapshot(state, config);
+    if (budget.decisionCallsRemaining <= 0) return false;
+
+    const nowMs = Date.now();
+    const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 3) * 60_000);
+    if (!force && cooldownMs > 0) {
+      if (reason === 'stop_hook') {
+        const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
+        const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
+        if (conversationId && convPrevMs === 0) {
+          const minGap = Math.min(cooldownMs, 30_000);
+          if (lastGlobalAmbientMs > 0 && nowMs - lastGlobalAmbientMs < minGap) return false;
+        } else {
+          const wsIso = safeWs ? state.lastScanByWorkspace?.[safeWs] : null;
+          const wsDiskMs = wsIso ? Date.parse(wsIso) : 0;
+          const wsMemMs = safeWs ? lastAmbientRunByKey.get(safeWs) || 0 : 0;
+          const lastMs = Math.max(wsDiskMs || 0, wsMemMs || 0, convPrevMs || 0);
+          if (lastMs > 0 && nowMs - lastMs < cooldownMs) return false;
+        }
+      } else if (reason === 'brain_watcher') {
+        if (lastGlobalAmbientMs > 0 && nowMs - lastGlobalAmbientMs < cooldownMs) return false;
+      } else {
+        const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
+        const wsIso = safeWs ? state.lastScanByWorkspace?.[safeWs] : null;
+        const wsDiskMs = wsIso ? Date.parse(wsIso) : 0;
+        const wsMemMs = safeWs ? lastAmbientRunByKey.get(safeWs) || 0 : 0;
+        const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
+        const lastMs = Math.max(
+          wsDiskMs || 0,
+          wsMemMs || 0,
+          lastGlobalAmbientMs || 0,
+          Number.isFinite(lastScanMs) ? lastScanMs : 0,
+        );
+        if (lastMs > 0 && nowMs - lastMs < cooldownMs) return false;
+      }
+    }
+
+    if (ambientInFlight) {
+      pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force };
+      return true;
+    }
+
+    setImmediate(() => {
+      void executeAmbientScan({ reason, workspaceRoot, conversationId });
+    });
+    return true;
+  }
+
+  function pollBrainActivity() {
+    if (!ambientEnabled || closed) return;
+    const nowMs = Date.now();
+    ambientState.lastCheckAt = new Date(nowMs).toISOString();
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    const state = readState(statePath);
+    const activity = scanBrainActivity({
+      brainDir: options.brainDir,
+      trackedSessions: state.sessions,
+      lookbackHours: config.harvester?.lookbackHours,
+      nowMs,
+    });
+
+    if (!brainBaselineInitialized) {
+      brainBaselineInitialized = true;
+      const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
+      let hasUnscannedSettled = false;
+      for (const item of activity) {
+        const settled = nowMs - item.mtimeMs >= ambientSettleMs;
+        if (!settled) continue;
+        if (!hasUserTurnFast(item.transcriptPath)) {
+          seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
+          continue;
+        }
+        if (!Number.isFinite(lastScanMs) || item.mtimeMs > lastScanMs) {
+          hasUnscannedSettled = true;
+        } else {
+          seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
+        }
+      }
+      if (hasUnscannedSettled) {
+        triggerAmbientScan({ reason: 'startup_catchup' });
+      }
+      return;
+    }
+
+    let hasSettledChange = false;
+    for (const item of activity) {
+      const prevMtime = seenTranscriptMtimes.get(item.conversationId) || 0;
+      if (item.mtimeMs <= prevMtime) continue;
+      if (nowMs - item.mtimeMs < ambientSettleMs) continue;
+      if (!hasUserTurnFast(item.transcriptPath)) {
+        seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
+        continue;
+      }
+      hasSettledChange = true;
+      break;
+    }
+    if (hasSettledChange) {
+      triggerAmbientScan({ reason: 'brain_watcher' });
+    }
+  }
+
+  let ambientStartupTimer = null;
+  let ambientPollTimer = null;
+  if (ambientEnabled) {
+    log(
+      `[speculative-dev] ambient listener enabled (poll=${Math.round(ambientPollIntervalMs / 1000)}s, settle=${Math.round(ambientSettleMs / 1000)}s)`,
+    );
+    ambientStartupTimer = setTimeout(() => {
+      pollBrainActivity();
+    }, ambientStartupDelayMs);
+    ambientStartupTimer.unref?.();
+    ambientPollTimer = setInterval(pollBrainActivity, ambientPollIntervalMs);
+    ambientPollTimer.unref?.();
+  }
 
   let server;
 
@@ -279,14 +556,25 @@ export function createSpeculativeServer(options = {}) {
 
   function isOriginAllowed(req, url) {
     if (hasValidSidecarToken(req, url)) return true;
+    const isReadOnly = req.method === 'GET' || req.method === 'HEAD';
+    if (isReadOnly && (url.pathname === '/preload.js' || url.pathname === '/healthz' || url.pathname === '/favicon.ico')) {
+      return true;
+    }
     const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (fetchSite === 'cross-site') return false;
+    const fetchMode = String(req.headers['sec-fetch-mode'] || '').toLowerCase();
+    if (fetchSite === 'cross-site') {
+      if (isReadOnly && (url.pathname === '/' || url.pathname === '/index.html') && fetchMode === 'navigate') {
+        return true;
+      }
+      return false;
+    }
     const originHeader = req.headers.origin;
     if (Array.isArray(originHeader)) return false;
     const origin = typeof originHeader === 'string' ? originHeader.trim() : '';
     if (!origin) return true;
     if (origin === 'null') {
-      if (req.method === 'GET' || req.method === 'HEAD') return true;
+      if (isReadOnly) return true;
+      if (req.method === 'POST' && url.pathname === '/_sidecar/get-conversation-metadata') return true;
       return hasValidCsrf(req);
     }
     try {
@@ -314,7 +602,8 @@ export function createSpeculativeServer(options = {}) {
         return true;
       }
       if (SIDECAR_ORIGIN_PROTOCOLS.has(u.protocol)) {
-        if (req.method === 'GET' || req.method === 'HEAD') return true;
+        if (isReadOnly) return true;
+        if (req.method === 'POST' && url.pathname === '/_sidecar/get-conversation-metadata') return true;
         return hasValidCsrf(req);
       }
       return false;
@@ -345,43 +634,101 @@ export function createSpeculativeServer(options = {}) {
     const pathname = url.pathname;
 
     if (req.method === 'OPTIONS') {
-      res.writeHead(405, { Allow: 'GET, POST' });
+      res.writeHead(405, { Allow: 'GET, HEAD, POST' });
       res.end();
       return;
     }
 
     try {
-      if (req.method === 'GET' && pathname === '/healthz') {
-        const addr = server?.address?.();
-        const boundPort =
-          typeof addr === 'object' && addr
-            ? addr.port
-            : Number(req.socket?.localPort || options.port || 4778);
-        sendJson(res, 200, { ok: true, service: 'speculative-dev', port: boundPort });
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/favicon.ico') {
+        res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+        res.end();
         return;
       }
 
-      if (req.method === 'GET' && pathname === '/api/state') {
-        sendJson(res, 200, getFreshView());
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/healthz') {
+        const addr = server?.address?.();
+        const boundPort =
+          Number(req.socket?.localPort) ||
+          (typeof addr === 'object' && addr ? addr.port : Number(options.port || 4778));
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          service: 'speculative-dev',
+          port: boundPort,
+          ambientListening: ambientState.listening,
+        });
+        return;
+      }
+
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/state') {
+        const view = getFreshView();
+        const etag = computeViewEtag(view, statMtimeMs(statePath) > 0);
+        const queryEtag = (url.searchParams.get('etag') || '').trim();
+        const baseHeaders = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          'X-Content-Type-Options': 'nosniff',
+          ETag: `"${etag}"`,
+        };
+        if (etagMatchesHeader(req.headers['if-none-match'], etag)) {
+          res.writeHead(304, baseHeaders);
+          res.end();
+          return;
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(200, baseHeaders);
+          res.end();
+          return;
+        }
+        if (queryEtag && queryEtag === etag) {
+          sendJson(res, 200, { unchanged: true, etag }, { ETag: `"${etag}"` });
+          return;
+        }
+        sendJson(res, 200, view, { ETag: `"${etag}"` });
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/events') {
+        while (sseClients.size >= MAX_SSE_CLIENTS) {
+          const oldest = sseClients.values().next().value;
+          if (!oldest) break;
+          sseClients.delete(oldest);
+          try {
+            oldest.end();
+          } catch {
+            // ignore
+          }
+        }
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
           'X-Content-Type-Options': 'nosniff',
         });
+        res.flushHeaders?.();
         res.write(`data: ${JSON.stringify(getFreshView())}\n\n`);
         sseClients.add(res);
-        req.on('close', () => {
+        const removeClient = () => {
           sseClients.delete(res);
-        });
+        };
+        req.on('close', removeClient);
+        req.on('aborted', removeClient);
+        res.on('close', removeClient);
+        res.on('error', removeClient);
         return;
       }
 
       if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
+        await readJsonBody(req).catch(() => ({}));
         sendJson(res, 200, {
           response: { conversationMetadata: { metadata: { projectId: '' } } },
         });
@@ -396,12 +743,20 @@ export function createSpeculativeServer(options = {}) {
           });
           return;
         }
-        // Read-only disk refresh endpoint called by local CLI/hooks; mutating routes require CSRF token.
+        // Read-only disk refresh + optional ambient scan trigger called by local CLI/hooks; mutating routes require CSRF token.
         if (pathname === '/api/notify') {
-          await readJsonBody(req).catch(() => ({}));
+          const body = await readJsonBody(req).catch(() => ({}));
           clearKeychainCache();
+          let scanScheduled = false;
+          if (body && body.triggerScan === true && ambientEnabled) {
+            scanScheduled = triggerAmbientScan({
+              reason: body.event === 'stop' ? 'stop_hook' : 'notify',
+              workspaceRoot: typeof body.workspaceRoot === 'string' ? body.workspaceRoot : '',
+              conversationId: typeof body.conversationId === 'string' ? body.conversationId : '',
+            });
+          }
           const view = broadcast(getFreshView());
-          sendJson(res, 200, { ok: true, view });
+          sendJson(res, 200, { ok: true, scanScheduled, view });
           return;
         }
         if (!hasValidCsrf(req)) {
@@ -436,8 +791,8 @@ export function createSpeculativeServer(options = {}) {
           return;
         }
         const result = setSpeculativeMode(body.mode, runnerOpts);
-        broadcast(result.view);
-        sendJson(res, 200, { ok: true, mode: result.mode, view: result.view });
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, mode: result.mode, view });
         return;
       }
 
@@ -445,8 +800,8 @@ export function createSpeculativeServer(options = {}) {
         const body = await readJsonBody(req);
         try {
           const result = updateSpeculativeBudget(body, runnerOpts);
-          broadcast(result.view);
-          sendJson(res, 200, { ok: true, budget: result.budget, view: result.view });
+          const view = broadcast(result.view);
+          sendJson(res, 200, { ok: true, budget: result.budget, view });
         } catch (err) {
           sendJson(res, 400, { ok: false, error: err?.message || 'Invalid budget payload' });
         }
@@ -473,20 +828,27 @@ export function createSpeculativeServer(options = {}) {
           }
           workspaceRoot = gitRoot;
         }
-        const result = await runSpeculativeScan({
-          ...runnerOpts,
-          workspaceRoot,
-          brainDir: options.brainDir,
-          autoBuild: body.autoBuild,
-          dispatchConversation: body.dispatchConversation,
-        });
-        broadcast(result.view);
+        const prevScanning = ambientState.scanning;
+        ambientState.scanning = true;
+        let result;
+        try {
+          result = await runSpeculativeScan({
+            ...runnerOpts,
+            workspaceRoot,
+            brainDir: options.brainDir,
+            autoBuild: body.autoBuild,
+            dispatchConversation: body.dispatchConversation,
+          });
+        } finally {
+          ambientState.scanning = prevScanning || ambientInFlight;
+        }
+        const view = broadcast(result.view);
         sendJson(res, 200, {
           ok: true,
           harvestedCount: result.harvestedCount,
           scoredCount: result.scoredCount,
           autoBuiltCount: result.autoBuiltCount,
-          view: result.view,
+          view,
         });
         return;
       }
@@ -515,7 +877,7 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, status, result);
             return;
           }
-          broadcast(result.view);
+          const view = broadcast(result.view);
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
@@ -524,7 +886,7 @@ export function createSpeculativeServer(options = {}) {
             dispatchStatus: result.dispatchStatus,
             dispatchError: result.dispatchError,
             handoffCommand: result.handoffCommand,
-            view: result.view,
+            view,
           });
           return;
         }
@@ -573,13 +935,13 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, 400, result);
             return;
           }
-          broadcast(result.view);
+          const view = broadcast(result.view);
           sendJson(res, 200, {
             ok: result.ok,
             outcome: result.outcome,
             verification: result.verification,
             proposal: result.proposal,
-            view: result.view,
+            view,
           });
           return;
         }
@@ -599,14 +961,14 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, status, result);
             return;
           }
-          broadcast(result.view);
+          const view = broadcast(result.view);
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
             branch: result.branch,
             worktreePath: result.worktreePath,
             nextCommand: result.nextCommand,
-            view: result.view,
+            view,
           });
           return;
         }
@@ -622,18 +984,18 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, status, result);
             return;
           }
-          broadcast(result.view);
+          const view = broadcast(result.view);
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
             cleanedWorktree: result.cleanedWorktree,
-            view: result.view,
+            view,
           });
           return;
         }
       }
 
-      if (req.method === 'GET' && pathname === '/preload.js') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/preload.js') {
         const sdkPreload = path.join(
           os.homedir(),
           '.gemini',
@@ -655,11 +1017,11 @@ export function createSpeculativeServer(options = {}) {
           'Content-Type': 'application/javascript; charset=utf-8',
           'X-Content-Type-Options': 'nosniff',
         });
-        res.end(js);
+        res.end(req.method === 'HEAD' ? undefined : js);
         return;
       }
 
-      if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/' || pathname === '/index.html')) {
         const rawHtml = fs.readFileSync(UI_INDEX_PATH, 'utf8');
         const html = rawHtml.replace(
           '__SPECULATIVE_CSRF_TOKEN__',
@@ -670,7 +1032,7 @@ export function createSpeculativeServer(options = {}) {
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         });
-        res.end(html);
+        res.end(req.method === 'HEAD' ? undefined : html);
         return;
       }
 
@@ -682,9 +1044,15 @@ export function createSpeculativeServer(options = {}) {
   };
 
   server = http.createServer(requestHandler);
+  server.keepAliveTimeout = 10_000;
+  server.headersTimeout = 15_000;
 
   function cleanup() {
+    closed = true;
+    ambientState.listening = false;
     clearTimeout(debounceTimer);
+    clearTimeout(ambientStartupTimer);
+    clearInterval(ambientPollTimer);
     clearInterval(statTimer);
     clearInterval(keepaliveTimer);
     try {
@@ -710,6 +1078,9 @@ export function createSpeculativeServer(options = {}) {
     requestHandler,
     broadcast,
     getView: getFreshView,
+    ambientState,
+    triggerAmbientScan,
+    pollBrainActivity,
     close: () =>
       new Promise((resolve) => {
         cleanup();
@@ -734,14 +1105,19 @@ if (isMain) {
   const port = Number(process.env.SPECULATIVE_DEV_PORT || config.port || 4778);
   const sidecarWebPort = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0);
   const host = process.env.SPECULATIVE_DEV_HOST || '127.0.0.1';
-  const { server, requestHandler } = createSpeculativeServer({
+  const { server, requestHandler, close } = createSpeculativeServer({
     port,
     statePath,
     userConfigPath,
+    ambientDefault: true,
+    log: (msg) => console.log(msg),
   });
 
+  let webServer = null;
   if (sidecarWebPort && sidecarWebPort !== port) {
-    const webServer = http.createServer(requestHandler);
+    webServer = http.createServer(requestHandler);
+    webServer.keepAliveTimeout = 10_000;
+    webServer.headersTimeout = 15_000;
     webServer.on('error', (err) => {
       console.error('[speculative-dev] Aux Pane Web UI server error:', err);
     });
@@ -751,6 +1127,17 @@ if (isMain) {
       );
     });
   }
+
+  const shutdown = () => {
+    try {
+      webServer?.close?.();
+    } catch {
+      // ignore
+    }
+    close().finally(() => process.exit(0));
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 
   server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') {

@@ -30,6 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDecisionsAuth } from './decisions-client.mjs';
+import { preferCompactTranscriptPath } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -85,6 +86,9 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
         ? payload.transcriptPath.trim()
         : '';
 
+  if (transcriptPath) {
+    transcriptPath = preferCompactTranscriptPath(transcriptPath);
+  }
   if (!transcriptPath && artifactDirectoryPath) {
     const candidate = path.join(artifactDirectoryPath, '.system_generated', 'logs', 'transcript.jsonl');
     if (fs.existsSync(candidate)) transcriptPath = candidate;
@@ -148,40 +152,58 @@ export function isHeadlessHook(info = {}, env = process.env) {
   );
 }
 
-function notifySidecarBestEffort(port, timeoutMs = 150) {
+function notifySidecarBestEffort(port, timeoutMs = 250, payload = {}) {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = () => {
+    const finish = (result = { notified: false, scanScheduled: false }) => {
       if (!settled) {
         settled = true;
-        resolve();
+        resolve(result);
       }
     };
     try {
+      const body = JSON.stringify(payload || {});
       const req = http.request(
         {
           hostname: '127.0.0.1',
           port,
           path: '/api/notify',
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Content-Length': 2 },
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+          },
           timeout: timeoutMs,
         },
         (res) => {
-          res.resume();
-          finish();
+          let raw = '';
+          res.on('data', (chunk) => {
+            if (raw.length < 16384) raw += chunk.toString('utf8');
+          });
+          res.on('end', () => {
+            let parsed = null;
+            try {
+              parsed = raw ? JSON.parse(raw) : null;
+            } catch {
+              parsed = null;
+            }
+            finish({
+              notified: res.statusCode === 200,
+              scanScheduled: Boolean(parsed?.scanScheduled),
+            });
+          });
         },
       );
       req.on('timeout', () => {
         req.destroy();
         finish();
       });
-      req.on('error', finish);
-      req.end('{}');
+      req.on('error', () => finish());
+      req.end(body);
     } catch {
       finish();
     }
-    setTimeout(finish, timeoutMs + 30).unref?.();
+    setTimeout(() => finish(), timeoutMs + 50).unref?.();
   });
 }
 
@@ -189,9 +211,13 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   if (!config.harvester?.autoScanOnStop) return false;
   const auth = resolveDecisionsAuth(config.decisions, env, options);
   if (!auth.apiKey) return false;
-  const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
-  if (state.lastScanAt) {
-    const lastMs = Date.parse(state.lastScanAt);
+  const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 3);
+  const wsKey = options.workspaceRoot ? path.resolve(options.workspaceRoot) : '';
+  const wsMap = state.lastScanByWorkspace || {};
+  const hasWsHistory = Object.keys(wsMap).length > 0;
+  const lastIso = wsKey && hasWsHistory ? wsMap[wsKey] || null : state.lastScanAt;
+  if (lastIso) {
+    const lastMs = Date.parse(lastIso);
     if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownMin * 60_000) {
       return false;
     }
@@ -308,16 +334,25 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       writeState(nextState, statePath);
     }
 
+    let notifyRes = { notified: false, scanScheduled: false };
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
-      await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 150));
+      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 250), {
+        event: 'stop',
+        conversationId: info.conversationId,
+        workspaceRoot: info.workspaceRoot,
+        transcriptPath: info.transcriptPath,
+        triggerScan: Boolean(config.harvester?.autoScanOnStop),
+      });
     }
 
     let spawnedScan = false;
     if (
+      !notifyRes.scanScheduled &&
       options.allowSpawn !== false &&
       shouldSpawnBackgroundScan(nextState, config, env, now.getTime(), {
         readKeychainImpl: options.readKeychainImpl,
+        workspaceRoot: info.workspaceRoot,
       })
     ) {
       const spawnFn = options.spawnFn || spawn;
@@ -339,7 +374,11 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
     }
 
-    return { stdout: { decision: 'allow' }, spawnedScan };
+    return {
+      stdout: { decision: 'allow' },
+      spawnedScan,
+      daemonScanScheduled: notifyRes.scanScheduled,
+    };
   }
 
   return { stdout: {}, spawnedScan: false };

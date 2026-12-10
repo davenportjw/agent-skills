@@ -21,7 +21,11 @@ export const DEFAULT_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity
 
 const DEFERRED_PATTERNS = [
   {
-    re: /\b(?:next|later|follow[- ]?up|after this|eventually|we should also|let'?s also|todo|fixme)\b[^.!?\n]{8,160}/gi,
+    re: /\b(?:next(?:\s+step|\s+up)?|later|after this|eventually)\b(?:[,:]?\s+(?:we\s+(?:should|can|need\s+to)|let'?s|i\s+(?:want\s+to|should|need\s+to)|please|can\s+we|add|fix|build|create|write|update|refactor|clean\s+up|implement|handle|guard|prevent|check|verify|test|ship|wire|extract|simplify|migrate|replace|remove|support|run|move|split|sync|audit|debug|expose|persist|poll|watch))\b[^.!?\n]{4,150}/gi,
+    category: 'deferred_intent',
+  },
+  {
+    re: /\b(?:follow[- ]?up(?:\s+(?:on|with|by|to))?|we should also|let'?s also|todo|fixme)\b[^.!?\n]{8,160}/gi,
     category: 'deferred_intent',
   },
   {
@@ -37,6 +41,17 @@ const DEFERRED_PATTERNS = [
     category: 'bugfix',
   },
 ];
+
+const DEFERRED_CUE_RE =
+  /\b(?:next|later|after this|eventually|follow[- ]?up|also|still|should|need(?:s)?\s+to|todo|fixme|don'?t forget|remember to|worth|separately|in a follow[- ]?up|for later)\b/i;
+
+const ASSISTANT_OFFER_RE =
+  /\b(?:want me to|would you like me to|shall I|should I|if you'?d like,?\s+I can|I can also|next,?\s+we can)\s+([^.!?\n]{16,180})/gi;
+
+const NON_ACTION_START_RE =
+  /^(?:\d+\s+(?:days?|hours?|mins?|minutes?|seconds?|weeks?|months?|years?|%|px|ms)\b|(?:or|and|but|if|then|than|of|in|on|at|for|with|is|are|was|were|that|this|it|its|as|so|because|while|when|where|from|about|into|rounds?\s+of|there(?:'s|\s+is|\s+are)?)\b|https?:\/\/|[,;:)\]])/i;
+
+const SLASH_ONLY_RE = /^\/[a-z0-9:_-]+(?:\s+[a-z0-9:_-]{1,20})?$/i;
 
 const FILE_REF_RE = /(?:^|[\s(`'"])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
 
@@ -169,27 +184,69 @@ export function findGitRootFast(targetPath) {
   return null;
 }
 
+export function preferCompactTranscriptPath(transcriptPath) {
+  if (!transcriptPath) return '';
+  if (path.basename(transcriptPath) === 'transcript_full.jsonl') {
+    const compact = path.join(path.dirname(transcriptPath), 'transcript.jsonl');
+    if (fs.existsSync(compact)) return compact;
+  }
+  return transcriptPath;
+}
+
+export function hasUserTurnFast(transcriptPath) {
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    const maxBytes = Math.min(stat.size, 512 * 1024);
+    const fd = fs.openSync(transcriptPath, 'r');
+    try {
+      const buf = Buffer.alloc(maxBytes);
+      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+      const head = buf.toString('utf8', 0, bytesRead);
+      if (/"USER_INPUT"|"USER_EXPLICIT"/.test(head)) return true;
+      if (stat.size <= maxBytes) return false;
+      // Check tail for very long transcripts whose initial user turn appeared after system context
+      const tailOffset = Math.max(0, stat.size - maxBytes);
+      const tailRead = fs.readSync(fd, buf, 0, maxBytes, tailOffset);
+      const tail = buf.toString('utf8', 0, tailRead);
+      return /"USER_INPUT"|"USER_EXPLICIT"/.test(tail);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Discovers recent Antigravity `transcript.jsonl` files from ~/.gemini/antigravity/brain
- * plus any explicitly tracked sessions from `Stop` hooks.
+ * Lightweight mtime-only scan of recent brain transcript files for ambient change detection.
  */
-export function discoverRecentTranscripts(options = {}) {
+export function scanBrainActivity(options = {}) {
   const brainDir = options.brainDir || DEFAULT_BRAIN_DIR;
   const lookbackHours = Number(options.lookbackHours ?? 72);
-  const maxSessions = Number(options.maxSessions ?? 12);
-  const cutoffMs = Date.now() - lookbackHours * 3600 * 1000;
-  const found = new Map();
+  const cutoffMs = (options.nowMs ?? Date.now()) - lookbackHours * 3600 * 1000;
+  const byConversation = new Map();
 
   for (const sess of options.trackedSessions || []) {
-    if (sess.transcriptPath && fs.existsSync(sess.transcriptPath)) {
-      const stat = fs.statSync(sess.transcriptPath);
-      if (stat.mtimeMs >= cutoffMs) {
-        found.set(sess.transcriptPath, {
-          transcriptPath: sess.transcriptPath,
-          workspaceRoot: sess.workspaceRoot || '',
-          mtimeMs: stat.mtimeMs,
+    if (!sess?.transcriptPath) continue;
+    const preferred = preferCompactTranscriptPath(sess.transcriptPath);
+    const resolvedPath = fs.existsSync(preferred) ? preferred : sess.transcriptPath;
+    if (!fs.existsSync(resolvedPath)) continue;
+    try {
+      const stat = fs.statSync(resolvedPath);
+      if (stat.mtimeMs < cutoffMs) continue;
+      const convId = sess.conversationId || inferConversationId(resolvedPath);
+      const prev = byConversation.get(convId);
+      if (!prev || stat.mtimeMs > prev.mtimeMs) {
+        byConversation.set(convId, {
+          conversationId: convId,
+          transcriptPath: resolvedPath,
+          workspaceRoot: sess.workspaceRoot || prev?.workspaceRoot || '',
+          mtimeMs: Math.max(stat.mtimeMs, prev?.mtimeMs || 0),
         });
       }
+    } catch {
+      // ignore
     }
   }
 
@@ -202,12 +259,38 @@ export function discoverRecentTranscripts(options = {}) {
     }
     for (const d of dirs) {
       if (!d.isDirectory()) continue;
-      const candidate = path.join(brainDir, d.name, '.system_generated', 'logs', 'transcript.jsonl');
-      if (!fs.existsSync(candidate)) continue;
+      const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs');
+      const compactPath = path.join(logsDir, 'transcript.jsonl');
+      const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+      const candidate = fs.existsSync(compactPath)
+        ? compactPath
+        : fs.existsSync(fullPath)
+          ? fullPath
+          : '';
+      if (!candidate) continue;
       try {
         const stat = fs.statSync(candidate);
-        if (stat.mtimeMs >= cutoffMs && !found.has(candidate)) {
-          found.set(candidate, { transcriptPath: candidate, workspaceRoot: '', mtimeMs: stat.mtimeMs });
+        if (stat.mtimeMs < cutoffMs) continue;
+        const convId = d.name;
+        const prev = byConversation.get(convId);
+        if (!prev) {
+          byConversation.set(convId, {
+            conversationId: convId,
+            transcriptPath: candidate,
+            workspaceRoot: '',
+            mtimeMs: stat.mtimeMs,
+          });
+        } else {
+          // Prefer compact transcript.jsonl and keep tracked workspaceRoot + latest mtime
+          const preferNew =
+            path.basename(candidate) === 'transcript.jsonl' &&
+            path.basename(prev.transcriptPath) !== 'transcript.jsonl';
+          byConversation.set(convId, {
+            conversationId: convId,
+            transcriptPath: preferNew ? candidate : prev.transcriptPath,
+            workspaceRoot: prev.workspaceRoot || '',
+            mtimeMs: Math.max(prev.mtimeMs, stat.mtimeMs),
+          });
         }
       } catch {
         // ignore
@@ -215,9 +298,28 @@ export function discoverRecentTranscripts(options = {}) {
     }
   }
 
-  return Array.from(found.values())
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, maxSessions);
+  return Array.from(byConversation.values()).sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+/**
+ * Discovers recent Antigravity `transcript.jsonl` files from ~/.gemini/antigravity/brain
+ * plus any explicitly tracked sessions from `Stop` hooks. Deduplicates by conversationId
+ * and skips subagent transcripts before applying the `maxSessions` cap.
+ */
+export function discoverRecentTranscripts(options = {}) {
+  const maxSessions = Number(options.maxSessions ?? 12);
+  const sorted = scanBrainActivity(options);
+  if (options.includeSubagents === true) {
+    return sorted.slice(0, maxSessions);
+  }
+  const probeLimit = Math.max(maxSessions * 8, 96);
+  const userTranscripts = [];
+  for (const item of sorted.slice(0, probeLimit)) {
+    if (!hasUserTurnFast(item.transcriptPath)) continue;
+    userTranscripts.push(item);
+    if (userTranscripts.length >= maxSessions) break;
+  }
+  return userTranscripts;
 }
 
 /**
@@ -315,6 +417,16 @@ function runGitLines(cwd, args) {
   }
 }
 
+function isActionableTitle(title) {
+  const trimmed = String(title || '').trim();
+  if (trimmed.length < 18) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 3) return false;
+  if (NON_ACTION_START_RE.test(trimmed)) return false;
+  if (/^\s*[{[\]]/.test(trimmed)) return false;
+  return true;
+}
+
 /**
  * Extracts grounded branch candidates from a parsed transcript + repo context.
  */
@@ -325,68 +437,112 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
   const repoPath = repoContext.repoPath || parsed.workspaceHints[0] || '';
   const repoName = repoContext.repoName || (repoPath ? path.basename(repoPath) : 'workspace');
 
-  // Inspect user turns (newest first) for explicit deferred work / follow-up requests
-  for (const turn of [...parsed.userTurns].reverse().slice(0, 6)) {
-    for (const { re, category } of DEFERRED_PATTERNS) {
-      re.lastIndex = 0;
-      let match;
-      while ((match = re.exec(turn.text)) !== null) {
-        const snippet = cleanSnippet(match[0]);
-        if (snippet.length < 18) continue;
-        const title = cleanTitle(snippet);
-        const key = normalizeKey(title);
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        results.push(
-          makeCandidate({
-            title,
-            category,
-            sourceKind: 'conversation',
-            conversationId: parsed.conversationId,
-            repoPath,
-            repoName,
-            files: relativeFiles(parsed.referencedFiles, repoPath),
-            evidence: `User turn (${parsed.conversationId.slice(0, 8)}): "${snippet}"`,
-            testHint: repoContext.testHint || '',
-            recentCommits: repoContext.recentCommits || [],
-          }),
-        );
-        if (results.length >= 3) break;
-      }
-      if (results.length >= 3) break;
-    }
-    if (results.length >= 3) break;
-  }
+  const pushCandidate = (rawTitle, category, sourceKind, evidence) => {
+    const title = cleanTitle(rawTitle);
+    if (!isActionableTitle(title)) return false;
+    const key = normalizeKey(title);
+    if (!key || seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    results.push(
+      makeCandidate({
+        title,
+        category,
+        sourceKind,
+        conversationId: parsed.conversationId,
+        repoPath,
+        repoName,
+        files: relativeFiles(parsed.referencedFiles, repoPath),
+        evidence,
+        testHint: repoContext.testHint || '',
+        recentCommits: repoContext.recentCommits || [],
+      }),
+    );
+    return true;
+  };
 
-  // Check final assistant response for explicit "Next steps" bullets left hanging
+  // Check the final assistant response (and preceding one only if the final reply was brief)
+  // for explicit follow-up lists or closing offers left unexecuted at the end of a session.
   const lastAssistant = parsed.assistantTurns[parsed.assistantTurns.length - 1];
-  if (lastAssistant && results.length < 4) {
-    const nextSection = lastAssistant.text.match(/(?:next steps?|follow[- ]?ups?|remaining)[^\n]*\n((?:[-*]\s+.+\n?){1,4})/i);
+  const prevAssistant = parsed.assistantTurns[parsed.assistantTurns.length - 2];
+  const recentAssistant = [];
+  if (lastAssistant) recentAssistant.push(lastAssistant);
+  if (prevAssistant && (!lastAssistant || String(lastAssistant.text || '').trim().length < 180)) {
+    recentAssistant.push(prevAssistant);
+  }
+  for (const turn of recentAssistant) {
+    if (results.length >= 3) break;
+    const text = String(turn.text || '');
+
+    const nextSection = text.match(
+      /(?:^|\n)\s*(?:#{1,4}\s*|\*\*)?(?:next steps?|follow[- ]?ups?|remaining(?:\s+work|\s+items)?|(?:optional|recommended|suggested)\s+next(?:\s+steps?)?|what'?s\s+next)[^\n]*\n\s*\n?((?:(?:[-*•]|\d+[.)])\s+.+\n?){1,6})/i,
+    );
     if (nextSection) {
       const bullets = nextSection[1]
         .split(/\r?\n/)
-        .map((l) => l.replace(/^[-*]\s+/, '').trim())
+        .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim())
         .filter((l) => l.length >= 16);
-      for (const b of bullets.slice(0, 2)) {
-        const title = cleanTitle(b);
-        const key = normalizeKey(title);
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        results.push(
-          makeCandidate({
-            title,
-            category: 'next_step',
-            sourceKind: 'assistant_next_step',
-            conversationId: parsed.conversationId,
-            repoPath,
-            repoName,
-            files: relativeFiles(parsed.referencedFiles, repoPath),
-            evidence: `Open next step from session ${parsed.conversationId.slice(0, 8)}: "${cleanSnippet(b)}"`,
-            testHint: repoContext.testHint || '',
-            recentCommits: repoContext.recentCommits || [],
-          }),
+      let addedFromList = 0;
+      for (const b of bullets) {
+        if (results.length >= 3 || addedFromList >= 2) break;
+        const added = pushCandidate(
+          b,
+          'next_step',
+          'assistant_next_step',
+          `Open next step from session ${parsed.conversationId.slice(0, 8)}: "${cleanSnippet(b)}"`,
         );
+        if (added) addedFromList += 1;
       }
+    }
+
+    if (results.length < 3) {
+      const tail = text.slice(-700);
+      ASSISTANT_OFFER_RE.lastIndex = 0;
+      let offerMatch;
+      while ((offerMatch = ASSISTANT_OFFER_RE.exec(tail)) !== null) {
+        const offer = cleanSnippet(offerMatch[1]).replace(/\s+(?:right now|now|next)\??$/i, '').replace(/\?+$/, '');
+        if (offer.length < 16) continue;
+        pushCandidate(
+          offer,
+          'next_step',
+          'assistant_offer',
+          `Assistant closing offer (${parsed.conversationId.slice(0, 8)}): "${cleanSnippet(offerMatch[0])}"`,
+        );
+        if (results.length >= 3) break;
+      }
+    }
+  }
+
+  // Inspect user turns (newest first) for explicit deferred work / follow-up requests
+  for (const turn of [...parsed.userTurns].reverse().slice(0, 6)) {
+    if (results.length >= 4) break;
+    const text = String(turn.text || '').trim();
+    if (!text || text.length < 18 || SLASH_ONLY_RE.test(text)) continue;
+    const segments = text.split(/(?:\r?\n|(?<=[.!?])\s+)/);
+    for (const seg of segments) {
+      const cleanedSeg = seg.trim();
+      if (cleanedSeg.length < 18 || SLASH_ONLY_RE.test(cleanedSeg)) continue;
+      for (const { re, category } of DEFERRED_PATTERNS) {
+        // Bare imperatives ("fix X", "clean up Y") in past turns were usually already executed;
+        // require a deferred/secondary cue in the same sentence for refactor/bugfix patterns.
+        if ((category === 'refactor' || category === 'bugfix') && !DEFERRED_CUE_RE.test(cleanedSeg)) {
+          continue;
+        }
+        re.lastIndex = 0;
+        let match;
+        while ((match = re.exec(cleanedSeg)) !== null) {
+          const snippet = cleanSnippet(match[0]);
+          if (snippet.length < 18) continue;
+          pushCandidate(
+            snippet,
+            category,
+            'conversation',
+            `User turn (${parsed.conversationId.slice(0, 8)}): "${snippet}"`,
+          );
+          if (results.length >= 4) break;
+        }
+        if (results.length >= 4) break;
+      }
+      if (results.length >= 4) break;
     }
   }
 
@@ -399,6 +555,13 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
 export function harvestCandidates(options = {}) {
   const maxCandidates = Number(options.maxCandidates ?? 6);
   const workspaceRoot = options.workspaceRoot ? findGitRootFast(options.workspaceRoot) || options.workspaceRoot : '';
+  const excludeFingerprints = new Set(
+    options.excludeFingerprints instanceof Set
+      ? options.excludeFingerprints
+      : Array.isArray(options.excludeFingerprints)
+        ? options.excludeFingerprints
+        : [],
+  );
   const repoCache = new Map();
   const getRepo = (rp) => {
     if (!rp) return {};
@@ -409,7 +572,7 @@ export function harvestCandidates(options = {}) {
   const candidates = [];
   const seenFingerprints = new Set();
   const addUnique = (c) => {
-    if (!c || seenFingerprints.has(c.fingerprint)) return;
+    if (!c || seenFingerprints.has(c.fingerprint) || excludeFingerprints.has(c.fingerprint)) return;
     seenFingerprints.add(c.fingerprint);
     candidates.push(c);
   };
@@ -430,8 +593,13 @@ export function harvestCandidates(options = {}) {
     if (candidates.length >= maxCandidates) break;
   }
 
-  if (workspaceRoot && candidates.length < maxCandidates) {
-    const repoCtx = getRepo(workspaceRoot);
+  const todoRepoRoot =
+    workspaceRoot ||
+    (options.preferredWorkspaceRoot
+      ? findGitRootFast(options.preferredWorkspaceRoot) || options.preferredWorkspaceRoot
+      : '');
+  if (todoRepoRoot && candidates.length < maxCandidates) {
+    const repoCtx = getRepo(todoRepoRoot);
     for (const todo of repoCtx.todoCandidates || []) {
       addUnique(makeCandidate(todo));
       if (candidates.length >= maxCandidates) break;
@@ -477,16 +645,35 @@ function relativeFiles(files, repoPath) {
 }
 
 function cleanSnippet(s) {
-  return String(s || '').replace(/\s+/g, ' ').replace(/^[`"'*\-\s]+|[`"'\s]+$/g, '').trim();
+  let out = String(s || '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .replace(/^[`"'*\-\s]+|[`"'\s]+$/g, '')
+    .trim();
+  // Strip dangling unclosed backtick or parenthetical at the end of a truncated clause
+  const ticks = (out.match(/`/g) || []).length;
+  if (ticks % 2 === 1) {
+    out = out.replace(/`[^`]*$/, '').trim();
+  }
+  const openParens = (out.match(/\(/g) || []).length;
+  const closeParens = (out.match(/\)/g) || []).length;
+  if (openParens > closeParens) {
+    out = out.replace(/\s*\([^()]*$/, '').trim();
+  }
+  return out;
 }
 
 function cleanTitle(s) {
   const clean = cleanSnippet(s)
+    .replace(/`([^`]+)`/g, '$1')
     .replace(
-      /^(?:(?:next|later|follow[- ]?up|after this|eventually|todo|fixme)[:,]?\s+)+/i,
+      /^(?:(?:next(?:\s+step|\s+up)?|later|follow[- ]?up(?:\s+(?:on|with|by|to))?|after this|eventually|todo|fixme)[:,]?\s+)+/i,
       '',
     )
-    .replace(/^(?:we should(?:\s+also)?|let'?s(?:\s+also)?|i should)\s+/i, '');
+    .replace(/^(?:we should(?:\s+also)?|we can(?:\s+also)?|we need to|let'?s(?:\s+also)?|i (?:should|want to|need to)|please|can we)\s+/i, '')
+    .replace(/[?:;,\s]+$/, '');
   const trimmed = clean.length > 84 ? clean.slice(0, 81).trimEnd() + '...' : clean;
   return trimmed ? trimmed[0].toUpperCase() + trimmed.slice(1) : 'Speculative follow-up';
 }
