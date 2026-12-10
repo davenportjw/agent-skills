@@ -385,6 +385,12 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /\/api\/state/);
     assert.match(html, /id="cap-ideator"/);
     assert.match(html, /id="cap-interval"/);
+    assert.match(html, /id="prefs-setup-card"/);
+    assert.match(html, /id="taste-panel"/);
+    assert.match(html, /id="prefs-form"/);
+    assert.match(html, /id="memory-rules-list"/);
+    assert.match(html, /id="btn-refresh-memory"/);
+    assert.match(html, /id="memory-add-form"/);
     assert.match(html, /id="stale-section"/);
     assert.match(html, /id="tokens-inline"/);
     assert.match(html, /id="token-meter"/);
@@ -2161,6 +2167,245 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     } finally {
       await backfillSrv.close();
     }
+
+    // 8. Preferences & Taste Memory HTTP routes (CSRF/validation/distill/pin/forget) + CLI parity
+    const noCsrfPrefs = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ impactFocus: ['edge_case_tests'] }),
+    });
+    assert.equal(noCsrfPrefs.status, 403);
+
+    const noCsrfMem = await fetch(`${baseUrl}/api/memory/rules`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Favor small tests' }),
+    });
+    assert.equal(noCsrfMem.status, 403);
+
+    const badPrefType = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ impactFocus: 'edge_case_tests' }),
+    });
+    assert.equal(badPrefType.status, 400);
+
+    const badPrefUnknown = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ impactFocus: ['edge_case_tests', 'bogus_id'] }),
+    });
+    assert.equal(badPrefUnknown.status, 400);
+
+    const savePrefs = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        impactFocus: ['edge_case_tests'],
+        avoidWork: ['docs_copy'],
+        focusRepos: ['demo-repo'],
+        ignoreRepos: ['ignored-repo'],
+        customGuidance: 'Keep diffs concise.',
+      }),
+    }).then((r) => r.json());
+    assert.equal(savePrefs.ok, true);
+    assert.equal(savePrefs.preferences.configured, true);
+    assert.deepEqual(savePrefs.preferences.impactFocus, ['edge_case_tests']);
+    assert.deepEqual(savePrefs.preferences.avoidWork, ['docs_copy']);
+
+    const badRule = await fetch(`${baseUrl}/api/memory/rules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'hi' }),
+    });
+    assert.equal(badRule.status, 400);
+
+    const badRuleObj = await fetch(`${baseUrl}/api/memory/rules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: { a: 'b' } }),
+    });
+    assert.equal(badRuleObj.status, 400);
+
+    const addRule = await fetch(`${baseUrl}/api/memory/rules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'Prefer regression tests on active branches.', kind: 'prefer', repo: 'demo-repo' }),
+    }).then((r) => r.json());
+    assert.equal(addRule.ok, true);
+    assert.equal(addRule.rule.pinned, true);
+
+    const badPinUri = await fetch(`${baseUrl}/api/memory/rules/%E0%A4%A/pin`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    assert.equal(badPinUri.status, 400);
+
+    const nfPin = await fetch(`${baseUrl}/api/memory/rules/mem_missing/pin`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ pinned: false }),
+    });
+    assert.equal(nfPin.status, 404);
+
+    const unpinRes = await fetch(`${baseUrl}/api/memory/rules/${addRule.rule.id}/pin`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ pinned: false }),
+    }).then((r) => r.json());
+    assert.equal(unpinRes.ok, true);
+    assert.equal(unpinRes.rule.pinned, false);
+
+    // POST /api/memory/distill with mock ideator returns refreshed rules and charges tokens
+    const distillSrv = createSpeculativeServer({
+      ...paths,
+      port: 0,
+      env: { GEMINI_API_KEY: 'live-tok-key' },
+      ideatorFetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      rules: [{ kind: 'avoid', repo: '', text: 'Avoid cosmetic formatting churn.' }],
+                    }),
+                  },
+                ],
+              },
+            ],
+            usage: { total_input_tokens: 210, total_output_tokens: 40 },
+          }),
+      }),
+    });
+    await new Promise((r) => distillSrv.server.listen(0, '127.0.0.1', r));
+    const distillBase = `http://127.0.0.1:${distillSrv.server.address().port}`;
+    try {
+      const distRes = await fetch(`${distillBase}/api/memory/distill`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': distillSrv.csrfToken,
+        },
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(distRes.ok, true);
+      assert.equal(distRes.rules.length, 1);
+      assert.match(distRes.rules[0].text, /cosmetic formatting/i);
+      assert.ok(distRes.view.budget.ideatorTokensUsed >= 250);
+
+      const forgetRes = await fetch(`${distillBase}/api/memory/rules/${distRes.rules[0].id}/forget`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': distillSrv.csrfToken,
+        },
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(forgetRes.ok, true);
+      assert.equal(forgetRes.view.tasteMemory.rules.length, 0);
+
+      // Filling all 8 slots with pinned rules returns 409 SLOTS_FULL on 9th add and on distill
+      const pinnedIds = [];
+      for (let i = 1; i <= 8; i += 1) {
+        const r = await fetch(`${distillBase}/api/memory/rules`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-speculative-csrf': distillSrv.csrfToken,
+          },
+          body: JSON.stringify({ text: `Pinned HTTP rule number ${i} stays locked.`, kind: 'prefer', pinned: true }),
+        });
+        assert.equal(r.status, 200);
+        pinnedIds.push((await r.json()).rule.id);
+      }
+      const ninthHttp = await fetch(`${distillBase}/api/memory/rules`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': distillSrv.csrfToken,
+        },
+        body: JSON.stringify({ text: 'Ninth HTTP rule must fail with 409 SLOTS_FULL.', kind: 'prefer', pinned: true }),
+      });
+      assert.equal(ninthHttp.status, 409);
+      assert.equal((await ninthHttp.json()).code, 'SLOTS_FULL');
+      const fullDistillHttp = await fetch(`${distillBase}/api/memory/distill`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': distillSrv.csrfToken,
+        },
+        body: '{}',
+      });
+      assert.equal(fullDistillHttp.status, 409);
+      for (const pid of pinnedIds) {
+        await fetch(`${distillBase}/api/memory/rules/${pid}/forget`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-speculative-csrf': distillSrv.csrfToken,
+          },
+          body: '{}',
+        });
+      }
+    } finally {
+      await distillSrv.close();
+    }
+
+    // CLI prefs & memory subcommands (including validation rejection on unknown focus ID)
+    let cliBadErr = '';
+    assert.equal(
+      await runCli(
+        ['prefs', 'set', '--focus', 'bogus_id', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { stdout: () => {}, stderr: (s) => { cliBadErr += s; }, env: {}, notify: false },
+      ),
+      1,
+    );
+    assert.match(cliBadErr, /Unknown impactFocus/i);
+    assert.match(cliBadErr, /edge_case_tests/);
+    let cliPrefsOut = '';
+    assert.equal(
+      await runCli(
+        ['prefs', 'set', '--focus', 'reliability_guards', '--avoid', 'cosmetic_renames', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { stdout: (s) => { cliPrefsOut += s; }, stderr: () => {}, env: {}, notify: false },
+      ),
+      0,
+    );
+    assert.deepEqual(JSON.parse(cliPrefsOut).preferences.impactFocus, ['reliability_guards']);
+
+    let cliMemAdd = '';
+    assert.equal(
+      await runCli(
+        ['memory', 'add', 'Favor unit tests over docs', '--kind', 'prefer', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { stdout: (s) => { cliMemAdd += s; }, stderr: () => {}, env: {}, notify: false },
+      ),
+      0,
+    );
+    const addedRuleId = JSON.parse(cliMemAdd).rule.id;
+    assert.equal(
+      await runCli(['memory', 'unpin', addedRuleId, '--state', paths.statePath, '--config', paths.userConfigPath], {
+        stdout: () => {},
+        stderr: () => {},
+        env: {},
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(
+      await runCli(['memory', 'forget', addedRuleId, '--state', paths.statePath, '--config', paths.userConfigPath], {
+        stdout: () => {},
+        stderr: () => {},
+        env: {},
+        notify: false,
+      }),
+      0,
+    );
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });

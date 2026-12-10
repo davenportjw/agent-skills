@@ -24,22 +24,30 @@ import {
   harvestCandidates,
   slugify,
 } from './harvester.mjs';
-import { estimateTokensFromText, generateCreativeCandidates } from './ideator.mjs';
+import { distillTasteMemory, estimateTokensFromText, generateCreativeCandidates } from './ideator.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
+  addTasteMemoryRule,
+  applyDistilledTasteRules,
   buildFeedbackSummary,
   buildViewPayload,
+  forgetTasteMemoryRule,
   getBudgetSnapshot,
+  isRepoIgnored,
   loadConfig,
   markProposalsStale,
+  normalizePreferences,
+  normalizeTasteMemory,
   rateProposalInState,
   readJsonSafe,
   readState,
   resolveProposalOutcome,
   restoreStaleProposal,
   saveUserConfig,
+  setTasteMemoryRulePinned,
   upsertProposals,
+  validatePreferencesPatch,
   writeState,
 } from './ledger.mjs';
 
@@ -772,6 +780,215 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
 }
 
 /**
+ * Updates developer setup preferences (impact focus, avoids, repo priorities,
+ * custom guidance) and clears the ideator context hash so the next scan adapts immediately.
+ */
+export function updateSpeculativePreferences(patch = {}, options = {}) {
+  const validation = validatePreferencesPatch(patch);
+  if (!validation.ok) {
+    return { ok: false, code: validation.code, error: validation.error };
+  }
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const currentConfig = loadConfig({ userConfigPath, defaultsPath });
+  const mergedRaw = {
+    ...(currentConfig.preferences || {}),
+    ...patch,
+  };
+  if (patch.configured === undefined && patch.dismissedSetup !== true) {
+    mergedRaw.configured = true;
+  }
+  const normalized = normalizePreferences(mergedRaw);
+  saveUserConfig({ preferences: normalized }, userConfigPath);
+  const { state, config } = loadSyncedStateAndConfig({
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    now: options.now,
+  });
+  const saved = writeState({ ...state, lastIdeatorContextHash: '' }, statePath);
+  return {
+    ok: true,
+    preferences: config.preferences,
+    state: saved,
+    config,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Adds a manual (pinned by default) Taste Memory rule.
+ */
+export function addMemoryRule(input = {}, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const res = addTasteMemoryRule(state, input, {
+    now: options.now,
+    maxRules: config.memory?.maxRules ?? 8,
+  });
+  if (res.code !== 'OK' || !res.rule) {
+    return { ok: false, code: res.code, error: res.error || 'Invalid rule.' };
+  }
+  const saved = writeState(res.state, statePath);
+  return {
+    ok: true,
+    rule: res.rule,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Toggles or sets the pinned status on an existing Taste Memory rule.
+ */
+export function pinMemoryRule(ruleId, pinned, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const res = setTasteMemoryRulePinned(state, ruleId, pinned, { now: options.now });
+  if (res.code !== 'OK' || !res.rule) {
+    return { ok: false, code: res.code, error: `Taste memory rule "${ruleId}" not found.` };
+  }
+  const saved = writeState(res.state, statePath);
+  return {
+    ok: true,
+    rule: res.rule,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Forgets (deletes) an existing Taste Memory rule.
+ */
+export function forgetMemoryRule(ruleId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const res = forgetTasteMemoryRule(state, ruleId);
+  if (res.code !== 'OK') {
+    return { ok: false, code: res.code, error: `Taste memory rule "${ruleId}" not found.` };
+  }
+  const saved = writeState(res.state, statePath);
+  return {
+    ok: true,
+    removed: res.removed,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Runs an on-demand Taste Memory distillation pass from ratings, outcomes, and setup
+ * preferences. Preserves user-pinned rules and records real token usage.
+ */
+export async function refreshTasteMemory(options = {}) {
+  const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
+  const now = options.now || new Date();
+  const budget = getBudgetSnapshot(initialState, config);
+  if (budget.ideatorCallsRemaining <= 0) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      error: 'Daily ideation call cap reached; raise Ideation calls under Budget & calibration to refresh memory.',
+    };
+  }
+  if (budget.tokensRemaining <= 0) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      error: 'Daily token cap reached; raise Token cap under Budget & calibration to refresh memory.',
+    };
+  }
+  const mem = normalizeTasteMemory(initialState.tasteMemory, 0);
+  const pinnedRules = mem.rules.filter((r) => r.pinned);
+  const maxRules = Math.max(2, Math.min(16, Number(config.memory?.maxRules ?? 8)));
+  if (pinnedRules.length >= maxRules) {
+    return {
+      ok: false,
+      code: 'SLOTS_FULL',
+      error: `All ${maxRules} taste memory slots are pinned. Unpin or forget a rule to distill new ones.`,
+      state: initialState,
+      view: buildViewPayload(initialState, config, options.env, authOpts(options)),
+    };
+  }
+  const maxNewRules = Math.max(1, maxRules - pinnedRules.length);
+
+  const distillRes = await distillTasteMemory(
+    {
+      preferences: config.preferences,
+      pinnedRules,
+      ratings: initialState.ratings || [],
+      history: initialState.history || [],
+    },
+    {
+      ideatorConfig: config.ideator,
+      decisionsConfig: config.decisions,
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      ideatorFetchImpl: options.ideatorFetchImpl,
+      readKeychainImpl: options.readKeychainImpl,
+      execFileSyncImpl: options.execFileSyncImpl,
+      platform: options.platform,
+      maxNewRules,
+      onProgress: options.onProgress,
+    },
+  );
+
+  // Re-read fresh state to preserve concurrent changes while distillation ran
+  const latest = loadSyncedStateAndConfig({ ...options, now });
+  if (!distillRes.ok) {
+    const failedMem = normalizeTasteMemory(latest.state.tasteMemory, 0);
+    const saved = writeState(
+      {
+        ...latest.state,
+        tasteMemory: {
+          ...failedMem,
+          lastStatus: distillRes.status || 'error',
+          lastError: distillRes.error || 'Taste memory distillation failed.',
+        },
+      },
+      statePath,
+    );
+    return {
+      ok: false,
+      code: distillRes.status === 'no_signals' ? 'NO_SIGNALS' : distillRes.status === 'unconfigured' ? 'UNCONFIGURED' : 'DISTILL_ERROR',
+      status: distillRes.status,
+      error: distillRes.error,
+      state: saved,
+      view: buildViewPayload(saved, latest.config, options.env, authOpts(options)),
+    };
+  }
+
+  const distillTokens =
+    Number(distillRes.usage?.inputTokens || 0) + Number(distillRes.usage?.outputTokens || 0);
+  const applied = applyDistilledTasteRules(latest.state, distillRes.rules, {
+    now,
+    maxRules,
+    signalCountSnapshot: mem.signalCounter,
+    status: 'ok',
+    error: '',
+  });
+  const merged = {
+    ...applied.state,
+    dailyUsage: {
+      ...applied.state.dailyUsage,
+      ideatorCalls: Number(applied.state.dailyUsage.ideatorCalls || 0) + 1,
+      ideatorTokensUsed: Number(applied.state.dailyUsage.ideatorTokensUsed || 0) + distillTokens,
+      tokensUsed: Number(applied.state.dailyUsage.tokensUsed || 0) + distillTokens,
+    },
+    stats: {
+      ...applied.state.stats,
+      ideatorCallsTotal: Number(applied.state.stats.ideatorCallsTotal || 0) + 1,
+      lifetimeTokensUsed: Number(applied.state.stats.lifetimeTokensUsed || 0) + distillTokens,
+    },
+  };
+  const saved = writeState(merged, statePath);
+  return {
+    ok: true,
+    status: 'ok',
+    rules: applied.rules,
+    usage: distillRes.usage,
+    state: saved,
+    view: buildViewPayload(saved, latest.config, options.env, authOpts(options)),
+  };
+}
+
+/**
  * Launches an isolated speculative worktree build for one proposal.
  * Enforces daily build budget unless `options.force === true` (explicit user click).
  */
@@ -1326,7 +1543,7 @@ export async function runSpeculativeScan(options = {}) {
     }
   }
 
-  const historySummary = buildFeedbackSummary(state);
+  let historySummary = buildFeedbackSummary(state, config);
   const initialBudget = getBudgetSnapshot(state, config);
   let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
   let ideatorCallsRemaining = initialBudget.ideatorCallsRemaining;
@@ -1339,6 +1556,9 @@ export async function runSpeculativeScan(options = {}) {
   let deltaTokensUsed = 0;
   let ideatorCount = 0;
   let reducerStaleReviews = [];
+  let autoDistilledRules = null;
+  let autoDistillStatus = '';
+  let autoDistillError = '';
   let nextIdeatorAt = state.lastIdeatorAt || null;
   let nextIdeatorContextHash = state.lastIdeatorContextHash || '';
   let nextIdeatorStatus = state.lastIdeatorStatus || 'idle';
@@ -1352,6 +1572,92 @@ export async function runSpeculativeScan(options = {}) {
       }
     }
   };
+
+  const prefs = normalizePreferences(config.preferences || {});
+  const ignoreRepoSet = new Set(prefs.ignoreRepos.map((r) => r.toLowerCase()));
+  const ideatorAllowedByCaller =
+    options.ideator === true ||
+    typeof options.ideatorFetchImpl === 'function' ||
+    (options.ideator !== false && typeof options.fetchImpl !== 'function');
+  const ideatorEnabled = config.ideator?.enabled !== false && ideatorAllowedByCaller;
+
+  // Auto-distill Taste Memory once enough new rating/outcome signals accumulate.
+  const curMem = normalizeTasteMemory(state.tasteMemory, 0);
+  const autoDistillEvery = Math.max(1, Number(config.memory?.autoDistillEvery ?? 5));
+  const maxMemoryRules = Math.max(2, Math.min(16, Number(config.memory?.maxRules ?? 8)));
+  const signalsSinceDistill = Math.max(0, curMem.signalCounter - curMem.lastDistilledSignalCount);
+  const curPinnedRules = curMem.rules.filter((r) => r.pinned);
+  const distillErrorBackoffMs = 60 * 60 * 1000;
+  const lastAttemptMs = curMem.lastDistillAttemptAt ? Date.parse(curMem.lastDistillAttemptAt) : 0;
+  const inDistillErrorBackoff =
+    curMem.lastStatus &&
+    curMem.lastStatus !== 'ok' &&
+    curMem.lastStatus !== 'idle' &&
+    Number.isFinite(lastAttemptMs) &&
+    lastAttemptMs > 0 &&
+    now.getTime() - lastAttemptMs < distillErrorBackoffMs;
+  if (
+    !Array.isArray(options.candidates) &&
+    config.memory?.enabled !== false &&
+    ideatorEnabled &&
+    signalsSinceDistill >= autoDistillEvery &&
+    !inDistillErrorBackoff &&
+    curPinnedRules.length < maxMemoryRules &&
+    ideatorCallsRemaining > 0 &&
+    tokensRemaining > 0
+  ) {
+    const pinnedRules = curPinnedRules;
+    const distillRes = await distillTasteMemory(
+      {
+        preferences: prefs,
+        pinnedRules,
+        ratings: state.ratings || [],
+        history: state.history || [],
+      },
+      {
+        ideatorConfig: config.ideator,
+        decisionsConfig: config.decisions,
+        env: options.env,
+        fetchImpl: options.fetchImpl,
+        ideatorFetchImpl: options.ideatorFetchImpl,
+        readKeychainImpl: options.readKeychainImpl,
+        execFileSyncImpl: options.execFileSyncImpl,
+        platform: options.platform,
+        maxNewRules: Math.max(1, maxMemoryRules - pinnedRules.length),
+        onProgress: reportProgress,
+      },
+    );
+    if (
+      distillRes.status !== 'unconfigured' &&
+      distillRes.status !== 'disabled' &&
+      distillRes.status !== 'no_signals'
+    ) {
+      deltaIdeatorCalls += 1;
+      ideatorCallsRemaining = Math.max(0, ideatorCallsRemaining - 1);
+      const dTok =
+        Number(distillRes.usage?.inputTokens || 0) + Number(distillRes.usage?.outputTokens || 0);
+      deltaIdeatorTokens += dTok;
+      deltaTokensUsed += dTok;
+      tokensRemaining = Math.max(0, tokensRemaining - dTok);
+      reportProgress({ phase: 'distilled', approxTokens: deltaTokensUsed });
+    }
+    if (distillRes.ok) {
+      autoDistilledRules = distillRes.rules;
+      autoDistillStatus = 'ok';
+      autoDistillError = '';
+      const preview = applyDistilledTasteRules(state, distillRes.rules, {
+        now,
+        maxRules: maxMemoryRules,
+        status: 'ok',
+        error: '',
+      });
+      state = preview.state;
+      historySummary = buildFeedbackSummary(state, config);
+    } else if (distillRes.status && distillRes.status !== 'no_signals') {
+      autoDistillStatus = distillRes.status;
+      autoDistillError = distillRes.error || '';
+    }
+  }
 
   let candidates;
   const scannedSessionIds = new Set(state.sessions.map((s) => s.conversationId).filter(Boolean));
@@ -1376,6 +1682,7 @@ export async function runSpeculativeScan(options = {}) {
       maxCandidates,
       transcripts: options.transcripts,
       excludeFingerprints,
+      ignoreRepos: prefs.ignoreRepos,
     });
     for (const c of literalCandidates) {
       if (c?.sourceSessionId) scannedSessionIds.add(c.sourceSessionId);
@@ -1383,11 +1690,6 @@ export async function runSpeculativeScan(options = {}) {
 
     let snapshotBuilt = false;
     let creativeCandidates = [];
-    const ideatorAllowedByCaller =
-      options.ideator === true ||
-      typeof options.ideatorFetchImpl === 'function' ||
-      (options.ideator !== false && typeof options.fetchImpl !== 'function');
-    const ideatorEnabled = config.ideator?.enabled !== false && ideatorAllowedByCaller;
 
     if (ideatorEnabled && ideatorCallsRemaining > 0 && tokensRemaining > 0) {
       const snapshot = buildCrossSessionSnapshot({
@@ -1399,6 +1701,8 @@ export async function runSpeculativeScan(options = {}) {
         lookbackHours: config.harvester?.lookbackHours,
         maxSessionsContext: config.ideator?.maxSessionsContext ?? 8,
         transcripts: options.transcripts,
+        focusRepos: prefs.focusRepos,
+        ignoreRepos: prefs.ignoreRepos,
       });
       snapshotBuilt = true;
       for (const s of snapshot.sessions || []) {
@@ -1408,10 +1712,21 @@ export async function runSpeculativeScan(options = {}) {
         .slice(-20)
         .map((r) => `${r.id}:${r.rating}:${r.at || ''}`)
         .join('|');
-      const effectiveContextHash = ratingsSig
+      const tasteSig = [
+        prefs.impactFocus.join(','),
+        prefs.avoidWork.join(','),
+        prefs.focusRepos.join(','),
+        prefs.ignoreRepos.join(','),
+        prefs.customGuidance,
+        (state.tasteMemory?.rules || []).map((r) => `${r.id}:${r.pinned ? 1 : 0}:${r.text}`).join('|'),
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const combinedSig = [ratingsSig, tasteSig].filter(Boolean).join('\n');
+      const effectiveContextHash = combinedSig
         ? crypto
             .createHash('sha1')
-            .update(`${snapshot.contextHash}\n${ratingsSig}`)
+            .update(`${snapshot.contextHash}\n${combinedSig}`)
             .digest('hex')
             .slice(0, 16)
         : snapshot.contextHash;
@@ -1421,7 +1736,9 @@ export async function runSpeculativeScan(options = {}) {
         effectiveContextHash !== state.lastIdeatorContextHash;
 
       if (contextChanged && (snapshot.sessions.length > 0 || snapshot.repos.length > 0)) {
-        const activeProposed = state.proposals.filter((p) => p.status === 'proposed');
+        const activeProposed = state.proposals.filter(
+          (p) => p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+        );
         const existingTitles = state.proposals.slice(0, 15).map((p) => p.title);
         const droppedTitles = Object.values(state.droppedFingerprints || {})
           .slice(0, 15)
@@ -1449,7 +1766,11 @@ export async function runSpeculativeScan(options = {}) {
           historySummary,
           excludeFingerprints: ideatorExclude,
           now,
-          onProgress: reportProgress,
+          onProgress: (evt) =>
+            reportProgress({
+              ...evt,
+              approxTokens: deltaTokensUsed + Number(evt?.approxTokens || 0),
+            }),
         });
         nextIdeatorStatus = ideaRes.status || (ideaRes.ok ? 'ok' : 'error');
         nextIdeatorError = ideaRes.ok ? '' : ideaRes.error || '';
@@ -1518,6 +1839,7 @@ export async function runSpeculativeScan(options = {}) {
           p.status === 'proposed' &&
           !p.decision &&
           p.decisionStatus !== 'api_error' &&
+          !isRepoIgnored(p, prefs.ignoreRepos) &&
           !seen.has(p.fingerprint),
       );
       for (const p of unscoredExisting) {
@@ -1667,6 +1989,24 @@ export async function runSpeculativeScan(options = {}) {
       latest.state.sessions.length,
     ),
   };
+  if (autoDistilledRules) {
+    mergedState = applyDistilledTasteRules(mergedState, autoDistilledRules, {
+      now,
+      maxRules: maxMemoryRules,
+      signalCountSnapshot: curMem.signalCounter,
+      status: autoDistillStatus || 'ok',
+      error: autoDistillError || '',
+    }).state;
+    mergedState.lastIdeatorContextHash = nextIdeatorContextHash;
+  } else if (autoDistillStatus) {
+    const latestMem = normalizeTasteMemory(mergedState.tasteMemory, 0);
+    mergedState.tasteMemory = {
+      ...latestMem,
+      lastDistillAttemptAt: now.toISOString(),
+      lastStatus: autoDistillStatus,
+      lastError: autoDistillError,
+    };
+  }
 
   const prevProposedIds = new Set(
     mergedState.proposals.filter((p) => p.status === 'proposed').map((p) => p.id),
@@ -1733,10 +2073,12 @@ export async function runSpeculativeScan(options = {}) {
   const autoBuilt = [];
   if (effectiveMode === 'auto-budget' && options.autoBuild !== false) {
     let remaining = getBudgetSnapshot(state, latest.config).buildsRemaining;
+    const latestIgnoreRepos = latest.config.preferences?.ignoreRepos || [];
     const eligible = state.proposals.filter(
       (p) =>
         p.status === 'proposed' &&
         p.rating !== 'down' &&
+        !isRepoIgnored(p, latestIgnoreRepos) &&
         p.gate?.action === 'auto_build' &&
         p.repoPath,
     );

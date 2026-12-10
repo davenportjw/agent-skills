@@ -35,6 +35,12 @@ Include this pill when presenting inbox results so the user can open the Right A
    - `Use GEMINI_API_KEY in my shell environment` — Explain how to export `GEMINI_API_KEY` in their shell profile and re-check `status --json`.
    - `Scan unscored signals only (keep auto-build off)` — Proceed to scan in fail-closed mode where candidates stay unscored and auto-building remains paused.
 
+   **Optional 3-question taste setup (first run only):** If `decisionsConfigured` is `true` and `preferences.configured === false && preferences.dismissedSetup === false`, offer one quick multi-question `ask_question` card (skippable!) to seed cold-start taste:
+   1. *What speculative branches help you most?* (multi-select: `Regression & edge-case tests`, `Bug & reliability guards`, `Performance & frame-budget checks`, `UI, layout & accessibility polish`, `Small simplification & cleanup`)
+   2. *What should Speculative Dev avoid proposing?* (multi-select: `Docs & copy tweaks`, `Cosmetic formatting or renames`, `Unrequested new features`, `Touching uncommitted WIP files`)
+   3. *Focus on specific repos or all active repos?* (options: `(Recommended) All active repos`, `Prioritize current repo only`, `Skip setup for now`)
+   Save answers via `speculative-cli.mjs prefs set --focus ... --avoid ... [--focus-repos ...] [--skip]`.
+
 2. **Scan & inspect**:
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd)" --json
@@ -82,6 +88,15 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode a
 
 # Tune daily safety caps & ambient scan timer (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --max-diff 250
+
+# Manage setup preferences and auto-distilled Taste Memory rules
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs prefs show
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs prefs set --focus edge_case_tests,reliability_guards --avoid docs_copy
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory list
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory distill
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory add "Prefer fast unit tests on active branches" --kind prefer
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory pin <ruleId>
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory forget <ruleId>
 
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats

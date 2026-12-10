@@ -862,6 +862,16 @@ export function harvestCandidates(options = {}) {
         ? options.excludeFingerprints
         : [],
   );
+  const ignoreRepoSet = new Set(
+    (Array.isArray(options.ignoreRepos) ? options.ignoreRepos : [])
+      .map((r) => String(r || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const isIgnoredRepo = (rp, rn) => {
+    if (ignoreRepoSet.size === 0) return false;
+    const name = String(rn || (rp ? path.basename(rp) : '')).trim().toLowerCase();
+    return Boolean(name && ignoreRepoSet.has(name));
+  };
   const repoCache = new Map();
   const getRepo = (rp) => {
     if (!rp) return {};
@@ -885,7 +895,9 @@ export function harvestCandidates(options = {}) {
     if (workspaceRoot && targetRepo && safeRealpath(targetRepo) !== safeRealpath(workspaceRoot)) {
       continue;
     }
+    if (isIgnoredRepo(targetRepo, '')) continue;
     const repoCtx = getRepo(targetRepo);
+    if (isIgnoredRepo(repoCtx.repoPath, repoCtx.repoName)) continue;
     for (const c of extractCandidatesFromTranscript(parsed, repoCtx)) {
       addUnique(c);
       if (candidates.length >= maxCandidates) break;
@@ -898,11 +910,13 @@ export function harvestCandidates(options = {}) {
     (options.preferredWorkspaceRoot
       ? resolvePrimaryRepoRoot(findGitRootFast(options.preferredWorkspaceRoot) || options.preferredWorkspaceRoot)
       : '');
-  if (todoRepoRoot && candidates.length < maxCandidates) {
+  if (todoRepoRoot && candidates.length < maxCandidates && !isIgnoredRepo(todoRepoRoot, '')) {
     const repoCtx = getRepo(todoRepoRoot);
-    for (const todo of repoCtx.todoCandidates || []) {
-      addUnique(makeCandidate(todo));
-      if (candidates.length >= maxCandidates) break;
+    if (!isIgnoredRepo(repoCtx.repoPath, repoCtx.repoName)) {
+      for (const todo of repoCtx.todoCandidates || []) {
+        addUnique(makeCandidate(todo));
+        if (candidates.length >= maxCandidates) break;
+      }
     }
   }
 
@@ -932,12 +946,29 @@ export function buildCrossSessionSnapshot(options = {}) {
     maxSessions,
   });
 
+  const ignoreRepoSet = new Set(
+    (Array.isArray(options.ignoreRepos) ? options.ignoreRepos : [])
+      .map((r) => String(r || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const focusRepoSet = new Set(
+    (Array.isArray(options.focusRepos) ? options.focusRepos : [])
+      .map((r) => String(r || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const isIgnoredRepo = (rp, rn) => {
+    if (ignoreRepoSet.size === 0) return false;
+    const name = String(rn || (rp ? path.basename(rp) : '')).trim().toLowerCase();
+    return Boolean(name && ignoreRepoSet.has(name));
+  };
+
   const repoMap = new Map();
   const ensureRepo = (rp) => {
     if (!rp || !fs.existsSync(rp)) return null;
     const primary = resolvePrimaryRepoRoot(findGitRootFast(rp) || rp);
     if (!primary || !fs.existsSync(path.join(primary, '.git'))) return null;
-    if (!repoMap.has(primary) && repoMap.size < 5) {
+    if (isIgnoredRepo(primary, path.basename(primary))) return null;
+    if (!repoMap.has(primary) && repoMap.size < 8) {
       repoMap.set(primary, inspectRepoContext(primary));
     }
     return repoMap.get(primary) || null;
@@ -958,9 +989,11 @@ export function buildCrossSessionSnapshot(options = {}) {
     if (workspaceRoot && targetRepo && path.resolve(targetRepo) !== path.resolve(workspaceRoot)) {
       continue;
     }
+    if (isIgnoredRepo(targetRepo, '')) continue;
     const repoCtx = ensureRepo(targetRepo);
     const repoPath = repoCtx?.repoPath || targetRepo || '';
     const repoName = repoCtx?.repoName || (repoPath ? path.basename(repoPath) : 'workspace');
+    if (isIgnoredRepo(repoPath, repoName)) continue;
     const relFiles = relativeFiles(parsed.referencedFiles, repoPath);
     const userGoals = parsed.userTurns
       .filter((t) => !SLASH_ONLY_RE.test(String(t.text || '').trim()))
@@ -996,7 +1029,13 @@ export function buildCrossSessionSnapshot(options = {}) {
     }
   }
 
-  const repos = Array.from(repoMap.values());
+  const repos = Array.from(repoMap.values())
+    .sort((a, b) => {
+      const aFocus = focusRepoSet.has(String(a.repoName || '').toLowerCase()) ? 1 : 0;
+      const bFocus = focusRepoSet.has(String(b.repoName || '').toLowerCase()) ? 1 : 0;
+      return bFocus - aFocus;
+    })
+    .slice(0, 5);
   for (const r of repos) {
     const branchSig = (r.branchDiffs || [])
       .map((bd) => `${bd.branch}:${bd.aheadCommits?.[0] || ''}:${bd.dirtyFiles?.length || 0}`)

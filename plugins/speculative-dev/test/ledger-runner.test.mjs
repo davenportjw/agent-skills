@@ -18,16 +18,21 @@ import {
   writeState,
 } from '../scripts/ledger.mjs';
 import {
+  addMemoryRule,
   adoptProposal,
   createSpeculativeWorktree,
   discardProposal,
   dismissAllStaleProposals,
   flushWorktreeForProposal,
+  forgetMemoryRule,
   launchSpeculativeBuild,
+  pinMemoryRule,
   rateProposal,
+  refreshTasteMemory,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
+  updateSpeculativePreferences,
   verifyAndGateWorktree,
 } from '../scripts/runner.mjs';
 
@@ -1263,6 +1268,316 @@ test('Exhausting dailyDecisionCalls never clobbers already-scored proposals or r
     assert.equal(p2After3.decisionStatus, 'scored');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-distilling Taste Memory work end-to-end', async () => {
+  const repoA = makeTempGitRepo();
+  const repoIgnored = makeTempGitRepo();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-taste-brain-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    const repoAName = path.basename(repoA);
+    const repoIgnName = path.basename(repoIgnored);
+    fs.writeFileSync(path.join(repoIgnored, 'notes.js'), '// TODO: ignored repo should never be harvested\n');
+    execFileSync('git', ['add', '.'], { cwd: repoIgnored, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'Add ignored todo'], { cwd: repoIgnored, stdio: 'ignore' });
+
+    const tx = path.join(brainDir, 'sess-taste1', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(tx), { recursive: true });
+    fs.writeFileSync(
+      tx,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: `Inspect ${path.join(repoA, 'add.mjs')} for boundary bugs.`,
+        created_at: new Date().toISOString(),
+      }) + '\n',
+    );
+
+    // 1. Save setup preferences with ignoreRepos = [repoIgnName]
+    const prefRes = updateSpeculativePreferences(
+      {
+        impactFocus: ['edge_case_tests', 'reliability_guards'],
+        avoidWork: ['docs_copy'],
+        focusRepos: [repoAName],
+        ignoreRepos: [repoIgnName],
+        customGuidance: 'Prefer fast deterministic unit tests.',
+      },
+      cfg,
+    );
+    assert.equal(prefRes.ok, true);
+    assert.equal(prefRes.preferences.configured, true);
+    assert.deepEqual(prefRes.preferences.ignoreRepos, [repoIgnName]);
+
+    // 2. Ignored repo yields zero harvested candidates
+    const ignScan = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repoIgnored,
+      brainDir,
+      ideator: false,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: async () => {
+        throw new Error('Ignored repo should not trigger Decisions scoring');
+      },
+    });
+    assert.equal(ignScan.harvestedCount, 0, 'Ignored repo TODOs must be excluded from harvesting');
+
+    // 3. Add a manual pinned rule + test pin toggle + forget
+    const added = addMemoryRule(
+      { text: 'Always keep diffs under 150 lines when possible.', kind: 'prefer', repo: repoAName, pinned: true },
+      cfg,
+    );
+    assert.equal(added.ok, true);
+    assert.equal(added.rule.pinned, true);
+
+    const addedTemp = addMemoryRule(
+      { text: 'Temporary rule to forget.', kind: 'avoid', pinned: false },
+      cfg,
+    );
+    assert.equal(addedTemp.ok, true);
+    const pinnedToggle = pinMemoryRule(addedTemp.rule.id, true, cfg);
+    assert.equal(pinnedToggle.rule.pinned, true);
+    const forgotten = forgetMemoryRule(addedTemp.rule.id, cfg);
+    assert.equal(forgotten.ok, true);
+    assert.equal(forgotten.view.tasteMemory.rules.length, 1);
+
+    // 4. Lower autoDistillEvery to 2, accumulate 2 rating signals, and verify runSpeculativeScan
+    //    auto-distills Taste Memory, preserves the pinned rule, charges tokens, and injects the new rules!
+    saveUserConfig({ memory: { autoDistillEvery: 2, maxRules: 8 } }, cfg.userConfigPath);
+    const st = readState(cfg.statePath);
+    st.proposals.push(
+      { id: 'spec_sig1', fingerprint: 'fp-sig1', title: 'Add boundary test 1', repoName: repoAName, status: 'proposed', decisionStatus: 'scored', decision: { pAdopt: 0.8, lane: 'propose_only', reviewTax: 0.8 } },
+      { id: 'spec_sig2', fingerprint: 'fp-sig2', title: 'Edit README typo', repoName: repoAName, status: 'proposed', decisionStatus: 'scored', decision: { pAdopt: 0.6, lane: 'propose_only', reviewTax: 0.8 } },
+    );
+    writeState(st, cfg.statePath);
+    rateProposal('spec_sig1', 'up', cfg);
+    rateProposal('spec_sig2', 'down', cfg);
+
+    let distillCalls = 0;
+    let ideatePrompts = [];
+    let decisionPrompts = [];
+    const multiIdeatorFetch = async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      if (parsed.response_format?.schema?.properties?.rules) {
+        distillCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              steps: [
+                {
+                  type: 'model_output',
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        rules: [
+                          { kind: 'prefer', repo: repoAName, text: 'Favor boundary tests on arithmetic helpers.' },
+                          { kind: 'avoid', repo: '', text: 'Skip minor README typo proposals.' },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              ],
+              usage: { total_input_tokens: 280, total_output_tokens: 60 },
+            }),
+        };
+      }
+      ideatePrompts.push(parsed.input);
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      ideas: [
+                        {
+                          title: 'Add overflow test for add helper',
+                          repoName: repoAName,
+                          angle: 'branch_momentum',
+                          impactSummary:
+                            'Prevents silent arithmetic bugs on large numbers by guarding edge cases before merge, keeping core helpers dependable.',
+                          technicalNotes: 'Add unit tests in test.mjs for add.mjs.',
+                          files: ['add.mjs'],
+                          branchContext: 'main',
+                        },
+                      ],
+                      staleReviews: [],
+                    }),
+                  },
+                ],
+              },
+            ],
+            usage: { total_input_tokens: 400, total_output_tokens: 120 },
+          }),
+      };
+    };
+    const decisionsFetch = async (_url, init) => {
+      decisionPrompts.push(JSON.parse(init.body));
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 100, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    const scan = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repoA,
+      brainDir,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: multiIdeatorFetch,
+    });
+    assert.equal(distillCalls, 1, 'Auto-distillation should trigger once signalsSinceDistill >= autoDistillEvery');
+    assert.equal(scan.view.tasteMemory.rules.length, 3, 'Pinned rule + 2 distilled auto rules should all be present');
+    assert.ok(
+      scan.view.tasteMemory.rules.some((r) => r.id === added.rule.id && r.pinned === true),
+      'Pinned rule must survive auto-distillation verbatim',
+    );
+    assert.equal(scan.view.tasteMemory.signalsSinceDistill, 0);
+    assert.equal(scan.view.budget.ideatorTokensUsed, 280 + 60 + 400 + 120);
+    assert.match(ideatePrompts[0], /Favor boundary tests on arithmetic helpers/, 'Same scan ideator prompt must use freshly distilled rules');
+    assert.ok(
+      decisionPrompts.some((p) => p.input.some((b) => /Favor boundary tests on arithmetic helpers/.test(b.text))),
+      'Same scan Decisions prompt must use freshly distilled rules',
+    );
+
+    // 5. On-demand refreshTasteMemory also preserves pinned rules and charges token usage
+    const manualRefresh = await refreshTasteMemory({
+      ...cfg,
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: multiIdeatorFetch,
+    });
+    assert.equal(manualRefresh.ok, true);
+    assert.equal(distillCalls, 2);
+    assert.ok(manualRefresh.rules.some((r) => r.id === added.rule.id && r.pinned === true));
+
+    // 6. Pre-existing proposed proposal for an ignored repo is hidden from inbox view AND blocked from auto-build
+    const stIgn = readState(cfg.statePath);
+    stIgn.mode = 'auto-budget';
+    stIgn.proposals.push({
+      id: 'spec_preexisting_ign',
+      fingerprint: 'fp-preexisting-ign',
+      title: 'Auto-build candidate in ignored repo',
+      repoName: repoIgnName,
+      repoPath: repoIgnored,
+      branchContext: 'main',
+      status: 'proposed',
+      decisionStatus: 'scored',
+      decision: { pAdopt: 0.95, lane: 'auto_build', reviewTax: 0.2 },
+      gate: { action: 'auto_build', reason: 'High confidence' },
+    });
+    writeState(stIgn, cfg.statePath);
+    const autoScanIgn = await runSpeculativeScan({
+      ...cfg,
+      candidates: [],
+      mode: 'auto-budget',
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      dispatchConversation: false,
+    });
+    assert.equal(
+      autoScanIgn.autoBuiltCount,
+      0,
+      'Auto-budget scan must never launch a worktree for a repo listed in ignoreRepos',
+    );
+    assert.equal(
+      autoScanIgn.view.activeProposals.some((p) => p.id === 'spec_preexisting_ign'),
+      false,
+      'Active inbox view must hide proposed items belonging to ignored repos',
+    );
+
+    // 7. Auto-distill API error records lastDistillAttemptAt and backs off for 60m instead of retrying every scan
+    const stBackoff = readState(cfg.statePath);
+    stBackoff.tasteMemory.signalCounter = stBackoff.tasteMemory.lastDistilledSignalCount + 3;
+    stBackoff.tasteMemory.lastStatus = 'ok';
+    stBackoff.tasteMemory.lastDistillAttemptAt = null;
+    writeState(stBackoff, cfg.statePath);
+    let failDistillCalls = 0;
+    const failingDistillFetch = async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      if (parsed.response_format?.schema?.properties?.rules) {
+        failDistillCalls += 1;
+        return { ok: false, status: 500, text: async () => JSON.stringify({ error: { message: 'boom' } }) };
+      }
+      return multiIdeatorFetch(_url, init);
+    };
+    const t0 = new Date('2026-12-10T12:00:00Z');
+    await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repoA,
+      brainDir,
+      now: t0,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: failingDistillFetch,
+    });
+    assert.equal(failDistillCalls, 1);
+    const t15 = new Date('2026-12-10T12:15:00Z');
+    await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repoA,
+      brainDir,
+      now: t15,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: failingDistillFetch,
+    });
+    assert.equal(failDistillCalls, 1, 'Auto-distill error should back off for 60m instead of burning ideation calls every 15m');
+
+    // 8. Filling all maxRules (8) slots with pinned rules returns SLOTS_FULL without evicting any pinned rule
+    for (let i = 1; i <= 7; i += 1) {
+      const r = addMemoryRule({ text: `Pinned invariant rule number ${i} stays locked.`, kind: 'prefer', pinned: true }, cfg);
+      assert.equal(r.ok, true, `Pinned rule #${i} should fit`);
+    }
+    const beforeFull = readState(cfg.statePath).tasteMemory.rules;
+    assert.equal(beforeFull.length, 8);
+    assert.equal(beforeFull.filter((r) => r.pinned).length, 8);
+    const ninth = addMemoryRule({ text: 'Ninth pinned rule must not evict existing pinned rules.', kind: 'prefer', pinned: true }, cfg);
+    assert.equal(ninth.ok, false);
+    assert.equal(ninth.code, 'SLOTS_FULL');
+    const afterFull = readState(cfg.statePath).tasteMemory.rules;
+    assert.deepEqual(
+      afterFull.map((r) => r.id),
+      beforeFull.map((r) => r.id),
+      'Existing pinned rules must remain intact when slots are full',
+    );
+    let shouldNotCallDistill = 0;
+    const fullDistill = await refreshTasteMemory({
+      ...cfg,
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: async () => {
+        shouldNotCallDistill += 1;
+        throw new Error('Should not call ideator when all memory slots are pinned');
+      },
+    });
+    assert.equal(fullDistill.ok, false);
+    assert.equal(fullDistill.code, 'SLOTS_FULL');
+    assert.equal(shouldNotCallDistill, 0);
+  } finally {
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(repoIgnored, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

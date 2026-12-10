@@ -4,11 +4,14 @@ import {
   DEFAULT_API_REVISION,
   DEFAULT_IDEATOR_MODEL,
   buildIdeatorRequest,
+  buildTasteDistillRequest,
+  distillTasteMemory,
   estimateTokensFromText,
   generateCreativeCandidates,
   groundIdeatorCandidates,
   groundStaleReviews,
   parseIdeatorResponse,
+  parseTasteDistillResponse,
   scrubSecrets,
 } from '../scripts/ideator.mjs';
 
@@ -461,4 +464,107 @@ test('buildIdeatorRequest embeds Developer Taste & Ratings, scrubs rating notes,
   assert.equal(req.input.includes('AIzaSyRatingSecretLeak1234567890'), false);
   assert.match(req.input, /\[REDACTED\]/);
   assert.match(req.input, /conservative with `\[rated: thumbs-up\]`/);
+});
+
+test('Preferences and Taste Memory rules inject into ideator prompt and distillTasteMemory parses, scrubs, and fails closed', async () => {
+  const snap = makeSampleSnapshot();
+  const ideatorReq = buildIdeatorRequest(snap, {
+    historySummary: {
+      preferences: {
+        impactFocus: ['edge_case_tests', 'perf_checks'],
+        avoidWork: ['docs_copy'],
+        focusRepos: ['repo-alpha'],
+        ignoreRepos: ['scratch-repo'],
+        customGuidance: 'Focus on deterministic tests, never leak AIzaSyIdeatorPrefLeak1234567890.',
+      },
+      tasteRules: [
+        { kind: 'prefer', repo: 'repo-alpha', text: 'Favor ETag and polling regression guards.', pinned: true },
+      ],
+    },
+  });
+  assert.match(ideatorReq.input, /## Developer Preferences & Learned Taste Memory/);
+  assert.match(ideatorReq.input, /Regression & edge-case tests, Performance & frame-budget checks/);
+  assert.match(ideatorReq.input, /Docs & copy tweaks/);
+  assert.match(ideatorReq.input, /Favor ETag and polling regression guards/);
+  assert.equal(ideatorReq.input.includes('AIzaSyIdeatorPrefLeak1234567890'), false);
+
+  // Distill fails closed with no signals
+  const noSig = await distillTasteMemory({ ratings: [], history: [], preferences: {} }, { env: { GEMINI_API_KEY: 'k' } });
+  assert.equal(noSig.ok, false);
+  assert.equal(noSig.status, 'no_signals');
+
+  // Distill fails closed without API key
+  const noKey = await distillTasteMemory(
+    { ratings: [{ rating: 'up', title: 'Add ETag test' }], history: [], preferences: {} },
+    { env: { GEMINI_NO_KEYRING: '1' } },
+  );
+  assert.equal(noKey.ok, false);
+  assert.equal(noKey.status, 'unconfigured');
+
+  // Distill request & response parsing + secret redaction
+  const distillReq = buildTasteDistillRequest({
+    preferences: { impactFocus: ['edge_case_tests'], avoidWork: ['docs_copy'] },
+    pinnedRules: [{ kind: 'prefer', repo: 'repo-alpha', text: 'Keep unit tests fast.' }],
+    ratings: [{ rating: 'up', title: 'Add ETag test', repoName: 'repo-alpha', angle: 'branch_momentum' }],
+    history: [{ outcome: 'discarded', title: 'Update README', repoName: 'repo-alpha', reason: 'Noise' }],
+  });
+  assert.equal(distillReq.store, false);
+  assert.match(distillReq.input, /Existing Pinned Rules/);
+  assert.match(distillReq.input, /Keep unit tests fast/);
+
+  const parsed = parseTasteDistillResponse({
+    steps: [
+      {
+        type: 'model_output',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              rules: [
+                { kind: 'prefer', repo: 'repo-alpha', text: 'Prioritize ETag and polling edge-case tests.' },
+                { kind: 'avoid', repo: '', text: 'Avoid routine documentation edits — keep focused.' },
+              ],
+            }),
+          },
+        ],
+      },
+    ],
+    usage: { total_input_tokens: 420, total_output_tokens: 75 },
+  });
+  assert.equal(parsed.rules.length, 2);
+  assert.equal(parsed.rules[1].text.includes('—'), false, 'Em-dashes should be normalized out of rules');
+
+  const liveRes = await distillTasteMemory(
+    {
+      preferences: { impactFocus: ['edge_case_tests'] },
+      pinnedRules: [{ kind: 'prefer', repo: 'repo-alpha', text: 'Keep unit tests fast.' }],
+      ratings: [{ rating: 'up', title: 'Add ETag test', repoName: 'repo-alpha' }],
+      history: [],
+    },
+    {
+      env: { GEMINI_API_KEY: 'AIzaSyDistillKey999999999999999999' },
+      ideatorFetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            outputs: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  rules: [
+                    { kind: 'prefer', repo: 'repo-alpha', text: 'Favor regression tests on active branches.' },
+                  ],
+                }),
+              },
+            ],
+            usage: { input_tokens: 310, output_tokens: 55 },
+          }),
+      }),
+    },
+  );
+  assert.equal(liveRes.ok, true);
+  assert.equal(liveRes.rules.length, 1);
+  assert.equal(liveRes.usage.inputTokens, 310);
+  assert.equal(liveRes.usage.outputTokens, 55);
 });

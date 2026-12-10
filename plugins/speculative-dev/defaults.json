@@ -43,5 +43,19 @@
     "autoScanOnStop": true,
     "ambientEnabled": true,
     "ambientPollIntervalMs": 20000
+  },
+  "preferences": {
+    "configured": false,
+    "dismissedSetup": false,
+    "impactFocus": [],
+    "avoidWork": [],
+    "focusRepos": [],
+    "ignoreRepos": [],
+    "customGuidance": ""
+  },
+  "memory": {
+    "enabled": true,
+    "autoDistillEvery": 5,
+    "maxRules": 8
   }
 }

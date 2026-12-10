@@ -5,6 +5,7 @@
  * Disk is the shared source of truth between synchronous Antigravity hooks,
  * the Right Auxiliary Pane sidecar daemon, and the `/speculate` CLI.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,203 @@ export const DEFAULTS_PATH = path.join(PLUGIN_ROOT, 'defaults.json');
 export const DEFAULT_CONFIG_DIR = path.join(os.homedir(), '.config', 'agent-skills');
 export const DEFAULT_STATE_PATH = path.join(DEFAULT_CONFIG_DIR, 'speculative-dev-state.json');
 export const DEFAULT_USER_CONFIG_PATH = path.join(DEFAULT_CONFIG_DIR, 'speculative-dev.json');
+
+export const IMPACT_FOCUS_OPTIONS = [
+  { id: 'edge_case_tests', label: 'Regression & edge-case tests' },
+  { id: 'reliability_guards', label: 'Bug & reliability guards' },
+  { id: 'perf_checks', label: 'Performance & frame-budget checks' },
+  { id: 'ui_polish', label: 'UI, layout & accessibility polish' },
+  { id: 'small_refactors', label: 'Small simplification & cleanup' },
+];
+
+export const AVOID_WORK_OPTIONS = [
+  { id: 'docs_copy', label: 'Docs & copy tweaks' },
+  { id: 'cosmetic_renames', label: 'Cosmetic formatting or renames' },
+  { id: 'speculative_features', label: 'Unrequested new features' },
+  { id: 'dirty_wip', label: 'Touching uncommitted WIP files' },
+];
+
+const IMPACT_FOCUS_IDS = new Set(IMPACT_FOCUS_OPTIONS.map((o) => o.id));
+const AVOID_WORK_IDS = new Set(AVOID_WORK_OPTIONS.map((o) => o.id));
+
+function normalizeRepoNameList(raw) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const clean = String(item || '')
+      .trim()
+      .replace(/^\/+|\/+$/g, '')
+      .slice(0, 80);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function isRepoIgnored(proposalOrRepo, ignoreRepos = []) {
+  if (!Array.isArray(ignoreRepos) || ignoreRepos.length === 0) return false;
+  const ignoredSet = new Set(
+    ignoreRepos.map((r) => String(r || '').trim().toLowerCase()).filter(Boolean),
+  );
+  if (ignoredSet.size === 0) return false;
+  if (typeof proposalOrRepo === 'string') {
+    const name = proposalOrRepo.trim().toLowerCase();
+    return Boolean(name && ignoredSet.has(name));
+  }
+  if (!proposalOrRepo || typeof proposalOrRepo !== 'object') return false;
+  const repoName = String(proposalOrRepo.repoName || '').trim().toLowerCase();
+  if (repoName && ignoredSet.has(repoName)) return true;
+  const repoPath = String(proposalOrRepo.repoPath || '').trim();
+  if (repoPath) {
+    const base = path.basename(repoPath).toLowerCase();
+    if (base && ignoredSet.has(base)) return true;
+  }
+  return false;
+}
+
+export function validatePreferencesPatch(patch = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return { ok: false, code: 'INVALID_PREFERENCES', error: 'Preferences payload must be a JSON object.' };
+  }
+  if (patch.impactFocus !== undefined) {
+    if (!Array.isArray(patch.impactFocus) || !patch.impactFocus.every((v) => typeof v === 'string')) {
+      return {
+        ok: false,
+        code: 'INVALID_PREFERENCES',
+        error: 'impactFocus must be an array of preference ID strings.',
+      };
+    }
+    const invalid = patch.impactFocus
+      .map((s) => s.trim())
+      .filter((id) => id && !IMPACT_FOCUS_IDS.has(id));
+    if (invalid.length > 0) {
+      return {
+        ok: false,
+        code: 'INVALID_PREFERENCES',
+        error: `Unknown impactFocus value(s): ${invalid.join(', ')}. Valid options: ${Array.from(IMPACT_FOCUS_IDS).join(', ')}.`,
+      };
+    }
+  }
+  if (patch.avoidWork !== undefined) {
+    if (!Array.isArray(patch.avoidWork) || !patch.avoidWork.every((v) => typeof v === 'string')) {
+      return {
+        ok: false,
+        code: 'INVALID_PREFERENCES',
+        error: 'avoidWork must be an array of preference ID strings.',
+      };
+    }
+    const invalid = patch.avoidWork
+      .map((s) => s.trim())
+      .filter((id) => id && !AVOID_WORK_IDS.has(id));
+    if (invalid.length > 0) {
+      return {
+        ok: false,
+        code: 'INVALID_PREFERENCES',
+        error: `Unknown avoidWork value(s): ${invalid.join(', ')}. Valid options: ${Array.from(AVOID_WORK_IDS).join(', ')}.`,
+      };
+    }
+  }
+  for (const key of ['focusRepos', 'ignoreRepos']) {
+    if (patch[key] !== undefined) {
+      if (!Array.isArray(patch[key]) || !patch[key].every((v) => typeof v === 'string')) {
+        return {
+          ok: false,
+          code: 'INVALID_PREFERENCES',
+          error: `${key} must be an array of repository name strings.`,
+        };
+      }
+    }
+  }
+  if (patch.customGuidance !== undefined && typeof patch.customGuidance !== 'string') {
+    return {
+      ok: false,
+      code: 'INVALID_PREFERENCES',
+      error: 'customGuidance must be a string.',
+    };
+  }
+  for (const key of ['configured', 'dismissedSetup']) {
+    if (patch[key] !== undefined && typeof patch[key] !== 'boolean') {
+      return {
+        ok: false,
+        code: 'INVALID_PREFERENCES',
+        error: `${key} must be a boolean.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export function normalizePreferences(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const impactFocus = Array.isArray(src.impactFocus)
+    ? Array.from(new Set(src.impactFocus.map((s) => String(s || '').trim()).filter((id) => IMPACT_FOCUS_IDS.has(id))))
+    : [];
+  const avoidWork = Array.isArray(src.avoidWork)
+    ? Array.from(new Set(src.avoidWork.map((s) => String(s || '').trim()).filter((id) => AVOID_WORK_IDS.has(id))))
+    : [];
+  const focusRepos = normalizeRepoNameList(src.focusRepos);
+  const ignoreRepos = normalizeRepoNameList(src.ignoreRepos);
+  const customGuidance = typeof src.customGuidance === 'string' ? src.customGuidance.trim().slice(0, 200) : '';
+  const configured = Boolean(src.configured);
+  const dismissedSetup = Boolean(src.dismissedSetup);
+  return {
+    configured,
+    dismissedSetup,
+    impactFocus,
+    avoidWork,
+    focusRepos,
+    ignoreRepos,
+    customGuidance,
+  };
+}
+
+export function normalizeTasteMemory(raw = {}, fallbackSignalCount = 0) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const rules = Array.isArray(src.rules)
+    ? src.rules
+        .filter((r) => r && typeof r === 'object' && typeof r.text === 'string' && r.text.trim())
+        .slice(0, 16)
+        .map((r) => ({
+          id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `mem_${crypto.createHash('sha1').update(r.text).digest('hex').slice(0, 8)}`,
+          text: String(r.text).replace(/\s+/g, ' ').trim().slice(0, 180),
+          repo: typeof r.repo === 'string' ? r.repo.trim().slice(0, 80) : '',
+          kind: r.kind === 'avoid' ? 'avoid' : 'prefer',
+          pinned: Boolean(r.pinned),
+          source: r.source === 'manual' ? 'manual' : 'auto',
+          createdAt: typeof r.createdAt === 'string' && r.createdAt ? r.createdAt : new Date().toISOString(),
+          updatedAt: typeof r.updatedAt === 'string' && r.updatedAt ? r.updatedAt : new Date().toISOString(),
+        }))
+    : [];
+  const signalCounter = Math.max(
+    0,
+    Math.round(Number(src.signalCounter ?? fallbackSignalCount ?? 0)),
+  );
+  const lastDistilledSignalCount = Math.max(
+    0,
+    Math.round(Number(src.lastDistilledSignalCount ?? 0)),
+  );
+  return {
+    rules,
+    signalCounter,
+    lastDistilledAt: typeof src.lastDistilledAt === 'string' && src.lastDistilledAt ? src.lastDistilledAt : null,
+    lastDistillAttemptAt:
+      typeof src.lastDistillAttemptAt === 'string' && src.lastDistillAttemptAt
+        ? src.lastDistillAttemptAt
+        : null,
+    lastDistilledSignalCount,
+    lastStatus: typeof src.lastStatus === 'string' && src.lastStatus ? src.lastStatus : 'idle',
+    lastError: typeof src.lastError === 'string' ? src.lastError : '',
+  };
+}
 
 export function todayKey(now = new Date()) {
   return now.toISOString().slice(0, 10);
@@ -54,6 +252,8 @@ export function loadConfig(options = {}) {
     budget: { ...(defaults.budget || {}), ...(user.budget || {}) },
     calibration: { ...(defaults.calibration || {}), ...(user.calibration || {}) },
     harvester: { ...(defaults.harvester || {}), ...(user.harvester || {}) },
+    preferences: normalizePreferences({ ...(defaults.preferences || {}), ...(user.preferences || {}) }),
+    memory: { ...(defaults.memory || {}), ...(user.memory || {}) },
   };
 }
 
@@ -67,6 +267,8 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     budget: { ...(current.budget || {}), ...(patch.budget || {}) },
     calibration: { ...(current.calibration || {}), ...(patch.calibration || {}) },
     harvester: { ...(current.harvester || {}), ...(patch.harvester || {}) },
+    preferences: { ...(current.preferences || {}), ...(patch.preferences || {}) },
+    memory: { ...(current.memory || {}), ...(patch.memory || {}) },
   };
   writeJsonAtomic(userConfigPath, next);
   return next;
@@ -158,6 +360,7 @@ export function emptyState(now = new Date()) {
       lifetimeTokensUsed: 0,
     },
     ratings: [],
+    tasteMemory: normalizeTasteMemory({}, 0),
     history: [],
   };
 }
@@ -170,6 +373,9 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
   const usage = parsed.dailyUsage && parsed.dailyUsage.date === date
     ? { ...base.dailyUsage, ...parsed.dailyUsage }
     : base.dailyUsage;
+  const ratings = Array.isArray(parsed.ratings) ? parsed.ratings.slice(-100) : [];
+  const history = Array.isArray(parsed.history) ? parsed.history.slice(-100) : [];
+  const fallbackSignals = ratings.length + history.length;
   return {
     ...base,
     ...parsed,
@@ -185,8 +391,9 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
     stats: { ...base.stats, ...(parsed.stats || {}) },
-    ratings: Array.isArray(parsed.ratings) ? parsed.ratings.slice(-100) : [],
-    history: Array.isArray(parsed.history) ? parsed.history.slice(-100) : [],
+    ratings,
+    tasteMemory: normalizeTasteMemory(parsed.tasteMemory, fallbackSignals),
+    history,
   };
 }
 
@@ -542,17 +749,195 @@ export function rateProposalInState(state, proposalId, rating, options = {}) {
   stats.unsettledThumbsDown = nextRatings.filter((r) => !r.settled && r.rating === 'down').length;
 
   const ratingChanged = prevRating !== normalizedRating || note !== (prev.ratingNote || '');
+  const prevMem = normalizeTasteMemory(state.tasteMemory, 0);
+  const nextTasteMemory =
+    normalizedRating && prevRating !== normalizedRating
+      ? { ...prevMem, signalCounter: prevMem.signalCounter + 1 }
+      : prevMem;
   return {
     state: {
       ...state,
       proposals: nextProposals,
       ratings: nextRatings,
       stats,
+      tasteMemory: nextTasteMemory,
       ...(ratingChanged ? { lastIdeatorContextHash: '' } : {}),
     },
     proposal: updated,
     rating: normalizedRating,
     code: 'OK',
+  };
+}
+
+/**
+ * Adds a manual (pinned by default) developer rule to Taste Memory.
+ */
+export function addTasteMemoryRule(state, input = {}, options = {}) {
+  if (!input || typeof input !== 'object' || typeof input.text !== 'string') {
+    return { state, rule: null, code: 'INVALID_RULE', error: 'Rule text must be a string.' };
+  }
+  const text = input.text.replace(/\s+/g, ' ').trim().slice(0, 180);
+  if (text.length < 6) {
+    return { state, rule: null, code: 'INVALID_RULE', error: 'Rule text must be at least 6 characters.' };
+  }
+  if (input.kind !== undefined && input.kind !== 'prefer' && input.kind !== 'avoid') {
+    return { state, rule: null, code: 'INVALID_RULE', error: 'Rule kind must be "prefer" or "avoid".' };
+  }
+  if (input.repo !== undefined && typeof input.repo !== 'string') {
+    return { state, rule: null, code: 'INVALID_RULE', error: 'Rule repo must be a string.' };
+  }
+  const kind = input.kind === 'avoid' ? 'avoid' : 'prefer';
+  const repo = typeof input.repo === 'string' ? input.repo.trim().slice(0, 80) : '';
+  const pinned = input.pinned !== false;
+  const maxRules = Math.max(2, Math.min(16, Number(options.maxRules ?? 8)));
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const mem = normalizeTasteMemory(state.tasteMemory, 0);
+  const id = `mem_${crypto.createHash('sha1').update(`${kind}|${repo.toLowerCase()}|${text.toLowerCase()}`).digest('hex').slice(0, 8)}`;
+
+  const existingIdx = mem.rules.findIndex((r) => r.id === id || r.text.toLowerCase() === text.toLowerCase());
+  if (existingIdx === -1) {
+    const pinnedExistingCount = mem.rules.filter((r) => r.pinned).length;
+    if (pinnedExistingCount >= maxRules) {
+      return {
+        state,
+        rule: null,
+        code: 'SLOTS_FULL',
+        error: `All ${maxRules} taste memory slots are pinned. Unpin or forget a rule before adding another.`,
+      };
+    }
+  }
+  const rule = {
+    id,
+    text,
+    repo,
+    kind,
+    pinned,
+    source: input.source === 'auto' ? 'auto' : 'manual',
+    createdAt: existingIdx >= 0 ? mem.rules[existingIdx].createdAt : nowIso,
+    updatedAt: nowIso,
+  };
+  let nextRules;
+  if (existingIdx >= 0) {
+    nextRules = [...mem.rules];
+    nextRules[existingIdx] = rule;
+  } else {
+    nextRules = [rule, ...mem.rules];
+    if (nextRules.length > maxRules) {
+      // Never evict pinned rules; trim oldest unpinned rules only.
+      const pinnedList = nextRules.filter((r) => r.pinned);
+      const autoList = nextRules.filter((r) => !r.pinned);
+      nextRules = [...pinnedList, ...autoList].slice(0, maxRules);
+    }
+  }
+  return {
+    state: {
+      ...state,
+      tasteMemory: { ...mem, rules: nextRules },
+      lastIdeatorContextHash: '',
+    },
+    rule,
+    code: 'OK',
+  };
+}
+
+/**
+ * Toggles or sets the pinned status of an existing Taste Memory rule.
+ */
+export function setTasteMemoryRulePinned(state, ruleId, pinned, options = {}) {
+  const mem = normalizeTasteMemory(state.tasteMemory, 0);
+  const idx = mem.rules.findIndex((r) => r.id === ruleId);
+  if (idx === -1) return { state, rule: null, code: 'NOT_FOUND' };
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const prev = mem.rules[idx];
+  const nextPinned = typeof pinned === 'boolean' ? pinned : !prev.pinned;
+  const updated = { ...prev, pinned: nextPinned, updatedAt: nowIso };
+  const nextRules = [...mem.rules];
+  nextRules[idx] = updated;
+  return {
+    state: {
+      ...state,
+      tasteMemory: { ...mem, rules: nextRules },
+      lastIdeatorContextHash: '',
+    },
+    rule: updated,
+    code: 'OK',
+  };
+}
+
+/**
+ * Removes (forgets) a Taste Memory rule by ID.
+ */
+export function forgetTasteMemoryRule(state, ruleId) {
+  const mem = normalizeTasteMemory(state.tasteMemory, 0);
+  const idx = mem.rules.findIndex((r) => r.id === ruleId);
+  if (idx === -1) return { state, removed: null, code: 'NOT_FOUND' };
+  const removed = mem.rules[idx];
+  const nextRules = mem.rules.filter((r) => r.id !== ruleId);
+  return {
+    state: {
+      ...state,
+      tasteMemory: { ...mem, rules: nextRules },
+      lastIdeatorContextHash: '',
+    },
+    removed,
+    code: 'OK',
+  };
+}
+
+/**
+ * Merges freshly auto-distilled Taste Memory rules with existing user-pinned rules.
+ * Pinned rules are always preserved verbatim; auto rules fill remaining slots up to maxRules.
+ */
+export function applyDistilledTasteRules(state, rawAutoRules = [], options = {}) {
+  const maxRules = Math.max(2, Math.min(16, Number(options.maxRules ?? 8)));
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const mem = normalizeTasteMemory(state.tasteMemory, 0);
+  const pinnedRules = mem.rules.filter((r) => r.pinned);
+  const seenTexts = new Set(pinnedRules.map((r) => r.text.toLowerCase()));
+  const slotsLeft = Math.max(0, maxRules - pinnedRules.length);
+
+  const autoRules = [];
+  for (const raw of Array.isArray(rawAutoRules) ? rawAutoRules : []) {
+    if (autoRules.length >= slotsLeft) break;
+    const text = String(raw?.text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    if (text.length < 6) continue;
+    const key = text.toLowerCase();
+    if (seenTexts.has(key)) continue;
+    seenTexts.add(key);
+    const kind = raw.kind === 'avoid' ? 'avoid' : 'prefer';
+    const repo = typeof raw.repo === 'string' ? raw.repo.trim().slice(0, 80) : '';
+    const id = `mem_${crypto.createHash('sha1').update(`${kind}|${repo.toLowerCase()}|${key}`).digest('hex').slice(0, 8)}`;
+    autoRules.push({
+      id,
+      text,
+      repo,
+      kind,
+      pinned: false,
+      source: 'auto',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  const nextRules = [...pinnedRules, ...autoRules].slice(0, maxRules);
+  const nextSignalMark = Number.isFinite(Number(options.signalCountSnapshot))
+    ? Math.min(mem.signalCounter, Math.max(mem.lastDistilledSignalCount, Number(options.signalCountSnapshot)))
+    : mem.signalCounter;
+  return {
+    state: {
+      ...state,
+      tasteMemory: {
+        ...mem,
+        rules: nextRules,
+        lastDistilledAt: nowIso,
+        lastDistillAttemptAt: nowIso,
+        lastDistilledSignalCount: nextSignalMark,
+        lastStatus: options.status || 'ok',
+        lastError: options.error || '',
+      },
+      lastIdeatorContextHash: '',
+    },
+    rules: nextRules,
   };
 }
 
@@ -615,13 +1000,27 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
     },
   ].slice(-100);
 
+  const prevMem = normalizeTasteMemory(state.tasteMemory, 0);
+  const isFeedbackOutcome = ['adopted', 'steered', 'discarded', 'flushed_red'].includes(outcome);
+  const nextTasteMemory = isFeedbackOutcome
+    ? { ...prevMem, signalCounter: prevMem.signalCounter + 1 }
+    : prevMem;
+
   return {
-    state: { ...state, proposals: nextProposals, ratings: nextRatings, stats, dailyUsage, history },
+    state: {
+      ...state,
+      proposals: nextProposals,
+      ratings: nextRatings,
+      tasteMemory: nextTasteMemory,
+      stats,
+      dailyUsage,
+      history,
+    },
     proposal: updated,
   };
 }
 
-export function buildFeedbackSummary(state) {
+export function buildFeedbackSummary(state, config = {}) {
   const recentDiscardReasons = state.history
     .filter((h) => h.outcome === 'discarded' || h.outcome === 'flushed_red')
     .slice(-6)
@@ -655,6 +1054,15 @@ export function buildFeedbackSummary(state) {
     if (r.rating === 'up') anglePreferences[key].up += 1;
     else if (r.rating === 'down') anglePreferences[key].down += 1;
   }
+  const preferences = normalizePreferences(config?.preferences || {});
+  const mem = normalizeTasteMemory(state.tasteMemory, 0);
+  const tasteRules = mem.rules.map((r) => ({
+    id: r.id,
+    text: r.text,
+    repo: r.repo || '',
+    kind: r.kind,
+    pinned: Boolean(r.pinned),
+  }));
   return {
     adopted: state.stats.adopted,
     discarded: state.stats.discarded + state.stats.flushedRed,
@@ -664,6 +1072,9 @@ export function buildFeedbackSummary(state) {
     recentUpvoted,
     recentDownvoted,
     anglePreferences,
+    preferences,
+    tasteRules,
+    signalCounter: mem.signalCounter,
   };
 }
 
@@ -673,10 +1084,15 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   });
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
   const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
-  const activeProposals = state.proposals.filter((p) =>
-    ['proposed', 'building', 'ready_branch'].includes(p.status),
+  const preferences = normalizePreferences(config.preferences || {});
+  const activeProposals = state.proposals.filter((p) => {
+    if (!['proposed', 'building', 'ready_branch'].includes(p.status)) return false;
+    if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;
+    return true;
+  });
+  const allStaleProposals = state.proposals.filter(
+    (p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos),
   );
-  const allStaleProposals = state.proposals.filter((p) => p.status === 'stale');
   const staleProposals = allStaleProposals.slice(0, 20);
   const resolvedProposals = state.proposals
     .filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status))
@@ -708,6 +1124,18 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       Math.round(Number(options.ambient?.pollIntervalMs ?? config.harvester?.ambientPollIntervalMs ?? 20_000) / 1000),
     ),
   };
+  const mem = normalizeTasteMemory(state.tasteMemory, 0);
+  const autoDistillEvery = Math.max(1, Number(config.memory?.autoDistillEvery ?? 5));
+  const maxRules = Math.max(2, Math.min(16, Number(config.memory?.maxRules ?? 8)));
+  const signalsSinceDistill = Math.max(0, mem.signalCounter - mem.lastDistilledSignalCount);
+  const pinnedCount = mem.rules.filter((r) => r.pinned).length;
+  const repoNamesSet = new Set();
+  for (const p of state.proposals) {
+    if (p.repoName) repoNamesSet.add(p.repoName);
+  }
+  for (const r of preferences.focusRepos) repoNamesSet.add(r);
+  for (const r of preferences.ignoreRepos) repoNamesSet.add(r);
+  const knownRepos = Array.from(repoNamesSet).sort((a, b) => a.localeCompare(b));
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
@@ -720,6 +1148,25 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     decisionsKeychainService: auth.keychainService,
     budget,
     policy,
+    preferences,
+    preferenceCatalog: {
+      impactFocus: IMPACT_FOCUS_OPTIONS,
+      avoidWork: AVOID_WORK_OPTIONS,
+    },
+    tasteMemory: {
+      enabled: config.memory?.enabled !== false,
+      rules: mem.rules,
+      pinnedCount,
+      maxRules,
+      autoDistillEvery,
+      signalCounter: mem.signalCounter,
+      signalsSinceDistill,
+      lastDistilledAt: mem.lastDistilledAt,
+      lastDistillAttemptAt: mem.lastDistillAttemptAt,
+      lastStatus: mem.lastStatus,
+      lastError: mem.lastError,
+    },
+    knownRepos,
     calibration: prior,
     stats: state.stats,
     counts: {

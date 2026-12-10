@@ -38,16 +38,21 @@ import {
   readState,
 } from './ledger.mjs';
 import {
+  addMemoryRule,
   adoptProposal,
   discardProposal,
   dismissAllStaleProposals,
   flushWorktreeForProposalAsync,
+  forgetMemoryRule,
   launchSpeculativeBuild,
+  pinMemoryRule,
   rateProposal,
+  refreshTasteMemory,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
   updateSpeculativeBudget,
+  updateSpeculativePreferences,
 } from './runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -224,6 +229,7 @@ export function createSpeculativeServer(options = {}) {
   let brainBaselineInitialized = false;
   let lastGlobalAmbientMs = 0;
   let nextScanSeq = 0;
+  const activeOpKeys = new Set();
   const activeScanTokens = new Map();
   const seenTranscriptMtimes = new Map();
   const lastAmbientRunByKey = new Map();
@@ -425,7 +431,7 @@ export function createSpeculativeServer(options = {}) {
     } finally {
       setScanInFlightTokens(scanKey, 0);
       ambientInFlight = false;
-      ambientState.scanning = activeScanTokens.size > 0;
+      ambientState.scanning = activeOpKeys.size > 0 || activeScanTokens.size > 0;
       if (sseClients.size > 0 && !closed) broadcast(getFreshView());
       if (pendingAmbientTrigger && !closed) {
         const next = pendingAmbientTrigger;
@@ -878,6 +884,115 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/preferences') {
+        const body = await readJsonBody(req);
+        const result = updateSpeculativePreferences(body, runnerOpts);
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, preferences: result.preferences, view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/memory/distill') {
+        await readJsonBody(req);
+        const scanKey = `distill-${++nextScanSeq}`;
+        activeOpKeys.add(scanKey);
+        ambientState.scanning = true;
+        if (sseClients.size > 0) broadcast(getFreshView());
+        let result;
+        try {
+          result = await refreshTasteMemory({
+            ...runnerOpts,
+            onProgress: ({ approxTokens } = {}) => {
+              setScanInFlightTokens(scanKey, approxTokens);
+              if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+            },
+          });
+        } finally {
+          activeOpKeys.delete(scanKey);
+          setScanInFlightTokens(scanKey, 0);
+          ambientState.scanning = ambientInFlight || activeOpKeys.size > 0 || activeScanTokens.size > 0;
+        }
+        if (!result.ok) {
+          const status =
+            result.code === 'BUDGET_EXHAUSTED'
+              ? 429
+              : result.code === 'SLOTS_FULL'
+                ? 409
+                : result.code === 'NO_SIGNALS' || result.code === 'UNCONFIGURED'
+                  ? 400
+                  : 502;
+          const view = result.view ? broadcast(result.view) : getFreshView();
+          sendJson(res, status, { ok: false, code: result.code, error: result.error, view });
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          rules: result.rules,
+          usage: result.usage,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/memory/rules') {
+        const body = await readJsonBody(req);
+        const result = addMemoryRule(
+          {
+            text: body.text,
+            kind: body.kind,
+            repo: body.repo,
+            pinned: body.pinned,
+          },
+          runnerOpts,
+        );
+        if (!result.ok) {
+          sendJson(res, result.code === 'SLOTS_FULL' ? 409 : 400, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, rule: result.rule, view });
+        return;
+      }
+
+      const memRuleMatch = pathname.match(/^\/api\/memory\/rules\/([^/]+)\/(pin|forget)$/);
+      if (req.method === 'POST' && memRuleMatch) {
+        let ruleId;
+        try {
+          ruleId = decodeURIComponent(memRuleMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Malformed memory rule ID encoding.' });
+          return;
+        }
+        const action = memRuleMatch[2];
+        const body = await readJsonBody(req);
+        if (action === 'pin') {
+          const pinnedVal = typeof body.pinned === 'boolean' ? body.pinned : undefined;
+          const result = pinMemoryRule(ruleId, pinnedVal, runnerOpts);
+          if (!result.ok) {
+            sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, { ok: true, rule: result.rule, view });
+          return;
+        }
+        if (action === 'forget') {
+          const result = forgetMemoryRule(ruleId, runnerOpts);
+          if (!result.ok) {
+            sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, { ok: true, removed: result.removed, view });
+          return;
+        }
+      }
+
       if (req.method === 'POST' && pathname === '/api/scan') {
         const body = await readJsonBody(req);
         let workspaceRoot = options.workspaceRoot || env.SPECULATIVE_DEV_WORKSPACE || '';
@@ -899,7 +1014,7 @@ export function createSpeculativeServer(options = {}) {
           workspaceRoot = gitRoot;
         }
         const scanKey = `manual-${++nextScanSeq}`;
-        const prevScanning = ambientState.scanning;
+        activeOpKeys.add(scanKey);
         ambientState.scanning = true;
         if (sseClients.size > 0) broadcast(getFreshView());
         let result;
@@ -918,8 +1033,9 @@ export function createSpeculativeServer(options = {}) {
             },
           });
         } finally {
+          activeOpKeys.delete(scanKey);
           setScanInFlightTokens(scanKey, 0);
-          ambientState.scanning = prevScanning || ambientInFlight || activeScanTokens.size > 0;
+          ambientState.scanning = ambientInFlight || activeOpKeys.size > 0 || activeScanTokens.size > 0;
         }
         const view = broadcast(result.view);
         sendJson(res, 200, {

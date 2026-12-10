@@ -1172,6 +1172,201 @@
       flex-wrap: wrap;
       gap: 8px;
     }
+
+    .prefs-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .prefs-banner[hidden] {
+      display: none;
+    }
+
+    .prefs-banner-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .prefs-banner-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .prefs-banner-sub {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .taste-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .taste-section + .taste-section {
+      padding-top: 10px;
+      border-top: 1px solid var(--ui-border);
+    }
+
+    .taste-heading-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+    }
+
+    .taste-heading {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    button.pref-chip {
+      padding: 4px 9px;
+      min-block-size: 26px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      background: var(--ui-bg);
+      color: var(--ui-muted);
+      border: 1px solid var(--ui-border);
+    }
+
+    button.pref-chip[aria-pressed="true"] {
+      background: var(--ui-accent);
+      color: var(--ui-accent-fg);
+      border-color: transparent;
+    }
+
+    button.pref-chip[data-group="avoid"][aria-pressed="true"] {
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+      border-color: var(--ui-warn);
+    }
+
+    .prefs-inputs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+    }
+
+    .memory-rule-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .memory-rule {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
+    .memory-rule-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .memory-rule-tags {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .memory-rule-text {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-fg);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .memory-rule-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .memory-rule-actions button {
+      padding: 2px 8px;
+      min-block-size: 24px;
+      font-size: 11px;
+    }
+
+    .memory-rule-actions button[aria-pressed="true"] {
+      background: var(--ui-ok-bg);
+      color: var(--ui-ok);
+      border-color: var(--ui-ok);
+    }
+
+    .memory-add-form {
+      display: grid;
+      grid-template-columns: 1fr auto auto auto;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .memory-add-form input[name="ruleRepo"] {
+      width: 110px;
+    }
+
+    @media (max-width: 520px) {
+      .memory-add-form {
+        grid-template-columns: 1fr 1fr;
+      }
+      .memory-add-form input[name="ruleText"] {
+        grid-column: 1 / -1;
+      }
+      .memory-add-form input[name="ruleRepo"] {
+        width: 100%;
+      }
+      .memory-add-form button[type="submit"] {
+        grid-column: 1 / -1;
+        justify-self: start;
+      }
+    }
+
+    .memory-add-form input,
+    .memory-add-form select {
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      min-width: 0;
+    }
+
+    .memory-empty {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      padding: 6px 2px;
+    }
   </style>
 </head>
 <body>
@@ -1225,6 +1420,17 @@
       <div id="api-notice" class="notice" role="status" hidden></div>
       <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
 
+      <section id="prefs-setup-card" class="prefs-banner" aria-label="Personalize speculative ideas" hidden>
+        <div class="prefs-banner-text">
+          <span class="prefs-banner-title">Personalize speculative ideas</span>
+          <span class="prefs-banner-sub">Pick what work helps you most and what to avoid so scans start sharp.</span>
+        </div>
+        <div class="actions">
+          <button id="btn-open-prefs-setup" class="primary" type="button">Set up</button>
+          <button id="btn-skip-prefs-setup" type="button">Skip</button>
+        </div>
+      </section>
+
       <section aria-label="Speculative proposals">
         <div id="proposals-list" class="list"></div>
       </section>
@@ -1237,6 +1443,63 @@
             <button id="btn-dismiss-all-stale" class="danger" type="button">Dismiss all</button>
           </div>
           <div id="stale-list" class="list"></div>
+        </div>
+      </details>
+
+      <details id="taste-panel" class="panel" data-detail-key="taste-memory">
+        <summary id="taste-summary">Taste &amp; memory</summary>
+        <div class="detail-body">
+          <form id="prefs-form" class="taste-section">
+            <div class="taste-heading-row">
+              <span class="taste-heading">Setup preferences (3 quick picks)</span>
+              <span id="prefs-status" class="mono hiw-muted">Not configured</span>
+            </div>
+            <div class="field">
+              <span>1. Highest-impact speculative work</span>
+              <div id="prefs-focus-chips" class="chip-group" role="group" aria-label="Highest-impact speculative work"></div>
+            </div>
+            <div class="field">
+              <span>2. Avoid proposing</span>
+              <div id="prefs-avoid-chips" class="chip-group" role="group" aria-label="Avoid proposing"></div>
+            </div>
+            <div class="prefs-inputs-grid">
+              <label class="field">
+                3. Priority repos (optional)
+                <input id="pref-focus-repos" name="focusRepos" type="text" placeholder="e.g. agent-skills, turflight" maxlength="200">
+              </label>
+              <label class="field">
+                Ignore repos (optional)
+                <input id="pref-ignore-repos" name="ignoreRepos" type="text" placeholder="e.g. scratch-repo" maxlength="200">
+              </label>
+            </div>
+            <label class="field">
+              Extra guidance (optional)
+              <input id="pref-guidance" name="customGuidance" type="text" placeholder="e.g. Favor fast unit tests on active feature branches" maxlength="200">
+            </label>
+            <div class="actions">
+              <button id="btn-save-prefs" class="primary" type="submit">Save preferences</button>
+            </div>
+          </form>
+
+          <div class="taste-section">
+            <div class="taste-heading-row">
+              <span id="memory-heading" class="taste-heading">Learned taste memory (0/8)</span>
+              <div class="actions">
+                <span id="memory-signal-status" class="mono hiw-muted">0/5 signals to auto-refresh</span>
+                <button id="btn-refresh-memory" type="button">Refresh memory</button>
+              </div>
+            </div>
+            <div id="memory-rules-list" class="memory-rule-list"></div>
+            <form id="memory-add-form" class="memory-add-form">
+              <input id="memory-rule-text" name="ruleText" type="text" placeholder="Add a permanent taste rule..." maxlength="180" required>
+              <select id="memory-rule-kind" name="ruleKind" aria-label="Rule type">
+                <option value="prefer">Prefer</option>
+                <option value="avoid">Avoid</option>
+              </select>
+              <input id="memory-rule-repo" name="ruleRepo" type="text" placeholder="Repo (optional)" maxlength="80">
+              <button id="btn-add-memory-rule" type="submit">Add rule</button>
+            </form>
+          </div>
         </div>
       </details>
 
@@ -1455,7 +1718,7 @@
           <span id="hiw-feedback-pill" class="pill mono">0 up / 0 down · 0 resolved</span>
         </div>
         <p class="hiw-intro">
-          Every thumbs up or down immediately updates the taste profile used by ideation and scoring, nudges your empirical prior, refreshes the next scan context, and blocks downvoted proposals from auto-building. Adopting or discarding a branch settles its rating into long-term calibration.
+          Setup preferences and auto-distilled <strong>Taste memory</strong> rules (refreshed every few ratings or on demand, with Pin and Forget controls) steer both ideation and scoring. Thumbs up/down ratings nudge your empirical prior and block downvoted proposals from auto-building, while adopting or discarding settles calibration.
         </p>
         <div class="hiw-footer">
           <span id="hiw-tokens-pill" class="mono hiw-muted">Speculation tokens today: ~0 / ~400k</span>
@@ -1520,6 +1783,26 @@
     const btnCheckKey = document.getElementById('btn-check-key');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
+    const prefsSetupCard = document.getElementById('prefs-setup-card');
+    const btnOpenPrefsSetup = document.getElementById('btn-open-prefs-setup');
+    const btnSkipPrefsSetup = document.getElementById('btn-skip-prefs-setup');
+    const tastePanel = document.getElementById('taste-panel');
+    const tasteSummary = document.getElementById('taste-summary');
+    const prefsForm = document.getElementById('prefs-form');
+    const prefsStatus = document.getElementById('prefs-status');
+    const prefsFocusChips = document.getElementById('prefs-focus-chips');
+    const prefsAvoidChips = document.getElementById('prefs-avoid-chips');
+    const prefFocusRepos = document.getElementById('pref-focus-repos');
+    const prefIgnoreRepos = document.getElementById('pref-ignore-repos');
+    const prefGuidance = document.getElementById('pref-guidance');
+    const memoryHeading = document.getElementById('memory-heading');
+    const memorySignalStatus = document.getElementById('memory-signal-status');
+    const btnRefreshMemory = document.getElementById('btn-refresh-memory');
+    const memoryRulesList = document.getElementById('memory-rules-list');
+    const memoryAddForm = document.getElementById('memory-add-form');
+    const memoryRuleText = document.getElementById('memory-rule-text');
+    const memoryRuleKind = document.getElementById('memory-rule-kind');
+    const memoryRuleRepo = document.getElementById('memory-rule-repo');
     const proposalsList = document.getElementById('proposals-list');
     const staleSection = document.getElementById('stale-section');
     const staleSummary = document.getElementById('stale-summary');
@@ -1551,7 +1834,27 @@
     let pendingDiscardId = '';
     let feedbackTimer = null;
     let budgetDirty = false;
+    let prefsDirty = false;
+    let memoryDistilling = false;
+    const selectedImpactFocus = new Set();
+    const selectedAvoidWork = new Set();
     const openDetailsKeys = new Set();
+
+    const DEFAULT_PREF_CATALOG = {
+      impactFocus: [
+        { id: 'edge_case_tests', label: 'Regression & edge-case tests' },
+        { id: 'reliability_guards', label: 'Bug & reliability guards' },
+        { id: 'perf_checks', label: 'Performance & frame-budget checks' },
+        { id: 'ui_polish', label: 'UI, layout & accessibility polish' },
+        { id: 'small_refactors', label: 'Small simplification & cleanup' },
+      ],
+      avoidWork: [
+        { id: 'docs_copy', label: 'Docs & copy tweaks' },
+        { id: 'cosmetic_renames', label: 'Cosmetic formatting or renames' },
+        { id: 'speculative_features', label: 'Unrequested new features' },
+        { id: 'dirty_wip', label: 'Touching uncommitted WIP files' },
+      ],
+    };
 
     function setActivePane(pane, { syncUrl = true } = {}) {
       const showHow = pane === 'how-it-works';
@@ -1629,6 +1932,9 @@
 
     for (const input of budgetForm.querySelectorAll('input')) {
       input.addEventListener('input', () => { budgetDirty = true; });
+    }
+    for (const input of prefsForm.querySelectorAll('input')) {
+      input.addEventListener('input', () => { prefsDirty = true; });
     }
 
     function showFeedback(text, isError = false) {
@@ -2034,6 +2340,168 @@
       return el('article', { className: 'stale-card' }, children);
     }
 
+    function renderPreferenceChips(container, options, selectedSet, groupName) {
+      container.replaceChildren();
+      for (const opt of options) {
+        const pressed = selectedSet.has(opt.id);
+        const btn = el('button', {
+          type: 'button',
+          className: 'pref-chip',
+          'data-group': groupName,
+          'data-pref-id': opt.id,
+          'aria-pressed': String(pressed),
+          textContent: opt.label,
+        });
+        btn.addEventListener('click', () => {
+          prefsDirty = true;
+          if (selectedSet.has(opt.id)) selectedSet.delete(opt.id);
+          else selectedSet.add(opt.id);
+          btn.setAttribute('aria-pressed', String(selectedSet.has(opt.id)));
+        });
+        container.append(btn);
+      }
+    }
+
+    function renderTasteMemoryRule(rule) {
+      const tags = [
+        el('span', {
+          className: rule.kind === 'avoid' ? 'pill stale' : 'pill ready',
+          textContent: rule.kind === 'avoid' ? 'Avoid' : 'Prefer',
+        }),
+      ];
+      if (rule.repo) {
+        tags.push(el('span', { className: 'pill mono', textContent: rule.repo }));
+      }
+      if (rule.source === 'manual') {
+        tags.push(el('span', { className: 'pill unscored', textContent: 'manual' }));
+      }
+
+      const btnPin = el('button', {
+        type: 'button',
+        'aria-pressed': String(Boolean(rule.pinned)),
+        textContent: rule.pinned ? 'Pinned' : 'Pin',
+        title: rule.pinned ? 'Unpin rule (allows auto-refresh to replace it)' : 'Pin rule so auto-refresh keeps it',
+      });
+      btnPin.addEventListener('click', async () => {
+        btnPin.disabled = true;
+        try {
+          const res = await postJson(`/api/memory/rules/${encodeURIComponent(rule.id)}/pin`, {
+            pinned: !rule.pinned,
+          });
+          if (res.view) renderView(res.view);
+          showFeedback(res.rule?.pinned ? 'Rule pinned' : 'Rule unpinned');
+        } catch (err) {
+          showFeedback(err.message || 'Failed to update rule', true);
+        } finally {
+          btnPin.disabled = false;
+        }
+      });
+
+      const btnForget = el('button', {
+        type: 'button',
+        className: 'danger',
+        textContent: 'Forget',
+      });
+      btnForget.addEventListener('click', async () => {
+        btnForget.disabled = true;
+        try {
+          const res = await postJson(`/api/memory/rules/${encodeURIComponent(rule.id)}/forget`, {});
+          if (res.view) renderView(res.view);
+          showFeedback('Forgot taste memory rule');
+        } catch (err) {
+          showFeedback(err.message || 'Failed to remove rule', true);
+        } finally {
+          btnForget.disabled = false;
+        }
+      });
+
+      return el('div', { className: 'memory-rule' }, [
+        el('div', { className: 'memory-rule-head' }, [
+          el('div', { className: 'memory-rule-tags' }, tags),
+          el('div', { className: 'memory-rule-actions' }, [btnPin, btnForget]),
+        ]),
+        el('p', { className: 'memory-rule-text', textContent: rule.text }),
+      ]);
+    }
+
+    function renderTasteAndMemory(view) {
+      const prefs = view.preferences || {};
+      const catalog = view.preferenceCatalog || DEFAULT_PREF_CATALOG;
+      const mem = view.tasteMemory || {};
+      const rules = Array.isArray(mem.rules) ? mem.rules : [];
+
+      const showBanner = Boolean(view.decisionsConfigured && !prefs.configured && !prefs.dismissedSetup);
+      prefsSetupCard.hidden = !showBanner;
+
+      tasteSummary.textContent =
+        rules.length > 0 ? `Taste & memory (${rules.length} rule${rules.length === 1 ? '' : 's'})` : 'Taste & memory';
+      prefsStatus.textContent = prefs.configured
+        ? 'Configured'
+        : prefs.dismissedSetup
+          ? 'Skipped'
+          : 'Not configured';
+
+      if (!prefsDirty) {
+        selectedImpactFocus.clear();
+        for (const id of prefs.impactFocus || []) selectedImpactFocus.add(id);
+        selectedAvoidWork.clear();
+        for (const id of prefs.avoidWork || []) selectedAvoidWork.add(id);
+        renderPreferenceChips(prefsFocusChips, catalog.impactFocus || DEFAULT_PREF_CATALOG.impactFocus, selectedImpactFocus, 'focus');
+        renderPreferenceChips(prefsAvoidChips, catalog.avoidWork || DEFAULT_PREF_CATALOG.avoidWork, selectedAvoidWork, 'avoid');
+        prefFocusRepos.value = (prefs.focusRepos || []).join(', ');
+        prefIgnoreRepos.value = (prefs.ignoreRepos || []).join(', ');
+        prefGuidance.value = prefs.customGuidance || '';
+        if (Array.isArray(view.knownRepos) && view.knownRepos.length > 0) {
+          prefFocusRepos.placeholder = `e.g. ${view.knownRepos.slice(0, 3).join(', ')}`;
+        }
+      }
+
+      const maxRules = Number(mem.maxRules ?? 8);
+      const every = Number(mem.autoDistillEvery ?? 5);
+      const since = Number(mem.signalsSinceDistill ?? 0);
+      const pinnedCount = rules.filter((r) => r.pinned).length;
+      const slotsFull = pinnedCount >= maxRules;
+      memoryHeading.textContent = `Learned taste memory (${rules.length}/${maxRules})`;
+      if (slotsFull) {
+        memorySignalStatus.textContent = `All ${maxRules} slots pinned`;
+      } else if (since >= every) {
+        memorySignalStatus.textContent = 'Auto-refresh ready on next scan';
+      } else if (since === 0 && prefs.configured) {
+        memorySignalStatus.textContent = `0/${every} signals · can refresh from prefs`;
+      } else {
+        memorySignalStatus.textContent = `${since}/${every} signals to auto-refresh`;
+      }
+      btnRefreshMemory.disabled = memoryDistilling || !view.decisionsConfigured || slotsFull;
+      btnRefreshMemory.title = slotsFull
+        ? `All ${maxRules} taste memory slots are pinned. Unpin or forget a rule first.`
+        : 'Distill taste rules from ratings, outcomes, and setup preferences';
+      const btnAddRule = document.getElementById('btn-add-memory-rule');
+      if (btnAddRule) {
+        btnAddRule.disabled = slotsFull;
+        btnAddRule.title = slotsFull
+          ? `All ${maxRules} taste memory slots are pinned. Unpin or forget a rule first.`
+          : 'Add a permanent pinned taste rule';
+      }
+      memoryRuleText.placeholder = slotsFull
+        ? `All ${maxRules} slots pinned (unpin or forget a rule first)`
+        : 'Add a permanent taste rule...';
+
+      memoryRulesList.replaceChildren();
+      if (rules.length === 0) {
+        memoryRulesList.append(
+          el('div', {
+            className: 'memory-empty',
+            textContent:
+              'No learned rules yet. Rate proposals with thumbs up/down, save preferences, or add a permanent rule below.',
+          }),
+        );
+      } else {
+        for (const rule of rules) {
+          memoryRulesList.append(renderTasteMemoryRule(rule));
+        }
+      }
+    }
+
     function renderView(view) {
       if (!view) return;
       currentView = view;
@@ -2179,6 +2647,8 @@
         resolvedSection.hidden = true;
       }
 
+      renderTasteAndMemory(view);
+
       // Sync live pipeline telemetry inside the How it works pane
       updateHowItWorksLive(view);
     }
@@ -2224,8 +2694,10 @@
       hiwCountProposed.textContent = `${proposedCount} right now`;
       hiwCountStale.textContent = `${staleCount} right now`;
       hiwCountDropped.textContent = `${droppedRemembered} remembered`;
+      const memRules = Array.isArray(view.tasteMemory?.rules) ? view.tasteMemory.rules : [];
+      const pinnedRules = memRules.filter((r) => r.pinned).length;
       hiwFeedbackPill.textContent =
-        `${stats.thumbsUp ?? 0} up / ${stats.thumbsDown ?? 0} down · ${cal.resolved ?? 0} resolved`;
+        `${stats.thumbsUp ?? 0} up / ${stats.thumbsDown ?? 0} down · ${memRules.length} rule${memRules.length === 1 ? '' : 's'}${pinnedRules > 0 ? ` (${pinnedRules} pinned)` : ''} · ${cal.resolved ?? 0} resolved`;
       hiwTokensPill.textContent =
         `Speculation tokens today: ${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)}${liveSuffix}`;
 
@@ -2512,6 +2984,99 @@
         btnScan.textContent = prevText;
         btnScan.disabled = false;
         updateHowItWorksLive(currentView);
+      }
+    });
+
+    btnOpenPrefsSetup.addEventListener('click', () => {
+      tastePanel.open = true;
+      openDetailsKeys.add('taste-memory');
+      tastePanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+
+    btnSkipPrefsSetup.addEventListener('click', async () => {
+      btnSkipPrefsSetup.disabled = true;
+      try {
+        const res = await postJson('/api/preferences', { dismissedSetup: true });
+        if (res.view) renderView(res.view);
+        showFeedback('Setup skipped. You can configure preferences anytime under Taste & memory.');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to skip setup', true);
+      } finally {
+        btnSkipPrefsSetup.disabled = false;
+      }
+    });
+
+    prefsForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('btn-save-prefs');
+      btn.disabled = true;
+      const splitCsv = (s) =>
+        String(s || '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+      try {
+        const res = await postJson('/api/preferences', {
+          configured: true,
+          impactFocus: Array.from(selectedImpactFocus),
+          avoidWork: Array.from(selectedAvoidWork),
+          focusRepos: splitCsv(prefFocusRepos.value),
+          ignoreRepos: splitCsv(prefIgnoreRepos.value),
+          customGuidance: prefGuidance.value.trim(),
+        });
+        prefsDirty = false;
+        if (res.view) renderView(res.view);
+        showFeedback('Preferences saved. Next scan will use your focus and avoids.');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to save preferences', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    btnRefreshMemory.addEventListener('click', async () => {
+      memoryDistilling = true;
+      btnRefreshMemory.disabled = true;
+      const prevText = btnRefreshMemory.textContent;
+      btnRefreshMemory.textContent = 'Refreshing...';
+      scheduleNextPoll(750);
+      try {
+        const res = await postJson('/api/memory/distill', {});
+        if (res.view) renderView(res.view);
+        showFeedback(`Taste memory refreshed (${res.rules?.length ?? 0} rules)`);
+      } catch (err) {
+        showFeedback(err.message || 'Failed to refresh taste memory', true);
+      } finally {
+        memoryDistilling = false;
+        btnRefreshMemory.textContent = prevText;
+        const curRules = currentView?.tasteMemory?.rules || [];
+        const curMax = Number(currentView?.tasteMemory?.maxRules ?? 8);
+        const curSlotsFull = curRules.filter((r) => r.pinned).length >= curMax;
+        btnRefreshMemory.disabled = !currentView?.decisionsConfigured || curSlotsFull;
+      }
+    });
+
+    memoryAddForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('btn-add-memory-rule');
+      const text = memoryRuleText.value.trim();
+      if (!text) return;
+      btn.disabled = true;
+      try {
+        const res = await postJson('/api/memory/rules', {
+          text,
+          kind: memoryRuleKind.value === 'avoid' ? 'avoid' : 'prefer',
+          repo: memoryRuleRepo.value.trim(),
+          pinned: true,
+        });
+        memoryRuleText.value = '';
+        memoryRuleRepo.value = '';
+        if (res.view) renderView(res.view);
+        showFeedback('Added pinned taste rule');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to add rule', true);
+      } finally {
+        btn.disabled = false;
       }
     });
 

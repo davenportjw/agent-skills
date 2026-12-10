@@ -18,6 +18,10 @@ import {
   resolveDecisionsAuth,
 } from './decisions-client.mjs';
 import { isNonBuildableGitAction, makeCandidate } from './harvester.mjs';
+import { AVOID_WORK_OPTIONS, IMPACT_FOCUS_OPTIONS } from './ledger.mjs';
+
+const IMPACT_LABEL_BY_ID = new Map(IMPACT_FOCUS_OPTIONS.map((o) => [o.id, o.label]));
+const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label]));
 
 export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_IDEATOR_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
@@ -266,6 +270,46 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
     sections.push(
       `## Current Active Proposals (Reduce Pass: Flag Stale, Shipped, or Superseded Ideas)\n${activeLines.join('\n')}`,
     );
+  }
+
+  const prefs = options.historySummary?.preferences || {};
+  const tasteRules = Array.isArray(options.historySummary?.tasteRules)
+    ? options.historySummary.tasteRules.slice(0, 10)
+    : [];
+  const prefLines = [];
+  if (Array.isArray(prefs.impactFocus) && prefs.impactFocus.length > 0) {
+    prefLines.push(
+      `Highest-impact work to prioritize: ${prefs.impactFocus
+        .map((id) => IMPACT_LABEL_BY_ID.get(id) || id)
+        .join(', ')}`,
+    );
+  }
+  if (Array.isArray(prefs.avoidWork) && prefs.avoidWork.length > 0) {
+    prefLines.push(
+      `Work types to avoid proposing: ${prefs.avoidWork
+        .map((id) => AVOID_LABEL_BY_ID.get(id) || id)
+        .join(', ')}`,
+    );
+  }
+  if (Array.isArray(prefs.focusRepos) && prefs.focusRepos.length > 0) {
+    prefLines.push(`Priority repositories: ${prefs.focusRepos.join(', ')}`);
+  }
+  if (Array.isArray(prefs.ignoreRepos) && prefs.ignoreRepos.length > 0) {
+    prefLines.push(`Ignored repositories (never propose for these): ${prefs.ignoreRepos.join(', ')}`);
+  }
+  if (typeof prefs.customGuidance === 'string' && prefs.customGuidance.trim()) {
+    prefLines.push(`Developer guidance: ${scrubSecrets(prefs.customGuidance.trim())}`);
+  }
+  if (tasteRules.length > 0) {
+    prefLines.push('Learned taste memory rules (follow these consistently):');
+    for (const r of tasteRules) {
+      const repoTag = r.repo ? ` [${r.repo}]` : '';
+      const pinTag = r.pinned ? ' [pinned]' : '';
+      prefLines.push(`- (${r.kind === 'avoid' ? 'avoid' : 'prefer'}${repoTag}${pinTag}) ${scrubSecrets(r.text)}`);
+    }
+  }
+  if (prefLines.length > 0) {
+    sections.push(`## Developer Preferences & Learned Taste Memory\n${prefLines.join('\n')}`);
   }
 
   const recentUpvoted = Array.isArray(options.historySummary?.recentUpvoted)
@@ -773,6 +817,317 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
         : `Gemini Ideator request failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
       ideas: [],
       staleReviews: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const TASTE_DISTILL_SCHEMA = {
+  type: 'object',
+  properties: {
+    rules: {
+      type: 'array',
+      maxItems: 8,
+      items: {
+        type: 'object',
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['prefer', 'avoid'],
+            description: 'Whether future speculative scans should prefer or avoid this pattern.',
+          },
+          repo: {
+            type: 'string',
+            description: 'Exact repository name if repo-specific, or empty string for a global preference rule.',
+          },
+          text: {
+            type: 'string',
+            description: 'Concise 8-24 word plain-English preference rule grounded directly in the developer history.',
+          },
+        },
+        required: ['kind', 'text'],
+      },
+    },
+  },
+  required: ['rules'],
+};
+
+/**
+ * Builds a compact, secret-scrubbed Interactions API payload to distill developer
+ * ratings, adopt/discard history, and setup preferences into durable taste rules.
+ */
+export function buildTasteDistillRequest(context = {}, options = {}) {
+  const model = options.model || DEFAULT_IDEATOR_MODEL;
+  const thinkingLevel = String(options.thinkingLevel || 'low').trim().toLowerCase();
+  const maxNewRules = Math.max(1, Math.min(8, Number(options.maxNewRules ?? 6)));
+  const prefs = context.preferences || {};
+  const pinnedRules = Array.isArray(context.pinnedRules) ? context.pinnedRules : [];
+  const ratings = Array.isArray(context.ratings) ? context.ratings.slice(-25) : [];
+  const history = Array.isArray(context.history) ? context.history.slice(-25) : [];
+
+  const blocks = [];
+  const prefParts = [];
+  if (prefs.impactFocus?.length) {
+    prefParts.push(`Prioritize: ${prefs.impactFocus.map((id) => IMPACT_LABEL_BY_ID.get(id) || id).join(', ')}`);
+  }
+  if (prefs.avoidWork?.length) {
+    prefParts.push(`Avoid: ${prefs.avoidWork.map((id) => AVOID_LABEL_BY_ID.get(id) || id).join(', ')}`);
+  }
+  if (prefs.focusRepos?.length) prefParts.push(`Focus repos: ${prefs.focusRepos.join(', ')}`);
+  if (prefs.ignoreRepos?.length) prefParts.push(`Ignore repos: ${prefs.ignoreRepos.join(', ')}`);
+  if (prefs.customGuidance) prefParts.push(`Custom guidance: ${scrubSecrets(prefs.customGuidance)}`);
+  if (prefParts.length > 0) {
+    blocks.push(`## Explicit Setup Preferences\n${prefParts.join('\n')}`);
+  }
+
+  if (pinnedRules.length > 0) {
+    blocks.push(
+      `## Existing Pinned Rules (Already Locked — Do Not Duplicate or Contradict)\n${pinnedRules
+        .map((r) => `- (${r.kind}${r.repo ? `, ${r.repo}` : ''}) ${scrubSecrets(r.text)}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (ratings.length > 0) {
+    blocks.push(
+      `## Developer Thumbs Up / Down Ratings\n${ratings
+        .map((r) => {
+          const meta = [r.repoName, r.angle].filter(Boolean).join(', ');
+          const note = r.note ? ` — note: ${scrubSecrets(r.note)}` : '';
+          return `- [${r.rating === 'up' ? 'THUMBS UP' : 'THUMBS DOWN'}] ${scrubSecrets(r.title)}${meta ? ` (${meta})` : ''}${note}`;
+        })
+        .join('\n')}`,
+    );
+  }
+
+  if (history.length > 0) {
+    blocks.push(
+      `## Branch Outcomes (Adopt / Steer / Discard / Flush)\n${history
+        .map((h) => {
+          const reason = h.reason ? ` — ${scrubSecrets(h.reason)}` : '';
+          return `- [${String(h.outcome || '').toUpperCase()}] ${scrubSecrets(h.title)}${h.repoName ? ` (${h.repoName})` : ''}${reason}`;
+        })
+        .join('\n')}`,
+    );
+  }
+
+  blocks.push(
+    [
+      '## Task',
+      `Distill the developer's durable speculative-work preferences into up to ${maxNewRules} crisp, plain-English rules (8-24 words each).`,
+      '- Synthesize recurring themes (what concrete work they adopt or upvote, what noise they discard or downvote, and any clear per-repo patterns).',
+      '- Do NOT repeat or contradict Existing Pinned Rules.',
+      '- Avoid quoting raw file paths, commit SHAs, or secrets.',
+      '- Return fewer rules (or an empty array) if there is not enough consistent evidence.',
+    ].join('\n'),
+  );
+
+  return {
+    model,
+    system_instruction:
+      'You distill coding-agent feedback history into a compact, actionable taste profile. Return strictly valid JSON matching the schema.',
+    input: blocks.join('\n\n'),
+    store: false,
+    ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: TASTE_DISTILL_SCHEMA,
+    },
+  };
+}
+
+export function parseTasteDistillResponse(body) {
+  if (!body || typeof body !== 'object') {
+    throw new Error('Malformed Taste Memory response: empty body');
+  }
+  let rawText = '';
+  if (Array.isArray(body.steps)) {
+    for (let i = body.steps.length - 1; i >= 0; i -= 1) {
+      const step = body.steps[i];
+      if (!step || (step.type && step.type !== 'model_output')) continue;
+      if (Array.isArray(step.content)) {
+        const joined = step.content
+          .filter((p) => p && typeof p.text === 'string')
+          .map((p) => p.text)
+          .join('');
+        if (joined.trim()) {
+          rawText = joined.trim();
+          break;
+        }
+      }
+    }
+  }
+  if (!rawText && Array.isArray(body.outputs)) {
+    rawText = body.outputs
+      .filter((o) => o && typeof o.text === 'string')
+      .map((o) => o.text)
+      .join('')
+      .trim();
+  }
+  if (!rawText) {
+    throw new Error('Malformed Taste Memory response: missing text output');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Malformed Taste Memory response: output is not valid JSON (${rawText.slice(0, 120)})`);
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.rules)) {
+    throw new Error('Malformed Taste Memory response: missing rules array');
+  }
+  const usage = body.usage || {};
+  return {
+    model: body.model || DEFAULT_IDEATOR_MODEL,
+    rawText,
+    rules: parsed.rules
+      .filter((r) => r && typeof r.text === 'string' && r.text.trim().length >= 6)
+      .slice(0, 8)
+      .map((r) => ({
+        kind: r.kind === 'avoid' ? 'avoid' : 'prefer',
+        repo: typeof r.repo === 'string' ? r.repo.trim().slice(0, 80) : '',
+        text: scrubSecrets(String(r.text).replace(/\s*[—–]\s*/g, ', ').replace(/\s+/g, ' ').trim()).slice(0, 180),
+      })),
+    usage: {
+      inputTokens: Number(usage.total_input_tokens ?? usage.input_tokens ?? usage.totalInputTokens ?? 0),
+      outputTokens: Number(usage.total_output_tokens ?? usage.output_tokens ?? usage.totalOutputTokens ?? 0),
+    },
+  };
+}
+
+/**
+ * Runs a compact Interactions API pass (`gemini-4-hydrogen`, `store: false`) to
+ * distill developer ratings, outcomes, and setup preferences into durable taste rules.
+ * Fails closed cleanly without fabricating rules.
+ */
+export async function distillTasteMemory(context = {}, options = {}) {
+  const ideatorConfig = options.ideatorConfig || {};
+  const decisionsConfig = options.decisionsConfig || {};
+  const env = options.env || process.env;
+
+  if (ideatorConfig.enabled === false) {
+    return { ok: false, status: 'disabled', error: 'Ideation engine is disabled in config.', rules: [], usage: { inputTokens: 0, outputTokens: 0 } };
+  }
+
+  const hasSignals =
+    (Array.isArray(context.ratings) && context.ratings.length > 0) ||
+    (Array.isArray(context.history) && context.history.length > 0) ||
+    Boolean(context.preferences?.impactFocus?.length) ||
+    Boolean(context.preferences?.avoidWork?.length) ||
+    Boolean(context.preferences?.customGuidance);
+  if (!hasSignals) {
+    return {
+      ok: false,
+      status: 'no_signals',
+      error: 'Rate a few proposals or save setup preferences before refreshing taste memory.',
+      rules: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
+  if (!auth.apiKey) {
+    return {
+      ok: false,
+      status: 'unconfigured',
+      error: formatUnconfiguredDecisionsError(auth.keychainService),
+      rules: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return {
+      ok: false,
+      status: 'error',
+      error: 'Global fetch is unavailable in this Node runtime.',
+      rules: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const baseUrl = String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
+  const model = String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
+  const timeoutMs = Number(ideatorConfig.timeoutMs) || 35000;
+  const thinkingLevel = options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'low';
+  const payload = buildTasteDistillRequest(context, {
+    model,
+    thinkingLevel,
+    maxNewRules: options.maxNewRules ?? 6,
+  });
+  const estimatedInputTokens = estimateTokensFromText(`${payload.system_instruction}\n${payload.input}`);
+  if (typeof options.onProgress === 'function') {
+    try {
+      options.onProgress({ phase: 'distilling', approxTokens: estimatedInputTokens });
+    } catch {
+      // ignore
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+  try {
+    const res = await fetchFn(baseUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': auth.apiKey,
+        'Api-Revision': DEFAULT_API_REVISION,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try {
+      parsedBody = text ? JSON.parse(text) : null;
+    } catch {
+      parsedBody = null;
+    }
+    if (!res.ok) {
+      const msg = redactSecret(
+        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
+        auth.apiKey,
+      );
+      return {
+        ok: false,
+        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
+        error: `Taste memory distillation failed (${res.status}): ${msg}`,
+        rules: [],
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    }
+    const decoded = parseTasteDistillResponse(parsedBody);
+    const usage =
+      decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
+        ? decoded.usage
+        : {
+            inputTokens: estimatedInputTokens,
+            outputTokens: estimateTokensFromText(decoded.rawText),
+            estimated: true,
+          };
+    return {
+      ok: true,
+      status: 'ok',
+      model: decoded.model,
+      latencyMs: Math.round(Date.now() - started),
+      rules: decoded.rules,
+      usage,
+    };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: isAbort ? 'timeout' : 'network_error',
+      error: isAbort
+        ? `Taste memory distillation timed out after ${timeoutMs}ms`
+        : `Taste memory distillation failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
+      rules: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   } finally {

@@ -798,3 +798,45 @@ test('Thumbs up/down ratings feed Decisions prompt feedback block, unsettled emp
   assert.equal(gatedDown.action, 'propose');
   assert.match(gatedDown.reason, /downvoted/i);
 });
+
+test('Setup preferences and learned Taste Memory rules feed Decisions prompt and scrub secrets', () => {
+  const req = buildDecisionRequest(SAMPLE_CANDIDATE, {
+    preferences: {
+      configured: true,
+      impactFocus: ['edge_case_tests', 'reliability_guards'],
+      avoidWork: ['docs_copy'],
+      focusRepos: ['agent-skills'],
+      ignoreRepos: ['scratch-repo'],
+      customGuidance: 'Keep token AIzaSyPrefSecretLeak1234567890 out and favor branch tests.',
+    },
+    tasteRules: [
+      {
+        kind: 'prefer',
+        repo: 'agent-skills',
+        text: 'Favor focused regression tests over broad refactors.',
+        pinned: true,
+      },
+      {
+        kind: 'avoid',
+        repo: '',
+        text: 'Avoid doc tweaks containing Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.a.b.',
+        pinned: false,
+      },
+    ],
+    recentUpvoted: [
+      { title: 'Add ETag test', repoName: 'agent-skills', angle: 'branch_momentum', note: 'Key ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234' },
+    ],
+  });
+  assert.equal(req.input.length, 2);
+  const fbText = req.input[1].text;
+  assert.match(fbText, /Regression & edge-case tests/);
+  assert.match(fbText, /Docs & copy tweaks/);
+  assert.match(fbText, /Priority repos: agent-skills/);
+  assert.match(fbText, /Ignored repos \(should skip\): scratch-repo/);
+  assert.match(fbText, /Learned developer taste memory rules:/);
+  assert.match(fbText, /Favor focused regression tests/);
+  assert.equal(fbText.includes('AIzaSyPrefSecretLeak1234567890'), false);
+  assert.equal(fbText.includes('ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234'), false);
+  assert.equal(fbText.includes('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'), false);
+  assert.match(fbText, /\[REDACTED\]/);
+});

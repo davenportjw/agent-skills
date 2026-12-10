@@ -561,6 +561,38 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
   };
 }
 
+const FEEDBACK_SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bsk-(?:proj-|live-|test-)?[0-9A-Za-z_-]{20,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b/g,
+  /\bgithub_pat_[0-9A-Za-z_]{20,}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi,
+];
+
+function scrubFeedbackText(text) {
+  let out = String(text || '');
+  for (const re of FEEDBACK_SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    out = out.replace(re, '[REDACTED]');
+  }
+  return out;
+}
+
+const PREF_LABELS = {
+  edge_case_tests: 'Regression & edge-case tests',
+  reliability_guards: 'Bug & reliability guards',
+  perf_checks: 'Performance & frame-budget checks',
+  ui_polish: 'UI, layout & accessibility polish',
+  small_refactors: 'Small simplification & cleanup',
+  docs_copy: 'Docs & copy tweaks',
+  cosmetic_renames: 'Cosmetic formatting or renames',
+  speculative_features: 'Unrequested new features',
+  dirty_wip: 'Touching uncommitted WIP files',
+};
+
 function buildFeedbackBlock(historySummary = {}) {
   const adopted = Number(historySummary.adopted) || 0;
   const discarded = Number(historySummary.discarded) || 0;
@@ -581,6 +613,16 @@ function buildFeedbackBlock(historySummary = {}) {
           .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
           .slice(0, 5)
       : [];
+  const prefs = historySummary.preferences || {};
+  const tasteRules = Array.isArray(historySummary.tasteRules)
+    ? historySummary.tasteRules.slice(0, 8)
+    : [];
+  const hasPrefs =
+    Boolean(prefs.impactFocus?.length) ||
+    Boolean(prefs.avoidWork?.length) ||
+    Boolean(prefs.focusRepos?.length) ||
+    Boolean(prefs.ignoreRepos?.length) ||
+    Boolean(typeof prefs.customGuidance === 'string' && prefs.customGuidance.trim());
 
   if (
     adopted === 0 &&
@@ -589,14 +631,51 @@ function buildFeedbackBlock(historySummary = {}) {
     thumbsDown === 0 &&
     recentRejects.length === 0 &&
     recentUpvoted.length === 0 &&
-    recentDownvoted.length === 0
+    recentDownvoted.length === 0 &&
+    !hasPrefs &&
+    tasteRules.length === 0
   ) {
     return '';
   }
 
-  const lines = [
-    `Developer calibration history: adopted=${adopted}, discarded=${discarded}, thumbs_up=${thumbsUp}, thumbs_down=${thumbsDown}.`,
-  ];
+  const lines = [];
+  if (hasPrefs) {
+    if (prefs.impactFocus?.length) {
+      lines.push(
+        `Developer impact priorities (favor higher P(adopt)): ${prefs.impactFocus
+          .map((id) => PREF_LABELS[id] || id)
+          .join(', ')}.`,
+      );
+    }
+    if (prefs.avoidWork?.length) {
+      lines.push(
+        `Developer hard avoids (lower P(adopt) / prefer skip): ${prefs.avoidWork
+          .map((id) => PREF_LABELS[id] || id)
+          .join(', ')}.`,
+      );
+    }
+    if (prefs.focusRepos?.length) {
+      lines.push(`Priority repos: ${prefs.focusRepos.join(', ')}.`);
+    }
+    if (prefs.ignoreRepos?.length) {
+      lines.push(`Ignored repos (should skip): ${prefs.ignoreRepos.join(', ')}.`);
+    }
+    if (typeof prefs.customGuidance === 'string' && prefs.customGuidance.trim()) {
+      lines.push(`Developer guidance: ${scrubFeedbackText(prefs.customGuidance.trim())}`);
+    }
+  }
+  if (tasteRules.length > 0) {
+    lines.push('Learned developer taste memory rules:');
+    for (const r of tasteRules) {
+      const scope = r.repo ? ` [${r.repo}]` : '';
+      lines.push(`- (${r.kind === 'avoid' ? 'avoid' : 'prefer'}${scope}) ${scrubFeedbackText(r.text)}`);
+    }
+  }
+  if (adopted > 0 || discarded > 0 || thumbsUp > 0 || thumbsDown > 0 || recentRejects.length > 0 || recentUpvoted.length > 0 || recentDownvoted.length > 0) {
+    lines.push(
+      `Developer calibration history: adopted=${adopted}, discarded=${discarded}, thumbs_up=${thumbsUp}, thumbs_down=${thumbsDown}.`,
+    );
+  }
   if (anglePrefs.length > 0) {
     lines.push(
       `Angle preferences: ${anglePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}.`,
@@ -606,20 +685,24 @@ function buildFeedbackBlock(historySummary = {}) {
     lines.push('Proposals the developer explicitly upvoted (favor similar value, scope, and clarity):');
     for (const r of recentUpvoted) {
       const ctx = [r.repoName, r.angle].filter(Boolean).join(', ');
-      lines.push(`- ${r.title}${ctx ? ` [${ctx}]` : ''}${r.note ? ` (note: ${r.note})` : ''}`);
+      lines.push(
+        `- ${scrubFeedbackText(r.title)}${ctx ? ` [${ctx}]` : ''}${r.note ? ` (note: ${scrubFeedbackText(r.note)})` : ''}`,
+      );
     }
   }
   if (recentDownvoted.length > 0) {
     lines.push('Proposals the developer explicitly downvoted (lower P(adopt) and avoid similar patterns):');
     for (const r of recentDownvoted) {
       const ctx = [r.repoName, r.angle].filter(Boolean).join(', ');
-      lines.push(`- ${r.title}${ctx ? ` [${ctx}]` : ''}${r.note ? ` (note: ${r.note})` : ''}`);
+      lines.push(
+        `- ${scrubFeedbackText(r.title)}${ctx ? ` [${ctx}]` : ''}${r.note ? ` (note: ${scrubFeedbackText(r.note)})` : ''}`,
+      );
     }
   }
   if (recentRejects.length > 0) {
     lines.push('Recently discarded proposals (avoid repeating similar noise):');
     for (const r of recentRejects) {
-      lines.push(`- ${r.title}${r.reason ? ` (reason: ${r.reason})` : ''}`);
+      lines.push(`- ${scrubFeedbackText(r.title)}${r.reason ? ` (reason: ${scrubFeedbackText(r.reason)})` : ''}`);
     }
   }
   return lines.join('\n');

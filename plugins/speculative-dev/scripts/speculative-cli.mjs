@@ -16,6 +16,8 @@
  *   adopt <id> [--reason "..."]                    Adopt proposal and update calibration
  *   discard <id> [--reason "..."]                  Discard proposal + remove isolated worktree
  *   rate <id> <up|down|clear> [--note "..."]       Rate proposal to train ideation & decision scoring
+ *   prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (impact focus, avoids, repos)
+ *   memory [list|distill|add|pin|unpin|forget]     Inspect, refresh, pin, or forget learned taste memory rules
  *   restore <id>                                   Restore a stale proposal back to active inbox
  *   dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review
  *   stats                                          Show empirical calibration & token ROI
@@ -44,16 +46,21 @@ import {
   readState,
 } from './ledger.mjs';
 import {
+  addMemoryRule,
   adoptProposal,
   discardProposal,
   dismissAllStaleProposals,
   flushWorktreeForProposal,
+  forgetMemoryRule,
   launchSpeculativeBuild,
+  pinMemoryRule,
   rateProposal,
+  refreshTasteMemory,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
   updateSpeculativeBudget,
+  updateSpeculativePreferences,
 } from './runner.mjs';
 import { createSpeculativeServer } from './speculative-server.mjs';
 
@@ -68,7 +75,7 @@ export function parseArgs(argv = []) {
     }
     const key = arg.slice(2);
     if (
-      ['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'rescore', 'verify', 'help'].includes(key)
+      ['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'rescore', 'skip', 'verify', 'help'].includes(key)
     ) {
       flags[key] = true;
       continue;
@@ -141,6 +148,12 @@ function printStatus(view) {
     `Daily budget: builds ${b.buildsUsed}/${b.buildsCap}, decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
   ];
+  const mem = view.tasteMemory || {};
+  const rulesCount = Array.isArray(mem.rules) ? mem.rules.length : 0;
+  const pinnedCount = Array.isArray(mem.rules) ? mem.rules.filter((r) => r.pinned).length : 0;
+  lines.push(
+    `Taste memory: ${rulesCount}/${mem.maxRules ?? 8} rules (${pinnedCount} pinned), ${mem.signalsSinceDistill ?? 0}/${mem.autoDistillEvery ?? 5} signals to auto-refresh`,
+  );
   if (view.lastScanAt) {
     lines.push(`Last scan: ${view.lastScanAt} (${view.lastScanStatus})`);
   }
@@ -289,6 +302,9 @@ function usageText() {
     '  adopt <id> [--reason "..."]                    Adopt proposal and log calibration win',
     '  discard <id> [--reason "..."]                  Discard proposal and clean up worktree',
     '  rate <id> <up|down|clear> [--note "..."]       Rate proposal to tune ideation & decision scoring',
+    '  prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (repos, focus, avoids)',
+    '        [--focus-repos r1,r2] [--ignore-repos r3] [--guidance "..."] [--skip]',
+    '  memory [list|distill|add|pin|unpin|forget]     Manage auto-distilled & pinned taste memory rules',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  stats                                          Show empirical hit rate and token ROI',
@@ -863,6 +879,193 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       );
     }
     return 0;
+  }
+
+  if (command === 'prefs') {
+    const sub = args[0] || 'show';
+    const hasSetFlags =
+      flags.focus !== undefined ||
+      flags.avoid !== undefined ||
+      flags['focus-repos'] !== undefined ||
+      flags['ignore-repos'] !== undefined ||
+      flags.guidance !== undefined ||
+      flags.skip === true;
+
+    if (sub === 'show' && !hasSetFlags) {
+      const { view } = getView();
+      if (!flags.quiet) {
+        const p = view.preferences || {};
+        out(
+          flags.json
+            ? JSON.stringify({ preferences: p, catalog: view.preferenceCatalog }, null, 2)
+            : [
+                `Preferences (${p.configured ? 'configured' : p.dismissedSetup ? 'skipped' : 'not configured'})`,
+                `  Focus: ${p.impactFocus?.length ? p.impactFocus.join(', ') : '(all)'}`,
+                `  Avoid: ${p.avoidWork?.length ? p.avoidWork.join(', ') : '(none)'}`,
+                `  Focus repos: ${p.focusRepos?.length ? p.focusRepos.join(', ') : '(all active)'}`,
+                `  Ignore repos: ${p.ignoreRepos?.length ? p.ignoreRepos.join(', ') : '(none)'}`,
+                ...(p.customGuidance ? [`  Guidance: ${p.customGuidance}`] : []),
+              ].join('\n'),
+        );
+      }
+      return 0;
+    }
+
+    if (sub !== 'set' && !hasSetFlags) {
+      errOut(`Unknown prefs subcommand "${sub}". Expected: show or set.`);
+      return 1;
+    }
+
+    const splitCsv = (val) =>
+      typeof val === 'string'
+        ? val
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+    const patch = {};
+    if (flags.skip) {
+      patch.dismissedSetup = true;
+    }
+    if (flags.focus !== undefined) patch.impactFocus = splitCsv(flags.focus);
+    if (flags.avoid !== undefined) patch.avoidWork = splitCsv(flags.avoid);
+    if (flags['focus-repos'] !== undefined) patch.focusRepos = splitCsv(flags['focus-repos']);
+    if (flags['ignore-repos'] !== undefined) patch.ignoreRepos = splitCsv(flags['ignore-repos']);
+    if (flags.guidance !== undefined) patch.customGuidance = String(flags.guidance || '');
+
+    const res = updateSpeculativePreferences(patch, runnerOpts);
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify({ ok: true, preferences: res.preferences }, null, 2)
+          : flags.skip && !res.preferences.configured
+            ? 'Setup preferences skipped.'
+            : `Saved preferences (focus=${res.preferences.impactFocus.join(',') || 'all'}, avoid=${res.preferences.avoidWork.join(',') || 'none'}).`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'memory') {
+    const sub = args[0] || 'list';
+    if (sub === 'list') {
+      const { view } = getView();
+      const mem = view.tasteMemory || {};
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(JSON.stringify(mem, null, 2));
+        } else {
+          const lines = [
+            `Taste Memory (${mem.rules?.length ?? 0}/${mem.maxRules ?? 8} rules, ${mem.signalsSinceDistill ?? 0}/${mem.autoDistillEvery ?? 5} signals to auto-refresh)`,
+          ];
+          if (!mem.rules?.length) {
+            lines.push('  (no learned rules yet — rate proposals or run "memory distill" / "memory add")');
+          } else {
+            for (const r of mem.rules) {
+              const tags = [r.kind, r.repo, r.pinned ? 'pinned' : 'auto'].filter(Boolean).join(', ');
+              lines.push(`  ${r.id}  [${tags}]  ${r.text}`);
+            }
+          }
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+    if (sub === 'distill') {
+      const res = await refreshTasteMemory(runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, rules: res.rules, usage: res.usage }, null, 2)
+            : `Refreshed taste memory (${res.rules.length} rules).`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'add') {
+      const text = args.slice(1).join(' ').trim();
+      if (!text) {
+        errOut('Usage: speculative-cli.mjs memory add "<rule text>" [--kind prefer|avoid] [--repo <name>]');
+        return 1;
+      }
+      const res = addMemoryRule(
+        {
+          text,
+          kind: flags.kind === 'avoid' ? 'avoid' : 'prefer',
+          repo: typeof flags.repo === 'string' ? flags.repo : '',
+          pinned: true,
+        },
+        runnerOpts,
+      );
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, rule: res.rule }, null, 2)
+            : `Added pinned rule ${res.rule.id}: ${res.rule.text}`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'pin' || sub === 'unpin') {
+      const id = args[1];
+      if (!id) {
+        errOut(`Usage: speculative-cli.mjs memory ${sub} <ruleId>`);
+        return 1;
+      }
+      const res = pinMemoryRule(id, sub === 'pin', runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, rule: res.rule }, null, 2)
+            : `${res.rule.pinned ? 'Pinned' : 'Unpinned'} rule ${res.rule.id}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'forget') {
+      const id = args[1];
+      if (!id) {
+        errOut('Usage: speculative-cli.mjs memory forget <ruleId>');
+        return 1;
+      }
+      const res = forgetMemoryRule(id, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, removedId: id }, null, 2)
+            : `Forgot taste memory rule ${id}.`,
+        );
+      }
+      return 0;
+    }
+    errOut(`Unknown memory subcommand "${sub}". Expected: list, distill, add, pin, unpin, or forget.`);
+    return 1;
   }
 
   if (command === 'restore') {
