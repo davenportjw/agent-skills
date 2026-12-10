@@ -379,6 +379,14 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /Thumbs up/);
     assert.match(html, /Thumbs down/);
     assert.match(html, /ratings-summary/);
+    assert.match(html, /id="tab-inbox"/);
+    assert.match(html, /id="tab-how-it-works"/);
+    assert.match(html, /id="how-it-works-pane"/);
+    assert.match(html, /class="hiw-flow-grid"/);
+    assert.match(html, /id="hiw-count-ready"/);
+    assert.match(html, /id="hiw-count-proposed"/);
+    assert.match(html, /id="hiw-count-stale"/);
+    assert.match(html, /id="hiw-count-dropped"/);
     assert.match(html, /card-rationale/);
     assert.match(html, /cross-session/);
     assert.match(html, /branch momentum/);
@@ -386,6 +394,38 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.doesNotMatch(html, /new\s+EventSource\s*\(/);
     assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|gstatic|googleapis)/i);
     assert.doesNotMatch(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?<h[1-6]/i);
+
+    // GET /how-it-works serves the same CSRF-injected HTML pane directly and enforces cross-site rules
+    const hiwRes = await fetch(`${baseUrl}/how-it-works`);
+    assert.equal(hiwRes.status, 200);
+    assert.match(String(hiwRes.headers.get('content-type')), /text\/html/);
+    assert.equal(await hiwRes.text(), html);
+
+    const rawStatus = (pathStr, headers) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port: srv.server.address().port, path: pathStr, method: 'GET', headers },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    assert.equal(
+      await rawStatus('/how-it-works', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' }),
+      200,
+    );
+    assert.equal(
+      await rawStatus('/how-it-works/', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' }),
+      200,
+    );
+    assert.equal(
+      await rawStatus('/how-it-works', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors' }),
+      403,
+    );
 
     // GET /preload.js
     const preload = await fetch(`${baseUrl}/preload.js`).then((r) => r.text());
@@ -1836,6 +1876,12 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     assert.equal(scanDone.view.budget.decisionTokensUsed, 240);
     assert.equal(scanDone.view.budget.tokensUsed, 240);
     assert.equal(scanDone.view.budget.lifetimeTokensUsed, 240);
+    assert.ok(
+      scanDone.view.sessionsTracked >= 1,
+      'Brain-folder scan must report discovered sessions in sessionsTracked even without Stop hooks',
+    );
+    assert.equal(scanDone.view.policy.minProposeConfidence, 0.45);
+    assert.equal(scanDone.view.policy.minAutoConfidence, 0.78);
 
     // 5. CLI restore, dismiss-stale, and status token formatting
     const st2 = readState(paths.statePath);

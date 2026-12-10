@@ -99,7 +99,8 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 
 ## HTTP & SSE API (`127.0.0.1:4778`)
 
-- `GET /` — Right Auxiliary Pane Inbox UI
+- `GET /` — Right Auxiliary Pane Inbox UI (includes the in-pane **How it works** pipeline tab)
+- `GET /how-it-works` — Opens the visual **How it works** HTML pane directly (live ingest, fan-out, judging/consolidation, tiering, and feedback loop)
 - `GET /healthz` — Service health & bound port
 - `GET /api/state` — Full inbox, budget, and calibration view
 - `GET /api/events` — Server-Sent Events stream synced with disk state

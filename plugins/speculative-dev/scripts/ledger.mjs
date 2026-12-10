@@ -124,6 +124,7 @@ export function emptyState(now = new Date()) {
     lastIdeatorContextHash: '',
     lastIdeatorStatus: 'idle',
     lastIdeatorError: '',
+    lastScanSessionsCount: 0,
     onboardingNotifiedAt: null,
     sessions: [],
     proposals: [],
@@ -179,6 +180,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
         ? parsed.onboardingNotifiedAt
         : null,
     sessions: Array.isArray(parsed.sessions) ? parsed.sessions.slice(-50) : [],
+    lastScanSessionsCount: Math.max(0, Number(parsed.lastScanSessionsCount || 0)),
     proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
@@ -673,6 +675,32 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const resolvedProposals = state.proposals
     .filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status))
     .slice(0, 15);
+  const linkedSessionIds = new Set();
+  for (const p of state.proposals) {
+    if (p.sourceSessionId) linkedSessionIds.add(p.sourceSessionId);
+    if (Array.isArray(p.linkedSessionIds)) {
+      for (const sid of p.linkedSessionIds) {
+        if (sid) linkedSessionIds.add(sid);
+      }
+    }
+  }
+  const sessionsTracked = Math.max(
+    state.sessions.length,
+    Number(state.lastScanSessionsCount || 0),
+    linkedSessionIds.size,
+  );
+  const policy = {
+    minProposeConfidence: Number(config.decisions?.minProposeConfidence ?? 0.45),
+    minAutoConfidence: Number(config.decisions?.minAutoConfidence ?? 0.78),
+    maxAutoReviewTax: Number(config.decisions?.maxAutoReviewTax ?? 1.25),
+    minHitRateForAuto: Number(config.calibration?.minHitRateForAuto ?? 0.35),
+    maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
+    maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
+    ambientPollIntervalSec: Math.max(
+      1,
+      Math.round(Number(options.ambient?.pollIntervalMs ?? config.harvester?.ambientPollIntervalMs ?? 20_000) / 1000),
+    ),
+  };
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
@@ -684,6 +712,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     decisionsAuthSource: auth.source,
     decisionsKeychainService: auth.keychainService,
     budget,
+    policy,
     calibration: prior,
     stats: state.stats,
     counts: {
@@ -695,7 +724,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     activeProposals,
     staleProposals,
     resolvedProposals,
-    sessionsTracked: state.sessions.length,
+    sessionsTracked,
     droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,
     ideator: {
       enabled: config.ideator?.enabled !== false,

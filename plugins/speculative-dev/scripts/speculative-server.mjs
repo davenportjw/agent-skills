@@ -610,7 +610,15 @@ export function createSpeculativeServer(options = {}) {
     const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
     const fetchMode = String(req.headers['sec-fetch-mode'] || '').toLowerCase();
     if (fetchSite === 'cross-site') {
-      if (isReadOnly && (url.pathname === '/' || url.pathname === '/index.html') && fetchMode === 'navigate') {
+      if (
+        isReadOnly &&
+        (url.pathname === '/' ||
+          url.pathname === '/index.html' ||
+          url.pathname === '/how-it-works' ||
+          url.pathname === '/how-it-works/' ||
+          url.pathname === '/how-it-works.html') &&
+        fetchMode === 'navigate'
+      ) {
         return true;
       }
       return false;
@@ -1151,7 +1159,14 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
-      if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/' || pathname === '/index.html')) {
+      if (
+        (req.method === 'GET' || req.method === 'HEAD') &&
+        (pathname === '/' ||
+          pathname === '/index.html' ||
+          pathname === '/how-it-works' ||
+          pathname === '/how-it-works/' ||
+          pathname === '/how-it-works.html')
+      ) {
         const rawHtml = fs.readFileSync(UI_INDEX_PATH, 'utf8');
         const html = rawHtml.replace(
           '__SPECULATIVE_CSRF_TOKEN__',

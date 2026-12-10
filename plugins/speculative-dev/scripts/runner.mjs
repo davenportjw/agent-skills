@@ -20,6 +20,7 @@ import {
 import {
   buildCrossSessionSnapshot,
   detectTestCommand,
+  discoverRecentTranscripts,
   harvestCandidates,
   slugify,
 } from './harvester.mjs';
@@ -1332,8 +1333,15 @@ export async function runSpeculativeScan(options = {}) {
   };
 
   let candidates;
+  const scannedSessionIds = new Set(state.sessions.map((s) => s.conversationId).filter(Boolean));
   if (Array.isArray(options.candidates)) {
     candidates = options.candidates;
+    for (const c of candidates) {
+      if (c?.sourceSessionId) scannedSessionIds.add(c.sourceSessionId);
+      if (Array.isArray(c?.linkedSessionIds)) {
+        for (const sid of c.linkedSessionIds) if (sid) scannedSessionIds.add(sid);
+      }
+    }
   } else {
     const maxCandidates = Number(config.harvester?.maxCandidatesPerScan ?? 8);
     const literalCandidates = harvestCandidates({
@@ -1348,7 +1356,11 @@ export async function runSpeculativeScan(options = {}) {
       transcripts: options.transcripts,
       excludeFingerprints,
     });
+    for (const c of literalCandidates) {
+      if (c?.sourceSessionId) scannedSessionIds.add(c.sourceSessionId);
+    }
 
+    let snapshotBuilt = false;
     let creativeCandidates = [];
     const ideatorAllowedByCaller =
       options.ideator === true ||
@@ -1367,6 +1379,10 @@ export async function runSpeculativeScan(options = {}) {
         maxSessionsContext: config.ideator?.maxSessionsContext ?? 8,
         transcripts: options.transcripts,
       });
+      snapshotBuilt = true;
+      for (const s of snapshot.sessions || []) {
+        if (s?.conversationId) scannedSessionIds.add(s.conversationId);
+      }
       const ratingsSig = (state.ratings || [])
         .slice(-20)
         .map((r) => `${r.id}:${r.rating}:${r.at || ''}`)
@@ -1440,7 +1456,26 @@ export async function runSpeculativeScan(options = {}) {
       }
     }
 
-    // Interleave creative + literal candidates so creative branch/cross-session ideas
+      if (!snapshotBuilt) {
+        if (Array.isArray(options.transcripts)) {
+          for (const t of options.transcripts) {
+            if (t?.conversationId) scannedSessionIds.add(t.conversationId);
+          }
+        } else {
+          const discovered = discoverRecentTranscripts({
+            brainDir: options.brainDir,
+            brainDirs: options.brainDirs,
+            trackedSessions: state.sessions,
+            lookbackHours: config.harvester?.lookbackHours,
+            maxSessions: config.harvester?.maxSessionsPerScan,
+          });
+          for (const d of discovered) {
+            if (d?.conversationId) scannedSessionIds.add(d.conversationId);
+          }
+        }
+      }
+
+      // Interleave creative + literal candidates so creative branch/cross-session ideas
     // aren't crowded out when literal TODOs or offers fill the scan cap.
     const merged = [];
     const seen = new Set();
@@ -1582,6 +1617,11 @@ export async function runSpeculativeScan(options = {}) {
     lastIdeatorContextHash: nextIdeatorContextHash,
     lastIdeatorStatus: nextIdeatorStatus,
     lastIdeatorError: nextIdeatorError,
+    lastScanSessionsCount: Math.max(
+      Number(latest.state.lastScanSessionsCount || 0),
+      scannedSessionIds.size,
+      latest.state.sessions.length,
+    ),
   };
 
   const prevProposedIds = new Set(

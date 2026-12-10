@@ -97,13 +97,14 @@
         --fallback-focus: light-dark(var(--focus-light), var(--focus-dark));
       }
 
-      /* Integrate Antigravity AUX_PANE theme tokens when present */
+      /* Integrate Antigravity AUX_PANE theme tokens when present, deriving card/subtle/border
+         coherently when preload injects only --background/--foreground in standalone browsers */
       --ui-bg: var(--background, var(--fallback-bg));
-      --ui-card: var(--card, var(--fallback-surface));
-      --ui-subtle: var(--secondary, var(--fallback-subtle));
       --ui-fg: var(--foreground, var(--fallback-fg));
-      --ui-muted: var(--muted-foreground, var(--fallback-muted));
-      --ui-border: var(--border, var(--fallback-border));
+      --ui-card: var(--card, var(--background, var(--fallback-surface)));
+      --ui-subtle: var(--secondary, color-mix(in srgb, var(--ui-fg) 6%, var(--ui-card)));
+      --ui-muted: var(--muted-foreground, color-mix(in srgb, var(--ui-fg) 62%, var(--ui-bg)));
+      --ui-border: var(--border, color-mix(in srgb, var(--ui-fg) 16%, var(--ui-card)));
       --ui-accent: var(--fallback-accent);
       --ui-accent-fg: var(--fallback-accent-fg);
       --ui-ok: var(--fallback-ok);
@@ -901,6 +902,276 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 11px;
     }
+
+    .pane-nav {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--ui-subtle);
+      border: 1px solid var(--ui-border);
+      align-self: flex-start;
+    }
+
+    button.pane-tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ui-muted);
+      padding: 4px 10px;
+      min-block-size: 26px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    button.pane-tab:hover:not(:disabled) {
+      color: var(--ui-fg);
+      background: transparent;
+    }
+
+    button.pane-tab[aria-selected="true"] {
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      border-color: var(--ui-border);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    .pane-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .pane-panel[hidden] {
+      display: none;
+    }
+
+    .hiw-diagram-card {
+      gap: 10px;
+    }
+
+    .hiw-intro {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ui-muted);
+      line-height: 1.5;
+    }
+
+    .hiw-flow-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (max-width: 559px) {
+      .hiw-flow-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 299px) {
+      .hiw-flow-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .hiw-flow-node {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      min-width: 0;
+    }
+
+    .hiw-flow-node[data-accent="true"] {
+      border-color: var(--ui-accent);
+    }
+
+    .hiw-flow-kicker {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--ui-accent);
+    }
+
+    .hiw-flow-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      line-height: 1.3;
+      overflow-wrap: anywhere;
+    }
+
+    .hiw-flow-sub {
+      font-size: 11px;
+      color: var(--ui-muted);
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .hiw-flow-loop {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px dashed var(--ui-accent);
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+
+    .hiw-flow-loop svg {
+      flex-shrink: 0;
+      color: var(--ui-accent);
+    }
+
+    .hiw-stage-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+    }
+
+    .hiw-connector {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 18px;
+      color: var(--ui-muted);
+    }
+
+    .hiw-stage-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+    }
+
+    .hiw-stage-title-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .hiw-step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--ui-subtle);
+      color: var(--ui-accent);
+      font-size: 11px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .hiw-bullets {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--ui-fg);
+      line-height: 1.48;
+    }
+
+    .hiw-bullets li {
+      overflow-wrap: anywhere;
+    }
+
+    .hiw-muted {
+      color: var(--ui-muted);
+    }
+
+    .hiw-split {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+    }
+
+    .hiw-subcard {
+      padding: 9px 10px;
+      border-radius: 8px;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .hiw-tier-rules {
+      margin: 4px 0 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.45;
+    }
+
+    .hiw-subcard-title {
+      font-weight: 600;
+      color: var(--ui-fg);
+      font-size: 12px;
+    }
+
+    .hiw-tiers {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .hiw-tier-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
+    .hiw-tier-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .hiw-tier-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-fg);
+      line-height: 1.45;
+    }
+
+    .hiw-loop-card {
+      border-style: dashed;
+    }
+
+    .hiw-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
   </style>
 </head>
 <body>
@@ -922,90 +1193,272 @@
       </div>
     </header>
 
-    <div class="summary-bar">
-      <span id="mode-summary">Propose only: reviews ideas before touching code</span>
-      <span class="mono">
-        <span id="budget-inline">0/2 builds · 0/40 calls</span> · <span id="tokens-inline" class="tokens-inline">~0/150k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
-      </span>
+    <nav class="pane-nav" role="tablist" aria-label="Speculative Dev views">
+      <button id="tab-inbox" class="pane-tab" type="button" role="tab" aria-selected="true" aria-controls="inbox-pane">Inbox</button>
+      <button id="tab-how-it-works" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="how-it-works-pane">How it works</button>
+    </nav>
+
+    <div id="inbox-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-inbox">
+      <div class="summary-bar">
+        <span id="mode-summary">Propose only: reviews ideas before touching code</span>
+        <span class="mono">
+          <span id="budget-inline">0/2 builds · 0/40 calls</span> · <span id="tokens-inline" class="tokens-inline">~0/150k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+        </span>
+      </div>
+
+      <section id="setup-card" class="card setup-card" aria-labelledby="setup-card-title" hidden>
+        <div class="card-head">
+          <h2 id="setup-card-title" class="card-title">Connect Gemini API key</h2>
+        </div>
+        <p class="setup-desc" id="setup-card-desc">
+          Run this in your terminal to save a key to OS Keychain without pasting secrets into chat. Auto-build stays paused until connected.
+        </p>
+        <pre class="setup-cmd-box"><code id="setup-command">node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify</code></pre>
+        <div class="actions">
+          <a id="link-get-key" class="btn-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get API key</a>
+          <button id="btn-copy-setup" type="button" command="--copy" commandfor="setup-command" data-status-target="copy-setup-status">Copy command</button>
+          <button id="btn-check-key" type="button">Check key</button>
+          <span id="copy-setup-status" class="copy-status" role="status"></span>
+        </div>
+      </section>
+
+      <div id="api-notice" class="notice" role="status" hidden></div>
+      <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
+
+      <section aria-label="Speculative proposals">
+        <div id="proposals-list" class="list"></div>
+      </section>
+
+      <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
+        <summary id="stale-summary">Stale ideas to review (0)</summary>
+        <div class="detail-body">
+          <div class="stale-header-row">
+            <span>New sessions or branch changes flagged these older ideas as outdated or superseded.</span>
+            <button id="btn-dismiss-all-stale" class="danger" type="button">Dismiss all</button>
+          </div>
+          <div id="stale-list" class="list"></div>
+        </div>
+      </details>
+
+      <details class="panel" data-detail-key="budget-settings">
+        <summary>Budget &amp; calibration</summary>
+        <div class="detail-body">
+          <div id="token-meter" class="token-meter">
+            <div class="token-meter-head">
+              <span class="kv-label">Speculation tokens today (approx)</span>
+              <span id="token-meter-val" class="token-meter-val mono">~0 / ~150k tok (0%)</span>
+            </div>
+            <div class="token-bar-track">
+              <div id="token-bar-fill" class="token-bar-fill" style="width: 0%;"></div>
+            </div>
+            <div id="token-meter-breakdown" class="token-meter-breakdown mono">Ideation ~0 · Scoring ~0 · Builds ~0 · Lifetime ~0</div>
+          </div>
+          <div class="kv-grid" id="calibration-grid"></div>
+          <form id="budget-form" class="budget-form">
+            <label class="field">
+              Daily builds
+              <input id="cap-builds" name="dailySpeculativeBuilds" type="number" min="0" max="100" required>
+            </label>
+            <label class="field">
+              Decision calls
+              <input id="cap-decisions" name="dailyDecisionCalls" type="number" min="0" max="5000" required>
+            </label>
+            <label class="field">
+              Ideation calls
+              <input id="cap-ideator" name="dailyIdeatorCalls" type="number" min="0" max="500" required>
+            </label>
+            <label class="field">
+              Token cap
+              <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="10000000" step="1000" required>
+            </label>
+            <label class="field">
+              Max diff lines
+              <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
+            </label>
+            <button id="btn-save-budget" type="submit">Save budget</button>
+          </form>
+          <div id="resolved-section" hidden>
+            <div class="kv-label" style="margin-bottom: 4px;">Recent outcomes</div>
+            <ul id="resolved-list" class="resolved-list"></ul>
+          </div>
+        </div>
+      </details>
     </div>
 
-    <section id="setup-card" class="card setup-card" aria-labelledby="setup-card-title" hidden>
-      <div class="card-head">
-        <h2 id="setup-card-title" class="card-title">Connect Gemini API key</h2>
-      </div>
-      <p class="setup-desc" id="setup-card-desc">
-        Run this in your terminal to save a key to OS Keychain without pasting secrets into chat. Auto-build stays paused until connected.
-      </p>
-      <pre class="setup-cmd-box"><code id="setup-command">node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify</code></pre>
-      <div class="actions">
-        <a id="link-get-key" class="btn-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get API key</a>
-        <button id="btn-copy-setup" type="button" command="--copy" commandfor="setup-command" data-status-target="copy-setup-status">Copy command</button>
-        <button id="btn-check-key" type="button">Check key</button>
-        <span id="copy-setup-status" class="copy-status" role="status"></span>
-      </div>
-    </section>
-
-    <div id="api-notice" class="notice" role="status" hidden></div>
-    <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
-
-    <section aria-label="Speculative proposals">
-      <div id="proposals-list" class="list"></div>
-    </section>
-
-    <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
-      <summary id="stale-summary">Stale ideas to review (0)</summary>
-      <div class="detail-body">
-        <div class="stale-header-row">
-          <span>New sessions or branch changes flagged these older ideas as outdated or superseded.</span>
-          <button id="btn-dismiss-all-stale" class="danger" type="button">Dismiss all</button>
+    <section id="how-it-works-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-how-it-works" hidden>
+      <article class="card hiw-diagram-card">
+        <div class="card-head">
+          <h2 class="card-title">How Speculative Dev works</h2>
+          <span id="hiw-mode-pill" class="pill">Propose only</span>
         </div>
-        <div id="stale-list" class="list"></div>
-      </div>
-    </details>
-
-    <details class="panel" data-detail-key="budget-settings">
-      <summary>Budget &amp; calibration</summary>
-      <div class="detail-body">
-        <div id="token-meter" class="token-meter">
-          <div class="token-meter-head">
-            <span class="kv-label">Speculation tokens today (approx)</span>
-            <span id="token-meter-val" class="token-meter-val mono">~0 / ~150k tok (0%)</span>
+        <p class="hiw-intro">
+          Speculative Dev separates cheap idea discovery and calibrated scoring from expensive branch execution. Live counts below reflect your current local inbox.
+        </p>
+        <div class="hiw-flow-grid" role="list" aria-label="Four-stage Speculative Dev pipeline">
+          <div class="hiw-flow-node" role="listitem">
+            <span class="hiw-flow-kicker">1. Ingest</span>
+            <span class="hiw-flow-label">Chats &amp; Git</span>
+            <span class="hiw-flow-sub">Hooks, 20s poll, diffs</span>
           </div>
-          <div class="token-bar-track">
-            <div id="token-bar-fill" class="token-bar-fill" style="width: 0%;"></div>
+          <div class="hiw-flow-node" role="listitem">
+            <span class="hiw-flow-kicker">2. Fan-Out</span>
+            <span class="hiw-flow-label">Idea Synthesis</span>
+            <span class="hiw-flow-sub">Literal + 3 creative lenses</span>
           </div>
-          <div id="token-meter-breakdown" class="token-meter-breakdown mono">Ideation ~0 · Scoring ~0 · Builds ~0 · Lifetime ~0</div>
+          <div class="hiw-flow-node" role="listitem">
+            <span class="hiw-flow-kicker">3. Judge &amp; Reduce</span>
+            <span class="hiw-flow-label">Score &amp; Trim</span>
+            <span class="hiw-flow-sub">P(adopt), EV, stale pass</span>
+          </div>
+          <div class="hiw-flow-node" role="listitem" data-accent="true">
+            <span class="hiw-flow-kicker">4. Tier &amp; Gate</span>
+            <span class="hiw-flow-label">Safe Tiers</span>
+            <span class="hiw-flow-sub">Worktrees + Silent Flush</span>
+          </div>
         </div>
-        <div class="kv-grid" id="calibration-grid"></div>
-        <form id="budget-form" class="budget-form">
-          <label class="field">
-            Daily builds
-            <input id="cap-builds" name="dailySpeculativeBuilds" type="number" min="0" max="100" required>
-          </label>
-          <label class="field">
-            Decision calls
-            <input id="cap-decisions" name="dailyDecisionCalls" type="number" min="0" max="5000" required>
-          </label>
-          <label class="field">
-            Ideation calls
-            <input id="cap-ideator" name="dailyIdeatorCalls" type="number" min="0" max="500" required>
-          </label>
-          <label class="field">
-            Token cap
-            <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="10000000" step="1000" required>
-          </label>
-          <label class="field">
-            Max diff lines
-            <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
-          </label>
-          <button id="btn-save-budget" type="submit">Save budget</button>
-        </form>
-        <div id="resolved-section" hidden>
-          <div class="kv-label" style="margin-bottom: 4px;">Recent outcomes</div>
-          <ul id="resolved-list" class="resolved-list"></ul>
+        <div class="hiw-flow-loop">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+            <path d="M3 3v5h5"></path>
+          </svg>
+          <span><strong>Feedback loop:</strong> thumbs up/down ratings and adopt/discard outcomes tune both ideation (Stage 2) and scoring (Stage 3).</span>
         </div>
+      </article>
+
+      <div class="hiw-stage-list">
+        <article class="card">
+          <div class="hiw-stage-head">
+            <div class="hiw-stage-title-wrap">
+              <span class="hiw-step-num" aria-hidden="true">1</span>
+              <h2 class="card-title">Ingest: how chats &amp; branches come in</h2>
+            </div>
+            <span id="hiw-ingest-pill" class="pill mono">0 chats · Manual</span>
+          </div>
+          <ul class="hiw-bullets">
+            <li><strong>Session transcripts:</strong> Reads recent IDE and CLI chats from local brain folders, automatically ignoring subagents and internal self-sessions.</li>
+            <li><strong>Live git topology:</strong> Inspects active branches, linked worktrees, unmerged feature diffs, uncommitted WIP files, recently changed code without matching tests, and in-repo TODO/FIXME markers.</li>
+            <li><strong>Triggers:</strong> Stop hooks ping the sidecar when a turn finishes, an ambient watcher checks settled transcripts every <span id="hiw-poll-sec">20</span> seconds, and <strong>Scan now</strong> triggers an immediate pass.</li>
+            <li><strong>Local privacy scrub:</strong> Common API keys and auth tokens are redacted before any digest is sent for ideation or scoring.</li>
+          </ul>
+        </article>
+
+        <div class="hiw-connector" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v11m0 0-3.5-3.5M8 13l3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+
+        <article class="card">
+          <div class="hiw-stage-head">
+            <div class="hiw-stage-title-wrap">
+              <span class="hiw-step-num" aria-hidden="true">2</span>
+              <h2 class="card-title">Fan-Out: what gets turned into ideas</h2>
+            </div>
+            <span id="hiw-fanout-pill" class="pill mono">0/12 ideation calls</span>
+          </div>
+          <div class="hiw-split">
+            <div class="hiw-subcard">
+              <span class="hiw-subcard-title">Literal signals</span>
+              <span>Harvests explicit closing offers, numbered next-step lists, and concrete git TODO/FIXME items directly from recent turns and code.</span>
+            </div>
+            <div class="hiw-subcard">
+              <span class="hiw-subcard-title">Creative synthesis (3 lenses)</span>
+              <span>Spans up to <span id="hiw-max-sessions">8</span> recent chats and 5 active repos to propose <strong>branch momentum</strong> slices, <strong>cross-session patterns</strong> across 2+ chats, and <strong>creative leverage</strong> reliability upgrades.</span>
+            </div>
+          </div>
+          <ul class="hiw-bullets">
+            <li><strong>Plain-English impact first:</strong> Every card leads with an easy-to-read ~50-word value statement (what improves and why now), with files, branch grounding, and verification steps tucked under <strong>Technical notes &amp; scoring</strong>.</li>
+            <li><strong>Strict grounding:</strong> Every idea is validated against live repos and live git branches; git/ops commands (push, merge, deploy) are filtered out and overlapping fingerprints are deduplicated.</li>
+          </ul>
+        </article>
+
+        <div class="hiw-connector" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v11m0 0-3.5-3.5M8 13l3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+
+        <article class="card">
+          <div class="hiw-stage-head">
+            <div class="hiw-stage-title-wrap">
+              <span class="hiw-step-num" aria-hidden="true">3</span>
+              <h2 class="card-title">Judge, re-rank &amp; consolidate (Reduce)</h2>
+            </div>
+            <span id="hiw-judge-pill" class="pill mono">0/40 decisions · Prior 50%</span>
+          </div>
+          <ul class="hiw-bullets">
+            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax</strong> (0 to 3 human verification effort). Existing active scores are reused on ambient rescans to save budget.</li>
+            <li><strong>Calibration &amp; re-ranking:</strong> Raw P(adopt) blends with your Beta-Binomial empirical prior (from past Adopted/Discarded/Flushed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
+            <li><strong>Reduce &amp; consolidation:</strong> Active proposals are audited against new commits, live branches, and each other. Shipped work, deleted branches, overlapping duplicates, and low re-scores move to <strong>Stale ideas to review</strong> (never silently deleted) where you can <strong>Restore</strong> (24-hour grace) or <strong>Dismiss</strong>.</li>
+          </ul>
+        </article>
+
+        <div class="hiw-connector" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v11m0 0-3.5-3.5M8 13l3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+
+        <article class="card">
+          <div class="hiw-stage-head">
+            <div class="hiw-stage-title-wrap">
+              <span class="hiw-step-num" aria-hidden="true">4</span>
+              <h2 class="card-title">Final tiers &amp; safety gates</h2>
+            </div>
+            <span id="hiw-tiers-pill" class="pill mono">0 active · 0 stale</span>
+          </div>
+          <div class="hiw-tiers">
+            <div class="hiw-tier-row">
+              <div class="hiw-tier-head">
+                <span class="pill ready">Ready branch</span>
+                <span id="hiw-count-ready" class="mono hiw-muted">0 right now</span>
+              </div>
+              <p class="hiw-tier-desc">Built in an isolated git worktree (<code>spec/&lt;slug&gt;</code>) and passed the <strong>Silent Flush</strong> gate (diff &le; <span id="hiw-max-diff">250</span> lines and repo tests green). Ready for 1-click <strong>Adopt</strong> or <strong>Discard</strong>.</p>
+            </div>
+            <div class="hiw-tier-row">
+              <div class="hiw-tier-head">
+                <span class="pill building">Building / Worktree ready</span>
+                <span id="hiw-count-building" class="mono hiw-muted">0 right now</span>
+              </div>
+              <p class="hiw-tier-desc">Isolated worktree branched from the proposal's validated active branch without touching your primary checkout. Any failing test or oversized diff is deleted automatically by Silent Flush.</p>
+            </div>
+            <div class="hiw-tier-row">
+              <div class="hiw-tier-head">
+                <span class="pill">Proposed</span>
+                <span id="hiw-count-proposed" class="mono hiw-muted">0 right now</span>
+              </div>
+              <p class="hiw-tier-desc">Ideas waiting for review in the active inbox (everything stops here in <strong>Propose only</strong> mode).</p>
+              <ul class="hiw-tier-rules">
+                <li><strong>Propose floor:</strong> calibrated P(adopt) &ge; <span id="hiw-min-propose">45%</span> and lane not skip.</li>
+                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within daily caps, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
+              </ul>
+            </div>
+            <div class="hiw-tier-row">
+              <div class="hiw-tier-head">
+                <span class="pill stale">Stale (Review)</span>
+                <span id="hiw-count-stale" class="mono hiw-muted">0 right now</span>
+              </div>
+              <p class="hiw-tier-desc">Flagged by the reduce pass, a deleted target branch, or a low re-score. Review the reason and <strong>Restore</strong> (protected for 24 hours) or <strong>Dismiss</strong>.</p>
+            </div>
+            <div class="hiw-tier-row">
+              <div class="hiw-tier-head">
+                <span class="pill unscored">Dropped / Filtered</span>
+                <span id="hiw-count-dropped" class="mono hiw-muted">0 remembered</span>
+              </div>
+              <p class="hiw-tier-desc">Scored lane=skip or below the <span id="hiw-min-propose-drop">45%</span> propose floor on first sight. Remembered by fingerprint so low-signal noise is skipped on later scans without wasting calls.</p>
+            </div>
+          </div>
+        </article>
       </div>
-    </details>
+
+      <article class="card hiw-loop-card">
+        <div class="hiw-stage-head">
+          <h2 class="card-title">Closed-loop learning</h2>
+          <span id="hiw-feedback-pill" class="pill mono">0 up / 0 down · 0 resolved</span>
+        </div>
+        <p class="hiw-intro">
+          Every thumbs up or down immediately updates the taste profile used by ideation and scoring, nudges your empirical prior, refreshes the next scan context, and blocks downvoted proposals from auto-building. Adopting or discarding a branch settles its rating into long-term calibration.
+        </p>
+        <div class="hiw-footer">
+          <span id="hiw-tokens-pill" class="mono hiw-muted">Speculation tokens today: ~0 / ~150k</span>
+          <button id="btn-back-inbox" type="button">Back to inbox</button>
+        </div>
+      </article>
+    </section>
   </main>
 
   <dialog id="discard-dialog" aria-labelledby="discard-dialog-title">
@@ -1026,6 +1479,31 @@
   <script>
     const modeSwitch = document.getElementById('mode-switch');
     const btnScan = document.getElementById('btn-scan');
+    const tabInbox = document.getElementById('tab-inbox');
+    const tabHowItWorks = document.getElementById('tab-how-it-works');
+    const inboxPane = document.getElementById('inbox-pane');
+    const howItWorksPane = document.getElementById('how-it-works-pane');
+    const btnBackInbox = document.getElementById('btn-back-inbox');
+    const hiwModePill = document.getElementById('hiw-mode-pill');
+    const hiwIngestPill = document.getElementById('hiw-ingest-pill');
+    const hiwFanoutPill = document.getElementById('hiw-fanout-pill');
+    const hiwJudgePill = document.getElementById('hiw-judge-pill');
+    const hiwTiersPill = document.getElementById('hiw-tiers-pill');
+    const hiwCountReady = document.getElementById('hiw-count-ready');
+    const hiwCountBuilding = document.getElementById('hiw-count-building');
+    const hiwCountProposed = document.getElementById('hiw-count-proposed');
+    const hiwCountStale = document.getElementById('hiw-count-stale');
+    const hiwCountDropped = document.getElementById('hiw-count-dropped');
+    const hiwFeedbackPill = document.getElementById('hiw-feedback-pill');
+    const hiwTokensPill = document.getElementById('hiw-tokens-pill');
+    const hiwPollSec = document.getElementById('hiw-poll-sec');
+    const hiwMaxSessions = document.getElementById('hiw-max-sessions');
+    const hiwMaxDiff = document.getElementById('hiw-max-diff');
+    const hiwMinPropose = document.getElementById('hiw-min-propose');
+    const hiwMinProposeDrop = document.getElementById('hiw-min-propose-drop');
+    const hiwMinAuto = document.getElementById('hiw-min-auto');
+    const hiwMaxTax = document.getElementById('hiw-max-tax');
+    const hiwMinHit = document.getElementById('hiw-min-hit');
     const syncDot = document.getElementById('sync-dot');
     const syncLabel = document.getElementById('sync-label');
     const modeSummary = document.getElementById('mode-summary');
@@ -1068,6 +1546,71 @@
     let feedbackTimer = null;
     let budgetDirty = false;
     const openDetailsKeys = new Set();
+
+    function setActivePane(pane, { syncUrl = true } = {}) {
+      const showHow = pane === 'how-it-works';
+      tabInbox.setAttribute('aria-selected', String(!showHow));
+      tabHowItWorks.setAttribute('aria-selected', String(showHow));
+      tabInbox.tabIndex = showHow ? -1 : 0;
+      tabHowItWorks.tabIndex = showHow ? 0 : -1;
+      inboxPane.hidden = showHow;
+      howItWorksPane.hidden = !showHow;
+      if (syncUrl && typeof window.history?.replaceState === 'function') {
+        try {
+          const nextUrl = new URL(window.location.href);
+          if (showHow) {
+            if (
+              nextUrl.pathname !== '/how-it-works' &&
+              nextUrl.pathname !== '/how-it-works/' &&
+              nextUrl.pathname !== '/how-it-works.html'
+            ) {
+              nextUrl.searchParams.set('pane', 'how-it-works');
+            }
+          } else {
+            nextUrl.searchParams.delete('pane');
+            if (
+              nextUrl.pathname === '/how-it-works' ||
+              nextUrl.pathname === '/how-it-works/' ||
+              nextUrl.pathname === '/how-it-works.html'
+            ) {
+              nextUrl.pathname = '/';
+            }
+          }
+          window.history.replaceState(null, '', nextUrl.pathname + nextUrl.search + nextUrl.hash);
+        } catch {
+          // ignore sandboxed/null-origin history restrictions
+        }
+      }
+    }
+
+    tabInbox.addEventListener('click', () => setActivePane('inbox'));
+    tabHowItWorks.addEventListener('click', () => setActivePane('how-it-works'));
+    btnBackInbox.addEventListener('click', () => {
+      setActivePane('inbox');
+      tabInbox.focus();
+    });
+    for (const tabBtn of [tabInbox, tabHowItWorks]) {
+      tabBtn.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          const next = tabBtn === tabInbox ? tabHowItWorks : tabInbox;
+          setActivePane(next === tabHowItWorks ? 'how-it-works' : 'inbox');
+          next.focus();
+        }
+      });
+    }
+
+    const initialPane = (() => {
+      try {
+        const p = window.location.pathname || '/';
+        if (p === '/how-it-works' || p === '/how-it-works/' || p === '/how-it-works.html') return 'how-it-works';
+        if (new URLSearchParams(window.location.search).get('pane') === 'how-it-works') return 'how-it-works';
+      } catch {
+        // ignore
+      }
+      return 'inbox';
+    })();
+    setActivePane(initialPane, { syncUrl: false });
 
     document.addEventListener('toggle', (ev) => {
       const el = ev.target;
@@ -1628,6 +2171,64 @@
       } else {
         resolvedSection.hidden = true;
       }
+
+      // Sync live pipeline telemetry inside the How it works pane
+      updateHowItWorksLive(view);
+    }
+
+    function updateHowItWorksLive(view = currentView) {
+      if (!view) return;
+      const isAuto = view.mode === 'auto-budget';
+      const b = view.budget || {};
+      const cal = view.calibration || {};
+      const stats = view.stats || {};
+      const counts = view.counts || {};
+      const policy = view.policy || {};
+      const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
+      const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
+      const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
+      const tokCap = Number(b.tokensCap ?? 150000);
+      const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
+
+      const sessionsCount = Number(view.sessionsTracked ?? 0);
+      const isScanning = Boolean(view.ambient?.scanning || btnScan.disabled);
+      const listenLabel = isScanning
+        ? 'Scanning'
+        : view.ambient?.listening && view.decisionsConfigured
+          ? 'Listening'
+          : 'Manual';
+      hiwModePill.textContent = isAuto ? 'Auto-budget' : 'Propose only';
+      hiwIngestPill.textContent = `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${listenLabel}`;
+      hiwFanoutPill.textContent =
+        `${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12} ideation · ${formatTokensApprox(b.ideatorTokensUsed)} tok`;
+      hiwJudgePill.textContent =
+        `${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 40} decisions · Prior ${formatPct(cal.posteriorMean)}`;
+      const readyCount = Number(counts.readyBranches ?? 0);
+      const buildingCount = Number(counts.building ?? 0);
+      const proposedCount = Number(counts.proposed ?? 0);
+      const staleCount = Math.max(stale.length, Number(counts.stale ?? 0));
+      const droppedRemembered = Number(view.droppedRemembered ?? 0);
+      hiwTiersPill.textContent = `${readyCount + buildingCount + proposedCount} active · ${staleCount} stale`;
+      hiwCountReady.textContent = `${readyCount} right now`;
+      hiwCountBuilding.textContent = `${buildingCount} right now`;
+      hiwCountProposed.textContent = `${proposedCount} right now`;
+      hiwCountStale.textContent = `${staleCount} right now`;
+      hiwCountDropped.textContent = `${droppedRemembered} remembered`;
+      hiwFeedbackPill.textContent =
+        `${stats.thumbsUp ?? 0} up / ${stats.thumbsDown ?? 0} down · ${cal.resolved ?? 0} resolved`;
+      hiwTokensPill.textContent =
+        `Speculation tokens today: ${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)}${liveSuffix}`;
+
+      // Keep policy thresholds synchronized with live config
+      if (hiwPollSec) hiwPollSec.textContent = String(policy.ambientPollIntervalSec ?? 20);
+      if (hiwMaxSessions) hiwMaxSessions.textContent = String(policy.maxSessionsContext ?? 8);
+      if (hiwMaxDiff) hiwMaxDiff.textContent = String(policy.maxDiffLines ?? b.maxDiffLines ?? 250);
+      const minPropPct = formatPct(policy.minProposeConfidence ?? 0.45);
+      if (hiwMinPropose) hiwMinPropose.textContent = minPropPct;
+      if (hiwMinProposeDrop) hiwMinProposeDrop.textContent = minPropPct;
+      if (hiwMinAuto) hiwMinAuto.textContent = formatPct(policy.minAutoConfidence ?? 0.78);
+      if (hiwMaxTax) hiwMaxTax.textContent = String(policy.maxAutoReviewTax ?? 1.25);
+      if (hiwMinHit) hiwMinHit.textContent = formatPct(policy.minHitRateForAuto ?? 0.35);
     }
 
     async function runRateAction(proposalId, nextRating, buttons = []) {
@@ -1879,6 +2480,7 @@
       btnScan.textContent = 'Scanning...';
       syncDot.dataset.state = 'scanning';
       syncLabel.textContent = 'Scanning';
+      updateHowItWorksLive(currentView);
       scheduleNextPoll(750);
       try {
         const res = await postJson('/api/scan', {});
@@ -1894,6 +2496,7 @@
       } finally {
         btnScan.textContent = prevText;
         btnScan.disabled = false;
+        updateHowItWorksLive(currentView);
       }
     });
 
