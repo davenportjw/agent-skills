@@ -564,13 +564,58 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
 function buildFeedbackBlock(historySummary = {}) {
   const adopted = Number(historySummary.adopted) || 0;
   const discarded = Number(historySummary.discarded) || 0;
+  const thumbsUp = Number(historySummary.thumbsUp) || 0;
+  const thumbsDown = Number(historySummary.thumbsDown) || 0;
   const recentRejects = Array.isArray(historySummary.recentDiscardReasons)
     ? historySummary.recentDiscardReasons.slice(0, 5)
     : [];
-  if (adopted === 0 && discarded === 0 && recentRejects.length === 0) return '';
+  const recentUpvoted = Array.isArray(historySummary.recentUpvoted)
+    ? historySummary.recentUpvoted.slice(0, 6)
+    : [];
+  const recentDownvoted = Array.isArray(historySummary.recentDownvoted)
+    ? historySummary.recentDownvoted.slice(0, 6)
+    : [];
+  const anglePrefs =
+    historySummary.anglePreferences && typeof historySummary.anglePreferences === 'object'
+      ? Object.entries(historySummary.anglePreferences)
+          .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
+          .slice(0, 5)
+      : [];
+
+  if (
+    adopted === 0 &&
+    discarded === 0 &&
+    thumbsUp === 0 &&
+    thumbsDown === 0 &&
+    recentRejects.length === 0 &&
+    recentUpvoted.length === 0 &&
+    recentDownvoted.length === 0
+  ) {
+    return '';
+  }
+
   const lines = [
-    `Developer calibration history: adopted=${adopted}, discarded=${discarded}.`,
+    `Developer calibration history: adopted=${adopted}, discarded=${discarded}, thumbs_up=${thumbsUp}, thumbs_down=${thumbsDown}.`,
   ];
+  if (anglePrefs.length > 0) {
+    lines.push(
+      `Angle preferences: ${anglePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}.`,
+    );
+  }
+  if (recentUpvoted.length > 0) {
+    lines.push('Proposals the developer explicitly upvoted (favor similar value, scope, and clarity):');
+    for (const r of recentUpvoted) {
+      const ctx = [r.repoName, r.angle].filter(Boolean).join(', ');
+      lines.push(`- ${r.title}${ctx ? ` [${ctx}]` : ''}${r.note ? ` (note: ${r.note})` : ''}`);
+    }
+  }
+  if (recentDownvoted.length > 0) {
+    lines.push('Proposals the developer explicitly downvoted (lower P(adopt) and avoid similar patterns):');
+    for (const r of recentDownvoted) {
+      const ctx = [r.repoName, r.angle].filter(Boolean).join(', ');
+      lines.push(`- ${r.title}${ctx ? ` [${ctx}]` : ''}${r.note ? ` (note: ${r.note})` : ''}`);
+    }
+  }
   if (recentRejects.length > 0) {
     lines.push('Recently discarded proposals (avoid repeating similar noise):');
     for (const r of recentRejects) {
@@ -832,15 +877,25 @@ export async function verifyDecisionsConnection(options = {}) {
 export function computeEmpiricalPrior(stats = {}, calibration = {}) {
   const alpha0 = Number(calibration.priorAlpha ?? 2);
   const beta0 = Number(calibration.priorBeta ?? 2);
+  const ratingWeight = Math.max(0, Math.min(1, Number(calibration.ratingWeight ?? 0.25)));
   const adopted = Number(stats.adopted ?? 0) + Number(stats.steered ?? 0) * 0.5;
   const rejected = Number(stats.discarded ?? 0) + Number(stats.flushedRed ?? 0);
   const resolved = Number(stats.adopted ?? 0) + Number(stats.steered ?? 0) + rejected;
-  const posteriorMean = (alpha0 + adopted) / (alpha0 + beta0 + adopted + rejected);
+  const unsettledUp = Math.max(0, Number(stats.unsettledThumbsUp ?? 0));
+  const unsettledDown = Math.max(0, Number(stats.unsettledThumbsDown ?? 0));
+  const ratingPos = unsettledUp * ratingWeight;
+  const ratingNeg = unsettledDown * ratingWeight;
+  const effectiveEvidence = resolved + ratingPos + ratingNeg;
+  const posteriorMean =
+    (alpha0 + adopted + ratingPos) / (alpha0 + beta0 + adopted + rejected + ratingPos + ratingNeg);
   const observedHitRate = resolved > 0 ? adopted / resolved : null;
   return {
     resolved,
     adopted,
     rejected,
+    thumbsUp: Number(stats.thumbsUp ?? 0),
+    thumbsDown: Number(stats.thumbsDown ?? 0),
+    effectiveEvidence: round3(effectiveEvidence),
     posteriorMean: round3(posteriorMean),
     observedHitRate: observedHitRate === null ? null : round3(observedHitRate),
   };
@@ -871,7 +926,8 @@ export function evaluateBranchPrediction(decision, context = {}) {
 
   const prior = computeEmpiricalPrior(context.stats, calCfg);
   // Blend model probability with empirical posterior as evidence grows (caps weight at 0.35).
-  const priorWeight = Math.min(0.35, prior.resolved / (prior.resolved + 12));
+  const evidenceMass = Number(prior.effectiveEvidence ?? prior.resolved ?? 0);
+  const priorWeight = Math.min(0.35, evidenceMass / (evidenceMass + 12));
   const effectivePAdopt = round3((1 - priorWeight) * decision.pAdopt + priorWeight * prior.posteriorMean);
 
   // Expected value: gain of an adopted branch (+1.0) minus review tax penalty if discarded.
@@ -910,6 +966,16 @@ export function evaluateBranchPrediction(decision, context = {}) {
     expectedValue > 0.25;
 
   if (mode === 'auto-budget') {
+    if (context.userRating === 'down') {
+      return {
+        action: 'propose',
+        effectivePAdopt,
+        expectedValue,
+        throttled: false,
+        prior,
+        reason: 'Held: downvoted by developer; auto-build skipped.',
+      };
+    }
     if (throttled) {
       return {
         action: 'propose',

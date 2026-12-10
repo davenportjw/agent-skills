@@ -735,3 +735,66 @@ test('verifyDecisionsConnection sends 1-question health check, handles errors, a
     await mock.close();
   }
 });
+
+test('Thumbs up/down ratings feed Decisions prompt feedback block, unsettled empirical prior, and auto-build guard', () => {
+  const req = buildDecisionRequest(SAMPLE_CANDIDATE, {
+    adopted: 1,
+    discarded: 0,
+    thumbsUp: 3,
+    thumbsDown: 1,
+    recentUpvoted: [
+      { title: 'Add timeout regression test', repoName: 'demo-repo', angle: 'branch_momentum', note: 'Super useful' },
+    ],
+    recentDownvoted: [
+      { title: 'Rename internal helper variables', repoName: 'demo-repo', angle: 'creative_leverage', note: 'Cosmetic' },
+    ],
+    anglePreferences: {
+      branch_momentum: { up: 3, down: 0 },
+      creative_leverage: { up: 0, down: 1 },
+    },
+  });
+  assert.equal(req.input.length, 2);
+  const fbText = req.input[1].text;
+  assert.match(fbText, /thumbs_up=3, thumbs_down=1/);
+  assert.match(fbText, /branch_momentum \(3 up \/ 0 down\)/);
+  assert.match(fbText, /explicitly upvoted/);
+  assert.match(fbText, /Add timeout regression test/);
+  assert.match(fbText, /explicitly downvoted/);
+  assert.match(fbText, /Rename internal helper variables/);
+
+  // Unsettled thumbs gently nudge posteriorMean without inflating hard resolved/hit-rate counts
+  const neutral = computeEmpiricalPrior({ adopted: 0, discarded: 0, flushedRed: 0 });
+  const upPrior = computeEmpiricalPrior({
+    adopted: 0,
+    discarded: 0,
+    flushedRed: 0,
+    thumbsUp: 4,
+    unsettledThumbsUp: 4,
+  });
+  const downPrior = computeEmpiricalPrior({
+    adopted: 0,
+    discarded: 0,
+    flushedRed: 0,
+    thumbsDown: 4,
+    unsettledThumbsDown: 4,
+  });
+  assert.equal(upPrior.resolved, 0);
+  assert.equal(upPrior.observedHitRate, null);
+  assert.ok(upPrior.posteriorMean > neutral.posteriorMean);
+  assert.ok(downPrior.posteriorMean < neutral.posteriorMean);
+
+  // Downvoted proposal never auto-builds even when lane=auto_build and P(adopt) is very high
+  const highDecision = {
+    pAdopt: 0.94,
+    lane: 'auto_build',
+    reviewTax: 0.3,
+  };
+  const gatedDown = evaluateBranchPrediction(highDecision, {
+    mode: 'auto-budget',
+    userRating: 'down',
+    stats: { adopted: 3, discarded: 0, flushedRed: 0 },
+    budgetRemaining: { builds: 2, tokens: 50000 },
+  });
+  assert.equal(gatedDown.action, 'propose');
+  assert.match(gatedDown.reason, /downvoted/i);
+});

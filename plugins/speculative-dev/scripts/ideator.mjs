@@ -258,12 +258,58 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       const pVal = p.gate?.effectivePAdopt ?? p.decision?.pAdopt;
       const scoreText = typeof pVal === 'number' ? ` P(adopt)=${Math.round(pVal * 100)}%` : '';
       const brText = p.branchContext ? ` branch=${p.branchContext}` : '';
+      const rateText =
+        p.rating === 'up' ? ' [rated: thumbs-up]' : p.rating === 'down' ? ' [rated: thumbs-down]' : '';
       const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 160);
-      return `- [${p.id}] repo=${p.repoName || 'unknown'}${brText}${scoreText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}`;
+      return `- [${p.id}] repo=${p.repoName || 'unknown'}${brText}${scoreText}${rateText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}`;
     });
     sections.push(
       `## Current Active Proposals (Reduce Pass: Flag Stale, Shipped, or Superseded Ideas)\n${activeLines.join('\n')}`,
     );
+  }
+
+  const recentUpvoted = Array.isArray(options.historySummary?.recentUpvoted)
+    ? options.historySummary.recentUpvoted.slice(0, 8)
+    : [];
+  const recentDownvoted = Array.isArray(options.historySummary?.recentDownvoted)
+    ? options.historySummary.recentDownvoted.slice(0, 8)
+    : [];
+  const anglePrefs =
+    options.historySummary?.anglePreferences && typeof options.historySummary.anglePreferences === 'object'
+      ? Object.entries(options.historySummary.anglePreferences)
+          .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
+          .slice(0, 6)
+      : [];
+  if (recentUpvoted.length > 0 || recentDownvoted.length > 0 || anglePrefs.length > 0) {
+    const tasteLines = [];
+    if (anglePrefs.length > 0) {
+      tasteLines.push(
+        `Angle ratings: ${anglePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}`,
+      );
+    }
+    if (recentUpvoted.length > 0) {
+      tasteLines.push(
+        `Thumbs-up ideas (generate more with this kind of concrete value and scope): ${recentUpvoted
+          .map((r) => {
+            const meta = [r.repoName, r.angle].filter(Boolean).join(', ');
+            const noteText = r.note ? ` — ${scrubSecrets(r.note)}` : '';
+            return `${scrubSecrets(r.title)}${meta ? ` [${meta}]` : ''}${noteText}`;
+          })
+          .join('; ')}`,
+      );
+    }
+    if (recentDownvoted.length > 0) {
+      tasteLines.push(
+        `Thumbs-down ideas (avoid similar topics, granularity, or framing): ${recentDownvoted
+          .map((r) => {
+            const meta = [r.repoName, r.angle].filter(Boolean).join(', ');
+            const noteText = r.note ? ` — ${scrubSecrets(r.note)}` : '';
+            return `${scrubSecrets(r.title)}${meta ? ` [${meta}]` : ''}${noteText}`;
+          })
+          .join('; ')}`,
+      );
+    }
+    sections.push(`## Developer Taste & Ratings (Learn From Thumbs Up / Down)\n${tasteLines.join('\n')}`);
   }
 
   const avoidLines = [];
@@ -296,7 +342,8 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       '   - `impactSummary`: write a clear, plain-English 45-60 word value statement (2-3 complete sentences) explaining: (1) what concrete problem or gap this addresses, (2) what measurably improves for the user or product, and (3) why acting now prevents rework or silent bugs. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary` — a non-specialist skimming in 5 seconds should immediately understand why it matters.',
       '   - `technicalNotes`: put all concrete engineering details here (specific files/modules, branch/session grounding, edge cases, and the <=250-line verification plan).',
       '2. REDUCE (`staleReviews`): Actively audit the `Current Active Proposals` list above against the latest commits, branches, sessions, AND against each other.',
-      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger new idea in `ideas`, or looks low-leverage in hindsight.',
+      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger new idea in `ideas`, or looks low-leverage in hindsight (especially `[rated: thumbs-down]` items).',
+      '   - Be conservative with `[rated: thumbs-up]` proposals: only flag them stale if already shipped/merged or their target branch was deleted.',
       '   - Only reference exact `proposalId` values from `Current Active Proposals`. Return an empty `staleReviews: []` array only if every active proposal is still fresh, distinct, and high value.',
       '',
       'Strict rules:',

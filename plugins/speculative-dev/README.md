@@ -17,7 +17,7 @@ Most coding sessions leave obvious, small follow-ups behind ("next we should add
    - `worth_speculating` (`noul`): calibrated `P(adopt)` in `[0.01, 0.99]`
    - `execution_lane` (`choice`): probabilities over `auto_build`, `propose_only`, and `skip`
    - `review_tax` (`score`): expected human triage cost on a `0..3` rubric
-4. **Apply Beta-Binomial calibration + EV policy gate**: blends `P(adopt)` with the developer's empirical adopt/discard ledger, computes expected value net of review tax, and auto-throttles auto-building if empirical hit rate drops below the configured floor (`0.35` after `5` resolved outcomes).
+4. **Apply Beta-Binomial calibration + EV policy gate + thumbs up/down learning**: blends `P(adopt)` with the developer's empirical adopt/discard ledger and unsettled thumbs up/down ratings (`weight=0.25`, never double-counted on adopt/discard), feeds explicit upvoted/downvoted examples and angle preferences directly into both `gemini-4-hydrogen` and `gemini-decision-1` prompts, skips auto-building any downvoted proposal, and auto-throttles auto-building if empirical hit rate drops below the configured floor (`0.35` after `5` resolved outcomes).
 5. **Enforce Propose-only default + Auto-budget toggle + live token meter**: starts in `propose` mode (human reviews before any code is written). Flipping **Auto-build** (`auto-budget`) enables isolated worktree builds up to strict daily caps (`2` builds/day, `40` decision calls/day, `12` ideation calls/day, `150K` tokens/day). The inbox header and Budget panel display approximate real-time speculation tokens (live in-flight estimates while scanning plus daily Ideation, Scoring, Builds, and Lifetime totals).
 6. **Isolate & Silent-Flush** (`scripts/runner.mjs`): builds live exclusively in `<repo>/.worktrees/spec-<slug>` on branch `spec/<slug>` (branching from the proposal's validated active branch when present, otherwise `HEAD`, and adding `.worktrees/` to `.git/info/exclude` without touching `.gitignore`). If total changed lines exceed `maxDiffLines` (`250`) or the verification test command fails, Silent Flush deletes the worktree and branch immediately so broken or bloated diffs never hit your inbox.
 
@@ -84,6 +84,9 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs build <id> --force
 node plugins/speculative-dev/scripts/speculative-cli.mjs verify <id> --test-cmd "npm test"
 node plugins/speculative-dev/scripts/speculative-cli.mjs adopt <id>
 node plugins/speculative-dev/scripts/speculative-cli.mjs discard <id> --reason "Already handled"
+node plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> up
+node plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> down --note "Too minor"
+node plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> clear
 node plugins/speculative-dev/scripts/speculative-cli.mjs restore <id>
 node plugins/speculative-dev/scripts/speculative-cli.mjs dismiss-stale
 
@@ -109,6 +112,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/proposals/:id/verify` — Run Silent Flush diff-size + test gate
 - `POST /api/proposals/:id/adopt` — Mark adopted and record calibration win
 - `POST /api/proposals/:id/discard` — Discard with optional `{ "reason": "..." }` and remove isolated worktree
+- `POST /api/proposals/:id/rate` — Record or clear thumbs rating (`{ "rating": "up" | "down" | null, "note"?: "..." }`) to tune ideation, Decisions scoring, and calibration
 - `POST /api/proposals/:id/restore` — Restore a `stale` proposal back to active `proposed` status (24h grace period)
 - `POST /api/proposals/stale/dismiss-all` — Batch-dismiss all `stale` proposals awaiting review
 

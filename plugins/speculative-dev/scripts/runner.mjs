@@ -8,6 +8,7 @@
  * adopt/discard calibration updates.
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -31,6 +32,7 @@ import {
   getBudgetSnapshot,
   loadConfig,
   markProposalsStale,
+  rateProposalInState,
   readJsonSafe,
   readState,
   resolveProposalOutcome,
@@ -1209,6 +1211,35 @@ export function restoreProposal(proposalId, options = {}) {
 }
 
 /**
+ * Records or clears a developer thumbs-up / thumbs-down rating on a proposal,
+ * updating the taste ledger used by both the ideator and Gemini Decisions API.
+ */
+export function rateProposal(proposalId, rating, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const res = rateProposalInState(state, proposalId, rating, {
+    now: options.now,
+    note: options.note,
+  });
+  if (res.code !== 'OK' || !res.proposal) {
+    const errMsg =
+      res.code === 'INVALID_RATING'
+        ? 'Invalid rating. Expected "up", "down", or null.'
+        : res.code === 'NOT_FOUND'
+          ? `Proposal "${proposalId}" not found.`
+          : `Proposal "${proposalId}" is already ${res.previousStatus}.`;
+    return { ok: false, code: res.code, error: errMsg };
+  }
+  const saved = writeState(res.state, statePath);
+  return {
+    ok: true,
+    proposal: res.proposal,
+    rating: res.rating,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
  * Dismisses all currently `stale` proposals in one batch so the developer can clear
  * stale reviews quickly.
  */
@@ -1336,10 +1367,21 @@ export async function runSpeculativeScan(options = {}) {
         maxSessionsContext: config.ideator?.maxSessionsContext ?? 8,
         transcripts: options.transcripts,
       });
+      const ratingsSig = (state.ratings || [])
+        .slice(-20)
+        .map((r) => `${r.id}:${r.rating}:${r.at || ''}`)
+        .join('|');
+      const effectiveContextHash = ratingsSig
+        ? crypto
+            .createHash('sha1')
+            .update(`${snapshot.contextHash}\n${ratingsSig}`)
+            .digest('hex')
+            .slice(0, 16)
+        : snapshot.contextHash;
       const contextChanged =
         options.forceIdeate === true ||
         !state.lastIdeatorContextHash ||
-        snapshot.contextHash !== state.lastIdeatorContextHash;
+        effectiveContextHash !== state.lastIdeatorContextHash;
 
       if (contextChanged && (snapshot.sessions.length > 0 || snapshot.repos.length > 0)) {
         const activeProposed = state.proposals.filter((p) => p.status === 'proposed');
@@ -1393,7 +1435,7 @@ export async function runSpeculativeScan(options = {}) {
           creativeCandidates = ideaRes.ideas || [];
           reducerStaleReviews = ideaRes.staleReviews || [];
           ideatorCount = creativeCandidates.length;
-          nextIdeatorContextHash = snapshot.contextHash;
+          nextIdeatorContextHash = effectiveContextHash;
         }
       }
     }
@@ -1496,6 +1538,7 @@ export async function runSpeculativeScan(options = {}) {
       decisionsConfig: config.decisions,
       calibrationConfig: config.calibration,
       stats: state.stats,
+      userRating: existing?.rating || null,
       budgetRemaining: { builds: buildsRemaining, tokens: tokensRemaining },
     });
 
@@ -1607,7 +1650,11 @@ export async function runSpeculativeScan(options = {}) {
   if (effectiveMode === 'auto-budget' && options.autoBuild !== false) {
     let remaining = getBudgetSnapshot(state, latest.config).buildsRemaining;
     const eligible = state.proposals.filter(
-      (p) => p.status === 'proposed' && p.gate?.action === 'auto_build' && p.repoPath,
+      (p) =>
+        p.status === 'proposed' &&
+        p.rating !== 'down' &&
+        p.gate?.action === 'auto_build' &&
+        p.repoPath,
     );
     for (const proposal of eligible) {
       if (remaining <= 0) break;

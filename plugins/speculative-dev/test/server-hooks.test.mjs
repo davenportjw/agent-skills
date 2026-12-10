@@ -375,6 +375,10 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /id="token-meter"/);
     assert.match(html, /Technical notes & scoring/);
     assert.match(html, /Dismiss all/);
+    assert.match(html, /rate-btn/);
+    assert.match(html, /Thumbs up/);
+    assert.match(html, /Thumbs down/);
+    assert.match(html, /ratings-summary/);
     assert.match(html, /card-rationale/);
     assert.match(html, /cross-session/);
     assert.match(html, /branch momentum/);
@@ -1877,6 +1881,88 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       0,
     );
     assert.equal(JSON.parse(dismissOut).dismissedCount, 1);
+
+    // 6. POST /api/proposals/:id/rate enforces CSRF/validation and CLI rate up|down|clear works
+    const noCsrfRate = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rating: 'up' }),
+    });
+    assert.equal(noCsrfRate.status, 403);
+
+    const badRate = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'five_stars' }),
+    });
+    assert.equal(badRate.status, 400);
+
+    const nfRate = await fetch(`${baseUrl}/api/proposals/spec_missing/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'up' }),
+    });
+    assert.equal(nfRate.status, 404);
+
+    const rateUp = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'up', note: 'Helpful' }),
+    }).then((r) => r.json());
+    assert.equal(rateUp.ok, true);
+    assert.equal(rateUp.rating, 'up');
+    assert.equal(rateUp.proposal.rating, 'up');
+    assert.equal(rateUp.view.stats.thumbsUp, 1);
+
+    const rateClear = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: null }),
+    }).then((r) => r.json());
+    assert.equal(rateClear.ok, true);
+    assert.equal(rateClear.rating, null);
+    assert.equal(rateClear.view.stats.thumbsUp, 0);
+
+    // Rating an already-discarded proposal returns 409
+    const resolvedRate = await fetch(`${baseUrl}/api/proposals/spec_stale002/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'down' }),
+    });
+    assert.equal(resolvedRate.status, 409);
+
+    // CLI rate up -> down -> clear + stats display
+    let cliRateOut = '';
+    assert.equal(
+      await runCli(
+        ['rate', 'spec_active01', 'up', '--note', 'Nice catch', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { stdout: (s) => { cliRateOut += s; }, stderr: () => {}, env: {}, notify: false },
+      ),
+      0,
+    );
+    assert.equal(JSON.parse(cliRateOut).rating, 'up');
+
+    let statsOut = '';
+    assert.equal(
+      await runCli(['stats', '--state', paths.statePath, '--config', paths.userConfigPath], {
+        stdout: (s) => { statsOut += s; },
+        stderr: () => {},
+        env: {},
+        notify: false,
+      }),
+      0,
+    );
+    assert.match(statsOut, /Ratings: 1 up \/ 0 down/);
+
+    let cliClearOut = '';
+    assert.equal(
+      await runCli(
+        ['rate', 'spec_active01', 'clear', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { stdout: (s) => { cliClearOut += s; }, stderr: () => {}, env: {}, notify: false },
+      ),
+      0,
+    );
+    assert.equal(JSON.parse(cliClearOut).rating, null);
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });

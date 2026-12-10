@@ -45,6 +45,7 @@ Include this pill when presenting inbox results so the user can open the Right A
    - Build an isolated worktree branch (`build <id>`)
    - Adopt an existing ready branch (`adopt <id>`)
    - Discard noise with a short reason (`discard <id> --reason "..."`)
+   - Rate helpfulness with thumbs up/down (`rate <id> up|down|clear`) to train future ideation and `gemini-decision-1` scoring
    - Restore or clear stale proposals (`restore <id>` or `dismiss-stale`)
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
@@ -61,6 +62,8 @@ Include this pill when presenting inbox results so the user can open the Right A
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs adopt <id>
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs discard <id> --reason "Already handled"
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> up
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> down --note "Not relevant"
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs restore <id>
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs dismiss-stale
    ```

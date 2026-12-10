@@ -24,6 +24,7 @@ import {
   dismissAllStaleProposals,
   flushWorktreeForProposal,
   launchSpeculativeBuild,
+  rateProposal,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
@@ -1034,6 +1035,153 @@ test('Restore grace sticks when both LLM reducer and deleted-branch sweep flag t
     assert.equal(view.counts.stale, 24);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Thumbs up/down ratings toggle cleanly, settle without double-counting, refresh ideator context, and guard auto-build', async () => {
+  const repo = makeTempGitRepo();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-rate-brain-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    const repoName = path.basename(repo);
+    const tx = path.join(brainDir, 'sess-rate1', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(tx), { recursive: true });
+    fs.writeFileSync(
+      tx,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Check add.mjs boundary tests',
+        created_at: new Date().toISOString(),
+      }) + '\n',
+    );
+
+    const capturedDecisionPrompts = [];
+    const capturedIdeatorPrompts = [];
+    let ideatorCalls = 0;
+
+    const decisionsFetch = async (_url, init) => {
+      capturedDecisionPrompts.push(JSON.parse(init.body));
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.92, confidence: 0.92 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'auto_build',
+            confidence: 0.9,
+            probabilities: { auto_build: 0.85, propose_only: 0.12, skip: 0.03 },
+          },
+          review_tax: { type: 'score', score: 0.4, confidence: 0.85 },
+        },
+        usage: { total_input_tokens: 90, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    const ideatorFetch = async (_url, init) => {
+      ideatorCalls += 1;
+      capturedIdeatorPrompts.push(JSON.parse(init.body));
+      const body = {
+        steps: [
+          {
+            type: 'model_output',
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ideas: [
+                    {
+                      title: `Add boundary test pass ${ideatorCalls}`,
+                      repoName,
+                      angle: 'branch_momentum',
+                      impactSummary:
+                        'Protects core arithmetic helpers from silent overflow bugs before they ship to users, ensuring every boundary case is verified automatically.',
+                      technicalNotes: 'Add node:test boundary cases for add.mjs.',
+                      files: ['add.mjs'],
+                      branchContext: 'main',
+                    },
+                  ],
+                  staleReviews: [],
+                }),
+              },
+            ],
+          },
+        ],
+        usage: { total_input_tokens: 300, total_output_tokens: 100 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    };
+
+    // 1. Seed initial scan
+    const first = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: ideatorFetch,
+    });
+    assert.equal(ideatorCalls, 1);
+    const prop = first.view.activeProposals[0];
+
+    // 2. Rate up -> switch to down -> clear -> rate down again (no double-counting)
+    const rUp = rateProposal(prop.id, 'up', { ...cfg, note: 'Great test scope' });
+    assert.equal(rUp.ok, true);
+    assert.equal(rUp.proposal.rating, 'up');
+    assert.equal(rUp.state.stats.thumbsUp, 1);
+    assert.equal(rUp.state.stats.thumbsDown, 0);
+    assert.equal(rUp.state.stats.unsettledThumbsUp, 1);
+    assert.ok(rUp.view.calibration.posteriorMean > 0.5);
+
+    const rSwitch = rateProposal(prop.id, 'down', { ...cfg, note: 'Actually too narrow' });
+    assert.equal(rSwitch.state.stats.thumbsUp, 0);
+    assert.equal(rSwitch.state.stats.thumbsDown, 1);
+    assert.equal(rSwitch.state.stats.unsettledThumbsUp, 0);
+    assert.equal(rSwitch.state.stats.unsettledThumbsDown, 1);
+    assert.ok(rSwitch.view.calibration.posteriorMean < 0.5);
+
+    const rClear = rateProposal(prop.id, null, cfg);
+    assert.equal(rClear.proposal.rating, undefined);
+    assert.equal(rClear.state.stats.thumbsUp, 0);
+    assert.equal(rClear.state.stats.thumbsDown, 0);
+    assert.equal(rClear.state.ratings.length, 0);
+
+    const rDown = rateProposal(prop.id, 'down', { ...cfg, note: 'Skip this one' });
+    assert.equal(rDown.state.stats.thumbsDown, 1);
+
+    // 3. Second scan (even without forceIdeate) re-runs ideator because rating changed taste context,
+    //    passes Developer Taste & Ratings to BOTH ideator and Decisions API, and skips auto-building downvoted prop!
+    setSpeculativeMode('auto-budget', cfg);
+    const second = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      autoBuild: true,
+      dispatchConversation: false,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: ideatorFetch,
+    });
+    assert.equal(ideatorCalls, 2, 'New rating should invalidate ideator contextHash and trigger taste-aware synthesis');
+    assert.match(capturedIdeatorPrompts[1].input, /Developer Taste & Ratings/);
+    assert.match(capturedIdeatorPrompts[1].input, /Skip this one/);
+    assert.ok(
+      capturedDecisionPrompts.some((p) => p.input.some((b) => /thumbs_down=1/.test(b.text))),
+      'Decisions API request should include rating feedback block',
+    );
+    const refreshedDown = second.state.proposals.find((p) => p.id === prop.id);
+    assert.equal(refreshedDown.status, 'proposed', 'Downvoted proposal must NOT be auto-built in auto-budget mode');
+
+    // 4. Discarding the downvoted proposal settles its rating so Beta-Binomial never double-counts it
+    const disc = discardProposal(prop.id, { ...cfg, reason: 'Confirmed not useful' });
+    assert.equal(disc.ok, true);
+    assert.equal(disc.state.stats.thumbsDown, 1, 'Historical thumbsDown count remains 1');
+    assert.equal(disc.state.stats.unsettledThumbsDown, 0, 'Unsettled thumbsDown clears once terminally resolved');
+    assert.equal(disc.state.ratings.find((r) => r.id === prop.id)?.settled, true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

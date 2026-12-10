@@ -43,6 +43,7 @@ import {
   dismissAllStaleProposals,
   flushWorktreeForProposalAsync,
   launchSpeculativeBuild,
+  rateProposal,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
@@ -925,7 +926,9 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
-      const proposalMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard|restore)$/);
+      const proposalMatch = pathname.match(
+        /^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard|restore|rate)$/,
+      );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
         try {
@@ -1082,6 +1085,40 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'rate') {
+          const rawRating = body.rating === 'clear' || body.rating === '' ? null : body.rating;
+          if (rawRating !== 'up' && rawRating !== 'down' && rawRating !== null) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_RATING',
+              error: 'Invalid rating. Expected "up", "down", or null.',
+            });
+            return;
+          }
+          const result = rateProposal(proposalId, rawRating, {
+            ...runnerOpts,
+            note: typeof body.note === 'string' ? body.note : '',
+          });
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED'
+                  ? 409
+                  : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
+            rating: result.rating,
             view,
           });
           return;

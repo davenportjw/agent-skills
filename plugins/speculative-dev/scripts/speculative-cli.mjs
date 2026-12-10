@@ -14,6 +14,7 @@
  *   verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush gate (diff cap + tests)
  *   adopt <id> [--reason "..."]                    Adopt proposal and update calibration
  *   discard <id> [--reason "..."]                  Discard proposal + remove isolated worktree
+ *   rate <id> <up|down|clear> [--note "..."]       Rate proposal to train ideation & decision scoring
  *   restore <id>                                   Restore a stale proposal back to active inbox
  *   dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review
  *   stats                                          Show empirical calibration & token ROI
@@ -47,6 +48,7 @@ import {
   dismissAllStaleProposals,
   flushWorktreeForProposal,
   launchSpeculativeBuild,
+  rateProposal,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
@@ -150,8 +152,9 @@ function printStatus(view) {
       const lane = p.decision?.lane || p.decisionStatus || 'unscored';
       const tax = p.decision ? ` tax=${p.decision.reviewTax.toFixed(2)}` : '';
       const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
+      const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
       lines.push(
-        `  ${p.id}  [${p.status}]  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
+        `  ${p.id}  [${p.status}]${rateTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
       );
       if (p.impactSummary) {
         lines.push(`    Impact: ${p.impactSummary}`);
@@ -178,6 +181,7 @@ function printStats(view) {
   return [
     'Speculative Dev Calibration & ROI',
     `  Adopted: ${s.adopted || 0}  Steered: ${s.steered || 0}  Discarded: ${s.discarded || 0}  Flushed red: ${s.flushedRed || 0}  Stale flagged: ${s.staleMarked || 0}  Dropped: ${s.dropped || 0}`,
+    `  Ratings: ${s.thumbsUp || 0} up / ${s.thumbsDown || 0} down`,
     `  Empirical prior: ${formatPct(c.posteriorMean)} (hit rate: ${formatPct(c.observedHitRate)}, resolved: ${c.resolved || 0})`,
     `  Decisions calls total: ${s.decisionCallsTotal || 0}`,
     `  Speculation tokens today (approx): ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)} / ${formatTokensApprox(b.tokensCap)} (ideation=${formatTokensApprox(b.ideatorTokensUsed)}, scoring=${formatTokensApprox(b.decisionTokensUsed)}, builds=${formatTokensApprox(b.buildTokensUsed)}, lifetime=${formatTokensApprox(b.lifetimeTokensUsed)})`,
@@ -281,6 +285,7 @@ function usageText() {
     '  verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush verification gate',
     '  adopt <id> [--reason "..."]                    Adopt proposal and log calibration win',
     '  discard <id> [--reason "..."]                  Discard proposal and clean up worktree',
+    '  rate <id> <up|down|clear> [--note "..."]       Rate proposal to tune ideation & decision scoring',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  stats                                          Show empirical hit rate and token ROI',
@@ -821,6 +826,35 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               2,
             )
           : `Discarded ${res.proposal.id}${res.cleanedWorktree ? ' (removed isolated worktree)' : ''}.`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'rate') {
+    const id = args[0];
+    const rawRating = String(args[1] || '').trim().toLowerCase();
+    if (!id || !['up', 'down', 'clear'].includes(rawRating)) {
+      errOut('Usage: speculative-cli.mjs rate <id> <up|down|clear> [--note "..."]');
+      return 1;
+    }
+    const ratingVal = rawRating === 'clear' ? null : rawRating;
+    const res = rateProposal(id, ratingVal, {
+      ...runnerOpts,
+      note: typeof flags.note === 'string' ? flags.note : '',
+    });
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify({ ok: true, proposalId: res.proposal.id, rating: res.rating }, null, 2)
+          : res.rating
+            ? `Rated ${res.proposal.id} thumbs ${res.rating}.`
+            : `Cleared rating on ${res.proposal.id}.`,
       );
     }
     return 0;

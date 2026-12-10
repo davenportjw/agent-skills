@@ -421,3 +421,44 @@ test('ideator fan-out impactSummary/technicalNotes, reduce staleReviews groundin
   assert.ok(res.usage.inputTokens > 0, 'Fallback input token estimate should be positive');
   assert.ok(res.usage.outputTokens > 0, 'Fallback output token estimate should be positive');
 });
+
+test('buildIdeatorRequest embeds Developer Taste & Ratings, scrubs rating notes, and tags active proposal ratings', () => {
+  const snap = makeSampleSnapshot();
+  const req = buildIdeatorRequest(snap, {
+    activeProposals: [
+      { id: 'spec_up1', title: 'Add ETag 304 test', repoName: 'repo-alpha', status: 'proposed', rating: 'up' },
+      { id: 'spec_dn1', title: 'Reformat comment blocks', repoName: 'repo-alpha', status: 'proposed', rating: 'down' },
+    ],
+    historySummary: {
+      adopted: 1,
+      discarded: 0,
+      thumbsUp: 2,
+      thumbsDown: 1,
+      recentUpvoted: [
+        { title: 'Add ETag 304 test', repoName: 'repo-alpha', angle: 'branch_momentum', note: 'Exactly right' },
+      ],
+      recentDownvoted: [
+        {
+          title: 'Reformat comment blocks',
+          repoName: 'repo-alpha',
+          angle: 'creative_leverage',
+          note: 'Bad idea key AIzaSyRatingSecretLeak1234567890',
+        },
+      ],
+      anglePreferences: {
+        branch_momentum: { up: 2, down: 0 },
+        creative_leverage: { up: 0, down: 1 },
+      },
+    },
+  });
+
+  assert.match(req.input, /\[spec_up1\].*\[rated: thumbs-up\]/);
+  assert.match(req.input, /\[spec_dn1\].*\[rated: thumbs-down\]/);
+  assert.match(req.input, /## Developer Taste & Ratings/);
+  assert.match(req.input, /Angle ratings: branch_momentum \(2 up \/ 0 down\), creative_leverage \(0 up \/ 1 down\)/);
+  assert.match(req.input, /Thumbs-up ideas.*Add ETag 304 test.*Exactly right/);
+  assert.match(req.input, /Thumbs-down ideas.*Reformat comment blocks/);
+  assert.equal(req.input.includes('AIzaSyRatingSecretLeak1234567890'), false);
+  assert.match(req.input, /\[REDACTED\]/);
+  assert.match(req.input, /conservative with `\[rated: thumbs-up\]`/);
+});

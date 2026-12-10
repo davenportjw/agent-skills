@@ -148,10 +148,15 @@ export function emptyState(now = new Date()) {
       expired: 0,
       dropped: 0,
       staleMarked: 0,
+      thumbsUp: 0,
+      thumbsDown: 0,
+      unsettledThumbsUp: 0,
+      unsettledThumbsDown: 0,
       decisionCallsTotal: 0,
       ideatorCallsTotal: 0,
       lifetimeTokensUsed: 0,
     },
+    ratings: [],
     history: [],
   };
 }
@@ -178,6 +183,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
     stats: { ...base.stats, ...(parsed.stats || {}) },
+    ratings: Array.isArray(parsed.ratings) ? parsed.ratings.slice(-100) : [],
     history: Array.isArray(parsed.history) ? parsed.history.slice(-100) : [],
   };
 }
@@ -353,8 +359,9 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
     };
     const rDiff = rank(b) - rank(a);
     if (rDiff !== 0) return rDiff;
-    const pA = a.gate?.effectivePAdopt ?? a.decision?.pAdopt ?? 0;
-    const pB = b.gate?.effectivePAdopt ?? b.decision?.pAdopt ?? 0;
+    const ratingNudge = (p) => (p.rating === 'up' ? 0.08 : p.rating === 'down' ? -0.15 : 0);
+    const pA = (a.gate?.effectivePAdopt ?? a.decision?.pAdopt ?? 0) + ratingNudge(a);
+    const pB = (b.gate?.effectivePAdopt ?? b.decision?.pAdopt ?? 0) + ratingNudge(b);
     return pB - pA;
   });
 
@@ -461,6 +468,86 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
   };
 }
 
+/**
+ * Records or clears a developer thumbs-up / thumbs-down rating on a proposal.
+ * Feeds both the LLM ideator prompt, the Gemini Decisions API feedback block,
+ * and gentle unsettled Beta-Binomial calibration without double-counting terminal outcomes.
+ */
+export function rateProposalInState(state, proposalId, rating, options = {}) {
+  const normalizedRating = rating === 'up' || rating === 'down' ? rating : rating === null ? null : undefined;
+  if (normalizedRating === undefined) {
+    return { state, proposal: null, code: 'INVALID_RATING' };
+  }
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) return { state, proposal: null, code: 'NOT_FOUND' };
+  const prev = state.proposals[idx];
+  if (TERMINAL_PROPOSAL_STATUSES.has(prev.status)) {
+    return { state, proposal: null, code: 'ALREADY_RESOLVED', previousStatus: prev.status };
+  }
+
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const prevRating = prev.rating === 'up' || prev.rating === 'down' ? prev.rating : null;
+  const note = typeof options.note === 'string' ? options.note.trim().slice(0, 160) : '';
+
+  const updated = { ...prev, updatedAt: nowIso };
+  if (normalizedRating) {
+    updated.rating = normalizedRating;
+    updated.ratedAt = nowIso;
+    if (note) updated.ratingNote = note;
+    else delete updated.ratingNote;
+  } else {
+    delete updated.rating;
+    delete updated.ratedAt;
+    delete updated.ratingNote;
+  }
+
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updated;
+
+  const existingRatings = Array.isArray(state.ratings) ? state.ratings : [];
+  const filteredRatings = existingRatings.filter((r) => r.id !== prev.id);
+  const nextRatings = normalizedRating
+    ? [
+        ...filteredRatings,
+        {
+          id: prev.id,
+          title: prev.title,
+          repoName: prev.repoName || '',
+          angle: prev.angle || prev.sourceKind || '',
+          impactSummary: String(prev.impactSummary || prev.rationale || '').slice(0, 140),
+          rating: normalizedRating,
+          note,
+          pAdopt: prev.decision?.pAdopt ?? null,
+          lane: prev.decision?.lane ?? null,
+          at: nowIso,
+          settled: false,
+        },
+      ].slice(-100)
+    : filteredRatings;
+
+  const stats = { ...state.stats };
+  if (prevRating === 'up') stats.thumbsUp = Math.max(0, Number(stats.thumbsUp || 0) - 1);
+  if (prevRating === 'down') stats.thumbsDown = Math.max(0, Number(stats.thumbsDown || 0) - 1);
+  if (normalizedRating === 'up') stats.thumbsUp = Number(stats.thumbsUp || 0) + 1;
+  if (normalizedRating === 'down') stats.thumbsDown = Number(stats.thumbsDown || 0) + 1;
+  stats.unsettledThumbsUp = nextRatings.filter((r) => !r.settled && r.rating === 'up').length;
+  stats.unsettledThumbsDown = nextRatings.filter((r) => !r.settled && r.rating === 'down').length;
+
+  const ratingChanged = prevRating !== normalizedRating || note !== (prev.ratingNote || '');
+  return {
+    state: {
+      ...state,
+      proposals: nextProposals,
+      ratings: nextRatings,
+      stats,
+      ...(ratingChanged ? { lastIdeatorContextHash: '' } : {}),
+    },
+    proposal: updated,
+    rating: normalizedRating,
+    code: 'OK',
+  };
+}
+
 export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) {
   const idx = state.proposals.findIndex((p) => p.id === proposalId);
   if (idx === -1) return { state, proposal: null, alreadyResolved: false };
@@ -498,6 +585,12 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
     dailyUsage.tokensWasted += tokenEstimate;
   }
 
+  const nextRatings = (Array.isArray(state.ratings) ? state.ratings : []).map((r) =>
+    r.id === prev.id ? { ...r, settled: true } : r,
+  );
+  stats.unsettledThumbsUp = nextRatings.filter((r) => !r.settled && r.rating === 'up').length;
+  stats.unsettledThumbsDown = nextRatings.filter((r) => !r.settled && r.rating === 'down').length;
+
   const history = [
     ...state.history,
     {
@@ -509,12 +602,13 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
       pAdopt: prev.decision?.pAdopt ?? null,
       lane: prev.decision?.lane ?? null,
       reviewTax: prev.decision?.reviewTax ?? null,
+      rating: prev.rating || null,
       at: new Date().toISOString(),
     },
   ].slice(-100);
 
   return {
-    state: { ...state, proposals: nextProposals, stats, dailyUsage, history },
+    state: { ...state, proposals: nextProposals, ratings: nextRatings, stats, dailyUsage, history },
     proposal: updated,
   };
 }
@@ -525,10 +619,43 @@ export function buildFeedbackSummary(state) {
     .slice(-6)
     .reverse()
     .map((h) => ({ title: h.title, reason: h.reason }));
+  const ratings = Array.isArray(state.ratings) ? state.ratings : [];
+  const recentUpvoted = ratings
+    .filter((r) => r.rating === 'up')
+    .slice(-8)
+    .reverse()
+    .map((r) => ({
+      title: r.title,
+      repoName: r.repoName || '',
+      angle: r.angle || '',
+      note: r.note || '',
+    }));
+  const recentDownvoted = ratings
+    .filter((r) => r.rating === 'down')
+    .slice(-8)
+    .reverse()
+    .map((r) => ({
+      title: r.title,
+      repoName: r.repoName || '',
+      angle: r.angle || '',
+      note: r.note || '',
+    }));
+  const anglePreferences = {};
+  for (const r of ratings) {
+    const key = r.angle || 'other';
+    if (!anglePreferences[key]) anglePreferences[key] = { up: 0, down: 0 };
+    if (r.rating === 'up') anglePreferences[key].up += 1;
+    else if (r.rating === 'down') anglePreferences[key].down += 1;
+  }
   return {
     adopted: state.stats.adopted,
     discarded: state.stats.discarded + state.stats.flushedRed,
+    thumbsUp: Number(state.stats.thumbsUp || 0),
+    thumbsDown: Number(state.stats.thumbsDown || 0),
     recentDiscardReasons,
+    recentUpvoted,
+    recentDownvoted,
+    anglePreferences,
   };
 }
 
