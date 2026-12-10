@@ -269,13 +269,20 @@ function countChangedLines(worktreePath, baseCommit = '') {
   return trackedLines + untrackedLines;
 }
 
+function normalizeMaxDiffLines(value, fallback = 250) {
+  const n = Number(value);
+  if (Number.isFinite(n) && n >= 1) return Math.round(n);
+  const fb = Number(fallback);
+  return Number.isFinite(fb) && fb >= 1 ? Math.round(fb) : 250;
+}
+
 /**
  * Verifies a speculative worktree against `maxDiffLines` and optional `testCommand`.
  * Silent Flush: if the diff exceeds `maxDiffLines` or tests fail, immediately removes
  * the isolated worktree and branch so red or oversized code never reaches the user.
  */
 export function verifyAndGateWorktree(worktreePath, options = {}) {
-  const maxDiffLines = Number(options.maxDiffLines ?? 250);
+  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
   const testCommand = typeof options.testCommand === 'string' ? options.testCommand.trim() : '';
   const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
 
@@ -309,7 +316,8 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
     return {
       ok: false,
       outcome: 'empty_diff',
-      reason: 'No code changes found in this worktree yet (0 lines changed). Make edits before verifying.',
+      reason:
+        'No code changes in this branch yet (0 lines changed). Wait for the builder or make edits in the worktree before verifying.',
       diffLines: 0,
       maxDiffLines,
       flushed: false,
@@ -422,7 +430,7 @@ function runCommandAsync(command, cwd, timeoutMs, env) {
  * while tests run in the isolated worktree.
  */
 export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
-  const maxDiffLines = Number(options.maxDiffLines ?? 250);
+  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
   const testCommand = typeof options.testCommand === 'string' ? options.testCommand.trim() : '';
   const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
 
@@ -454,7 +462,8 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
     return {
       ok: false,
       outcome: 'empty_diff',
-      reason: 'No code changes found in this worktree yet (0 lines changed). Make edits before verifying.',
+      reason:
+        'No code changes in this branch yet (0 lines changed). Wait for the builder or make edits in the worktree before verifying.',
       diffLines: 0,
       maxDiffLines,
       flushed: false,
@@ -922,7 +931,7 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     options.testCommand !== undefined
       ? options.testCommand
       : resolveSafeTestCommand(build.repoRoot || proposal.repoPath, proposal.testHint);
-  const maxDiffLines = Number(options.maxDiffLines ?? config.budget?.maxDiffLines ?? 250);
+  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
   const verification = verifyAndGateWorktree(build.worktreePath, {
     maxDiffLines,
     testCommand,
@@ -978,7 +987,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     options.testCommand !== undefined
       ? options.testCommand
       : resolveSafeTestCommand(build.repoRoot || proposal.repoPath, proposal.testHint);
-  const maxDiffLines = Number(options.maxDiffLines ?? config.budget?.maxDiffLines ?? 250);
+  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
   const verification = await verifyAndGateWorktreeAsync(build.worktreePath, {
     maxDiffLines,
     testCommand,

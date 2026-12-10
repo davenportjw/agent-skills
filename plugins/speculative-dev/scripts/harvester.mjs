@@ -250,7 +250,9 @@ export function inspectRepoContext(repoPath) {
   const testHint = detectTestCommand(repoPath);
   const todoCandidates = [];
 
+  const DOC_EXT_RE = /\.(?:md|mdx|txt|rst|json|jsonl|lock|svg|png|jpg|jpeg|webp)$/i;
   for (const rel of changedFiles) {
+    if (DOC_EXT_RE.test(rel)) continue;
     const abs = path.join(repoPath, rel);
     if (!fs.existsSync(abs)) continue;
     try {
@@ -259,7 +261,7 @@ export function inspectRepoContext(repoPath) {
       const content = fs.readFileSync(abs, 'utf8');
       const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
-        const m = lines[i].match(/\b(TODO|FIXME)\b[:\s-]*(.{8,140})/);
+        const m = lines[i].match(/(?:\/\/|#|\/\*|--)\s*\b(TODO|FIXME)\b[:\s-]*(.{8,140})/);
         if (m) {
           const text = m[2].replace(/\*\/\s*$/, '').trim();
           todoCandidates.push({

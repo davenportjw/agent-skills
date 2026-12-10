@@ -135,6 +135,7 @@ export function createSpeculativeServer(options = {}) {
       .filter((p) => Number.isFinite(p) && p > 0),
   );
   const sseClients = new Set();
+  const activeVerifications = new Set();
 
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
@@ -448,10 +449,30 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
-          const result = await flushWorktreeForProposalAsync(proposalId, {
-            ...runnerOpts,
-            maxDiffLines: body.maxDiffLines !== undefined ? Number(body.maxDiffLines) : undefined,
-          });
+          if (body.maxDiffLines !== undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Custom maxDiffLines is not permitted over HTTP. Update budget settings instead.',
+            });
+            return;
+          }
+          if (activeVerifications.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'VERIFY_IN_PROGRESS',
+              error: `Verification is already running for proposal "${proposalId}".`,
+            });
+            return;
+          }
+          activeVerifications.add(proposalId);
+          let result;
+          try {
+            result = await flushWorktreeForProposalAsync(proposalId, {
+              ...runnerOpts,
+            });
+          } finally {
+            activeVerifications.delete(proposalId);
+          }
           if (result.code === 'NOT_FOUND') {
             sendJson(res, 404, result);
             return;

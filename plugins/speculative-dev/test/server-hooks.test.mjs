@@ -95,12 +95,17 @@ test('SessionStart and Stop hooks enforce strict protojson stdout, filter subage
     assert.equal(spawned.length, 1);
     assert.equal(readState(paths.statePath).sessions.length, 1);
 
-    // 5. Subprocess smoke test guarantees clean JSON-only stdout and exit 0
+    // 5. Subprocess smoke test guarantees clean JSON-only stdout and exit 0 (even inside headless shells)
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.AGY_HEADLESS;
+    delete cleanEnv.ANTIGRAVITY_HEADLESS;
+    delete cleanEnv.SPECULATIVE_DEV_HEADLESS;
+    delete cleanEnv.SPECULATIVE_DEV_DISABLE;
     const rawOut = execFileSync(process.execPath, [HOOK_SCRIPT, 'session-start'], {
       input: JSON.stringify({ conversationId: 'cli-test' }),
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...cleanEnv,
         SPECULATIVE_DEV_STATE_PATH: paths.statePath,
         SPECULATIVE_DEV_CONFIG_PATH: paths.userConfigPath,
       },
@@ -252,13 +257,20 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     });
     assert.equal(spoofedHostStatus, 403);
 
-    // 5. Custom testCommand over HTTP /verify is forbidden -> 400
+    // 5. Custom testCommand and custom maxDiffLines over HTTP /verify are forbidden -> 400
     const customCmd = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/verify`, {
       method: 'POST',
       headers: authHeaders,
       body: JSON.stringify({ testCommand: 'id > /tmp/should-never-run' }),
     });
     assert.equal(customCmd.status, 400);
+
+    const customMaxDiff = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/verify`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ maxDiffLines: 'abc' }),
+    });
+    assert.equal(customMaxDiff.status, 400);
 
     // 6. Malformed URI encoding returns 400 (not 500)
     const badUri = await fetch(`${baseUrl}/api/proposals/%E0%A4%A/adopt`, {

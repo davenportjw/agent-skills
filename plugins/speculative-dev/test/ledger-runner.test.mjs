@@ -142,6 +142,22 @@ test('Silent Flush deletes worktree & branch on failing tests and on oversized d
     assert.ok(bigRes.diffLines > 20);
     assert.equal(fs.existsSync(wtBig.worktreePath), false);
 
+    // Case 2b: malformed NaN maxDiffLines falls back safely to 250 and still flushes oversized diff
+    const wtNan = createSpeculativeWorktree(repo, 'nan-diff-cap-case');
+    const hugeContent = Array.from({ length: 270 }, (_, i) => `export const n${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(wtNan.worktreePath, 'huge2.mjs'), hugeContent);
+    const nanRes = verifyAndGateWorktree(wtNan.worktreePath, {
+      maxDiffLines: 'abc',
+      testCommand: 'node -e "process.exit(0)"',
+      repoRoot: repo,
+      branch: wtNan.branch,
+      baseCommit: wtNan.baseCommit,
+    });
+    assert.equal(nanRes.ok, false);
+    assert.equal(nanRes.outcome, 'flushed_red');
+    assert.equal(nanRes.maxDiffLines, 250);
+    assert.equal(fs.existsSync(wtNan.worktreePath), false);
+
     // Case 3: green small diff passes and keeps worktree
     const wtOk = createSpeculativeWorktree(repo, 'green-small-case');
     fs.writeFileSync(path.join(wtOk.worktreePath, 'ok.mjs'), 'export const ok = true;\n');
