@@ -30,7 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDecisionsAuth } from './decisions-client.mjs';
-import { preferCompactTranscriptPath } from './harvester.mjs';
+import { findGitRootFast, preferCompactTranscriptPath } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -190,6 +190,7 @@ function notifySidecarBestEffort(port, timeoutMs = 600, payload = {}) {
             finish({
               notified: res.statusCode === 200,
               scanScheduled: Boolean(parsed?.scanScheduled),
+              ambientListening: parsed?.ambientListening !== false,
             });
           });
         },
@@ -207,15 +208,39 @@ function notifySidecarBestEffort(port, timeoutMs = 600, payload = {}) {
   });
 }
 
+function resolveWorkspaceKey(rawWorkspace) {
+  if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim()) return '';
+  const resolved = path.resolve(rawWorkspace.trim());
+  const gitRoot = findGitRootFast(resolved) || resolved;
+  try {
+    return fs.realpathSync(gitRoot);
+  } catch {
+    return gitRoot;
+  }
+}
+
 function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   if (!config.harvester?.autoScanOnStop) return false;
   const auth = resolveDecisionsAuth(config.decisions, env, options);
   if (!auth.apiKey) return false;
-  const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 3);
-  const wsKey = options.workspaceRoot ? path.resolve(options.workspaceRoot) : '';
+  const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
+  const wsKey = resolveWorkspaceKey(options.workspaceRoot);
   const wsMap = state.lastScanByWorkspace || {};
   const hasWsHistory = Object.keys(wsMap).length > 0;
-  const lastIso = wsKey && hasWsHistory ? wsMap[wsKey] || null : state.lastScanAt;
+  let lastIso = null;
+  if (wsKey && hasWsHistory) {
+    lastIso = wsMap[wsKey] || null;
+    if (!lastIso) {
+      for (const [k, v] of Object.entries(wsMap)) {
+        if (resolveWorkspaceKey(k) === wsKey) {
+          lastIso = v;
+          break;
+        }
+      }
+    }
+  } else {
+    lastIso = state.lastScanAt;
+  }
   if (lastIso) {
     const lastMs = Date.parse(lastIso);
     if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownMin * 60_000) {
@@ -334,7 +359,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       writeState(nextState, statePath);
     }
 
-    let notifyRes = { notified: false, scanScheduled: false };
+    let notifyRes = { notified: false, scanScheduled: false, ambientListening: false };
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
       notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
@@ -346,8 +371,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       });
     }
 
+    // When the live ambient sidecar daemon acknowledged /api/notify, let the daemon's
+    // authoritative timer govern ambient scans instead of spawning a duplicate CLI fallback
+    // that would bypass the timer.
+    const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
     let spawnedScan = false;
     if (
+      !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
       options.allowSpawn !== false &&
       shouldSpawnBackgroundScan(nextState, config, env, now.getTime(), {

@@ -22,10 +22,10 @@
     "maxSessionsContext": 8
   },
   "budget": {
-    "dailyDecisionCalls": 40,
-    "dailyIdeatorCalls": 12,
+    "dailyDecisionCalls": 200,
+    "dailyIdeatorCalls": 24,
     "dailySpeculativeBuilds": 2,
-    "dailyTokenEstimateCap": 150000,
+    "dailyTokenEstimateCap": 400000,
     "maxDiffLines": 250,
     "builderModel": "flash"
   },
@@ -39,7 +39,7 @@
     "maxSessionsPerScan": 12,
     "maxCandidatesPerScan": 8,
     "lookbackHours": 72,
-    "scanCooldownMinutes": 3,
+    "scanCooldownMinutes": 15,
     "autoScanOnStop": true,
     "ambientEnabled": true,
     "ambientPollIntervalMs": 20000

@@ -80,8 +80,8 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth c
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Tune daily safety caps (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 40 --ideator 12 --tokens 150000 --max-diff 250
+# Tune daily safety caps & ambient scan timer (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --max-diff 250
 
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats

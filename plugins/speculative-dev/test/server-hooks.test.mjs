@@ -300,16 +300,23 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     });
     assert.equal(badMode.status, 400);
 
-    // POST /api/budget (including dailyIdeatorCalls)
+    // POST /api/budget (including dailyIdeatorCalls and scanCooldownMinutes)
     const budRes = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ dailySpeculativeBuilds: 4, dailyIdeatorCalls: 18, maxDiffLines: 180 }),
+      body: JSON.stringify({
+        dailySpeculativeBuilds: 4,
+        dailyIdeatorCalls: 18,
+        scanCooldownMinutes: 20,
+        maxDiffLines: 180,
+      }),
     }).then((r) => r.json());
     assert.equal(budRes.ok, true);
     assert.equal(budRes.budget.buildsCap, 4);
     assert.equal(budRes.budget.ideatorCallsCap, 18);
+    assert.equal(budRes.budget.scanCooldownMinutes, 20);
     assert.equal(budRes.budget.maxDiffLines, 180);
+    assert.equal(budRes.view.policy.scanCooldownMinutes, 20);
 
     const badIdeatorBud = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
@@ -317,6 +324,13 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
       body: JSON.stringify({ dailyIdeatorCalls: 999 }),
     });
     assert.equal(badIdeatorBud.status, 400);
+
+    const badIntervalBud = await fetch(`${baseUrl}/api/budget`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ scanCooldownMinutes: 999 }),
+    });
+    assert.equal(badIntervalBud.status, 400);
 
     // POST /api/proposals/:id/discard -> 200, second discard -> 409
     const discRes = await fetch(`${baseUrl}/api/proposals/spec_aaaaaaaa/discard`, {
@@ -370,6 +384,7 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /window\.sidecar\?\.fetch/);
     assert.match(html, /\/api\/state/);
     assert.match(html, /id="cap-ideator"/);
+    assert.match(html, /id="cap-interval"/);
     assert.match(html, /id="stale-section"/);
     assert.match(html, /id="tokens-inline"/);
     assert.match(html, /id="token-meter"/);
@@ -1530,6 +1545,53 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
     }).then((r) => r.json());
     assert.equal(spamNotify.ok, true);
     assert.equal(spamNotify.scanScheduled, false);
+    assert.equal(spamNotify.ambientListening, true);
+
+    // 1d. Stop hook from a subfolder or new conversation while live ambient daemon is in cooldown
+    //     MUST NOT fall back to spawning a detached CLI scan that bypasses the 15m timer.
+    const repoASub = path.join(repoA, 'src');
+    fs.mkdirSync(repoASub, { recursive: true });
+    const stopInCooldown = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'conv-in-cooldown-sub',
+        lastUserInput: 'Another turn inside cooldown',
+        workspacePaths: [repoASub],
+      }),
+      {
+        ...paths,
+        port,
+        env: { GEMINI_API_KEY: 'ambient-test-key' },
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(stopInCooldown.daemonScanScheduled, false);
+    assert.equal(stopInCooldown.spawnedScan, false, 'Live ambient daemon owns timer; hook must not spawn fallback');
+    assert.equal(spawned.length, 0);
+
+    // 1e. Even when daemon is offline (notify: false), subfolder Stop hook normalizes to git root and obeys cooldown
+    const offlineSubStop = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'conv-offline-sub',
+        lastUserInput: 'Offline turn in subfolder',
+        workspacePaths: [repoASub],
+      }),
+      {
+        ...paths,
+        notify: false,
+        env: { GEMINI_API_KEY: 'ambient-test-key' },
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(offlineSubStop.spawnedScan, false, 'Subfolder must normalize to repoA git root cooldown');
+    assert.equal(spawned.length, 0);
 
     // 2. Per-workspace cooldown: fallback Stop hook for repo B is NOT blocked by repo A's scan
     const stopB = await handleHookEvent(
@@ -1721,8 +1783,13 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     }) + '\n',
   );
 
-  // Seed 2 stale proposals + 1 active proposal
+  // Seed 2 stale proposals + 1 active proposal (already scored so scan #1 tests only the new candidate)
   const st = readState(paths.statePath);
+  const scoredStub = {
+    decision: { pAdopt: 0.78, lane: 'propose_only', reviewTax: 0.9 },
+    decisionStatus: 'scored',
+    gate: { action: 'propose', effectivePAdopt: 0.78, expectedValue: 0.65, reason: 'Queued' },
+  };
   st.proposals.push(
     {
       id: 'spec_stale001',
@@ -1733,6 +1800,7 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       staleReason: 'Superseded by a cleaner queue test plan.',
       staleAt: new Date().toISOString(),
       impactSummary: 'Catches stale webhook retries before they silently drop customer events.',
+      ...scoredStub,
     },
     {
       id: 'spec_stale002',
@@ -1743,6 +1811,7 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       staleReason: 'Target branch was merged and deleted.',
       staleAt: new Date().toISOString(),
       impactSummary: 'Verifies cleanup of expired retry jobs.',
+      ...scoredStub,
     },
     {
       id: 'spec_active01',
@@ -1751,6 +1820,7 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       repoName: 'demo-repo',
       status: 'proposed',
       impactSummary: 'Keeps active proposal visible in the inbox.',
+      ...scoredStub,
     },
   );
   writeState(st, paths.statePath);
@@ -1886,8 +1956,22 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     // 5. CLI restore, dismiss-stale, and status token formatting
     const st2 = readState(paths.statePath);
     st2.proposals.push(
-      { id: 'spec_cli_s1', fingerprint: 'fp-cli-s1', title: 'CLI stale 1', status: 'stale', staleReason: 'Outdated.' },
-      { id: 'spec_cli_s2', fingerprint: 'fp-cli-s2', title: 'CLI stale 2', status: 'stale', staleReason: 'Merged.' },
+      {
+        id: 'spec_cli_s1',
+        fingerprint: 'fp-cli-s1',
+        title: 'CLI stale 1',
+        status: 'stale',
+        staleReason: 'Outdated.',
+        ...scoredStub,
+      },
+      {
+        id: 'spec_cli_s2',
+        fingerprint: 'fp-cli-s2',
+        title: 'CLI stale 2',
+        status: 'stale',
+        staleReason: 'Merged.',
+        ...scoredStub,
+      },
     );
     writeState(st2, paths.statePath);
 
@@ -1902,7 +1986,8 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       0,
     );
     assert.match(statusTxt, /Stale ideas to review:/);
-    assert.match(statusTxt, /~240\/~150k/);
+    assert.match(statusTxt, /~240\/~400k/);
+    assert.match(statusTxt, /scan interval 15m/);
 
     let restoreOut = '';
     assert.equal(
@@ -2009,6 +2094,73 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       0,
     );
     assert.equal(JSON.parse(cliClearOut).rating, null);
+
+    // 7. Manual POST /api/scan reuses valid scores and backfills previously unscored proposals automatically
+    const stBackfill = readState(paths.statePath);
+    stBackfill.proposals.push({
+      id: 'spec_unscored_bf',
+      fingerprint: 'fp-unscored-bf',
+      title: 'Previously cap-blocked unscored proposal',
+      repoName: 'demo-repo',
+      status: 'proposed',
+      decision: null,
+      decisionStatus: 'budget_exhausted',
+      decisionError: 'Daily Gemini Decisions API call cap reached',
+      impactSummary: 'Verifies unscored proposals automatically backfill once daily cap headroom exists.',
+    });
+    writeState(stBackfill, paths.statePath);
+    let scan2Calls = 0;
+    const backfillSrv = createSpeculativeServer({
+      ...paths,
+      port: 0,
+      brainDir,
+      ideator: false,
+      env: { GEMINI_API_KEY: 'live-tok-key' },
+      fetchImpl: async () => {
+        scan2Calls += 1;
+        const payload = {
+          model: 'gemini-decision-1',
+          answers: {
+            worth_speculating: { type: 'noul', noul: 0.81, confidence: 0.81 },
+            execution_lane: {
+              type: 'choice',
+              choice: 'propose_only',
+              confidence: 0.78,
+              probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+            },
+            review_tax: { type: 'score', score: 0.9, confidence: 0.8 },
+          },
+          usage: { total_input_tokens: 100, total_output_tokens: 0 },
+        };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      },
+    });
+    await new Promise((r) => backfillSrv.server.listen(0, '127.0.0.1', r));
+    const backfillBase = `http://127.0.0.1:${backfillSrv.server.address().port}`;
+    try {
+      const bfRes = await fetch(`${backfillBase}/api/scan`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': backfillSrv.csrfToken,
+        },
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(bfRes.ok, true);
+      assert.equal(
+        scan2Calls,
+        1,
+        'Manual scan should reuse all already-scored proposals and spend only 1 call backfilling spec_unscored_bf',
+      );
+      const backfilled = bfRes.view.activeProposals.find((p) => p.id === 'spec_unscored_bf');
+      assert.equal(backfilled.decisionStatus, 'scored');
+      assert.equal(bfRes.view.budget.decisionCallsCap, 200);
+      assert.equal(bfRes.view.budget.ideatorCallsCap, 24);
+      assert.equal(bfRes.view.budget.tokensCap, 400000);
+      assert.equal(bfRes.view.budget.scanCooldownMinutes, 15);
+    } finally {
+      await backfillSrv.close();
+    }
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });

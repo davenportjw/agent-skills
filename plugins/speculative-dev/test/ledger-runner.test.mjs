@@ -1185,3 +1185,84 @@ test('Thumbs up/down ratings toggle cleanly, settle without double-counting, ref
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });
+
+test('Exhausting dailyDecisionCalls never clobbers already-scored proposals or re-charges them after raising cap', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig({ budget: { dailyDecisionCalls: 1 } }, cfg.userConfigPath);
+    let apiCalls = 0;
+    const decisionsFetch = async () => {
+      apiCalls += 1;
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.82, confidence: 0.82 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.78,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.8, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 90, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    const cand1 = makeCandidate({
+      title: 'Add timeout tests for add helper',
+      repoPath: repo,
+      repoName: path.basename(repo),
+    });
+    const cand2 = makeCandidate({
+      title: 'Add overflow guard for add helper',
+      repoPath: repo,
+      repoName: path.basename(repo),
+    });
+
+    // 1. Scan 1 uses the 1/1 daily call on cand1; cand2 is held unscored due to cap
+    const s1 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand1, cand2],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 1);
+    const p1After1 = s1.state.proposals.find((p) => p.fingerprint === cand1.fingerprint);
+    const p2After1 = s1.state.proposals.find((p) => p.fingerprint === cand2.fingerprint);
+    assert.equal(p1After1.decisionStatus, 'scored');
+    assert.equal(p2After1.decisionStatus, 'budget_exhausted');
+    assert.equal(p2After1.decision, null);
+
+    // 2. Scan 2 while still at 1/1 cap (even with reuseExistingScores=false) MUST preserve cand1 as scored!
+    const s2 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand1],
+      reuseExistingScores: false,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 1);
+    const p1After2 = s2.state.proposals.find((p) => p.fingerprint === cand1.fingerprint);
+    assert.equal(p1After2.decisionStatus, 'scored', 'Cap exhaustion must never clobber an already-scored proposal');
+    assert.ok(p1After2.decision);
+
+    // 3. Raise cap to 10 and run scan with reuseExistingScores=true -> spends ONLY 1 call on cand2 (never re-charging cand1)
+    saveUserConfig({ budget: { dailyDecisionCalls: 10 } }, cfg.userConfigPath);
+    const s3 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand1, cand2],
+      reuseExistingScores: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 2, 'Raising cap should score only unscored cand2 without re-paying for scored cand1');
+    const p2After3 = s3.state.proposals.find((p) => p.fingerprint === cand2.fingerprint);
+    assert.equal(p2After3.decisionStatus, 'scored');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});

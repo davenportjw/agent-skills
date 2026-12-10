@@ -738,7 +738,28 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     sanitized.builderModel = patch.builderModel.trim();
   }
 
-  saveUserConfig({ budget: sanitized }, userConfigPath);
+  const harvesterPatch = {};
+  if (
+    patch.scanCooldownMinutes !== undefined &&
+    patch.scanCooldownMinutes !== null &&
+    patch.scanCooldownMinutes !== ''
+  ) {
+    const mins = Number(patch.scanCooldownMinutes);
+    if (!Number.isFinite(mins) || mins < 0 || mins > 180) {
+      throw new Error(
+        `Invalid scan interval for scanCooldownMinutes: ${patch.scanCooldownMinutes} (expected 0..180 minutes)`,
+      );
+    }
+    harvesterPatch.scanCooldownMinutes = Math.round(mins);
+  }
+
+  saveUserConfig(
+    {
+      budget: sanitized,
+      ...(Object.keys(harvesterPatch).length > 0 ? { harvester: harvesterPatch } : {}),
+    },
+    userConfigPath,
+  );
   const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
   const saved = writeState(state, statePath);
   return {
@@ -1488,6 +1509,23 @@ export async function runSpeculativeScan(options = {}) {
         if (merged.length >= maxCandidates) break;
       }
     }
+    // Backfill existing unscored `proposed` items once budget is available so proposals
+    // previously held due to a daily cap or auth error self-heal automatically.
+    // Never backfill items that already have a valid decision or permanent api_error.
+    if (decisionCallsRemaining > 0) {
+      const unscoredExisting = state.proposals.filter(
+        (p) =>
+          p.status === 'proposed' &&
+          !p.decision &&
+          p.decisionStatus !== 'api_error' &&
+          !seen.has(p.fingerprint),
+      );
+      for (const p of unscoredExisting) {
+        if (merged.length >= maxCandidates + 4) break;
+        seen.add(p.fingerprint);
+        merged.push(p);
+      }
+    }
     candidates = merged;
   }
 
@@ -1526,9 +1564,15 @@ export async function runSpeculativeScan(options = {}) {
       decisionStatus = 'scored';
       reusedScoreCount += 1;
     } else if (decisionCallsRemaining <= 0) {
-      decisionStatus = 'budget_exhausted';
-      decisionError = 'Daily Gemini Decisions API call cap reached; candidate held as unscored proposal.';
-      if (!firstError) firstError = decisionError;
+      if (existing && existing.decision && existing.decisionStatus === 'scored') {
+        decision = existing.decision;
+        decisionStatus = 'scored';
+        reusedScoreCount += 1;
+      } else {
+        decisionStatus = 'budget_exhausted';
+        decisionError = `Daily Gemini Decisions API call cap reached (${initialBudget.decisionCallsUsed}/${initialBudget.decisionCallsCap}); new candidate held as unscored proposal. Raise Decision calls under Budget & calibration to score more today.`;
+        if (!firstError) firstError = decisionError;
+      }
     } else {
       const estDecisionTokens =
         estimateTokensFromText(`${candidate.title}\n${candidate.impactSummary || ''}\n${candidate.evidence || ''}`) + 220;

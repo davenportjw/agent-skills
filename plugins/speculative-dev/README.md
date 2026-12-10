@@ -12,13 +12,13 @@ Most coding sessions leave obvious, small follow-ups behind ("next we should add
 2. **Fan-out & reduce across sessions and branches** (`scripts/ideator.mjs`, optional): when a Gemini API key is configured and session/branch context has changed (or on manual **Scan now**), sends a compact, secret-scrubbed digest of up to 8 recent sessions, active branch/worktree diffs across up to 5 repos, and current `proposed` inbox items to **`gemini-4-hydrogen`** (`POST /v1beta/interactions`, `store: false`, `thinking_level: "low"`):
    - **Fan-out**: proposes concrete `branch_momentum`, `cross_session_pattern`, and `creative_leverage` branches, each opening with a clear ~50-word plain-English **impact & value summary** (`impactSummary`) followed by structured **technical notes** (`technicalNotes`) validated against live repos and live git branches (`refs/heads/*`).
    - **Reduce**: flags existing `proposed` items that are now shipped, superseded, targeting deleted branches, or no longer worthwhile as `stale` (`staleReason`, optional `supersededByTitle`) inside a reviewable **Stale ideas to review** section (with **Restore** and **Dismiss** / **Dismiss all** actions; restored items get a 24-hour grace period).
-   - Disable anytime via `"ideator": { "enabled": false }` in `~/.config/agent-skills/speculative-dev.json` or cap via `dailyIdeatorCalls` (`12`/day default). Env overrides: `SPECULATIVE_DEV_IDEATOR_URL`, `SPECULATIVE_DEV_IDEATOR_MODEL`.
+   - Disable anytime via `"ideator": { "enabled": false }` in `~/.config/agent-skills/speculative-dev.json` or cap via `dailyIdeatorCalls` (`24`/day default). Env overrides: `SPECULATIVE_DEV_IDEATOR_URL`, `SPECULATIVE_DEV_IDEATOR_MODEL`.
 3. **Score with `gemini-decision-1`** (`scripts/decisions-client.mjs`): every literal and synthesized candidate passes through a single `POST /v1beta/decisions` forward pass (zero output tokens) asking three calibrated questions:
    - `worth_speculating` (`noul`): calibrated `P(adopt)` in `[0.01, 0.99]`
    - `execution_lane` (`choice`): probabilities over `auto_build`, `propose_only`, and `skip`
    - `review_tax` (`score`): expected human triage cost on a `0..3` rubric
 4. **Apply Beta-Binomial calibration + EV policy gate + thumbs up/down learning**: blends `P(adopt)` with the developer's empirical adopt/discard ledger and unsettled thumbs up/down ratings (`weight=0.25`, never double-counted on adopt/discard), feeds explicit upvoted/downvoted examples and angle preferences directly into both `gemini-4-hydrogen` and `gemini-decision-1` prompts, skips auto-building any downvoted proposal, and auto-throttles auto-building if empirical hit rate drops below the configured floor (`0.35` after `5` resolved outcomes).
-5. **Enforce Propose-only default + Auto-budget toggle + live token meter**: starts in `propose` mode (human reviews before any code is written). Flipping **Auto-build** (`auto-budget`) enables isolated worktree builds up to strict daily caps (`2` builds/day, `40` decision calls/day, `12` ideation calls/day, `150K` tokens/day). The inbox header and Budget panel display approximate real-time speculation tokens (live in-flight estimates while scanning plus daily Ideation, Scoring, Builds, and Lifetime totals).
+5. **Enforce Propose-only default + Auto-budget toggle + calm timer & live token meter**: starts in `propose` mode (human reviews before any code is written). Ambient scans batch settled activity on a calm `15`-minute timer (configurable via **Scan interval (min)**), manual **Scan now** reuses existing valid scores and automatically backfills any previously unscored proposals, and daily caps default to `2` builds/day, `200` decision calls/day, `24` ideation calls/day, and `400K` tokens/day. The inbox header and Budget panel display approximate real-time speculation tokens (live in-flight estimates while scanning plus daily Ideation, Scoring, Builds, and Lifetime totals).
 6. **Isolate & Silent-Flush** (`scripts/runner.mjs`): builds live exclusively in `<repo>/.worktrees/spec-<slug>` on branch `spec/<slug>` (branching from the proposal's validated active branch when present, otherwise `HEAD`, and adding `.worktrees/` to `.git/info/exclude` without touching `.gitignore`). If total changed lines exceed `maxDiffLines` (`250`) or the verification test command fails, Silent Flush deletes the worktree and branch immediately so broken or bloated diffs never hit your inbox.
 
 > **Outbound context & fail-closed transparency:** Ambient scans and **Scan now** without `--workspace` synthesize across up to 8 recent IDE/CLI sessions and 5 active repos (scrubbing common API keys/tokens before sending to `gemini-4-hydrogen` with `store: false`). Set `"ideator": { "enabled": false }` in `~/.config/agent-skills/speculative-dev.json` to run literal harvesting + `gemini-decision-1` only. If no Gemini API key is available (via env vars or OS Keychain `service="gemini-api"`), or if either API fails, `speculative-dev` never fabricates ideas or scores; candidates appear explicitly marked unscored and auto-building stays paused.
@@ -76,8 +76,8 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd
 node plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Update daily caps
-node plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 40 --ideator 12 --tokens 150000 --max-diff 250
+# Update daily caps & ambient scan timer (minutes)
+node plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 2 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --max-diff 250
 
 # Build, verify (Silent Flush), adopt, discard, or manage stale proposals
 node plugins/speculative-dev/scripts/speculative-cli.mjs build <id> --force
@@ -105,7 +105,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `GET /api/state` — Full inbox, budget, and calibration view
 - `GET /api/events` — Server-Sent Events stream synced with disk state
 - `POST /api/mode` — `{ "mode": "propose" | "auto-budget" }`
-- `POST /api/budget` — Update daily caps (`dailySpeculativeBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `dailyTokenEstimateCap`, `maxDiffLines`)
+- `POST /api/budget` — Update daily caps and timer (`dailySpeculativeBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `dailyTokenEstimateCap`, `scanCooldownMinutes`, `maxDiffLines`)
 - `POST /api/scan` — Run harvest + creative cross-session/branch ideation (`gemini-4-hydrogen`, if enabled) + Decisions scoring (`gemini-decision-1`)
 - `POST /api/auth/refresh` — Clear Keychain cache, re-check auth, and broadcast SSE
 - `POST /api/notify` — Refresh from disk & broadcast SSE

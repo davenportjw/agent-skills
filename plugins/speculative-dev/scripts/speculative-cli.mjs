@@ -8,8 +8,9 @@
  *   auth [status|set|clear]                        Inspect, save, verify, or remove Keychain key
  *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-1
  *   mode [propose|auto-budget]                     Show or change operating mode
- *   budget [--builds N] [--decisions N]            Show or update daily safety caps
- *          [--tokens N] [--max-diff N]
+ *   budget [--builds N] [--decisions N]            Show or update daily safety caps & scan timer
+ *          [--ideator N] [--tokens N]
+ *          [--max-diff N] [--interval M]
  *   build <id> [--force] [--no-dispatch]           Create isolated worktree + build handoff
  *   verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush gate (diff cap + tests)
  *   adopt <id> [--reason "..."]                    Adopt proposal and update calibration
@@ -66,7 +67,9 @@ export function parseArgs(argv = []) {
       continue;
     }
     const key = arg.slice(2);
-    if (['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'verify', 'help'].includes(key)) {
+    if (
+      ['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'rescore', 'verify', 'help'].includes(key)
+    ) {
       flags[key] = true;
       continue;
     }
@@ -135,7 +138,7 @@ function printStatus(view) {
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap}, decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), max diff ${b.maxDiffLines} lines`,
+    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap}, decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
   ];
   if (view.lastScanAt) {
@@ -277,10 +280,10 @@ function usageText() {
     '  auth set [--service S] [--account A] [--verify]',
     '                                                 Save Gemini API key to OS Keychain (TTY or stdin)',
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
-    '  scan [--workspace <dir>] [--quiet]             Harvest candidates and score via gemini-decision-1',
+    '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
-    '  budget [--builds N] [--decisions N]            Show or update daily caps',
-    '         [--tokens N] [--max-diff N]',
+    '  budget [--builds N] [--decisions N]            Show or update daily caps & scan timer',
+    '         [--ideator N] [--tokens N] [--max-diff N] [--interval M]',
     '  build <id> [--force] [--no-dispatch]           Create isolated worktree and build handoff',
     '  verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush verification gate',
     '  adopt <id> [--reason "..."]                    Adopt proposal and log calibration win',
@@ -641,6 +644,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags.ideator !== undefined) patch.dailyIdeatorCalls = flags.ideator;
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
+    if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
     if (flags.model !== undefined) patch.builderModel = flags.model;
 
     if (Object.keys(patch).length === 0) {
@@ -650,7 +654,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Max diff: ${b.maxDiffLines} lines`,
+            : `Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Interval: ${b.scanCooldownMinutes ?? 15}m | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -662,7 +666,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: res.budget }, null, 2)
-            : `Updated budget: builds=${res.budget.buildsCap}, decisions=${res.budget.decisionCallsCap}, ideation=${res.budget.ideatorCallsCap}, tokens=${res.budget.tokensCap}, maxDiffLines=${res.budget.maxDiffLines}`,
+            : `Updated budget: builds=${res.budget.buildsCap}, decisions=${res.budget.decisionCallsCap}, ideation=${res.budget.ideatorCallsCap}, tokens=${res.budget.tokensCap}, interval=${res.budget.scanCooldownMinutes}m, maxDiffLines=${res.budget.maxDiffLines}`,
         );
       }
       return 0;
@@ -676,6 +680,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const res = await runSpeculativeScan({
       ...runnerOpts,
       workspaceRoot: flags.workspace || '',
+      reuseExistingScores: flags.rescore ? false : true,
       autoBuild: flags['no-auto-build'] ? false : true,
       dispatchConversation: flags['no-dispatch'] ? false : undefined,
     });

@@ -203,10 +203,11 @@ export function writeState(state, statePath = DEFAULT_STATE_PATH) {
 export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const cap = config.budget || {};
   const usage = state.dailyUsage || {};
-  const decisionCap = Number(cap.dailyDecisionCalls ?? 40);
-  const ideatorCap = Number(cap.dailyIdeatorCalls ?? 12);
+  const decisionCap = Number(cap.dailyDecisionCalls ?? 200);
+  const ideatorCap = Number(cap.dailyIdeatorCalls ?? 24);
   const buildCap = Number(cap.dailySpeculativeBuilds ?? 2);
-  const tokenCap = Number(cap.dailyTokenEstimateCap ?? 150000);
+  const tokenCap = Number(cap.dailyTokenEstimateCap ?? 400000);
+  const scanCooldownMinutes = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15));
   const tokensUsed = Number(usage.tokensUsed || 0);
   const ideatorTokensUsed = Number(usage.ideatorTokensUsed || 0);
   const decisionTokensUsed = Number(usage.decisionTokensUsed || 0);
@@ -240,6 +241,7 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     tokensAdopted: Number(usage.tokensAdopted || 0),
     tokensWasted: Number(usage.tokensWasted || 0),
     maxDiffLines: Number(cap.maxDiffLines ?? 250),
+    scanCooldownMinutes,
     builderModel: cap.builderModel || 'flash',
   };
 }
@@ -318,6 +320,8 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
     delete droppedFingerprints[item.fingerprint];
     let merged;
     if (existing) {
+      const preserveScored =
+        !item.decision && existing.decision && existing.decisionStatus === 'scored';
       merged = {
         ...existing,
         title: item.title,
@@ -331,10 +335,12 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           ? { linkedSessionIds: item.linkedSessionIds }
           : {}),
         ...(item.branchContext ? { branchContext: item.branchContext } : {}),
-        decision: item.decision || existing.decision,
-        decisionStatus: item.decisionStatus || existing.decisionStatus,
-        decisionError: item.decisionError || '',
-        gate: item.gate || existing.gate,
+        decision: preserveScored ? existing.decision : item.decision || existing.decision,
+        decisionStatus: preserveScored
+          ? existing.decisionStatus
+          : item.decisionStatus || existing.decisionStatus,
+        decisionError: preserveScored ? '' : item.decisionError || '',
+        gate: preserveScored ? existing.gate : item.gate || existing.gate,
         updatedAt: nowIso,
       };
       if (item.angle && !item.branchContext) {
@@ -696,6 +702,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     minHitRateForAuto: Number(config.calibration?.minHitRateForAuto ?? 0.35),
     maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
     maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
+    scanCooldownMinutes: Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15)),
     ambientPollIntervalSec: Math.max(
       1,
       Math.round(Number(options.ambient?.pollIntervalMs ?? config.harvester?.ambientPollIntervalMs ?? 20_000) / 1000),

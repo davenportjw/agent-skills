@@ -1202,7 +1202,7 @@
       <div class="summary-bar">
         <span id="mode-summary">Propose only: reviews ideas before touching code</span>
         <span class="mono">
-          <span id="budget-inline">0/2 builds · 0/40 calls</span> · <span id="tokens-inline" class="tokens-inline">~0/150k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+          <span id="budget-inline">0/2 builds · 0/200 decisions · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">~0/400k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
         </span>
       </div>
 
@@ -1246,7 +1246,7 @@
           <div id="token-meter" class="token-meter">
             <div class="token-meter-head">
               <span class="kv-label">Speculation tokens today (approx)</span>
-              <span id="token-meter-val" class="token-meter-val mono">~0 / ~150k tok (0%)</span>
+              <span id="token-meter-val" class="token-meter-val mono">~0 / ~400k tok (0%)</span>
             </div>
             <div class="token-bar-track">
               <div id="token-bar-fill" class="token-bar-fill" style="width: 0%;"></div>
@@ -1270,6 +1270,10 @@
             <label class="field">
               Token cap
               <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="10000000" step="1000" required>
+            </label>
+            <label class="field">
+              Scan interval (min)
+              <input id="cap-interval" name="scanCooldownMinutes" type="number" min="0" max="180" required>
             </label>
             <label class="field">
               Max diff lines
@@ -1298,7 +1302,7 @@
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">1. Ingest</span>
             <span class="hiw-flow-label">Chats &amp; Git</span>
-            <span class="hiw-flow-sub">Hooks, 20s poll, diffs</span>
+            <span id="hiw-flow-ingest-sub" class="hiw-flow-sub">Hooks, 15m timer, diffs</span>
           </div>
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">2. Fan-Out</span>
@@ -1337,7 +1341,7 @@
           <ul class="hiw-bullets">
             <li><strong>Session transcripts:</strong> Reads recent IDE and CLI chats from local brain folders, automatically ignoring subagents and internal self-sessions.</li>
             <li><strong>Live git topology:</strong> Inspects active branches, linked worktrees, unmerged feature diffs, uncommitted WIP files, recently changed code without matching tests, and in-repo TODO/FIXME markers.</li>
-            <li><strong>Triggers:</strong> Stop hooks ping the sidecar when a turn finishes, an ambient watcher checks settled transcripts every <span id="hiw-poll-sec">20</span> seconds, and <strong>Scan now</strong> triggers an immediate pass.</li>
+            <li><strong>Triggers &amp; timer:</strong> Stop hooks record chats immediately while ambient scans batch settled transcripts on a calm <span id="hiw-cooldown-min">15</span>-minute timer (polling every <span id="hiw-poll-sec">20</span>s, configurable under Budget &amp; calibration). <strong>Scan now</strong> runs immediately and reuses existing scores.</li>
             <li><strong>Local privacy scrub:</strong> Common API keys and auth tokens are redacted before any digest is sent for ideation or scoring.</li>
           </ul>
         </article>
@@ -1352,7 +1356,7 @@
               <span class="hiw-step-num" aria-hidden="true">2</span>
               <h2 class="card-title">Fan-Out: what gets turned into ideas</h2>
             </div>
-            <span id="hiw-fanout-pill" class="pill mono">0/12 ideation calls</span>
+            <span id="hiw-fanout-pill" class="pill mono">0/24 ideation calls</span>
           </div>
           <div class="hiw-split">
             <div class="hiw-subcard">
@@ -1380,7 +1384,7 @@
               <span class="hiw-step-num" aria-hidden="true">3</span>
               <h2 class="card-title">Judge, re-rank &amp; consolidate (Reduce)</h2>
             </div>
-            <span id="hiw-judge-pill" class="pill mono">0/40 decisions · Prior 50%</span>
+            <span id="hiw-judge-pill" class="pill mono">0/200 decisions · Prior 50%</span>
           </div>
           <ul class="hiw-bullets">
             <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax</strong> (0 to 3 human verification effort). Existing active scores are reused on ambient rescans to save budget.</li>
@@ -1454,7 +1458,7 @@
           Every thumbs up or down immediately updates the taste profile used by ideation and scoring, nudges your empirical prior, refreshes the next scan context, and blocks downvoted proposals from auto-building. Adopting or discarding a branch settles its rating into long-term calibration.
         </p>
         <div class="hiw-footer">
-          <span id="hiw-tokens-pill" class="mono hiw-muted">Speculation tokens today: ~0 / ~150k</span>
+          <span id="hiw-tokens-pill" class="mono hiw-muted">Speculation tokens today: ~0 / ~400k</span>
           <button id="btn-back-inbox" type="button">Back to inbox</button>
         </div>
       </article>
@@ -1496,6 +1500,8 @@
     const hiwCountDropped = document.getElementById('hiw-count-dropped');
     const hiwFeedbackPill = document.getElementById('hiw-feedback-pill');
     const hiwTokensPill = document.getElementById('hiw-tokens-pill');
+    const hiwFlowIngestSub = document.getElementById('hiw-flow-ingest-sub');
+    const hiwCooldownMin = document.getElementById('hiw-cooldown-min');
     const hiwPollSec = document.getElementById('hiw-poll-sec');
     const hiwMaxSessions = document.getElementById('hiw-max-sessions');
     const hiwMaxDiff = document.getElementById('hiw-max-diff');
@@ -2045,11 +2051,11 @@
 
       const b = view.budget || {};
       budgetInline.textContent =
-        `${b.buildsUsed ?? 0}/${b.buildsCap ?? 2} builds · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 40} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12} ideas`;
+        `${b.buildsUsed ?? 0}/${b.buildsCap ?? 2} builds · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
 
       const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
       const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
-      const tokCap = Number(b.tokensCap ?? 150000);
+      const tokCap = Number(b.tokensCap ?? 400000);
       const tokPct = tokCap > 0 ? Math.min(100, Math.round((tokTotal / tokCap) * 100)) : 0;
       const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
       tokensInline.textContent = `${formatTokensApprox(tokTotal)}/${formatTokensApprox(tokCap)} tok${liveSuffix}`;
@@ -2150,9 +2156,10 @@
 
       if (!budgetDirty) {
         document.getElementById('cap-builds').value = b.buildsCap ?? 2;
-        document.getElementById('cap-decisions').value = b.decisionCallsCap ?? 40;
-        document.getElementById('cap-ideator').value = b.ideatorCallsCap ?? 12;
-        document.getElementById('cap-tokens').value = b.tokensCap ?? 150000;
+        document.getElementById('cap-decisions').value = b.decisionCallsCap ?? 200;
+        document.getElementById('cap-ideator').value = b.ideatorCallsCap ?? 24;
+        document.getElementById('cap-tokens').value = b.tokensCap ?? 400000;
+        document.getElementById('cap-interval').value = b.scanCooldownMinutes ?? 15;
         document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
       }
 
@@ -2187,22 +2194,25 @@
       const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
       const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
       const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
-      const tokCap = Number(b.tokensCap ?? 150000);
+      const tokCap = Number(b.tokensCap ?? 400000);
       const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
 
+      const cooldownMin = Number(policy.scanCooldownMinutes ?? b.scanCooldownMinutes ?? 15);
       const sessionsCount = Number(view.sessionsTracked ?? 0);
       const isScanning = Boolean(view.ambient?.scanning || btnScan.disabled);
       const listenLabel = isScanning
         ? 'Scanning'
         : view.ambient?.listening && view.decisionsConfigured
-          ? 'Listening'
+          ? cooldownMin > 0
+            ? `${cooldownMin}m timer`
+            : 'Listening'
           : 'Manual';
       hiwModePill.textContent = isAuto ? 'Auto-budget' : 'Propose only';
       hiwIngestPill.textContent = `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${listenLabel}`;
       hiwFanoutPill.textContent =
-        `${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12} ideation · ${formatTokensApprox(b.ideatorTokensUsed)} tok`;
+        `${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideation · ${formatTokensApprox(b.ideatorTokensUsed)} tok`;
       hiwJudgePill.textContent =
-        `${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 40} decisions · Prior ${formatPct(cal.posteriorMean)}`;
+        `${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · Prior ${formatPct(cal.posteriorMean)}`;
       const readyCount = Number(counts.readyBranches ?? 0);
       const buildingCount = Number(counts.building ?? 0);
       const proposedCount = Number(counts.proposed ?? 0);
@@ -2220,6 +2230,11 @@
         `Speculation tokens today: ${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)}${liveSuffix}`;
 
       // Keep policy thresholds synchronized with live config
+      if (hiwFlowIngestSub) {
+        hiwFlowIngestSub.textContent =
+          cooldownMin > 0 ? `Hooks, ${cooldownMin}m timer, diffs` : 'Hooks, live poll, diffs';
+      }
+      if (hiwCooldownMin) hiwCooldownMin.textContent = String(cooldownMin);
       if (hiwPollSec) hiwPollSec.textContent = String(policy.ambientPollIntervalSec ?? 20);
       if (hiwMaxSessions) hiwMaxSessions.textContent = String(policy.maxSessionsContext ?? 8);
       if (hiwMaxDiff) hiwMaxDiff.textContent = String(policy.maxDiffLines ?? b.maxDiffLines ?? 250);
@@ -2510,6 +2525,7 @@
           dailyDecisionCalls: Number(document.getElementById('cap-decisions').value),
           dailyIdeatorCalls: Number(document.getElementById('cap-ideator').value),
           dailyTokenEstimateCap: Number(document.getElementById('cap-tokens').value),
+          scanCooldownMinutes: Number(document.getElementById('cap-interval').value),
           maxDiffLines: Number(document.getElementById('cap-diff').value),
         });
         budgetDirty = false;
@@ -2543,21 +2559,31 @@
         return;
       }
       const ambient = view?.ambient || {};
+      const cooldownMin = Number(ambient.scanCooldownMinutes ?? view?.budget?.scanCooldownMinutes ?? 15);
       if (ambient.scanning) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Scanning';
       } else if (ambient.listening && view?.decisionsConfigured) {
         syncDot.dataset.state = 'synced';
-        syncLabel.textContent = 'Listening';
+        syncLabel.textContent = cooldownMin > 0 ? `Listening · ${cooldownMin}m` : 'Listening';
       } else {
         syncDot.dataset.state = 'synced';
         syncLabel.textContent = 'Synced';
       }
       if (syncStatusEl && view) {
         const parts = [];
-        if (ambient.listening) parts.push('Ambient listener active');
+        const cooldownMin = Number(view.ambient?.scanCooldownMinutes ?? view.budget?.scanCooldownMinutes ?? 15);
+        if (ambient.listening) {
+          parts.push(cooldownMin > 0 ? `Ambient timer: every ${cooldownMin}m` : 'Ambient listener active');
+        }
+        if (ambient.nextScanEligibleAt) {
+          const remMs = Date.parse(ambient.nextScanEligibleAt) - Date.now();
+          if (Number.isFinite(remMs) && remMs > 30_000) {
+            parts.push(`Next ambient window in ${Math.ceil(remMs / 60_000)}m`);
+          }
+        }
         if (typeof view.sessionsTracked === 'number') {
-          parts.push(`${view.sessionsTracked} session${view.sessionsTracked === 1 ? '' : 's'} tracked`);
+          parts.push(`${view.sessionsTracked} chat${view.sessionsTracked === 1 ? '' : 's'} tracked`);
         }
         parts.push(`Last scan ${formatRelativeTime(view.lastScanAt)}`);
         syncStatusEl.title = parts.join(' · ');

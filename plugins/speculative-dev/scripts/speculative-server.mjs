@@ -238,6 +238,21 @@ export function createSpeculativeServer(options = {}) {
     ambientState.inFlightTokensApprox = total;
   }
 
+  function buildAmbientSnapshot(state, config) {
+    const cooldownMin = Math.max(0, Number(config?.harvester?.scanCooldownMinutes ?? 15));
+    const diskLastMs = state?.lastScanAt ? Date.parse(state.lastScanAt) : 0;
+    const lastMs = Math.max(lastGlobalAmbientMs || 0, Number.isFinite(diskLastMs) ? diskLastMs : 0);
+    const nextScanEligibleAt =
+      ambientState.listening && cooldownMin > 0 && lastMs > 0
+        ? new Date(lastMs + cooldownMin * 60_000).toISOString()
+        : null;
+    return {
+      ...ambientState,
+      scanCooldownMinutes: cooldownMin,
+      nextScanEligibleAt,
+    };
+  }
+
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
     const state = readState(statePath);
@@ -248,12 +263,13 @@ export function createSpeculativeServer(options = {}) {
     return buildViewPayload(state, config, env, {
       ...(hasAuthOpts ? authOpts : {}),
       inFlightTokensApprox: ambientState.inFlightTokensApprox,
-      ambient: { ...ambientState },
+      ambient: buildAmbientSnapshot(state, config),
     });
   }
 
   function withAmbient(view) {
     if (!view || typeof view !== 'object') return getFreshView();
+    const config = loadConfig({ userConfigPath, defaultsPath });
     const inFlight = Math.max(0, Math.round(Number(ambientState.inFlightTokensApprox || 0)));
     const budget = view.budget
       ? {
@@ -267,7 +283,7 @@ export function createSpeculativeServer(options = {}) {
             ) + inFlight,
         }
       : view.budget;
-    return { ...view, budget, ambient: { ...ambientState } };
+    return { ...view, budget, ambient: buildAmbientSnapshot(view, config) };
   }
 
   let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
@@ -453,35 +469,29 @@ export function createSpeculativeServer(options = {}) {
     }
 
     const nowMs = Date.now();
-    const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 3) * 60_000);
+    const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15) * 60_000);
     if (!force && cooldownMs > 0) {
+      const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
+      const globalLastMs = Math.max(
+        lastGlobalAmbientMs || 0,
+        Number.isFinite(lastScanMs) ? lastScanMs : 0,
+      );
       if (reason === 'stop_hook') {
         const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
         const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
-        if (conversationId && convPrevMs === 0) {
-          const minGap = Math.min(cooldownMs, 30_000);
-          if (lastGlobalAmbientMs > 0 && nowMs - lastGlobalAmbientMs < minGap) return false;
-        } else {
-          const wsIso = safeWs ? state.lastScanByWorkspace?.[safeWs] : null;
-          const wsDiskMs = wsIso ? Date.parse(wsIso) : 0;
-          const wsMemMs = safeWs ? lastAmbientRunByKey.get(safeWs) || 0 : 0;
-          const lastMs = Math.max(wsDiskMs || 0, wsMemMs || 0, convPrevMs || 0);
-          if (lastMs > 0 && nowMs - lastMs < cooldownMs) return false;
-        }
+        const wsIso = safeWs ? state.lastScanByWorkspace?.[safeWs] : null;
+        const wsDiskMs = wsIso ? Date.parse(wsIso) : 0;
+        const wsMemMs = safeWs ? lastAmbientRunByKey.get(safeWs) || 0 : 0;
+        const lastMs = Math.max(wsDiskMs || 0, wsMemMs || 0, convPrevMs || 0, globalLastMs || 0);
+        if (lastMs > 0 && nowMs - lastMs < cooldownMs) return false;
       } else if (reason === 'brain_watcher') {
-        if (lastGlobalAmbientMs > 0 && nowMs - lastGlobalAmbientMs < cooldownMs) return false;
+        if (globalLastMs > 0 && nowMs - globalLastMs < cooldownMs) return false;
       } else {
         const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
         const wsIso = safeWs ? state.lastScanByWorkspace?.[safeWs] : null;
         const wsDiskMs = wsIso ? Date.parse(wsIso) : 0;
         const wsMemMs = safeWs ? lastAmbientRunByKey.get(safeWs) || 0 : 0;
-        const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
-        const lastMs = Math.max(
-          wsDiskMs || 0,
-          wsMemMs || 0,
-          lastGlobalAmbientMs || 0,
-          Number.isFinite(lastScanMs) ? lastScanMs : 0,
-        );
+        const lastMs = Math.max(wsDiskMs || 0, wsMemMs || 0, globalLastMs || 0);
         if (lastMs > 0 && nowMs - lastMs < cooldownMs) return false;
       }
     }
@@ -811,7 +821,12 @@ export function createSpeculativeServer(options = {}) {
             });
           }
           const view = broadcast(getFreshView());
-          sendJson(res, 200, { ok: true, scanScheduled, view });
+          sendJson(res, 200, {
+            ok: true,
+            scanScheduled,
+            ambientListening: ambientState.listening,
+            view,
+          });
           return;
         }
         if (!hasValidCsrf(req)) {
@@ -894,6 +909,7 @@ export function createSpeculativeServer(options = {}) {
             workspaceRoot,
             brainDir: options.brainDir,
             forceIdeate: true,
+            reuseExistingScores: body.rescoreExisting === true ? false : true,
             autoBuild: body.autoBuild,
             dispatchConversation: body.dispatchConversation,
             onProgress: ({ approxTokens } = {}) => {
