@@ -233,10 +233,10 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     });
     assert.equal(textPlain.status, 415);
 
-    // 3. Cross-origin Origin header -> 403
+    // 3. External cross-origin Origin header (even with valid CSRF) -> 403
     const crossOrigin = await fetch(`${baseUrl}/api/mode`, {
       method: 'POST',
-      headers: { ...authHeaders, Origin: 'http://127.0.0.1:4799' },
+      headers: { ...authHeaders, Origin: 'https://evil.example.com' },
       body: JSON.stringify({ mode: 'propose' }),
     });
     assert.equal(crossOrigin.status, 403);
@@ -356,6 +356,9 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /commandfor="setup-command"/);
     assert.match(html, /id="btn-check-key"/);
     assert.match(html, /\/api\/auth\/refresh/);
+    assert.match(html, /__ANTIGRAVITY_SIDECAR_CONFIG__/);
+    assert.match(html, /x-sidecar-token/);
+    assert.match(html, /\/api\/events\?token=/);
     assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|gstatic|googleapis)/i);
     assert.doesNotMatch(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?<h[1-6]/i);
 
@@ -969,6 +972,278 @@ exit 1
     assert.equal(fs.existsSync(storeFile), false);
   } finally {
     clearKeychainCache();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity sidecar proxy hosts, origins, SafeContentFrame null origins, and UI tokens work while preserving DNS-rebinding & CSRF defenses', async () => {
+  const paths = makeTempPaths();
+  const sidecarToken = 'sidecar-ui-gateway-token-9f8e7d6c';
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: {
+      GEMINI_NO_KEYRING: '1',
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: sidecarToken,
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const port = srv.server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  function rawRequest({ method = 'GET', reqPath = '/api/state', headers = {}, body = null }) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: reqPath,
+          method,
+          headers,
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (chunk) => { data += chunk.toString('utf8'); });
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+        },
+      );
+      req.on('error', reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+  }
+
+  try {
+    // 1. Proxied loopback Host headers succeed on GET / and GET /api/state
+    const allowedHosts = [
+      'localhost:5387',
+      '127.0.0.1:61999',
+      'speculative-dev.localhost:5387',
+      'sub.speculative-dev.localhost:8080',
+      '[::1]:5387',
+      'localhost',
+      'LOCALHOST:5387',
+    ];
+    for (const host of allowedHosts) {
+      const htmlRes = await rawRequest({ reqPath: '/', headers: { Host: host } });
+      assert.equal(htmlRes.status, 200, `GET / should allow proxied loopback Host=${host}`);
+      assert.match(htmlRes.body, /<title>Speculative Dev<\/title>/);
+
+      const stateRes = await rawRequest({ reqPath: '/api/state', headers: { Host: host } });
+      assert.equal(stateRes.status, 200, `GET /api/state should allow proxied loopback Host=${host}`);
+      assert.equal(JSON.parse(stateRes.body).mode, 'propose');
+    }
+
+    // 2. Non-loopback / gateway hosts succeed ONLY with valid ANTIGRAVITY_SIDECAR_UI_TOKEN (header or ?token=)
+    const tokenHeaderGet = await rawRequest({
+      reqPath: '/api/state',
+      headers: {
+        Host: 'remote-gateway.internal:8443',
+        'x-sidecar-token': sidecarToken,
+      },
+    });
+    assert.equal(tokenHeaderGet.status, 200);
+
+    const tokenQueryGet = await rawRequest({
+      reqPath: `/api/state?token=${encodeURIComponent(sidecarToken)}`,
+      headers: { Host: 'remote-gateway.internal:8443' },
+    });
+    assert.equal(tokenQueryGet.status, 200);
+
+    const tokenQueryHtml = await rawRequest({
+      reqPath: `/?token=${encodeURIComponent(sidecarToken)}`,
+      headers: { Host: 'remote-gateway.internal:8443' },
+    });
+    assert.equal(tokenQueryHtml.status, 200);
+
+    // SSE with ?token= over proxied host delivers initial frame
+    const sseRaw = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: `/api/events?token=${encodeURIComponent(sidecarToken)}`,
+          method: 'GET',
+          headers: { Host: 'remote-gateway.internal:8443' },
+        },
+        (res) => {
+          assert.equal(res.statusCode, 200);
+          let buf = '';
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('\n\n')) {
+              req.destroy();
+              resolve(buf);
+            }
+          });
+        },
+      );
+      req.on('error', (err) => {
+        if (err.code === 'ECONNRESET') resolve('');
+        else reject(err);
+      });
+      req.end();
+    });
+    assert.match(sseRaw, /^data:\s*\{/);
+
+    // Authenticated remote gateway POST succeeds with CSRF, still fails 403 without CSRF
+    const gatewayPostOk = await rawRequest({
+      method: 'POST',
+      reqPath: '/api/mode',
+      headers: {
+        Host: 'remote-gateway.internal:8443',
+        Origin: 'https://remote-gateway.internal:8443',
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'application/json',
+        'x-sidecar-token': sidecarToken,
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(gatewayPostOk.status, 200);
+    assert.equal(JSON.parse(gatewayPostOk.body).mode, 'auto-budget');
+
+    const gatewayPostNoCsrf = await rawRequest({
+      method: 'POST',
+      reqPath: '/api/mode',
+      headers: {
+        Host: 'remote-gateway.internal:8443',
+        'Content-Type': 'application/json',
+        'x-sidecar-token': sidecarToken,
+      },
+      body: JSON.stringify({ mode: 'propose' }),
+    });
+    assert.equal(gatewayPostNoCsrf.status, 403);
+
+    // Wrong sidecar token is rejected on non-loopback Host
+    const badTokenHeader = await rawRequest({
+      reqPath: '/api/state',
+      headers: {
+        Host: 'remote-gateway.internal:8443',
+        'x-sidecar-token': 'wrong-token',
+      },
+    });
+    assert.equal(badTokenHeader.status, 403);
+
+    const badTokenQuery = await rawRequest({
+      reqPath: '/api/state?token=wrong-token',
+      headers: { Host: 'remote-gateway.internal:8443' },
+    });
+    assert.equal(badTokenQuery.status, 403);
+
+    // 3. Proxied loopback, SafeContentFrame null, and webview Origin headers succeed on POST with CSRF
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'x-speculative-csrf': srv.csrfToken,
+    };
+    const allowedPostOrigins = [
+      'http://localhost:5387',
+      'https://localhost:5387',
+      'http://127.0.0.1:61999',
+      'http://speculative-dev.localhost:5387',
+      'http://[::1]:5387',
+      'null',
+      'sidecar://speculative-dev',
+      'vscode-webview://abc123def456',
+      'antigravity://aux-pane',
+    ];
+    for (const origin of allowedPostOrigins) {
+      const res = await fetch(`${baseUrl}/api/mode`, {
+        method: 'POST',
+        headers: { ...authHeaders, Origin: origin },
+        body: JSON.stringify({ mode: 'propose' }),
+      });
+      assert.equal(res.status, 200, `POST /api/mode with valid CSRF should allow Origin=${origin}`);
+    }
+
+    // SafeContentFrame blob: GET /api/state and GET /api/events with Origin: null succeed
+    const nullOriginState = await fetch(`${baseUrl}/api/state`, {
+      headers: { Origin: 'null' },
+    });
+    assert.equal(nullOriginState.status, 200);
+    assert.equal(nullOriginState.headers.get('access-control-allow-origin'), null);
+
+    // 4. DNS-rebinding & malformed Host headers MUST be rejected with 403
+    const forbiddenHosts = [
+      'evil.com:4778',
+      'attacker.test:4778',
+      '192.168.1.5:4778',
+      '127.0.0.2:4778',
+      '0.0.0.0:4778',
+      'localhost:0',
+      'localhost:65536',
+      'localhost:abc',
+      'localhost:',
+      '[::1]garbage',
+      '.localhost:5387',
+      '-bad.localhost:5387',
+      'bad-.localhost:5387',
+      'evil.localhost.attacker.com:5387',
+      'evil/path.localhost:5387',
+      'evil localhost:5387',
+    ];
+    for (const host of forbiddenHosts) {
+      const res = await rawRequest({ reqPath: '/api/state', headers: { Host: host } });
+      assert.equal(res.status, 403, `Forbidden Host=${host} must return 403`);
+      assert.equal(JSON.parse(res.body).error, 'Forbidden host header');
+    }
+
+    // 5. External origins (even with valid CSRF!), Sec-Fetch-Site: cross-site, and Origin: null / sidecar without CSRF MUST return 403
+    const forbiddenOrigins = [
+      'https://evil.com',
+      'http://attacker.test:4778',
+      'http://192.168.1.5:4778',
+      'http://localhost.evil.com:5387',
+      'http://localhost:0',
+      'http://user:pass@localhost:5387',
+      'http://localhost:5387/extra',
+      'file:///etc/passwd',
+      'not-a-valid-origin',
+    ];
+    for (const origin of forbiddenOrigins) {
+      const res = await fetch(`${baseUrl}/api/mode`, {
+        method: 'POST',
+        headers: { ...authHeaders, Origin: origin },
+        body: JSON.stringify({ mode: 'auto-budget' }),
+      });
+      assert.equal(res.status, 403, `Forbidden Origin=${origin} must return 403 even with CSRF`);
+      assert.equal((await res.json()).error, 'Forbidden cross-origin request');
+    }
+
+    const crossSitePost = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(crossSitePost.status, 403);
+
+    const crossSiteGet = await fetch(`${baseUrl}/api/state`, {
+      headers: { 'Sec-Fetch-Site': 'cross-site', Origin: 'null' },
+    });
+    assert.equal(crossSiteGet.status, 403);
+
+    const nullOriginNoCsrf = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'null' },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(nullOriginNoCsrf.status, 403);
+
+    const nullOriginNotifyNoCsrf = await fetch(`${baseUrl}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'null' },
+      body: '{}',
+    });
+    assert.equal(nullOriginNotifyNoCsrf.status, 403);
+
+    const sidecarOriginNoCsrf = await fetch(`${baseUrl}/api/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'sidecar://speculative-dev' },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(sidecarOriginNoCsrf.status, 403);
+  } finally {
+    await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });

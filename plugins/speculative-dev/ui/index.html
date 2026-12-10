@@ -934,15 +934,48 @@
       return node;
     }
 
+    function getSidecarToken() {
+      const injected =
+        typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === 'object' &&
+        window.__ANTIGRAVITY_SIDECAR_CONFIG__ !== null
+          ? window.__ANTIGRAVITY_SIDECAR_CONFIG__
+          : null;
+      if (injected && typeof injected.token === 'string' && injected.token.trim()) {
+        return injected.token.trim();
+      }
+      const searchSources = [
+        typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string'
+          ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+          : '',
+        window.location.search || '',
+      ];
+      for (const rawSearch of searchSources) {
+        if (!rawSearch) continue;
+        const search = rawSearch.startsWith('?') ? rawSearch : `?${rawSearch}`;
+        try {
+          const token = (new URLSearchParams(search).get('token') || '').trim();
+          if (token) return token;
+        } catch {
+          // ignore malformed search string
+        }
+      }
+      return '';
+    }
+
     async function postJson(url, body = {}) {
       const csrfMeta = document.querySelector('meta[name="speculative-csrf"]');
       const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
+      const headers = {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': csrfToken,
+      };
+      const sidecarToken = getSidecarToken();
+      if (sidecarToken) {
+        headers['x-sidecar-token'] = sidecarToken;
+      }
       const res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-speculative-csrf': csrfToken,
-        },
+        headers,
         body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
@@ -1431,7 +1464,12 @@
 
     async function loadInitial() {
       try {
-        const res = await fetch('/api/state', { cache: 'no-store' });
+        const headers = {};
+        const sidecarToken = getSidecarToken();
+        if (sidecarToken) {
+          headers['x-sidecar-token'] = sidecarToken;
+        }
+        const res = await fetch('/api/state', { cache: 'no-store', headers });
         if (res.ok) {
           const view = await res.json();
           renderView(view);
@@ -1447,7 +1485,11 @@
       if (sse) {
         try { sse.close(); } catch {}
       }
-      sse = new EventSource('/api/events');
+      const sidecarToken = getSidecarToken();
+      const eventsUrl = sidecarToken
+        ? `/api/events?token=${encodeURIComponent(sidecarToken)}`
+        : '/api/events';
+      sse = new EventSource(eventsUrl);
       sse.onopen = () => {
         reconnectMs = 1000;
         setConnState(true);
