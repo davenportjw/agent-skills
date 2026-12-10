@@ -211,7 +211,7 @@ test('runSpeculativeScan enforces propose vs auto-budget mode, daily caps, fail-
     const unconf = await runSpeculativeScan({
       ...cfg,
       candidates: [c1],
-      env: {},
+      env: { GEMINI_NO_KEYRING: '1' },
     });
     assert.equal(unconf.state.lastScanStatus, 'unconfigured');
     assert.equal(unconf.autoBuiltCount, 0);
@@ -321,7 +321,7 @@ test('launchSpeculativeBuild dispatches real Antigravity CreateConversation when
 
   try {
     const c1 = makeCandidate({ title: 'Add smoke check', repoPath: repo, repoName: 'demo' });
-    await runSpeculativeScan({ ...cfg, candidates: [c1], env: {} });
+    await runSpeculativeScan({ ...cfg, candidates: [c1], env: { GEMINI_NO_KEYRING: '1' } });
     const propId = readState(cfg.statePath).proposals[0].id;
 
     const res = await launchSpeculativeBuild(propId, {

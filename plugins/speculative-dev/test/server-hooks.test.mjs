@@ -140,7 +140,7 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
   const srv = createSpeculativeServer({
     ...paths,
     port: 0,
-    env: {},
+    env: { GEMINI_NO_KEYRING: '1' },
   });
   await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
@@ -156,6 +156,7 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     const stateRes = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
     assert.equal(stateRes.mode, 'propose');
     assert.equal(stateRes.decisionsConfigured, false);
+    assert.equal(stateRes.decisionsAuthSource, 'none');
     assert.equal(stateRes.activeProposals.length, 1);
 
     // SSE /api/events receives initial frame and subsequent broadcast on POST /api/mode
@@ -327,7 +328,7 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     let cliOut = '';
     const code = await runCli(
       ['status', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
-      { stdout: (s) => { cliOut += s; }, stderr: () => {}, env: {}, notify: false },
+      { stdout: (s) => { cliOut += s; }, stderr: () => {}, env: { GEMINI_NO_KEYRING: '1' }, notify: false },
     );
     assert.equal(code, 0);
     const parsedCli = JSON.parse(cliOut);
@@ -351,6 +352,156 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     // GET /preload.js
     const preload = await fetch(`${baseUrl}/preload.js`).then((r) => r.text());
     assert.match(preload, /sidecar/);
+  } finally {
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Keychain auth integrates with /api/state, SSE, CLI, and Stop hook without ever leaking the secret', async () => {
+  const paths = makeTempPaths();
+  const secret = 'AIzaSyKeychainSecretDoNotExpose999';
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: {},
+    readKeychainImpl: () => secret,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // 1. /api/state exposes configured + source='keychain' and never leaks secret
+    const stateText = await fetch(`${baseUrl}/api/state`).then((r) => r.text());
+    assert.equal(stateText.includes(secret), false);
+    const stateJson = JSON.parse(stateText);
+    assert.equal(stateJson.decisionsConfigured, true);
+    assert.equal(stateJson.decisionsAuthSource, 'keychain');
+    assert.equal(stateJson.decisionsKeychainService, 'gemini-api');
+    assert.equal('apiKey' in stateJson, false);
+
+    // 1b. SSE /api/events initial frame exposes keychain source and never leaks secret
+    const sseRaw = await new Promise((resolve, reject) => {
+      const req = http.get(`${baseUrl}/api/events`, (res) => {
+        let buf = '';
+        res.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('\n\n')) {
+            req.destroy();
+            resolve(buf);
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (err.code === 'ECONNRESET') resolve('');
+        else reject(err);
+      });
+    });
+    assert.equal(sseRaw.includes(secret), false);
+    const ssePayload = JSON.parse(sseRaw.split('\n\n')[0].replace(/^data:\s*/, ''));
+    assert.equal(ssePayload.decisionsConfigured, true);
+    assert.equal(ssePayload.decisionsAuthSource, 'keychain');
+
+    // 2. CLI status (JSON & plain) reports keychain source and never leaks secret
+    let cliJsonOut = '';
+    const codeJson = await runCli(
+      ['status', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { cliJsonOut += s; },
+        stderr: () => {},
+        env: {},
+        readKeychainImpl: () => secret,
+        notify: false,
+      },
+    );
+    assert.equal(codeJson, 0);
+    assert.equal(cliJsonOut.includes(secret), false);
+    const parsedCli = JSON.parse(cliJsonOut);
+    assert.equal(parsedCli.decisionsConfigured, true);
+    assert.equal(parsedCli.decisionsAuthSource, 'keychain');
+
+    let cliTextOut = '';
+    const codeText = await runCli(
+      ['status', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        stdout: (s) => { cliTextOut += s; },
+        stderr: () => {},
+        env: {},
+        readKeychainImpl: () => secret,
+        notify: false,
+      },
+    );
+    assert.equal(codeText, 0);
+    assert.equal(cliTextOut.includes(secret), false);
+    assert.match(cliTextOut, /\(keychain\)/);
+
+    // 3. Stop hook spawns background scan via keychain key (without passing secret in args/env)
+    const spawned = [];
+    const kcStop = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'user-kc-1',
+        lastUserInput: 'Finish adding tests',
+        workspacePaths: ['/tmp/ws'],
+      }),
+      {
+        ...paths,
+        notify: false,
+        env: {},
+        readKeychainImpl: () => secret,
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.deepEqual(kcStop.stdout, { decision: 'allow' });
+    assert.equal(kcStop.spawnedScan, true);
+    assert.equal(spawned.length, 1);
+    assert.equal(JSON.stringify(spawned[0]).includes(secret), false);
+
+    // 4. Stop hook fails closed when keychain returns empty or GEMINI_NO_KEYRING=1
+    const emptyStop = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'user-kc-2',
+        lastUserInput: 'Another turn',
+        workspacePaths: ['/tmp/ws'],
+      }),
+      {
+        ...paths,
+        notify: false,
+        env: {},
+        readKeychainImpl: () => '',
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(emptyStop.spawnedScan, false);
+    assert.equal(spawned.length, 1);
+
+    const optOutStop = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'user-kc-3',
+        lastUserInput: 'Opted out turn',
+        workspacePaths: ['/tmp/ws'],
+      }),
+      {
+        ...paths,
+        notify: false,
+        env: { GEMINI_NO_KEYRING: '1' },
+        readKeychainImpl: () => secret,
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(optOutStop.spawnedScan, false);
+    assert.equal(spawned.length, 1);
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });

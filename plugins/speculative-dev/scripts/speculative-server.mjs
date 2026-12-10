@@ -136,6 +136,10 @@ export function createSpeculativeServer(options = {}) {
   );
   const sseClients = new Set();
   const activeVerifications = new Set();
+  const authOpts =
+    typeof options.readKeychainImpl === 'function'
+      ? { readKeychainImpl: options.readKeychainImpl }
+      : undefined;
 
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
@@ -144,7 +148,7 @@ export function createSpeculativeServer(options = {}) {
     if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
       state.mode = userRaw.mode;
     }
-    return buildViewPayload(state, config, env);
+    return buildViewPayload(state, config, env, authOpts);
   }
 
   let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
@@ -211,6 +215,7 @@ export function createSpeculativeServer(options = {}) {
     defaultsPath,
     env,
     fetchImpl: options.fetchImpl,
+    readKeychainImpl: options.readKeychainImpl,
   };
 
   let server;

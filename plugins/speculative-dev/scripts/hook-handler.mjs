@@ -182,9 +182,9 @@ function notifySidecarBestEffort(port, timeoutMs = 150) {
   });
 }
 
-function shouldSpawnBackgroundScan(state, config, env, nowMs) {
+function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   if (!config.harvester?.autoScanOnStop) return false;
-  const auth = resolveDecisionsAuth(config.decisions, env);
+  const auth = resolveDecisionsAuth(config.decisions, env, options);
   if (!auth.apiKey) return false;
   const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
   if (state.lastScanAt) {
@@ -268,7 +268,9 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     let spawnedScan = false;
     if (
       options.allowSpawn !== false &&
-      shouldSpawnBackgroundScan(nextState, config, env, now.getTime())
+      shouldSpawnBackgroundScan(nextState, config, env, now.getTime(), {
+        readKeychainImpl: options.readKeychainImpl,
+      })
     ) {
       const spawnFn = options.spawnFn || spawn;
       const args = [CLI_SCRIPT, 'scan', '--quiet'];

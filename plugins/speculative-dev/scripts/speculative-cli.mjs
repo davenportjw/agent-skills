@@ -102,9 +102,14 @@ function formatPct(value) {
 }
 
 function printStatus(view) {
+  const sourceLabel =
+    view.decisionsAuthSource && view.decisionsAuthSource !== 'none'
+      ? ` (${view.decisionsAuthSource})`
+      : '';
+  const serviceName = view.decisionsKeychainService || 'gemini-api';
   const lines = [
     `Speculative Dev (${view.mode})`,
-    `Decisions API: ${view.decisionsConfigured ? view.decisionsModel : 'not configured (set GEMINI_API_KEY)'}`,
+    `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
     `Daily budget: builds ${view.budget.buildsUsed}/${view.budget.buildsCap}, decisions ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap}, tokens ${view.budget.tokensUsed}/${view.budget.tokensCap}, max diff ${view.budget.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed`,
   ];
@@ -171,11 +176,16 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   const env = io.env || process.env;
   const statePath = flags.state || env.SPECULATIVE_DEV_STATE_PATH || DEFAULT_STATE_PATH;
   const userConfigPath = flags.config || env.SPECULATIVE_DEV_CONFIG_PATH || DEFAULT_USER_CONFIG_PATH;
+  const authOpts =
+    typeof io.readKeychainImpl === 'function'
+      ? { readKeychainImpl: io.readKeychainImpl }
+      : undefined;
   const runnerOpts = {
     statePath,
     userConfigPath,
     env,
     fetchImpl: io.fetchImpl,
+    readKeychainImpl: io.readKeychainImpl,
   };
 
   if (flags.help || command === 'help' || command === '-h') {
@@ -190,7 +200,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
       state.mode = userRaw.mode;
     }
-    return { view: buildViewPayload(state, config, env), config, state };
+    return { view: buildViewPayload(state, config, env, authOpts), config, state };
   };
 
   if (command === 'status') {

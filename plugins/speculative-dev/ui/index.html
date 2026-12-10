@@ -305,6 +305,10 @@
       color: var(--ui-muted);
     }
 
+    .auth-source[data-state="unconfigured"] {
+      color: var(--ui-warn);
+    }
+
     .notice {
       padding: 9px 11px;
       border-radius: 8px;
@@ -669,7 +673,9 @@
 
     <div class="summary-bar">
       <span id="mode-summary">Propose only — reviews ideas before touching code</span>
-      <span id="budget-inline" class="mono">0/2 builds · 0/40 calls</span>
+      <span class="mono">
+        <span id="budget-inline">0/2 builds · 0/40 calls</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+      </span>
     </div>
 
     <div id="api-notice" class="notice" role="status" hidden></div>
@@ -732,6 +738,7 @@
     const syncLabel = document.getElementById('sync-label');
     const modeSummary = document.getElementById('mode-summary');
     const budgetInline = document.getElementById('budget-inline');
+    const authSource = document.getElementById('auth-source');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
     const proposalsList = document.getElementById('proposals-list');
@@ -785,6 +792,13 @@
     function formatPct(value) {
       if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'n/a';
       return `${Math.round(Number(value) * 100)}%`;
+    }
+
+    function formatAuthSource(view) {
+      if (!view.decisionsConfigured) return 'unconfigured';
+      const src = String(view.decisionsAuthSource || '').trim();
+      if (src === 'keychain' || src === 'env' || src === 'config') return src;
+      return 'configured';
     }
 
     function statusMeta(proposal) {
@@ -986,10 +1000,18 @@
       budgetInline.textContent =
         `${b.buildsUsed ?? 0}/${b.buildsCap ?? 2} builds · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 40} calls`;
 
+      const sourceText = formatAuthSource(view);
+      authSource.textContent = sourceText;
+      authSource.dataset.state = view.decisionsConfigured ? 'configured' : 'unconfigured';
+      authSource.title = view.decisionsConfigured
+        ? `Decisions API key loaded from ${sourceText}`
+        : 'Decisions API key not configured';
+
       if (!view.decisionsConfigured) {
+        const svc = view.decisionsKeychainService || 'gemini-api';
         apiNotice.className = 'notice';
         apiNotice.textContent =
-          'GEMINI_API_KEY is not set. Proposals appear unscored and auto-build stays paused until configured.';
+          `Decisions API key not configured. Store your key in macOS Keychain (service "${svc}", e.g. gemini-api configure) or set GEMINI_API_KEY. Proposals appear unscored and auto-build stays paused until configured.`;
         apiNotice.hidden = false;
       } else if (view.lastScanError) {
         apiNotice.className = 'notice error';

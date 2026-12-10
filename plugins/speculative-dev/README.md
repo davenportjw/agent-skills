@@ -17,7 +17,7 @@ Most coding sessions leave obvious, small follow-ups behind ("next we should add
 4. **Enforce Propose-only default + Auto-budget toggle**: starts in `propose` mode (human reviews before any code is written). Flipping **Auto-build** (`auto-budget`) enables isolated worktree builds up to strict daily caps (`2` builds/day, `40` decision calls/day, `150K` tokens/day).
 5. **Isolate & Silent-Flush** (`scripts/runner.mjs`): builds live exclusively in `<repo>/.worktrees/spec-<slug>` on branch `spec/<slug>` (adding `.worktrees/` to `.git/info/exclude` without touching `.gitignore`). If total changed lines exceed `maxDiffLines` (`250`) or the verification test command fails, Silent Flush deletes the worktree and branch immediately so broken or bloated diffs never hit your inbox.
 
-> **Fail-closed transparency:** If `GEMINI_API_KEY` (or `SPECULATIVE_DEV_API_KEY`) is not set, or if the Decisions API fails, `speculative-dev` never fabricates scores. Candidates appear explicitly marked unscored and auto-building stays paused.
+> **Fail-closed transparency:** If no Gemini API key is available (via env vars or OS Keychain `service="gemini-api"`), or if the Decisions API fails, `speculative-dev` never fabricates scores. Candidates appear explicitly marked unscored and auto-building stays paused.
 
 ## Install
 
@@ -28,7 +28,19 @@ git clone https://github.com/davenportjw/agent-skills.git
 ln -sfn "$(pwd)/agent-skills/plugins/speculative-dev" ~/.gemini/config/plugins/speculative-dev
 ```
 
-Set `GEMINI_API_KEY` in your shell environment, restart Antigravity, and run `/speculate` or open the **Speculative Inbox** sidecar pane (`http://127.0.0.1:4778`).
+Store your Gemini API key in OS Keychain (`service="gemini-api"`), which `speculative-dev` reads automatically (sharing the same Keychain entry as `gemini-api configure`):
+
+```bash
+# Preferred (via gemini-api CLI)
+gemini-api configure --api-key "<YOUR_API_KEY>"
+
+# Or directly in macOS Keychain
+security add-generic-password -U -s gemini-api -a "$USER" -w "<YOUR_API_KEY>"
+```
+
+On Linux, `speculative-dev` uses `secret-tool lookup service gemini-api`. Credential precedence is: `SPECULATIVE_DEV_API_KEY` > `GEMINI_API_KEY` > `GOOGLE_API_KEY` > `decisions.apiKey` > OS Keychain (`service="gemini-api"`). To disable Keychain lookup, set `GEMINI_NO_KEYRING=1` (or `SPECULATIVE_DEV_NO_KEYCHAIN=1`) or `"decisions": { "useKeychain": false }` in `~/.config/agent-skills/speculative-dev.json`. Avoid storing raw keys in plaintext JSON files.
+
+Restart Antigravity and run `/speculate` or open the **Speculative Inbox** sidecar pane (`http://127.0.0.1:4778`).
 
 ### Claude Code Marketplace
 

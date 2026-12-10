@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeEmpiricalPrior } from './decisions-client.mjs';
+import { computeEmpiricalPrior, resolveDecisionsAuth } from './decisions-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -295,9 +295,10 @@ export function buildFeedbackSummary(state) {
   };
 }
 
-export function buildViewPayload(state, config, env = process.env) {
+export function buildViewPayload(state, config, env = process.env, options = {}) {
   const budget = getBudgetSnapshot(state, config);
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
+  const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
   const activeProposals = state.proposals.filter((p) =>
     ['proposed', 'building', 'ready_branch'].includes(p.status),
   );
@@ -310,13 +311,10 @@ export function buildViewPayload(state, config, env = process.env) {
     lastScanAt: state.lastScanAt,
     lastScanStatus: state.lastScanStatus,
     lastScanError: state.lastScanError,
-    decisionsModel: config.decisions?.model || 'gemini-decision-1',
-    decisionsConfigured: Boolean(
-      config.decisions?.apiKey ||
-        env.SPECULATIVE_DEV_API_KEY ||
-        env.GEMINI_API_KEY ||
-        env.GOOGLE_API_KEY,
-    ),
+    decisionsModel: auth.model || config.decisions?.model || 'gemini-decision-1',
+    decisionsConfigured: Boolean(auth.apiKey),
+    decisionsAuthSource: auth.source,
+    decisionsKeychainService: auth.keychainService,
     budget,
     calibration: prior,
     stats: state.stats,

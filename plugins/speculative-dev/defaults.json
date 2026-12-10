@@ -5,6 +5,9 @@
     "model": "gemini-decision-1",
     "baseUrl": "https://generativelanguage.googleapis.com/v1beta/decisions",
     "timeoutMs": 15000,
+    "useKeychain": true,
+    "keychainService": "gemini-api",
+    "keychainAccount": "",
     "minProposeConfidence": 0.45,
     "minAutoConfidence": 0.78,
     "maxAutoReviewTax": 1.25

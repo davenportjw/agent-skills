@@ -26,7 +26,7 @@ Include this pill when presenting inbox results so the user can open the Right A
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs status --json
    ```
-   If `decisionsConfigured` is `false`, tell the user plainly that `GEMINI_API_KEY` is not set so candidates are unscored and auto-build is paused.
+   `speculative-dev` automatically resolves credentials from env (`SPECULATIVE_DEV_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), config, or OS Keychain (`service="gemini-api"`, matching `gemini-api configure`) and reports `decisionsAuthSource` (`env` | `config` | `keychain` | `none`). If `decisionsConfigured` is `false`, tell the user plainly to store their key in macOS Keychain (`gemini-api configure` or `security add-generic-password -U -s gemini-api -a "$USER" -w`) or set `GEMINI_API_KEY`; candidates remain unscored and auto-build stays paused.
 
 2. **Review active proposals with `ask_question`**:
    Present the top ranked candidates (showing `P(adopt)`, `execution_lane`, `review_tax`, and grounded evidence) using `ask_question` so the user can pick one of:

@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   evaluateBranchPrediction,
+  formatUnconfiguredDecisionsError,
   resolveDecisionsAuth,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
@@ -55,6 +56,12 @@ function resolvePaths(options = {}) {
     userConfigPath: options.userConfigPath || DEFAULT_USER_CONFIG_PATH,
     defaultsPath: options.defaultsPath,
   };
+}
+
+function authOpts(options = {}) {
+  return options && typeof options.readKeychainImpl === 'function'
+    ? { readKeychainImpl: options.readKeychainImpl }
+    : undefined;
 }
 
 function loadSyncedStateAndConfig(options = {}) {
@@ -668,7 +675,7 @@ export function setSpeculativeMode(mode, options = {}) {
     mode,
     state: saved,
     config,
-    view: buildViewPayload(saved, config, options.env),
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
@@ -705,7 +712,7 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     budget: getBudgetSnapshot(saved, config),
     state: saved,
     config,
-    view: buildViewPayload(saved, config, options.env),
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
@@ -741,7 +748,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       conversationId: proposal.build.conversationId || '',
       handoffCommand: proposal.build.handoffCommand || '',
       state,
-      view: buildViewPayload(state, config, options.env),
+      view: buildViewPayload(state, config, options.env, authOpts(options)),
     };
   }
 
@@ -826,7 +833,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
     handoffCommand,
     handoffPrompt: prompt,
     state: saved,
-    view: buildViewPayload(saved, refreshedConfig, options.env),
+    view: buildViewPayload(saved, refreshedConfig, options.env, authOpts(options)),
   };
 }
 
@@ -838,7 +845,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       verification,
       proposal,
       state,
-      view: buildViewPayload(state, config, options.env),
+      view: buildViewPayload(state, config, options.env, authOpts(options)),
     };
   }
 
@@ -865,7 +872,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       verification,
       proposal: updated,
       state: saved,
-      view: buildViewPayload(saved, config, options.env),
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
     };
   }
 
@@ -894,7 +901,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
     verification,
     proposal: updated,
     state: saved,
-    view: buildViewPayload(saved, config, options.env),
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
@@ -1070,7 +1077,7 @@ export function adoptProposal(proposalId, options = {}) {
     worktreePath,
     nextCommand,
     state: saved,
-    view: buildViewPayload(saved, config, options.env),
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
@@ -1112,7 +1119,7 @@ export function discardProposal(proposalId, options = {}) {
     proposal,
     cleanedWorktree,
     state: saved,
-    view: buildViewPayload(saved, config, options.env),
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
@@ -1181,6 +1188,7 @@ export async function runSpeculativeScan(options = {}) {
         historySummary,
         fetchImpl: options.fetchImpl,
         env: options.env,
+        readKeychainImpl: options.readKeychainImpl,
       });
       if (res.ok && res.decision) {
         decision = res.decision;
@@ -1228,12 +1236,16 @@ export async function runSpeculativeScan(options = {}) {
 
   state = upsertProposals(state, scoredCandidates);
   state.lastScanAt = now.toISOString();
-  const auth = resolveDecisionsAuth(config.decisions, options.env || process.env);
+  const auth = resolveDecisionsAuth(
+    config.decisions,
+    options.env || process.env,
+    authOpts(options),
+  );
   if (candidates.length === 0) {
     state.lastScanStatus = auth.apiKey ? 'ok' : 'unconfigured';
     state.lastScanError = auth.apiKey
       ? ''
-      : 'GEMINI_API_KEY is not set; configure it to score branches with gemini-decision-1.';
+      : formatUnconfiguredDecisionsError(auth.keychainService);
   } else if (unconfiguredCount > 0 && scoredCount === 0) {
     state.lastScanStatus = 'unconfigured';
     state.lastScanError = firstError;
@@ -1264,6 +1276,7 @@ export async function runSpeculativeScan(options = {}) {
         defaultsPath: options.defaultsPath,
         dispatchConversation: options.dispatchConversation,
         fetchImpl: options.fetchImpl,
+        readKeychainImpl: options.readKeychainImpl,
         env: options.env,
         now,
       });
@@ -1285,6 +1298,6 @@ export async function runSpeculativeScan(options = {}) {
     autoBuilt,
     state,
     config,
-    view: buildViewPayload(state, config, options.env),
+    view: buildViewPayload(state, config, options.env, authOpts(options)),
   };
 }

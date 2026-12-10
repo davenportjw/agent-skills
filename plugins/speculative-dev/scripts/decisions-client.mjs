@@ -15,8 +15,16 @@
  * fails, returns an explicit error status and fails closed for auto-building.
  */
 
+import { execFileSync } from 'node:child_process';
+
 export const DEFAULT_DECISIONS_MODEL = 'gemini-decision-1';
 export const DEFAULT_DECISIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+export const DEFAULT_KEYCHAIN_SERVICE = 'gemini-api';
+export const DEFAULT_KEYCHAIN_CACHE_TTL_MS = 60_000;
+export const DEFAULT_KEYCHAIN_TIMEOUT_MS = 1500;
+
+const MAX_KEYCHAIN_CACHE_ENTRIES = 64;
+const keychainCache = new Map();
 
 export const REVIEW_TAX_RUBRIC = [
   'Trivial triage under 1 minute: isolated fix or test with deterministic pass/fail proof.',
@@ -34,25 +42,245 @@ export const EXECUTION_LANE_CRITERIA = {
     'Noise, already completed, speculative guesswork with weak evidence, or high review tax with low expected value.',
 };
 
+function isSafeKeychainIdentifier(value, { allowEmpty = false } = {}) {
+  if (value === undefined || value === null) return allowEmpty;
+  if (typeof value !== 'string') return false;
+  if (/[\x00-\x1f\x7f]/.test(value)) return false;
+  const trimmed = value.trim();
+  if (!trimmed) return allowEmpty;
+  if (trimmed.length > 256) return false;
+  if (trimmed.startsWith('-')) return false;
+  return true;
+}
+
+function isOptOutFlag(value) {
+  return /^(1|true)$/i.test(String(value ?? '').trim());
+}
+
+function trimNonEmpty(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return '';
+  return trimmed;
+}
+
+function redactSecret(text, secret) {
+  const str = String(text || '');
+  if (!secret || secret.length < 4) return str;
+  return str.split(secret).join('[REDACTED]');
+}
+
 /**
- * Resolves API credentials from env or explicit config without leaking secrets.
+ * Formats the user-facing unconfigured credentials message without leaking secrets
+ * or recommending plaintext config storage.
  */
-export function resolveDecisionsAuth(config = {}, env = process.env) {
-  const apiKey =
-    env.SPECULATIVE_DEV_API_KEY ||
-    config.apiKey ||
-    env.GEMINI_API_KEY ||
-    env.GOOGLE_API_KEY ||
-    '';
+export function formatUnconfiguredDecisionsError(keychainService = DEFAULT_KEYCHAIN_SERVICE) {
+  const svc = isSafeKeychainIdentifier(keychainService)
+    ? keychainService.trim()
+    : DEFAULT_KEYCHAIN_SERVICE;
+  return `Gemini Decisions API key not configured. Store it in macOS Keychain (gemini-api configure, or security add-generic-password -s ${svc} -a "$USER" -w "<API_KEY>") or set GEMINI_API_KEY to score branches with gemini-decision-1.`;
+}
+
+/**
+ * Clears the in-memory OS Keychain lookup cache (primarily for tests).
+ */
+export function clearKeychainCache() {
+  keychainCache.clear();
+}
+
+/**
+ * Reads a secret from the OS Keychain / Keystore (macOS `security` or Linux `secret-tool`).
+ * Never throws; returns `''` on invalid inputs, unsupported platforms, or lookup errors.
+ */
+export function readKeychainSecret({
+  service = DEFAULT_KEYCHAIN_SERVICE,
+  account = '',
+  platform = process.platform,
+  execFileSyncImpl = execFileSync,
+  timeoutMs = DEFAULT_KEYCHAIN_TIMEOUT_MS,
+} = {}) {
+  if (!isSafeKeychainIdentifier(service, { allowEmpty: false })) return '';
+  if (!isSafeKeychainIdentifier(account, { allowEmpty: true })) return '';
+
+  const safeService = service.trim();
+  const safeAccount = typeof account === 'string' ? account.trim() : '';
+  const parsedTimeout = Number(timeoutMs);
+  const timeout =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0
+      ? parsedTimeout
+      : DEFAULT_KEYCHAIN_TIMEOUT_MS;
+
+  let cmd = '';
+  let args = [];
+  if (platform === 'darwin') {
+    cmd = 'security';
+    args = [
+      'find-generic-password',
+      '-s',
+      safeService,
+      ...(safeAccount ? ['-a', safeAccount] : []),
+      '-w',
+    ];
+  } else if (platform === 'linux') {
+    cmd = 'secret-tool';
+    args = [
+      'lookup',
+      'service',
+      safeService,
+      ...(safeAccount ? ['account', safeAccount] : []),
+    ];
+  } else {
+    return '';
+  }
+
+  try {
+    const raw = execFileSyncImpl(cmd, args, {
+      encoding: 'utf8',
+      timeout,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : '';
+    return trimNonEmpty(text);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Cached wrapper around `readKeychainSecret` with an in-memory TTL so repeated
+ * `/api/state` polls and Stop hooks do not fork `security` / `secret-tool` every tick.
+ */
+export function readKeychainSecretCached({
+  service = DEFAULT_KEYCHAIN_SERVICE,
+  account = '',
+  platform = process.platform,
+  execFileSyncImpl = execFileSync,
+  timeoutMs = DEFAULT_KEYCHAIN_TIMEOUT_MS,
+  ttlMs = DEFAULT_KEYCHAIN_CACHE_TTL_MS,
+  nowMs = Date.now(),
+} = {}) {
+  if (!isSafeKeychainIdentifier(service, { allowEmpty: false })) return '';
+  if (!isSafeKeychainIdentifier(account, { allowEmpty: true })) return '';
+
+  const safeService = service.trim();
+  const safeAccount = typeof account === 'string' ? account.trim() : '';
+  const effectivePlatform = String(platform || process.platform);
+  const parsedTtl = Number(ttlMs);
+  const effectiveTtl = Number.isFinite(parsedTtl) ? parsedTtl : DEFAULT_KEYCHAIN_CACHE_TTL_MS;
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+
+  if (effectiveTtl <= 0) {
+    return readKeychainSecret({
+      service: safeService,
+      account: safeAccount,
+      platform: effectivePlatform,
+      execFileSyncImpl,
+      timeoutMs,
+    });
+  }
+
+  const cacheKey = JSON.stringify([safeService, safeAccount, effectivePlatform]);
+  const cached = keychainCache.get(cacheKey);
+  if (cached && now < cached.expiresAt) {
+    return cached.value;
+  }
+
+  const value = readKeychainSecret({
+    service: safeService,
+    account: safeAccount,
+    platform: effectivePlatform,
+    execFileSyncImpl,
+    timeoutMs,
+  });
+
+  if (keychainCache.size >= MAX_KEYCHAIN_CACHE_ENTRIES && !keychainCache.has(cacheKey)) {
+    keychainCache.clear();
+  }
+  keychainCache.set(cacheKey, { value, expiresAt: now + effectiveTtl });
+  return value;
+}
+
+/**
+ * Resolves API credentials from env, explicit config, or OS Keychain without leaking secrets.
+ * Precedence:
+ *   1. env.SPECULATIVE_DEV_API_KEY (source: 'env')
+ *   2. env.GEMINI_API_KEY          (source: 'env')
+ *   3. env.GOOGLE_API_KEY          (source: 'env')
+ *   4. config.apiKey               (source: 'config')
+ *   5. OS Keychain                 (source: 'keychain')
+ */
+export function resolveDecisionsAuth(config = {}, env = process.env, options = {}) {
+  const cfg = config && typeof config === 'object' ? config : {};
+  const e = env && typeof env === 'object' ? env : {};
+  const opts = options && typeof options === 'object' ? options : {};
+
+  const rawKeychainService =
+    e.SPECULATIVE_DEV_KEYCHAIN_SERVICE !== undefined && e.SPECULATIVE_DEV_KEYCHAIN_SERVICE !== ''
+      ? e.SPECULATIVE_DEV_KEYCHAIN_SERVICE
+      : cfg.keychainService !== undefined && cfg.keychainService !== ''
+        ? cfg.keychainService
+        : DEFAULT_KEYCHAIN_SERVICE;
+  const rawKeychainAccount =
+    e.SPECULATIVE_DEV_KEYCHAIN_ACCOUNT !== undefined && e.SPECULATIVE_DEV_KEYCHAIN_ACCOUNT !== ''
+      ? e.SPECULATIVE_DEV_KEYCHAIN_ACCOUNT
+      : cfg.keychainAccount !== undefined
+        ? cfg.keychainAccount
+        : '';
+  const keychainService = isSafeKeychainIdentifier(rawKeychainService)
+    ? rawKeychainService.trim()
+    : DEFAULT_KEYCHAIN_SERVICE;
+
   const baseUrl =
-    env.SPECULATIVE_DEV_DECISIONS_URL ||
-    config.baseUrl ||
+    trimNonEmpty(e.SPECULATIVE_DEV_DECISIONS_URL) ||
+    trimNonEmpty(cfg.baseUrl) ||
     DEFAULT_DECISIONS_URL;
   const model =
-    env.SPECULATIVE_DEV_DECISIONS_MODEL ||
-    config.model ||
+    trimNonEmpty(e.SPECULATIVE_DEV_DECISIONS_MODEL) ||
+    trimNonEmpty(cfg.model) ||
     DEFAULT_DECISIONS_MODEL;
-  return { apiKey: String(apiKey).trim(), baseUrl, model };
+
+  const envKey =
+    trimNonEmpty(e.SPECULATIVE_DEV_API_KEY) ||
+    trimNonEmpty(e.GEMINI_API_KEY) ||
+    trimNonEmpty(e.GOOGLE_API_KEY);
+  if (envKey) {
+    return { apiKey: envKey, source: 'env', baseUrl, model, keychainService };
+  }
+
+  const configKey = trimNonEmpty(cfg.apiKey);
+  if (configKey) {
+    return { apiKey: configKey, source: 'config', baseUrl, model, keychainService };
+  }
+
+  const keychainDisabled =
+    cfg.useKeychain === false ||
+    isOptOutFlag(e.GEMINI_NO_KEYRING) ||
+    isOptOutFlag(e.SPECULATIVE_DEV_NO_KEYCHAIN);
+
+  if (!keychainDisabled) {
+    const reader =
+      typeof opts.readKeychainImpl === 'function' ? opts.readKeychainImpl : readKeychainSecretCached;
+    let rawSecret = '';
+    try {
+      rawSecret = reader({
+        service: rawKeychainService,
+        account: rawKeychainAccount,
+        platform: opts.platform,
+        execFileSyncImpl: opts.execFileSyncImpl,
+        timeoutMs: opts.keychainTimeoutMs,
+        ttlMs: opts.keychainCacheTtlMs,
+        nowMs: opts.nowMs,
+      });
+    } catch {
+      rawSecret = '';
+    }
+    const keychainKey = trimNonEmpty(rawSecret);
+    if (keychainKey) {
+      return { apiKey: keychainKey, source: 'keychain', baseUrl, model, keychainService };
+    }
+  }
+
+  return { apiKey: '', source: 'none', baseUrl, model, keychainService };
 }
 
 /**
@@ -175,13 +403,16 @@ export function parseDecisionResponse(body, latencyMs = 0) {
  * Returns `{ ok: true, decision }` or `{ ok: false, status, error }`.
  */
 export async function scoreCandidateWithDecisions(candidate, options = {}) {
-  const { apiKey, baseUrl, model } = resolveDecisionsAuth(options.config || {}, options.env || process.env);
+  const { apiKey, baseUrl, model, keychainService } = resolveDecisionsAuth(
+    options.config || {},
+    options.env || process.env,
+    options,
+  );
   if (!apiKey) {
     return {
       ok: false,
       status: 'unconfigured',
-      error:
-        'GEMINI_API_KEY is not set. Set GEMINI_API_KEY (or configure decisions.apiKey) to score branches with gemini-decision-1.',
+      error: formatUnconfiguredDecisionsError(keychainService),
     };
   }
 
@@ -214,7 +445,10 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
       parsed = null;
     }
     if (!res.ok) {
-      const msg = parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`;
+      const msg = redactSecret(
+        parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
+        apiKey,
+      );
       return {
         ok: false,
         status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
@@ -231,7 +465,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
       status: isAbort ? 'timeout' : 'network_error',
       error: isAbort
         ? `Gemini Decisions API timed out after ${timeoutMs}ms`
-        : `Gemini Decisions API request failed: ${err?.message || String(err)}`,
+        : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), apiKey)}`,
     };
   } finally {
     clearTimeout(timer);
