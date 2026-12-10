@@ -134,6 +134,9 @@ export function emptyState(now = new Date()) {
       ideatorCalls: 0,
       speculativeBuilds: 0,
       tokensUsed: 0,
+      ideatorTokensUsed: 0,
+      decisionTokensUsed: 0,
+      buildTokensUsed: 0,
       tokensAdopted: 0,
       tokensWasted: 0,
     },
@@ -144,8 +147,10 @@ export function emptyState(now = new Date()) {
       flushedRed: 0,
       expired: 0,
       dropped: 0,
+      staleMarked: 0,
       decisionCallsTotal: 0,
       ideatorCallsTotal: 0,
+      lifetimeTokensUsed: 0,
     },
     history: [],
   };
@@ -187,13 +192,23 @@ export function writeState(state, statePath = DEFAULT_STATE_PATH) {
   return next;
 }
 
-export function getBudgetSnapshot(state, config) {
+export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const cap = config.budget || {};
   const usage = state.dailyUsage || {};
   const decisionCap = Number(cap.dailyDecisionCalls ?? 40);
   const ideatorCap = Number(cap.dailyIdeatorCalls ?? 12);
   const buildCap = Number(cap.dailySpeculativeBuilds ?? 2);
   const tokenCap = Number(cap.dailyTokenEstimateCap ?? 150000);
+  const tokensUsed = Number(usage.tokensUsed || 0);
+  const ideatorTokensUsed = Number(usage.ideatorTokensUsed || 0);
+  const decisionTokensUsed = Number(usage.decisionTokensUsed || 0);
+  const buildTokensUsed = Number(usage.buildTokensUsed || 0);
+  const inFlightTokensApprox = Math.max(0, Math.round(Number(liveOverride.inFlightTokensApprox || 0)));
+  const tokensApproxTotal = tokensUsed + inFlightTokensApprox;
+  const lifetimeTokensUsed = Math.max(
+    tokensUsed,
+    Number(state.stats?.lifetimeTokensUsed || 0),
+  ) + inFlightTokensApprox;
   return {
     date: usage.date || todayKey(),
     decisionCallsUsed: Number(usage.decisionCalls || 0),
@@ -205,9 +220,15 @@ export function getBudgetSnapshot(state, config) {
     buildsUsed: Number(usage.speculativeBuilds || 0),
     buildsCap: buildCap,
     buildsRemaining: Math.max(0, buildCap - Number(usage.speculativeBuilds || 0)),
-    tokensUsed: Number(usage.tokensUsed || 0),
+    tokensUsed,
+    ideatorTokensUsed,
+    decisionTokensUsed,
+    buildTokensUsed,
+    inFlightTokensApprox,
+    tokensApproxTotal,
+    lifetimeTokensUsed,
     tokensCap: tokenCap,
-    tokensRemaining: Math.max(0, tokenCap - Number(usage.tokensUsed || 0)),
+    tokensRemaining: Math.max(0, tokenCap - tokensUsed),
     tokensAdopted: Number(usage.tokensAdopted || 0),
     tokensWasted: Number(usage.tokensWasted || 0),
     maxDiffLines: Number(cap.maxDiffLines ?? 250),
@@ -228,12 +249,20 @@ export function recordSessionObservation(state, session) {
 }
 
 const TERMINAL_PROPOSAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
+const RESTORE_GRACE_MS = 24 * 3600 * 1000;
+
+function isWithinRestoreGrace(proposal, nowMs) {
+  if (!proposal || !proposal.restoredAt) return false;
+  const restoredMs = Date.parse(proposal.restoredAt);
+  return Number.isFinite(restoredMs) && nowMs - restoredMs < RESTORE_GRACE_MS;
+}
 
 export function upsertProposals(state, scoredCandidates, options = {}) {
   const byFingerprint = new Map(state.proposals.map((p) => [p.fingerprint, p]));
   const nextStats = { ...state.stats };
   const now = options.now instanceof Date ? options.now : new Date();
   const nowIso = now.toISOString();
+  const nowMs = now.getTime();
   const droppedFingerprints = { ...(state.droppedFingerprints || {}) };
 
   for (const item of scoredCandidates) {
@@ -242,6 +271,30 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
       continue;
     }
     if (item.gate?.action === 'drop') {
+      if (existing && existing.status === 'proposed') {
+        if (isWithinRestoreGrace(existing, nowMs)) {
+          byFingerprint.set(item.fingerprint, {
+            ...existing,
+            decision: item.decision || existing.decision,
+            decisionStatus: item.decisionStatus || existing.decisionStatus,
+            gate: item.gate || existing.gate,
+            updatedAt: nowIso,
+          });
+          continue;
+        }
+        nextStats.staleMarked = Number(nextStats.staleMarked || 0) + 1;
+        byFingerprint.set(item.fingerprint, {
+          ...existing,
+          status: 'stale',
+          staleReason: item.gate?.reason || 'Confidence fell below threshold on re-evaluation.',
+          staleAt: nowIso,
+          decision: item.decision || existing.decision,
+          decisionStatus: item.decisionStatus || existing.decisionStatus,
+          gate: item.gate || existing.gate,
+          updatedAt: nowIso,
+        });
+        continue;
+      }
       if (!existing && !droppedFingerprints[item.fingerprint]) {
         nextStats.dropped += 1;
       }
@@ -255,38 +308,47 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
       continue;
     }
     delete droppedFingerprints[item.fingerprint];
-    const merged = existing
-      ? {
-          ...existing,
-          title: item.title,
-          evidence: item.evidence,
-          ...(item.angle ? { angle: item.angle } : {}),
-          ...(item.rationale ? { rationale: item.rationale } : {}),
-          ...(item.implementationSketch ? { implementationSketch: item.implementationSketch } : {}),
-          ...(Array.isArray(item.linkedSessionIds) && item.linkedSessionIds.length > 0
-            ? { linkedSessionIds: item.linkedSessionIds }
-            : {}),
-          ...(item.branchContext ? { branchContext: item.branchContext } : {}),
-          decision: item.decision || existing.decision,
-          decisionStatus: item.decisionStatus || existing.decisionStatus,
-          decisionError: item.decisionError || '',
-          gate: item.gate || existing.gate,
-          updatedAt: nowIso,
-        }
-      : {
-          ...item,
-          status: item.status || 'proposed',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
+    let merged;
+    if (existing) {
+      merged = {
+        ...existing,
+        title: item.title,
+        evidence: item.evidence,
+        ...(item.angle ? { angle: item.angle } : {}),
+        ...(item.impactSummary ? { impactSummary: item.impactSummary } : {}),
+        ...(item.technicalNotes ? { technicalNotes: item.technicalNotes } : {}),
+        ...(item.rationale ? { rationale: item.rationale } : {}),
+        ...(item.implementationSketch ? { implementationSketch: item.implementationSketch } : {}),
+        ...(Array.isArray(item.linkedSessionIds) && item.linkedSessionIds.length > 0
+          ? { linkedSessionIds: item.linkedSessionIds }
+          : {}),
+        ...(item.branchContext ? { branchContext: item.branchContext } : {}),
+        decision: item.decision || existing.decision,
+        decisionStatus: item.decisionStatus || existing.decisionStatus,
+        decisionError: item.decisionError || '',
+        gate: item.gate || existing.gate,
+        updatedAt: nowIso,
+      };
+      if (item.angle && !item.branchContext) {
+        delete merged.branchContext;
+      }
+    } else {
+      merged = {
+        ...item,
+        status: item.status || 'proposed',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
     byFingerprint.set(item.fingerprint, merged);
   }
 
   const proposals = Array.from(byFingerprint.values()).sort((a, b) => {
     const rank = (p) => {
-      if (p.status === 'ready_branch') return 4;
-      if (p.status === 'building') return 3;
-      if (p.status === 'proposed') return 2;
+      if (p.status === 'ready_branch') return 5;
+      if (p.status === 'building') return 4;
+      if (p.status === 'proposed') return 3;
+      if (p.status === 'stale') return 2;
       return 1;
     };
     const rDiff = rank(b) - rank(a);
@@ -301,6 +363,101 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
     proposals: proposals.slice(0, 60),
     stats: nextStats,
     droppedFingerprints: pruneDroppedFingerprints(droppedFingerprints, now.getTime()),
+  };
+}
+
+/**
+ * Transitions existing `proposed` proposals to `stale` for human review during
+ * fan-out/reduce rescans. Never touches building, ready_branch, or terminal items.
+ * Duplicate entries for the same proposalId are merged so deterministic flags
+ * (`clearBranch`, `forceBranchGone`) are never dropped behind an LLM reducer note.
+ */
+export function markProposalsStale(state, staleEntries = [], options = {}) {
+  if (!Array.isArray(staleEntries) || staleEntries.length === 0) {
+    return { state, markedIds: [] };
+  }
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+  const byId = new Map();
+  for (const entry of staleEntries) {
+    if (!entry || !entry.proposalId) continue;
+    const prev = byId.get(entry.proposalId);
+    if (!prev) {
+      byId.set(entry.proposalId, { ...entry });
+    } else {
+      byId.set(entry.proposalId, {
+        ...prev,
+        reason: prev.reason || entry.reason,
+        supersededByTitle: prev.supersededByTitle || entry.supersededByTitle,
+        clearBranch: Boolean(prev.clearBranch || entry.clearBranch),
+        forceBranchGone: Boolean(prev.forceBranchGone || entry.forceBranchGone),
+      });
+    }
+  }
+  if (byId.size === 0) return { state, markedIds: [] };
+
+  const markedIds = [];
+  const nextStats = { ...state.stats };
+  const nextProposals = state.proposals.map((p) => {
+    const entry = byId.get(p.id);
+    if (!entry || p.status !== 'proposed') return p;
+    const effectiveForceBranchGone = Boolean(entry.forceBranchGone && p.branchContext);
+    if (!effectiveForceBranchGone && isWithinRestoreGrace(p, nowMs)) {
+      return p;
+    }
+    markedIds.push(p.id);
+    nextStats.staleMarked = Number(nextStats.staleMarked || 0) + 1;
+    const updated = {
+      ...p,
+      status: 'stale',
+      staleReason: String(entry.reason || 'Superseded or no longer relevant.').slice(0, 260),
+      staleAt: nowIso,
+      updatedAt: nowIso,
+      ...(entry.supersededByTitle ? { supersededByTitle: String(entry.supersededByTitle).slice(0, 100) } : {}),
+    };
+    if (entry.clearBranch) {
+      delete updated.branchContext;
+    }
+    return updated;
+  });
+
+  if (markedIds.length === 0) return { state, markedIds };
+  return {
+    state: { ...state, proposals: nextProposals, stats: nextStats },
+    markedIds,
+  };
+}
+
+/**
+ * Restores a `stale` proposal back to `proposed` with a 24h restore grace period.
+ */
+export function restoreStaleProposal(state, proposalId, options = {}) {
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) return { state, proposal: null, code: 'NOT_FOUND' };
+  const prev = state.proposals[idx];
+  if (TERMINAL_PROPOSAL_STATUSES.has(prev.status)) {
+    return { state, proposal: null, code: 'ALREADY_RESOLVED', previousStatus: prev.status };
+  }
+  if (prev.status !== 'stale') {
+    return { state, proposal: null, code: 'NOT_STALE', previousStatus: prev.status };
+  }
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const updated = {
+    ...prev,
+    status: 'proposed',
+    restoredAt: nowIso,
+    updatedAt: nowIso,
+  };
+  delete updated.staleReason;
+  delete updated.staleAt;
+  delete updated.supersededByTitle;
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updated;
+  return {
+    state: { ...state, proposals: nextProposals },
+    proposal: updated,
+    code: 'OK',
   };
 }
 
@@ -376,14 +533,18 @@ export function buildFeedbackSummary(state) {
 }
 
 export function buildViewPayload(state, config, env = process.env, options = {}) {
-  const budget = getBudgetSnapshot(state, config);
+  const budget = getBudgetSnapshot(state, config, {
+    inFlightTokensApprox: options.inFlightTokensApprox ?? options.ambient?.inFlightTokensApprox ?? 0,
+  });
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
   const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
   const activeProposals = state.proposals.filter((p) =>
     ['proposed', 'building', 'ready_branch'].includes(p.status),
   );
+  const allStaleProposals = state.proposals.filter((p) => p.status === 'stale');
+  const staleProposals = allStaleProposals.slice(0, 20);
   const resolvedProposals = state.proposals
-    .filter((p) => !['proposed', 'building', 'ready_branch'].includes(p.status))
+    .filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status))
     .slice(0, 15);
   return {
     mode: state.mode,
@@ -402,8 +563,10 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       readyBranches: activeProposals.filter((p) => p.status === 'ready_branch').length,
       building: activeProposals.filter((p) => p.status === 'building').length,
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
+      stale: allStaleProposals.length,
     },
     activeProposals,
+    staleProposals,
     resolvedProposals,
     sessionsTracked: state.sessions.length,
     droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,

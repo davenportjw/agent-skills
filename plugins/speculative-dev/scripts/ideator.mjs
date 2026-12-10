@@ -50,13 +50,13 @@ export const IDEATOR_RESPONSE_SCHEMA = {
             enum: ['branch_momentum', 'cross_session_pattern', 'creative_leverage'],
             description: 'Whether this idea extends active branch work, connects 2+ sessions, or adds creative leverage.',
           },
-          rationale: {
+          impactSummary: {
             type: 'string',
-            description: '1-2 crisp sentences explaining what branch activity or sessions this connects and why it pays off.',
+            description: 'Clear 45-60 word (2-3 sentence) plain-English impact and value statement: what problem or opportunity this addresses, what improves for the user or developer, and why doing it now prevents rework or risk. Avoid file paths, git SHAs, and code jargon.',
           },
-          implementationSketch: {
+          technicalNotes: {
             type: 'string',
-            description: 'Concrete 1-2 sentence plan for a small (<=250 line) verifiable branch in an isolated worktree.',
+            description: 'Concrete technical notes (2-3 sentences): modules/files to change, branch or session grounding, edge cases, and how to verify in <=250 changed lines.',
           },
           files: {
             type: 'array',
@@ -72,15 +72,43 @@ export const IDEATOR_RESPONSE_SCHEMA = {
           },
           branchContext: {
             type: 'string',
-            description: 'Active branch or worktree name this builds on, or empty string.',
+            description: 'Live active branch or worktree name this builds on, or empty string.',
           },
         },
-        required: ['title', 'repoName', 'angle', 'rationale', 'implementationSketch'],
+        required: ['title', 'repoName', 'angle', 'impactSummary', 'technicalNotes'],
+      },
+    },
+    staleReviews: {
+      type: 'array',
+      maxItems: 10,
+      items: {
+        type: 'object',
+        properties: {
+          proposalId: {
+            type: 'string',
+            description: 'Exact proposal ID (e.g. spec_a1b2c3d4) from the Current Active Proposals list that should be marked stale for human review.',
+          },
+          reason: {
+            type: 'string',
+            description: '1-2 plain-English sentences explaining why this existing proposal is now stale, already shipped, superseded, or low value.',
+          },
+          supersededByTitle: {
+            type: 'string',
+            description: 'Title of a stronger new idea replacing this one, or empty string.',
+          },
+        },
+        required: ['proposalId', 'reason'],
       },
     },
   },
-  required: ['ideas'],
+  required: ['ideas', 'staleReviews'],
 };
+
+export function estimateTokensFromText(text) {
+  const len = String(text || '').length;
+  if (len === 0) return 0;
+  return Math.max(1, Math.ceil(len / 4));
+}
 
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -142,7 +170,8 @@ function cleanIdeaTitle(raw) {
 export function buildIdeatorPrompt(snapshot, options = {}) {
   const maxIdeas = Math.max(1, Math.min(5, Number(options.maxIdeas ?? 3)));
   const maxDiffLines = Number(options.maxDiffLines ?? 250);
-  const existingTitles = Array.isArray(options.existingTitles) ? options.existingTitles.slice(0, 15) : [];
+  const existingTitles = Array.isArray(options.existingTitles) ? options.existingTitles.slice(0, 25) : [];
+  const activeProposals = Array.isArray(options.activeProposals) ? options.activeProposals.slice(0, 25) : [];
   const droppedTitles = Array.isArray(options.droppedTitles) ? options.droppedTitles.slice(0, 15) : [];
   const recentDiscards = Array.isArray(options.historySummary?.recentDiscardReasons)
     ? options.historySummary.recentDiscardReasons.slice(0, 8)
@@ -224,6 +253,19 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
     sections.push(`## Recent Coding Sessions (IDE + CLI, newest first)\n${sessionLines.join('\n')}`);
   }
 
+  if (activeProposals.length > 0) {
+    const activeLines = activeProposals.map((p) => {
+      const pVal = p.gate?.effectivePAdopt ?? p.decision?.pAdopt;
+      const scoreText = typeof pVal === 'number' ? ` P(adopt)=${Math.round(pVal * 100)}%` : '';
+      const brText = p.branchContext ? ` branch=${p.branchContext}` : '';
+      const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 160);
+      return `- [${p.id}] repo=${p.repoName || 'unknown'}${brText}${scoreText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}`;
+    });
+    sections.push(
+      `## Current Active Proposals (Reduce Pass: Flag Stale, Shipped, or Superseded Ideas)\n${activeLines.join('\n')}`,
+    );
+  }
+
   const avoidLines = [];
   if (existingTitles.length > 0) {
     avoidLines.push(`Already in inbox/history: ${existingTitles.join('; ')}`);
@@ -244,18 +286,24 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
 
   sections.push(
     [
-      '## Task',
-      `Propose up to ${maxIdeas} concrete, creative, high-leverage speculative code branches (each verifiable in <= ${maxDiffLines} changed lines inside an isolated git worktree).`,
-      'Go BEYOND echoing literal TODOs — synthesize what the developer is actively building across branches and sessions:',
-      '1. `branch_momentum`: a sharp next slice, edge-case guard, stress test, or missing sibling handler directly implied by what an active branch/worktree or recent commit series is doing right now.',
-      '2. `cross_session_pattern`: an idea that connects dots across 2+ sessions (e.g. recurring friction hit across chats, an invariant/fix solved in one repo or module that has the same gap in another active repo, or an unfinished multi-session arc).',
-      '3. `creative_leverage`: a non-obvious, high-payoff small ergonomics/reliability upgrade grounded in the actual files and branch direction.',
+      '## Task (Fan-Out & Reduce)',
+      `1. FAN-OUT (\`ideas\`): Propose up to ${maxIdeas} concrete, creative, high-leverage speculative code branches (each verifiable in <= ${maxDiffLines} changed lines inside an isolated git worktree).`,
+      '   Go BEYOND echoing literal TODOs — synthesize what the developer is actively building across branches and sessions:',
+      '   - `branch_momentum`: a sharp next slice, edge-case guard, stress test, or missing sibling handler directly implied by what an active branch/worktree or recent commit series is doing right now.',
+      '   - `cross_session_pattern`: an idea that connects dots across 2+ sessions (recurring friction, a fix solved in one repo/module that has the same gap in another, or an unfinished multi-session arc).',
+      '   - `creative_leverage`: a non-obvious, high-payoff small ergonomics or reliability upgrade grounded in the actual files and branch direction.',
+      '   Writing style for EVERY idea:',
+      '   - `impactSummary`: write a clear, plain-English 45-60 word value statement (2-3 complete sentences) explaining: (1) what concrete problem or gap this addresses, (2) what measurably improves for the user or product, and (3) why acting now prevents rework or silent bugs. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary` — a non-specialist skimming in 5 seconds should immediately understand why it matters.',
+      '   - `technicalNotes`: put all concrete engineering details here (specific files/modules, branch/session grounding, edge cases, and the <=250-line verification plan).',
+      '2. REDUCE (`staleReviews`): Actively audit the `Current Active Proposals` list above against the latest commits, branches, sessions, AND against each other.',
+      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger new idea in `ideas`, or looks low-leverage in hindsight.',
+      '   - Only reference exact `proposalId` values from `Current Active Proposals`. Return an empty `staleReviews: []` array only if every active proposal is still fresh, distinct, and high value.',
       '',
       'Strict rules:',
       '- Every `repoName` MUST match one of the `### Repo:` names above verbatim.',
       '- If setting `branchContext`, ONLY use an exact live branch name listed under that repo\'s `Current branch`, `Recent branches`, or `Unmerged active feature/worktree branch diffs`. Never cite deleted or merged branch names from old transcripts; leave `branchContext` empty if the idea targets the default branch.',
       '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"). Every idea must be a real code/test branch.',
-      '- Never propose vague busywork ("improve docs", "clean up code", "add logging"). Name concrete files, behaviors, or failure modes.',
+      '- Never propose vague busywork ("improve docs", "clean up code", "add logging"). Name concrete behaviors or failure modes.',
       '- Include real 8-char `linkedSessionIds` from the sessions list whenever an idea draws from specific sessions.',
       '- If there is not enough grounded signal for a genuinely strong idea, return fewer ideas (or an empty array).',
     ].join('\n'),
@@ -339,8 +387,54 @@ export function parseIdeatorResponse(body) {
   return {
     model: body.model || DEFAULT_IDEATOR_MODEL,
     ideas: parsed.ideas,
+    staleReviews: Array.isArray(parsed.staleReviews) ? parsed.staleReviews : [],
+    rawText,
     usage,
   };
+}
+
+const RESTORE_GRACE_MS = 24 * 3600 * 1000;
+
+/**
+ * Grounds reducer stale-review recommendations against live `proposed` proposals,
+ * protecting building/ready/terminal items and recently user-restored items.
+ */
+export function groundStaleReviews(rawStaleReviews, activeProposals = [], options = {}) {
+  if (!Array.isArray(rawStaleReviews) || rawStaleReviews.length === 0) return [];
+  const nowMs = options.now instanceof Date ? options.now.getTime() : Date.now();
+  const eligibleById = new Map();
+  for (const p of activeProposals || []) {
+    if (!p || p.status !== 'proposed' || !p.id) continue;
+    if (p.restoredAt) {
+      const restoredMs = Date.parse(p.restoredAt);
+      if (Number.isFinite(restoredMs) && nowMs - restoredMs < RESTORE_GRACE_MS) {
+        continue;
+      }
+    }
+    eligibleById.set(p.id, p);
+  }
+  if (eligibleById.size === 0) return [];
+
+  const out = [];
+  const seen = new Set();
+  for (const item of rawStaleReviews) {
+    if (!item || typeof item !== 'object') continue;
+    const proposalId = String(item.proposalId || '').trim();
+    if (!proposalId || seen.has(proposalId) || !eligibleById.has(proposalId)) continue;
+    const reason = truncateAtWord(
+      String(item.reason || '').replace(/\s*[—–]\s*/g, ', '),
+      260,
+    );
+    if (reason.length < 12) continue;
+    const supersededByTitle = cleanIdeaTitle(item.supersededByTitle || '');
+    seen.add(proposalId);
+    out.push({
+      proposalId,
+      reason,
+      ...(supersededByTitle ? { supersededByTitle } : {}),
+    });
+  }
+  return out;
 }
 
 function angleToSourceKind(angle) {
@@ -392,9 +486,17 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
     if (!repoCtx) continue; // never allow hallucinated repos
 
     const angle = VALID_ANGLES.has(raw.angle) ? raw.angle : 'creative_leverage';
-    const rationale = truncateAtWord(raw.rationale || '', 420);
-    const implementationSketch = truncateAtWord(raw.implementationSketch || '', 420);
-    if (!rationale || !implementationSketch) continue;
+    const impactSummary = truncateAtWord(
+      String(raw.impactSummary || raw.rationale || '').replace(/\s*[—–]\s*/g, ', '),
+      520,
+    );
+    const technicalNotes = truncateAtWord(
+      String(raw.technicalNotes || raw.implementationSketch || '').replace(/\s*[—–]\s*/g, ', '),
+      520,
+    );
+    if (!impactSummary || !technicalNotes) continue;
+    const rationale = impactSummary;
+    const implementationSketch = technicalNotes;
 
     const linkedSessionIds = Array.isArray(raw.linkedSessionIds)
       ? Array.from(
@@ -429,12 +531,12 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
           .slice(0, 6)
       : [];
 
-    const evidenceParts = [`Why: ${rationale}`];
+    const evidenceParts = [`Impact: ${impactSummary}`];
     if (branchContext) evidenceParts.push(`Branch: ${branchContext}`);
     if (linkedSessionIds.length > 0) {
       evidenceParts.push(`Linked sessions: ${linkedSessionIds.join(', ')}`);
     }
-    evidenceParts.push(`Sketch: ${implementationSketch}`);
+    evidenceParts.push(`Technical notes: ${technicalNotes}`);
 
     const candidate = makeCandidate({
       title,
@@ -448,6 +550,8 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       testHint: repoCtx.testHint || '',
       recentCommits: repoCtx.recentCommits || [],
       angle,
+      impactSummary,
+      technicalNotes,
       rationale,
       implementationSketch,
       linkedSessionIds,
@@ -480,6 +584,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       ok: true,
       status: 'disabled',
       ideas: [],
+      staleReviews: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   }
@@ -489,6 +594,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       ok: true,
       status: 'empty_context',
       ideas: [],
+      staleReviews: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   }
@@ -500,6 +606,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       status: 'unconfigured',
       error: formatUnconfiguredDecisionsError(auth.keychainService),
       ideas: [],
+      staleReviews: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   }
@@ -511,6 +618,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       status: 'error',
       error: 'Global fetch is unavailable in this Node runtime.',
       ideas: [],
+      staleReviews: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   }
@@ -530,9 +638,20 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
     maxIdeas,
     maxDiffLines: options.maxDiffLines,
     existingTitles: options.existingTitles,
+    activeProposals: options.activeProposals,
     droppedTitles: options.droppedTitles,
     historySummary: options.historySummary,
   });
+  const estimatedInputTokens = estimateTokensFromText(
+    `${payload.system_instruction}\n${payload.input}`,
+  );
+  if (typeof options.onProgress === 'function') {
+    try {
+      options.onProgress({ phase: 'ideating', approxTokens: estimatedInputTokens });
+    } catch {
+      // ignore callback error
+    }
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -567,6 +686,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
         httpStatus: res.status,
         error: `Gemini Ideator failed (${res.status}): ${msg}`,
         ideas: [],
+        staleReviews: [],
         usage: { inputTokens: 0, outputTokens: 0 },
       };
     }
@@ -576,13 +696,25 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       excludeFingerprints: options.excludeFingerprints,
       maxIdeas,
     });
+    const staleReviews = groundStaleReviews(decoded.staleReviews, options.activeProposals, {
+      now: options.now,
+    });
+    const usage =
+      decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
+        ? decoded.usage
+        : {
+            inputTokens: estimatedInputTokens,
+            outputTokens: estimateTokensFromText(decoded.rawText),
+            estimated: true,
+          };
     return {
       ok: true,
       status: 'ok',
       model: decoded.model,
       latencyMs: Math.round(Date.now() - started),
       ideas,
-      usage: decoded.usage,
+      staleReviews,
+      usage,
     };
   } catch (err) {
     const isAbort = err?.name === 'AbortError';
@@ -593,6 +725,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
         ? `Gemini Ideator timed out after ${timeoutMs}ms`
         : `Gemini Ideator request failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
       ideas: [],
+      staleReviews: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   } finally {

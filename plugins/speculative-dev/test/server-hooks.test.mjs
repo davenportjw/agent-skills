@@ -370,6 +370,11 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /window\.sidecar\?\.fetch/);
     assert.match(html, /\/api\/state/);
     assert.match(html, /id="cap-ideator"/);
+    assert.match(html, /id="stale-section"/);
+    assert.match(html, /id="tokens-inline"/);
+    assert.match(html, /id="token-meter"/);
+    assert.match(html, /Technical notes & scoring/);
+    assert.match(html, /Dismiss all/);
     assert.match(html, /card-rationale/);
     assert.match(html, /cross-session/);
     assert.match(html, /branch momentum/);
@@ -1651,6 +1656,227 @@ test('Ambient daemon queues a new conversation stop arriving mid-scan instead of
     }
     assert.equal(view.activeProposals.length, 2);
     assert.ok(view.activeProposals.some((p) => /retry jitter/i.test(p.title)));
+  } finally {
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight speculation token updates over /api/state', async () => {
+  const paths = makeTempPaths();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-live-tok-brain-'));
+  const tx = path.join(brainDir, 'sess-tok1', '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(tx), { recursive: true });
+  fs.writeFileSync(
+    tx,
+    JSON.stringify({
+      type: 'USER_INPUT',
+      content: 'Next we should add rate-limit tests for the webhook queue.',
+      created_at: new Date().toISOString(),
+    }) + '\n',
+  );
+
+  // Seed 2 stale proposals + 1 active proposal
+  const st = readState(paths.statePath);
+  st.proposals.push(
+    {
+      id: 'spec_stale001',
+      fingerprint: 'fp-stale-1',
+      title: 'Old stale idea one',
+      repoName: 'demo-repo',
+      status: 'stale',
+      staleReason: 'Superseded by a cleaner queue test plan.',
+      staleAt: new Date().toISOString(),
+      impactSummary: 'Catches stale webhook retries before they silently drop customer events.',
+    },
+    {
+      id: 'spec_stale002',
+      fingerprint: 'fp-stale-2',
+      title: 'Old stale idea two',
+      repoName: 'demo-repo',
+      status: 'stale',
+      staleReason: 'Target branch was merged and deleted.',
+      staleAt: new Date().toISOString(),
+      impactSummary: 'Verifies cleanup of expired retry jobs.',
+    },
+    {
+      id: 'spec_active01',
+      fingerprint: 'fp-active-1',
+      title: 'Active proposal one',
+      repoName: 'demo-repo',
+      status: 'proposed',
+      impactSummary: 'Keeps active proposal visible in the inbox.',
+    },
+  );
+  writeState(st, paths.statePath);
+
+  let releaseSlowDecision;
+  let decisionEntered;
+  const decisionEnteredPromise = new Promise((r) => { decisionEntered = r; });
+  const slowDecisions = async () => {
+    decisionEntered();
+    await new Promise((r) => { releaseSlowDecision = r; });
+    const payload = {
+      model: 'gemini-decision-1',
+      answers: {
+        worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
+        execution_lane: {
+          type: 'choice',
+          choice: 'propose_only',
+          confidence: 0.78,
+          probabilities: { auto_build: 0.2, propose_only: 0.74, skip: 0.06 },
+        },
+        review_tax: { type: 'score', score: 0.9, confidence: 0.8 },
+      },
+      usage: { total_input_tokens: 240, total_output_tokens: 0 },
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+  };
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    brainDir,
+    ideator: false,
+    env: { GEMINI_API_KEY: 'live-tok-key' },
+    fetchImpl: slowDecisions,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'x-speculative-csrf': srv.csrfToken,
+  };
+
+  try {
+    // 1. CSRF enforced on restore and dismiss-all
+    const noCsrfRestore = await fetch(`${baseUrl}/api/proposals/spec_stale001/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noCsrfRestore.status, 403);
+
+    const noCsrfDismissAll = await fetch(`${baseUrl}/api/proposals/stale/dismiss-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noCsrfDismissAll.status, 403);
+
+    // 2. Restore unknown -> 404; restore non-stale -> 409; restore stale -> 200
+    const nfRes = await fetch(`${baseUrl}/api/proposals/spec_missing/restore`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    assert.equal(nfRes.status, 404);
+
+    const notStaleRes = await fetch(`${baseUrl}/api/proposals/spec_active01/restore`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    assert.equal(notStaleRes.status, 409);
+
+    const restoreRes = await fetch(`${baseUrl}/api/proposals/spec_stale001/restore`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(restoreRes.ok, true);
+    assert.equal(restoreRes.proposal.status, 'proposed');
+    assert.equal(restoreRes.view.counts.stale, 1);
+
+    // 3. Batch dismiss-all clears remaining stale proposal
+    const dismissAllRes = await fetch(`${baseUrl}/api/proposals/stale/dismiss-all`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(dismissAllRes.ok, true);
+    assert.equal(dismissAllRes.dismissedCount, 1);
+    assert.equal(dismissAllRes.view.counts.stale, 0);
+
+    // 4. Live in-flight approximate token tracking during POST /api/scan breaks ETag and settles to 0
+    const beforeStateResp = await fetch(`${baseUrl}/api/state`);
+    const beforeEtag = (beforeStateResp.headers.get('etag') || '').replace(/"/g, '');
+    const beforeState = await beforeStateResp.json();
+    assert.equal(beforeState.budget.inFlightTokensApprox, 0);
+
+    const scanPromise = fetch(`${baseUrl}/api/scan`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+
+    await decisionEnteredPromise;
+    const liveStateResp = await fetch(`${baseUrl}/api/state?etag=${encodeURIComponent(beforeEtag)}`);
+    const liveState = await liveStateResp.json();
+    assert.equal(liveState.unchanged, undefined, 'In-flight token tick must invalidate ETag');
+    assert.equal(liveState.ambient.scanning, true);
+    assert.ok(
+      liveState.budget.inFlightTokensApprox > 0,
+      'In-flight approximate speculation tokens should be > 0 mid-scan',
+    );
+    assert.equal(
+      liveState.budget.tokensApproxTotal,
+      liveState.budget.tokensUsed + liveState.budget.inFlightTokensApprox,
+    );
+
+    releaseSlowDecision();
+    const scanDone = await scanPromise;
+    assert.equal(scanDone.ok, true);
+    assert.equal(scanDone.view.budget.inFlightTokensApprox, 0);
+    assert.equal(scanDone.view.budget.decisionTokensUsed, 240);
+    assert.equal(scanDone.view.budget.tokensUsed, 240);
+    assert.equal(scanDone.view.budget.lifetimeTokensUsed, 240);
+
+    // 5. CLI restore, dismiss-stale, and status token formatting
+    const st2 = readState(paths.statePath);
+    st2.proposals.push(
+      { id: 'spec_cli_s1', fingerprint: 'fp-cli-s1', title: 'CLI stale 1', status: 'stale', staleReason: 'Outdated.' },
+      { id: 'spec_cli_s2', fingerprint: 'fp-cli-s2', title: 'CLI stale 2', status: 'stale', staleReason: 'Merged.' },
+    );
+    writeState(st2, paths.statePath);
+
+    let statusTxt = '';
+    assert.equal(
+      await runCli(['status', '--state', paths.statePath, '--config', paths.userConfigPath], {
+        stdout: (s) => { statusTxt += s; },
+        stderr: () => {},
+        env: { GEMINI_API_KEY: 'live-tok-key' },
+        notify: false,
+      }),
+      0,
+    );
+    assert.match(statusTxt, /Stale ideas to review:/);
+    assert.match(statusTxt, /~240\/~150k/);
+
+    let restoreOut = '';
+    assert.equal(
+      await runCli(['restore', 'spec_cli_s1', '--json', '--state', paths.statePath, '--config', paths.userConfigPath], {
+        stdout: (s) => { restoreOut += s; },
+        stderr: () => {},
+        env: {},
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(restoreOut).status, 'proposed');
+
+    let dismissOut = '';
+    assert.equal(
+      await runCli(['dismiss-stale', '--json', '--state', paths.statePath, '--config', paths.userConfigPath], {
+        stdout: (s) => { dismissOut += s; },
+        stderr: () => {},
+        env: {},
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(dismissOut).dismissedCount, 1);
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });

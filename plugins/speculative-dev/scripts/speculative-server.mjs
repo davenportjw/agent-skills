@@ -40,8 +40,10 @@ import {
 import {
   adoptProposal,
   discardProposal,
+  dismissAllStaleProposals,
   flushWorktreeForProposalAsync,
   launchSpeculativeBuild,
+  restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
   updateSpeculativeBudget,
@@ -207,6 +209,7 @@ export function createSpeculativeServer(options = {}) {
     enabled: Boolean(ambientEnabled),
     listening: Boolean(ambientEnabled),
     scanning: false,
+    inFlightTokensApprox: 0,
     pollIntervalMs: ambientPollIntervalMs,
     lastCheckAt: null,
     lastAmbientScanAt: null,
@@ -219,9 +222,20 @@ export function createSpeculativeServer(options = {}) {
   let pendingAmbientTrigger = null;
   let brainBaselineInitialized = false;
   let lastGlobalAmbientMs = 0;
+  let nextScanSeq = 0;
+  const activeScanTokens = new Map();
   const seenTranscriptMtimes = new Map();
   const lastAmbientRunByKey = new Map();
   const lastAmbientRunByConv = new Map();
+
+  function setScanInFlightTokens(scanKey, approxTokens) {
+    const val = Math.max(0, Math.round(Number(approxTokens) || 0));
+    if (val > 0) activeScanTokens.set(scanKey, val);
+    else activeScanTokens.delete(scanKey);
+    let total = 0;
+    for (const v of activeScanTokens.values()) total += v;
+    ambientState.inFlightTokensApprox = total;
+  }
 
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
@@ -232,13 +246,27 @@ export function createSpeculativeServer(options = {}) {
     }
     return buildViewPayload(state, config, env, {
       ...(hasAuthOpts ? authOpts : {}),
+      inFlightTokensApprox: ambientState.inFlightTokensApprox,
       ambient: { ...ambientState },
     });
   }
 
   function withAmbient(view) {
     if (!view || typeof view !== 'object') return getFreshView();
-    return { ...view, ambient: { ...ambientState } };
+    const inFlight = Math.max(0, Math.round(Number(ambientState.inFlightTokensApprox || 0)));
+    const budget = view.budget
+      ? {
+          ...view.budget,
+          inFlightTokensApprox: inFlight,
+          tokensApproxTotal: Number(view.budget.tokensUsed || 0) + inFlight,
+          lifetimeTokensUsed:
+            Math.max(
+              Number(view.budget.tokensUsed || 0),
+              Number(view.stats?.lifetimeTokensUsed || 0),
+            ) + inFlight,
+        }
+      : view.budget;
+    return { ...view, budget, ambient: { ...ambientState } };
   }
 
   let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
@@ -332,6 +360,7 @@ export function createSpeculativeServer(options = {}) {
     ambientInFlight = true;
     ambientState.scanning = true;
     ambientState.lastTriggerReason = reason;
+    const scanKey = `ambient-${++nextScanSeq}`;
     const nowMs = Date.now();
     lastGlobalAmbientMs = nowMs;
     const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
@@ -361,9 +390,14 @@ export function createSpeculativeServer(options = {}) {
         brainDir: options.brainDir,
         reuseExistingScores: true,
         dispatchConversation: options.dispatchConversation,
+        onProgress: ({ approxTokens } = {}) => {
+          setScanInFlightTokens(scanKey, approxTokens);
+          if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+        },
       });
+      setScanInFlightTokens(scanKey, 0);
       ambientState.lastAmbientScanAt = new Date().toISOString();
-      ambientState.lastScanSummary = `harvested=${result.harvestedCount} creative=${result.ideatorCount ?? 0} scored=${result.scoredCount} reused=${result.reusedScoreCount ?? 0} active=${result.view.activeProposals.length}`;
+      ambientState.lastScanSummary = `harvested=${result.harvestedCount} creative=${result.ideatorCount ?? 0} stale=${result.staleMarkedCount ?? 0} scored=${result.scoredCount} reused=${result.reusedScoreCount ?? 0} active=${result.view.activeProposals.length}`;
       log(`[speculative-dev] ambient scan (${reason}): ${ambientState.lastScanSummary}`);
       broadcast(getFreshView());
       return result;
@@ -372,8 +406,9 @@ export function createSpeculativeServer(options = {}) {
       log(`[speculative-dev] ambient scan (${reason}) failed: ${err?.message || err}`);
       return null;
     } finally {
+      setScanInFlightTokens(scanKey, 0);
       ambientInFlight = false;
-      ambientState.scanning = false;
+      ambientState.scanning = activeScanTokens.size > 0;
       if (sseClients.size > 0 && !closed) broadcast(getFreshView());
       if (pendingAmbientTrigger && !closed) {
         const next = pendingAmbientTrigger;
@@ -839,8 +874,10 @@ export function createSpeculativeServer(options = {}) {
           }
           workspaceRoot = gitRoot;
         }
+        const scanKey = `manual-${++nextScanSeq}`;
         const prevScanning = ambientState.scanning;
         ambientState.scanning = true;
+        if (sseClients.size > 0) broadcast(getFreshView());
         let result;
         try {
           result = await runSpeculativeScan({
@@ -850,15 +887,21 @@ export function createSpeculativeServer(options = {}) {
             forceIdeate: true,
             autoBuild: body.autoBuild,
             dispatchConversation: body.dispatchConversation,
+            onProgress: ({ approxTokens } = {}) => {
+              setScanInFlightTokens(scanKey, approxTokens);
+              if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+            },
           });
         } finally {
-          ambientState.scanning = prevScanning || ambientInFlight;
+          setScanInFlightTokens(scanKey, 0);
+          ambientState.scanning = prevScanning || ambientInFlight || activeScanTokens.size > 0;
         }
         const view = broadcast(result.view);
         sendJson(res, 200, {
           ok: true,
           harvestedCount: result.harvestedCount,
           ideatorCount: result.ideatorCount ?? 0,
+          staleMarkedCount: result.staleMarkedCount ?? 0,
           scoredCount: result.scoredCount,
           autoBuiltCount: result.autoBuiltCount,
           view,
@@ -866,7 +909,23 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
-      const proposalMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard)$/);
+      if (req.method === 'POST' && pathname === '/api/proposals/stale/dismiss-all') {
+        const body = await readJsonBody(req);
+        const result = dismissAllStaleProposals({
+          ...runnerOpts,
+          reason: typeof body.reason === 'string' ? body.reason : '',
+        });
+        const view = broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          dismissedCount: result.dismissedCount,
+          dismissedIds: result.dismissedIds,
+          view,
+        });
+        return;
+      }
+
+      const proposalMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard|restore)$/);
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
         try {
@@ -1002,6 +1061,27 @@ export function createSpeculativeServer(options = {}) {
             ok: true,
             proposal: result.proposal,
             cleanedWorktree: result.cleanedWorktree,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'restore') {
+          const result = restoreProposal(proposalId, runnerOpts);
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED' || result.code === 'NOT_STALE'
+                  ? 409
+                  : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
             view,
           });
           return;

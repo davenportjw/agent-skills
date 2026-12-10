@@ -14,6 +14,8 @@
  *   verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush gate (diff cap + tests)
  *   adopt <id> [--reason "..."]                    Adopt proposal and update calibration
  *   discard <id> [--reason "..."]                  Discard proposal + remove isolated worktree
+ *   restore <id>                                   Restore a stale proposal back to active inbox
+ *   dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review
  *   stats                                          Show empirical calibration & token ROI
  *   serve [--port N]                               Start local sidecar HTTP/SSE server
  *
@@ -42,8 +44,10 @@ import {
 import {
   adoptProposal,
   discardProposal,
+  dismissAllStaleProposals,
   flushWorktreeForProposal,
   launchSpeculativeBuild,
+  restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
   updateSpeculativeBudget,
@@ -110,17 +114,27 @@ function formatPct(value) {
   return `${Math.round(Number(value) * 100)}%`;
 }
 
+function formatTokensApprox(value) {
+  const n = Math.max(0, Math.round(Number(value) || 0));
+  if (n < 1000) return `~${n}`;
+  if (n < 100_000) return `~${(n / 1000).toFixed(1)}k`;
+  return `~${Math.round(n / 1000)}k`;
+}
+
 function printStatus(view) {
   const sourceLabel =
     view.decisionsAuthSource && view.decisionsAuthSource !== 'none'
       ? ` (${view.decisionsAuthSource})`
       : '';
   const serviceName = view.decisionsKeychainService || 'gemini-api';
+  const b = view.budget || {};
+  const tokTotal = b.tokensApproxTotal ?? b.tokensUsed ?? 0;
+  const tokBreakdown = `ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}`;
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds ${view.budget.buildsUsed}/${view.budget.buildsCap}, decisions ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap}, ideation ${view.budget.ideatorCallsUsed ?? 0}/${view.budget.ideatorCallsCap ?? 12}, tokens ${view.budget.tokensUsed}/${view.budget.tokensCap}, max diff ${view.budget.maxDiffLines} lines`,
-    `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed`,
+    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap}, decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), max diff ${b.maxDiffLines} lines`,
+    `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
   ];
   if (view.lastScanAt) {
     lines.push(`Last scan: ${view.lastScanAt} (${view.lastScanStatus})`);
@@ -139,6 +153,19 @@ function printStatus(view) {
       lines.push(
         `  ${p.id}  [${p.status}]  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
       );
+      if (p.impactSummary) {
+        lines.push(`    Impact: ${p.impactSummary}`);
+      }
+    }
+  }
+  if (Array.isArray(view.staleProposals) && view.staleProposals.length > 0) {
+    lines.push('');
+    lines.push('Stale ideas to review:');
+    for (const p of view.staleProposals) {
+      lines.push(`  ${p.id}  [stale]  ${p.title}`);
+      if (p.staleReason) {
+        lines.push(`    Why stale: ${p.staleReason}`);
+      }
     }
   }
   return lines.join('\n');
@@ -150,10 +177,11 @@ function printStats(view) {
   const b = view.budget || {};
   return [
     'Speculative Dev Calibration & ROI',
-    `  Adopted: ${s.adopted || 0}  Steered: ${s.steered || 0}  Discarded: ${s.discarded || 0}  Flushed red: ${s.flushedRed || 0}  Dropped: ${s.dropped || 0}`,
+    `  Adopted: ${s.adopted || 0}  Steered: ${s.steered || 0}  Discarded: ${s.discarded || 0}  Flushed red: ${s.flushedRed || 0}  Stale flagged: ${s.staleMarked || 0}  Dropped: ${s.dropped || 0}`,
     `  Empirical prior: ${formatPct(c.posteriorMean)} (hit rate: ${formatPct(c.observedHitRate)}, resolved: ${c.resolved || 0})`,
     `  Decisions calls total: ${s.decisionCallsTotal || 0}`,
-    `  Today tokens: used=${b.tokensUsed || 0}, adopted=${b.tokensAdopted || 0}, wasted=${b.tokensWasted || 0}`,
+    `  Speculation tokens today (approx): ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)} / ${formatTokensApprox(b.tokensCap)} (ideation=${formatTokensApprox(b.ideatorTokensUsed)}, scoring=${formatTokensApprox(b.decisionTokensUsed)}, builds=${formatTokensApprox(b.buildTokensUsed)}, lifetime=${formatTokensApprox(b.lifetimeTokensUsed)})`,
+    `  Outcome tokens today: adopted=${b.tokensAdopted || 0}, wasted=${b.tokensWasted || 0}`,
   ].join('\n');
 }
 
@@ -253,6 +281,8 @@ function usageText() {
     '  verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush verification gate',
     '  adopt <id> [--reason "..."]                    Adopt proposal and log calibration win',
     '  discard <id> [--reason "..."]                  Discard proposal and clean up worktree',
+    '  restore <id>                                   Restore a stale proposal back to active inbox',
+    '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  stats                                          Show empirical hit rate and token ROI',
     '  serve [--port N]                               Run local HTTP + SSE sidecar daemon',
     '',
@@ -611,10 +641,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (Object.keys(patch).length === 0) {
       const { view } = getView();
       if (!flags.quiet) {
+        const b = view.budget;
         out(
           flags.json
-            ? JSON.stringify(view.budget, null, 2)
-            : `Builds: ${view.budget.buildsUsed}/${view.budget.buildsCap} | Decisions: ${view.budget.decisionCallsUsed}/${view.budget.decisionCallsCap} | Ideation: ${view.budget.ideatorCallsUsed ?? 0}/${view.budget.ideatorCallsCap ?? 12} | Tokens: ${view.budget.tokensUsed}/${view.budget.tokensCap} | Max diff: ${view.budget.maxDiffLines} lines`,
+            ? JSON.stringify(b, null, 2)
+            : `Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -651,6 +682,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               {
                 ok: true,
                 harvestedCount: res.harvestedCount,
+                ideatorCount: res.ideatorCount ?? 0,
+                staleMarkedCount: res.staleMarkedCount ?? 0,
                 scoredCount: res.scoredCount,
                 autoBuiltCount: res.autoBuiltCount,
                 view: res.view,
@@ -658,7 +691,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               null,
               2,
             )
-          : `Scan complete: harvested=${res.harvestedCount}, scored=${res.scoredCount}, autoBuilt=${res.autoBuiltCount}\n${printStatus(res.view)}`,
+          : `Scan complete: harvested=${res.harvestedCount}, synthesized=${res.ideatorCount ?? 0}, stale=${res.staleMarkedCount ?? 0}, scored=${res.scoredCount}, autoBuilt=${res.autoBuiltCount}\n${printStatus(res.view)}`,
       );
     }
     return 0;
@@ -788,6 +821,45 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               2,
             )
           : `Discarded ${res.proposal.id}${res.cleanedWorktree ? ' (removed isolated worktree)' : ''}.`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'restore') {
+    const id = args[0];
+    if (!id) {
+      errOut('Missing proposal id. Usage: speculative-cli.mjs restore <id>');
+      return 1;
+    }
+    const res = restoreProposal(id, runnerOpts);
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify({ ok: true, proposalId: res.proposal.id, status: res.proposal.status }, null, 2)
+          : `Restored ${res.proposal.id} back to active inbox.`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'dismiss-stale') {
+    const res = dismissAllStaleProposals({ ...runnerOpts, reason: flags.reason || '' });
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              { ok: true, dismissedCount: res.dismissedCount, dismissedIds: res.dismissedIds },
+              null,
+              2,
+            )
+          : `Dismissed ${res.dismissedCount} stale proposal${res.dismissedCount === 1 ? '' : 's'}.`,
       );
     }
     return 0;

@@ -643,6 +643,8 @@ export function inspectRepoContext(repoPath) {
             repoPath,
             repoName,
             files: [rel],
+            impactSummary: `Resolves an open ${m[1]} marker left inside recently changed ${repoName} code while the surrounding context is still fresh. Addressing it in a small isolated branch keeps known edge cases from turning into hidden bugs later.`,
+            technicalNotes: `Marker at ${rel}:${i + 1}${testHint ? `; verify with ${testHint}` : ''}.`,
             evidence: `${rel}:${i + 1}: ${lines[i].trim()}`,
             testHint,
             recentCommits,
@@ -731,6 +733,12 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
     const key = normalizeKey(title);
     if (!key || seenKeys.has(key)) return false;
     seenKeys.add(key);
+    const shortId = parsed.conversationId.slice(0, 8);
+    const relFiles = relativeFiles(parsed.referencedFiles, repoPath);
+    const impactSummary =
+      sourceKind === 'assistant_offer' || sourceKind === 'assistant_next_step'
+        ? `Follows through on an open next step left at the end of your recent ${repoName} session so the work does not slip through the cracks. Building and testing it in an isolated branch lets you review a ready diff without manually re-establishing context.`
+        : `Turns a deferred follow-up you mentioned during your ${repoName} session into a scoped, testable branch. Capturing it now prevents small reliability or cleanup work from piling up across future sessions.`;
     results.push(
       makeCandidate({
         title,
@@ -739,7 +747,9 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
         conversationId: parsed.conversationId,
         repoPath,
         repoName,
-        files: relativeFiles(parsed.referencedFiles, repoPath),
+        files: relFiles,
+        impactSummary,
+        technicalNotes: `Harvested from session ${shortId}${relFiles.length ? ` touching ${relFiles.slice(0, 4).join(', ')}` : ''}${repoContext.testHint ? `; verify with ${repoContext.testHint}` : ''}.`,
         evidence,
         testHint: repoContext.testHint || '',
         recentCommits: repoContext.recentCommits || [],
@@ -1051,6 +1061,8 @@ export function makeCandidate(input) {
     testHint: input.testHint || '',
     recentCommits: Array.isArray(input.recentCommits) ? input.recentCommits.slice(0, 5) : [],
     ...(input.angle ? { angle: input.angle } : {}),
+    ...(input.impactSummary ? { impactSummary: input.impactSummary } : {}),
+    ...(input.technicalNotes ? { technicalNotes: input.technicalNotes } : {}),
     ...(input.rationale ? { rationale: input.rationale } : {}),
     ...(input.implementationSketch ? { implementationSketch: input.implementationSketch } : {}),
     ...(Array.isArray(input.linkedSessionIds) && input.linkedSessionIds.length > 0

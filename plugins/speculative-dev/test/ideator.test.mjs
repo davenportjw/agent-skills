@@ -4,8 +4,10 @@ import {
   DEFAULT_API_REVISION,
   DEFAULT_IDEATOR_MODEL,
   buildIdeatorRequest,
+  estimateTokensFromText,
   generateCreativeCandidates,
   groundIdeatorCandidates,
+  groundStaleReviews,
   parseIdeatorResponse,
   scrubSecrets,
 } from '../scripts/ideator.mjs';
@@ -303,4 +305,119 @@ test('generateCreativeCandidates sends Api-Revision header, fails closed without
   assert.equal(okRes.ideas[0].angle, 'creative_leverage');
   assert.equal(okRes.usage.inputTokens, 450);
   assert.equal(okRes.usage.outputTokens, 95);
+});
+
+test('ideator fan-out impactSummary/technicalNotes, reduce staleReviews grounding, and token estimation fallback', async () => {
+  const snap = makeSampleSnapshot();
+  const now = new Date('2026-12-10T15:00:00Z');
+  const activeProposals = [
+    {
+      id: 'spec_old11111',
+      title: 'Add basic retry timer to sidecar client',
+      repoName: 'repo-alpha',
+      status: 'proposed',
+      impactSummary: 'Prevents disconnected inbox panes from hanging until reload.',
+    },
+    {
+      id: 'spec_restored',
+      title: 'Add offline banner copy polish',
+      repoName: 'repo-alpha',
+      status: 'proposed',
+      restoredAt: '2026-12-10T10:00:00Z', // 5h ago -> protected by 24h restore grace
+    },
+    {
+      id: 'spec_building',
+      title: 'Active build in progress',
+      repoName: 'repo-alpha',
+      status: 'building',
+    },
+  ];
+
+  // Prompt & schema include activeProposals + impactSummary/technicalNotes + staleReviews
+  const req = buildIdeatorRequest(snap, { activeProposals });
+  assert.ok(req.response_format.schema.properties.staleReviews);
+  assert.ok(req.response_format.schema.properties.ideas.items.properties.impactSummary);
+  assert.ok(req.response_format.schema.properties.ideas.items.properties.technicalNotes);
+  assert.match(req.input, /Current Active Proposals \(Reduce Pass/);
+  assert.match(req.input, /spec_old11111/);
+  assert.ok(estimateTokensFromText(req.input) > 50);
+
+  // groundStaleReviews keeps only live `proposed` IDs not in 24h restore grace
+  const groundedStale = groundStaleReviews(
+    [
+      {
+        proposalId: 'spec_old11111',
+        reason: 'Superseded by the full reconnect backoff and ETag test suite now in progress.',
+        supersededByTitle: 'Add reconnect backoff regression test suite',
+      },
+      { proposalId: 'spec_restored', reason: 'Should be skipped due to 24h restore grace.' },
+      { proposalId: 'spec_building', reason: 'Should be skipped because status is building.' },
+      { proposalId: 'spec_fake9999', reason: 'Hallucinated ID must be ignored.' },
+    ],
+    activeProposals,
+    { now },
+  );
+  assert.equal(groundedStale.length, 1);
+  assert.equal(groundedStale[0].proposalId, 'spec_old11111');
+  assert.match(groundedStale[0].reason, /Superseded/);
+  assert.equal(groundedStale[0].supersededByTitle, 'Add reconnect backoff regression test suite');
+
+  // generateCreativeCandidates emits onProgress before fetch and falls back to estimated tokens when usage is omitted
+  const progressEvents = [];
+  const res = await generateCreativeCandidates(snap, {
+    env: { GEMINI_API_KEY: 'test-key-reduce' },
+    activeProposals,
+    now,
+    onProgress: (evt) => progressEvents.push(evt),
+    ideatorFetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          steps: [
+            {
+              type: 'model_output',
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    ideas: [
+                      {
+                        title: 'Add reconnect backoff regression test suite',
+                        repoName: 'repo-alpha',
+                        angle: 'cross_session_pattern',
+                        impactSummary:
+                          'Prevents the inbox pane from freezing or hammering the daemon after a restart. Right now reconnect backoff changes have no automated guard, so a subtle timer bug could lock users out silently. Adding a focused test protects both live polling and recovery.',
+                        technicalNotes:
+                          'Add a node:test case in scripts/server.mjs tests covering 503 backoff and 304 recovery on feat/etag-polling.',
+                        files: ['scripts/server.mjs', 'ui/index.html'],
+                        linkedSessionIds: ['aaaa1111', 'bbbb2222'],
+                        branchContext: 'feat/etag-polling',
+                      },
+                    ],
+                    staleReviews: [
+                      {
+                        proposalId: 'spec_old11111',
+                        reason: 'Superseded by the broader reconnect backoff test proposal.',
+                        supersededByTitle: 'Add reconnect backoff regression test suite',
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          ],
+          // Omit usage to verify approximate token fallback
+        }),
+    }),
+  });
+  assert.equal(res.ok, true);
+  assert.ok(progressEvents.some((e) => e.phase === 'ideating' && e.approxTokens > 0));
+  assert.equal(res.ideas.length, 1);
+  assert.match(res.ideas[0].impactSummary, /Prevents the inbox pane/);
+  assert.match(res.ideas[0].technicalNotes, /node:test/);
+  assert.equal(res.staleReviews.length, 1);
+  assert.equal(res.staleReviews[0].proposalId, 'spec_old11111');
+  assert.ok(res.usage.inputTokens > 0, 'Fallback input token estimate should be positive');
+  assert.ok(res.usage.outputTokens > 0, 'Fallback output token estimate should be positive');
 });

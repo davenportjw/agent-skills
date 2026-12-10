@@ -22,7 +22,7 @@ import {
   harvestCandidates,
   slugify,
 } from './harvester.mjs';
-import { generateCreativeCandidates } from './ideator.mjs';
+import { estimateTokensFromText, generateCreativeCandidates } from './ideator.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -30,9 +30,11 @@ import {
   buildViewPayload,
   getBudgetSnapshot,
   loadConfig,
+  markProposalsStale,
   readJsonSafe,
   readState,
   resolveProposalOutcome,
+  restoreStaleProposal,
   saveUserConfig,
   upsertProposals,
   writeState,
@@ -565,8 +567,12 @@ function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     proposal.linkedSessionIds?.length
       ? `Related sessions: ${proposal.linkedSessionIds.join(', ')}`
       : '',
-    proposal.rationale ? `Why this matters: ${proposal.rationale}` : '',
-    proposal.implementationSketch ? `Implementation sketch: ${proposal.implementationSketch}` : '',
+    proposal.impactSummary || proposal.rationale
+      ? `Impact & value: ${proposal.impactSummary || proposal.rationale}`
+      : '',
+    proposal.technicalNotes || proposal.implementationSketch
+      ? `Technical notes: ${proposal.technicalNotes || proposal.implementationSketch}`
+      : '',
     filesLine.trim(),
     testLine.trim(),
     proposal.evidence ? `Grounded evidence:\n${proposal.evidence}` : '',
@@ -811,6 +817,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
   const prompt = buildSpeculativePrompt(proposal, worktreeInfo, config);
   const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, prompt);
   const dispatch = await dispatchAntigravityConversation(proposal, prompt, worktreeInfo, config, options);
+  const approxBuildPromptTokens = estimateTokensFromText(prompt);
 
   const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
   const nowIso = (options.now || new Date()).toISOString();
@@ -830,7 +837,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       conversationId: dispatch.conversationId,
       handoffCommand,
       launchedAt: nowIso,
-      tokensUsed: Number(proposal.build?.tokensUsed || 0),
+      tokensUsed: Number(proposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
     },
   };
 
@@ -842,6 +849,12 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
     dailyUsage: {
       ...state.dailyUsage,
       speculativeBuilds: Number(state.dailyUsage.speculativeBuilds || 0) + 1,
+      buildTokensUsed: Number(state.dailyUsage.buildTokensUsed || 0) + approxBuildPromptTokens,
+      tokensUsed: Number(state.dailyUsage.tokensUsed || 0) + approxBuildPromptTokens,
+    },
+    stats: {
+      ...state.stats,
+      lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + approxBuildPromptTokens,
     },
   };
   const saved = writeState(nextState, statePath);
@@ -1152,6 +1165,78 @@ export function discardProposal(proposalId, options = {}) {
 }
 
 /**
+ * Restores a `stale` proposal back to `proposed` so it stays active and protected from
+ * immediate re-staling for 24h.
+ */
+export function restoreProposal(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const res = restoreStaleProposal(state, proposalId, { now: options.now });
+  if (res.code !== 'OK' || !res.proposal) {
+    const errMsg =
+      res.code === 'NOT_FOUND'
+        ? `Proposal "${proposalId}" not found.`
+        : res.code === 'ALREADY_RESOLVED'
+          ? `Proposal "${proposalId}" is already ${res.previousStatus}.`
+          : `Proposal "${proposalId}" is not marked stale (status: ${res.previousStatus}).`;
+    return { ok: false, code: res.code, error: errMsg };
+  }
+  // Belt-and-suspenders: if the restored proposal still points at a deleted branch,
+  // clear branchContext so the deterministic dead-branch sweep does not bounce it back
+  // to stale on the very next scan.
+  let nextState = res.state;
+  let restoredProposal = res.proposal;
+  if (
+    restoredProposal.branchContext &&
+    restoredProposal.repoPath &&
+    fs.existsSync(restoredProposal.repoPath) &&
+    !branchExists(restoredProposal.repoPath, restoredProposal.branchContext)
+  ) {
+    const cleaned = { ...restoredProposal };
+    delete cleaned.branchContext;
+    restoredProposal = cleaned;
+    nextState = {
+      ...nextState,
+      proposals: nextState.proposals.map((p) => (p.id === cleaned.id ? cleaned : p)),
+    };
+  }
+  const saved = writeState(nextState, statePath);
+  return {
+    ok: true,
+    proposal: restoredProposal,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Dismisses all currently `stale` proposals in one batch so the developer can clear
+ * stale reviews quickly.
+ */
+export function dismissAllStaleProposals(options = {}) {
+  const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
+  const staleIds = initialState.proposals.filter((p) => p.status === 'stale').map((p) => p.id);
+  let curState = initialState;
+  const dismissedIds = [];
+  for (const id of staleIds) {
+    const res = resolveProposalOutcome(curState, id, 'discarded', {
+      reason: options.reason || 'Dismissed stale proposal',
+    });
+    if (res.proposal) {
+      curState = res.state;
+      dismissedIds.push(id);
+    }
+  }
+  const saved = dismissedIds.length > 0 ? writeState(curState, statePath) : initialState;
+  return {
+    ok: true,
+    dismissedCount: dismissedIds.length,
+    dismissedIds,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
  * Runs a full speculative harvest -> Decisions API scoring -> policy gate -> optional auto-build cycle.
  * Never fabricates or mocks scores: if credentials are missing or the API fails, records
  * `decisionStatus` + `decisionError` with `decision: null` so auto-build fails closed.
@@ -1196,12 +1281,24 @@ export async function runSpeculativeScan(options = {}) {
   const buildsRemaining = initialBudget.buildsRemaining;
 
   let deltaIdeatorCalls = 0;
+  let deltaIdeatorTokens = 0;
+  let deltaDecisionTokens = 0;
   let deltaTokensUsed = 0;
   let ideatorCount = 0;
+  let reducerStaleReviews = [];
   let nextIdeatorAt = state.lastIdeatorAt || null;
   let nextIdeatorContextHash = state.lastIdeatorContextHash || '';
   let nextIdeatorStatus = state.lastIdeatorStatus || 'idle';
   let nextIdeatorError = state.lastIdeatorError || '';
+  const reportProgress = (evt) => {
+    if (typeof options.onProgress === 'function') {
+      try {
+        options.onProgress(evt);
+      } catch {
+        // ignore callback errors
+      }
+    }
+  };
 
   let candidates;
   if (Array.isArray(options.candidates)) {
@@ -1245,6 +1342,7 @@ export async function runSpeculativeScan(options = {}) {
         snapshot.contextHash !== state.lastIdeatorContextHash;
 
       if (contextChanged && (snapshot.sessions.length > 0 || snapshot.repos.length > 0)) {
+        const activeProposed = state.proposals.filter((p) => p.status === 'proposed');
         const existingTitles = state.proposals.slice(0, 15).map((p) => p.title);
         const droppedTitles = Object.values(state.droppedFingerprints || {})
           .slice(0, 15)
@@ -1267,9 +1365,12 @@ export async function runSpeculativeScan(options = {}) {
           maxIdeas: config.ideator?.maxIdeasPerScan ?? 3,
           maxDiffLines: config.budget?.maxDiffLines ?? 250,
           existingTitles,
+          activeProposals: activeProposed,
           droppedTitles,
           historySummary,
           excludeFingerprints: ideatorExclude,
+          now,
+          onProgress: reportProgress,
         });
         nextIdeatorStatus = ideaRes.status || (ideaRes.ok ? 'ok' : 'error');
         nextIdeatorError = ideaRes.ok ? '' : ideaRes.error || '';
@@ -1282,12 +1383,15 @@ export async function runSpeculativeScan(options = {}) {
           ideatorCallsRemaining = Math.max(0, ideatorCallsRemaining - 1);
           const ideaTokens =
             Number(ideaRes.usage?.inputTokens || 0) + Number(ideaRes.usage?.outputTokens || 0);
+          deltaIdeatorTokens += ideaTokens;
           deltaTokensUsed += ideaTokens;
           tokensRemaining = Math.max(0, tokensRemaining - ideaTokens);
           nextIdeatorAt = now.toISOString();
+          reportProgress({ phase: 'ideated', approxTokens: deltaTokensUsed });
         }
         if (ideaRes.ok && ideaRes.status === 'ok') {
           creativeCandidates = ideaRes.ideas || [];
+          reducerStaleReviews = ideaRes.staleReviews || [];
           ideatorCount = creativeCandidates.length;
           nextIdeatorContextHash = snapshot.contextHash;
         }
@@ -1349,6 +1453,9 @@ export async function runSpeculativeScan(options = {}) {
       decisionError = 'Daily Gemini Decisions API call cap reached; candidate held as unscored proposal.';
       if (!firstError) firstError = decisionError;
     } else {
+      const estDecisionTokens =
+        estimateTokensFromText(`${candidate.title}\n${candidate.impactSummary || ''}\n${candidate.evidence || ''}`) + 220;
+      reportProgress({ phase: 'scoring', approxTokens: deltaTokensUsed + estDecisionTokens });
       const res = await scoreCandidateWithDecisions(candidate, {
         config: config.decisions,
         historySummary,
@@ -1362,10 +1469,13 @@ export async function runSpeculativeScan(options = {}) {
         scoredCount += 1;
         decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
         deltaDecisionCalls += 1;
-        const callTokens =
+        const reportedTokens =
           Number(decision.usage?.inputTokens || 0) + Number(decision.usage?.outputTokens || 0);
+        const callTokens = reportedTokens > 0 ? reportedTokens : estDecisionTokens;
+        deltaDecisionTokens += callTokens;
         deltaTokensUsed += callTokens;
         tokensRemaining = Math.max(0, tokensRemaining - callTokens);
+        reportProgress({ phase: 'scored', approxTokens: deltaTokensUsed });
       } else {
         decision = null;
         decisionStatus = res.status || 'error';
@@ -1415,12 +1525,15 @@ export async function runSpeculativeScan(options = {}) {
       ...latest.state.dailyUsage,
       decisionCalls: Number(latest.state.dailyUsage.decisionCalls || 0) + deltaDecisionCalls,
       ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
+      ideatorTokensUsed: Number(latest.state.dailyUsage.ideatorTokensUsed || 0) + deltaIdeatorTokens,
+      decisionTokensUsed: Number(latest.state.dailyUsage.decisionTokensUsed || 0) + deltaDecisionTokens,
       tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaTokensUsed,
     },
     stats: {
       ...latest.state.stats,
       decisionCallsTotal: Number(latest.state.stats.decisionCallsTotal || 0) + deltaDecisionCalls,
       ideatorCallsTotal: Number(latest.state.stats.ideatorCallsTotal || 0) + deltaIdeatorCalls,
+      lifetimeTokensUsed: Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaTokensUsed,
     },
     lastIdeatorAt: nextIdeatorAt,
     lastIdeatorContextHash: nextIdeatorContextHash,
@@ -1428,7 +1541,32 @@ export async function runSpeculativeScan(options = {}) {
     lastIdeatorError: nextIdeatorError,
   };
 
+  const prevProposedIds = new Set(
+    mergedState.proposals.filter((p) => p.status === 'proposed').map((p) => p.id),
+  );
   state = upsertProposals(mergedState, scoredCandidates, { now });
+
+  // Deterministic staleness sweep: flag any `proposed` item whose target branch was merged/deleted.
+  const staleEntries = [...reducerStaleReviews];
+  if (!Array.isArray(options.candidates)) {
+    for (const p of state.proposals) {
+      if (p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
+      if (!fs.existsSync(p.repoPath)) continue;
+      if (!branchExists(p.repoPath, p.branchContext)) {
+        staleEntries.push({
+          proposalId: p.id,
+          reason: `Target branch "${p.branchContext}" was merged or deleted since this proposal was created.`,
+          clearBranch: true,
+          forceBranchGone: true,
+        });
+      }
+    }
+  }
+  const staleRes = markProposalsStale(state, staleEntries, { now });
+  state = staleRes.state;
+  const staleMarkedCount = state.proposals.filter(
+    (p) => p.status === 'stale' && prevProposedIds.has(p.id),
+  ).length;
   const nowIso = now.toISOString();
   state.lastScanAt = nowIso;
   if (options.workspaceRoot) {
@@ -1497,6 +1635,7 @@ export async function runSpeculativeScan(options = {}) {
     ok: true,
     harvestedCount: candidates.length,
     ideatorCount,
+    staleMarkedCount,
     scoredCount,
     reusedScoreCount,
     autoBuiltCount: autoBuilt.length,

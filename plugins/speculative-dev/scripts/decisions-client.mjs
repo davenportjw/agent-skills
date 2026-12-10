@@ -505,8 +505,16 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
     candidate.linkedSessionIds?.length
       ? `Cross-session references: ${candidate.linkedSessionIds.length} sessions (${candidate.linkedSessionIds.join(', ')})`
       : '',
-    candidate.rationale ? `Rationale: ${candidate.rationale}` : '',
-    candidate.implementationSketch ? `Implementation sketch: ${candidate.implementationSketch}` : '',
+    candidate.impactSummary
+      ? `Impact & value: ${candidate.impactSummary}`
+      : candidate.rationale
+        ? `Rationale: ${candidate.rationale}`
+        : '',
+    candidate.technicalNotes
+      ? `Technical notes: ${candidate.technicalNotes}`
+      : candidate.implementationSketch
+        ? `Implementation sketch: ${candidate.implementationSketch}`
+        : '',
     candidate.evidence ? `Evidence excerpt:\n${candidate.evidence}` : '',
     candidate.files?.length ? `Referenced files: ${candidate.files.join(', ')}` : '',
     candidate.testHint ? `Detected verification command: ${candidate.testHint}` : 'Detected verification command: none',

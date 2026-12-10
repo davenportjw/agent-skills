@@ -40,11 +40,12 @@ Include this pill when presenting inbox results so the user can open the Right A
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd)" --json
    ```
 
-3. **Review active proposals with `ask_question`**:
-   Present the top ranked candidates (showing `P(adopt)`, `execution_lane`, `review_tax`, and grounded evidence) using `ask_question` so the user can pick one of:
+3. **Review active and stale proposals with `ask_question`**:
+   Present the top ranked candidates (leading with each proposal's ~50-word plain-English `impactSummary`, then `technicalNotes`, `P(adopt)`, `execution_lane`, and `review_tax`, plus any `staleProposals` flagged by the reduce pass) using `ask_question` so the user can pick one of:
    - Build an isolated worktree branch (`build <id>`)
    - Adopt an existing ready branch (`adopt <id>`)
    - Discard noise with a short reason (`discard <id> --reason "..."`)
+   - Restore or clear stale proposals (`restore <id>` or `dismiss-stale`)
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
 4. **Build & Silent-Flush verify**:
@@ -56,10 +57,12 @@ Include this pill when presenting inbox results so the user can open the Right A
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs verify <id> --test-cmd "<cmd>"
    ```
 
-5. **Resolve outcome (feeds Beta-Binomial calibration)**:
+5. **Resolve outcome or stale reviews (feeds Beta-Binomial calibration)**:
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs adopt <id>
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs discard <id> --reason "Already handled"
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs restore <id>
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs dismiss-stale
    ```
 
 ## 3. Auth, Mode, Budget & Calibration Commands

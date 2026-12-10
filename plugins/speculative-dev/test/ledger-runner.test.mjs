@@ -6,13 +6,25 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { makeCandidate } from '../scripts/harvester.mjs';
-import { buildFeedbackSummary, readState, saveUserConfig } from '../scripts/ledger.mjs';
+import {
+  buildFeedbackSummary,
+  buildViewPayload,
+  emptyState,
+  loadConfig,
+  markProposalsStale,
+  readState,
+  restoreStaleProposal,
+  saveUserConfig,
+  writeState,
+} from '../scripts/ledger.mjs';
 import {
   adoptProposal,
   createSpeculativeWorktree,
   discardProposal,
+  dismissAllStaleProposals,
   flushWorktreeForProposal,
   launchSpeculativeBuild,
+  restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
   verifyAndGateWorktree,
@@ -659,9 +671,20 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
     });
     assert.equal(build.ok, true);
     const brief = fs.readFileSync(path.join(build.worktreePath, '.speculative-brief.md'), 'utf8');
-    assert.match(brief, /Why this matters:/);
-    assert.match(brief, /Implementation sketch:/);
+    assert.match(brief, /Impact & value:/);
+    assert.match(brief, /Technical notes:/);
     assert.match(brief, /Related sessions: sess-111, sess-222/);
+    assert.ok(build.state.dailyUsage.buildTokensUsed > 0, 'Build launch should record approximate prompt tokens');
+    assert.equal(
+      build.state.dailyUsage.ideatorTokensUsed,
+      320 + 90,
+      'Ideator tokens should be tracked separately',
+    );
+    assert.equal(
+      build.state.dailyUsage.decisionTokensUsed,
+      110,
+      'Decision tokens should be tracked separately',
+    );
 
     // 4. Speculative worktree bases on proposal.branchContext when that branch exists (even while primary is on main)
     execFileSync('git', ['checkout', '-b', 'feat/queue-hardening'], { cwd: repo, stdio: 'ignore' });
@@ -699,6 +722,318 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Fan-out & reduce flags stale ideas via ideator, deleted branch sweep, and re-score drop; supports restore grace and batch dismiss', async () => {
+  const repo = makeTempGitRepo();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-reduce-brain-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    const repoName = path.basename(repo);
+    // Create a feature branch that we will later delete to verify deterministic branch-gone staling
+    execFileSync('git', ['checkout', '-b', 'feat/old-experiment'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'exp.mjs'), 'export const exp = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'Add experiment'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', 'main'], { cwd: repo, stdio: 'ignore' });
+
+    const tx = path.join(brainDir, 'sess-red1', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(tx), { recursive: true });
+    fs.writeFileSync(
+      tx,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Audit retry behavior in add.mjs',
+        created_at: new Date().toISOString(),
+      }) + '\n',
+    );
+
+    const decisionsFetchImpl = async () => {
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.78,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 95, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    // 1. Seed two initial active proposals (one on main, one on feat/old-experiment)
+    const candA = makeCandidate({
+      title: 'Add basic add.mjs smoke check',
+      repoPath: repo,
+      repoName,
+      branchContext: 'main',
+      impactSummary: 'Catches accidental breaks in add.mjs before merge with one quick smoke check.',
+      technicalNotes: 'Add a simple assert.equal check for add(1, 2) in test.mjs.',
+    });
+    const candB = makeCandidate({
+      title: 'Add unit tests for old experiment branch',
+      repoPath: repo,
+      repoName,
+      branchContext: 'feat/old-experiment',
+      impactSummary: 'Protects the old experiment feature branch against regressions before merging.',
+      technicalNotes: 'Add unit tests covering exp.mjs exports.',
+    });
+    const seedScan = await runSpeculativeScan({
+      ...cfg,
+      candidates: [candA, candB],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetchImpl,
+    });
+    assert.equal(seedScan.view.activeProposals.length, 2);
+    const propA = seedScan.state.proposals.find((p) => p.fingerprint === candA.fingerprint);
+    const propB = seedScan.state.proposals.find((p) => p.fingerprint === candB.fingerprint);
+
+    // 2. Delete feat/old-experiment and run a fan-out & reduce scan that flags propA as superseded
+    execFileSync('git', ['branch', '-D', 'feat/old-experiment'], { cwd: repo, stdio: 'ignore' });
+    const progressLog = [];
+    const reduceScan = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      forceIdeate: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetchImpl,
+      onProgress: (evt) => progressLog.push(evt),
+      ideatorFetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      ideas: [
+                        {
+                          title: 'Add comprehensive add.mjs edge-case test suite',
+                          repoName,
+                          angle: 'creative_leverage',
+                          impactSummary:
+                            'Replaces the narrow smoke check with coverage for overflow, NaN, and negative numbers so arithmetic regressions surface immediately during local runs.',
+                          technicalNotes:
+                            'Extend test.mjs with boundary cases covering NaN, Infinity, negative operands, and MAX_SAFE_INTEGER.',
+                          files: ['add.mjs'],
+                          branchContext: 'main',
+                        },
+                      ],
+                      staleReviews: [
+                        {
+                          proposalId: propA.id,
+                          reason: 'Superseded by the broader edge-case test suite proposal.',
+                          supersededByTitle: 'Add comprehensive add.mjs edge-case test suite',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+            usage: { total_input_tokens: 400, total_output_tokens: 140 },
+          }),
+      }),
+    });
+
+    assert.equal(reduceScan.ok, true);
+    assert.equal(reduceScan.staleMarkedCount, 2, 'Both ideator-flagged propA and branch-gone propB should be marked stale');
+    assert.equal(reduceScan.view.counts.stale, 2);
+    assert.equal(reduceScan.view.staleProposals.length, 2);
+    assert.equal(reduceScan.view.activeProposals.length, 1);
+    assert.match(reduceScan.view.activeProposals[0].impactSummary, /Replaces the narrow smoke check/);
+    assert.ok(progressLog.some((e) => e.phase === 'ideating' && e.approxTokens > 0));
+    assert.ok(progressLog.some((e) => e.phase === 'scoring' && e.approxTokens > 0));
+    assert.ok(reduceScan.view.budget.ideatorTokensUsed >= 540);
+    assert.ok(reduceScan.view.budget.decisionTokensUsed >= 285);
+    assert.ok(reduceScan.view.budget.lifetimeTokensUsed >= 825);
+
+    const staleA = reduceScan.view.staleProposals.find((p) => p.id === propA.id);
+    const staleB = reduceScan.view.staleProposals.find((p) => p.id === propB.id);
+    assert.ok(staleA);
+    assert.match(staleA.staleReason, /Superseded/);
+    assert.equal(staleA.supersededByTitle, 'Add comprehensive add.mjs edge-case test suite');
+    assert.ok(staleB);
+    assert.match(staleB.staleReason, /merged or deleted/i);
+    assert.equal(staleB.branchContext, undefined);
+
+    // 3. Restore propA -> returns to activeProposals and is protected by 24h restore grace on next reduce pass
+    const restored = restoreProposal(propA.id, cfg);
+    assert.equal(restored.ok, true);
+    assert.equal(restored.proposal.status, 'proposed');
+    assert.ok(restored.proposal.restoredAt);
+    assert.equal(restored.view.counts.stale, 1);
+
+    const afterGraceScan = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      forceIdeate: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetchImpl,
+      ideatorFetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      ideas: [],
+                      staleReviews: [
+                        { proposalId: propA.id, reason: 'Try staling again right after restore.' },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+            usage: { total_input_tokens: 200, total_output_tokens: 40 },
+          }),
+      }),
+    });
+    assert.equal(
+      afterGraceScan.view.activeProposals.some((p) => p.id === propA.id),
+      true,
+      'Recently restored proposal must be protected from immediate re-staling',
+    );
+
+    // 4. Re-scoring a recently restored proposal below drop threshold respects 24h restore grace (no bounce)
+    const dropDecisions = async () => {
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.12, confidence: 0.9 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'skip',
+            confidence: 0.9,
+            probabilities: { auto_build: 0.02, propose_only: 0.08, skip: 0.9 },
+          },
+          review_tax: { type: 'score', score: 2.8, confidence: 0.85 },
+        },
+        usage: { total_input_tokens: 80, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    const dropInsideGrace = await runSpeculativeScan({
+      ...cfg,
+      candidates: [candA],
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: dropDecisions,
+    });
+    assert.equal(dropInsideGrace.staleMarkedCount, 0, 'Restored proposal inside 24h grace must not bounce to stale on drop re-score');
+    assert.equal(dropInsideGrace.view.activeProposals.some((p) => p.id === propA.id), true);
+
+    // 4b. After the 24h grace window expires, a drop re-score moves it to stale
+    const after25h = new Date(Date.now() + 25 * 3600 * 1000);
+    const dropAfterGrace = await runSpeculativeScan({
+      ...cfg,
+      candidates: [candA],
+      now: after25h,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: dropDecisions,
+    });
+    assert.equal(dropAfterGrace.staleMarkedCount, 1);
+    assert.equal(dropAfterGrace.view.staleProposals.some((p) => p.id === propA.id), true);
+
+    // 5. Batch dismiss all stale proposals
+    const dismissed = dismissAllStaleProposals(cfg);
+    assert.equal(dismissed.ok, true);
+    assert.equal(dismissed.dismissedCount, 2);
+    assert.equal(dismissed.view.counts.stale, 0);
+    assert.equal(dismissed.view.staleProposals.length, 0);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Restore grace sticks when both LLM reducer and deleted-branch sweep flag the same proposal, and counts.stale never undercounts >20', () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    // 1. Duplicate stale flags (LLM reducer first, deterministic branch sweep second) merge clearBranch/forceBranchGone
+    const t0 = new Date('2026-12-10T20:00:00Z');
+    let st = {
+      ...emptyState(t0),
+      proposals: [
+        {
+          id: 'spec_dup01',
+          fingerprint: 'fp-dup01',
+          status: 'proposed',
+          title: 'Work on deleted branch',
+          repoPath: repo,
+          branchContext: 'feat/gone',
+        },
+      ],
+    };
+    const reducerFlag = { proposalId: 'spec_dup01', reason: 'Branch feat/gone no longer present (LLM reducer).' };
+    const sweepFlag = {
+      proposalId: 'spec_dup01',
+      reason: 'Target branch "feat/gone" was merged or deleted.',
+      clearBranch: true,
+      forceBranchGone: true,
+    };
+    st = markProposalsStale(st, [reducerFlag, sweepFlag], { now: t0 }).state;
+    assert.equal(st.proposals[0].status, 'stale');
+    assert.equal(st.proposals[0].branchContext, undefined, 'Merged stale flags must clear dead branchContext');
+
+    // Restore sticks through a subsequent scan inside the 24h window (even if sweepFlag is passed again)
+    st = restoreStaleProposal(st, 'spec_dup01', { now: new Date('2026-12-10T20:01:00Z') }).state;
+    assert.equal(st.proposals[0].status, 'proposed');
+    st = markProposalsStale(st, [reducerFlag, sweepFlag], { now: new Date('2026-12-10T20:01:30Z') }).state;
+    assert.equal(st.proposals[0].status, 'proposed', 'Restored proposal must stay active inside 24h grace');
+
+    // 2. Belt-and-suspenders: restoreProposal clears a pre-existing dead branchContext left on disk
+    const legacyState = emptyState(t0);
+    legacyState.proposals.push({
+      id: 'spec_legacy01',
+      fingerprint: 'fp-legacy01',
+      status: 'stale',
+      title: 'Legacy stale proposal with dead branch',
+      repoPath: repo,
+      branchContext: 'feat/already-deleted',
+      staleReason: 'Old stale note',
+    });
+    writeState(legacyState, cfg.statePath);
+    const restored = restoreProposal('spec_legacy01', cfg);
+    assert.equal(restored.ok, true);
+    assert.equal(restored.proposal.status, 'proposed');
+    assert.equal(restored.proposal.branchContext, undefined, 'restoreProposal must clear deleted branchContext');
+
+    // 3. counts.stale reports full total even when >20 stale proposals exist
+    const bigState = emptyState(t0);
+    for (let i = 0; i < 24; i += 1) {
+      bigState.proposals.push({
+        id: `spec_s_${i}`,
+        fingerprint: `fp_s_${i}`,
+        status: 'stale',
+        title: `Stale ${i}`,
+      });
+    }
+    const view = buildViewPayload(bigState, loadConfig(cfg), { GEMINI_NO_KEYRING: '1' });
+    assert.equal(view.staleProposals.length, 20);
+    assert.equal(view.counts.stale, 24);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

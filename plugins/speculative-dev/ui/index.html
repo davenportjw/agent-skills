@@ -454,9 +454,10 @@
 
     .card-rationale {
       margin: 0;
-      font-size: 12px;
-      color: var(--ui-muted);
-      line-height: 1.4;
+      font-size: 12.5px;
+      color: var(--ui-fg);
+      line-height: 1.5;
+      overflow-wrap: anywhere;
       word-break: break-word;
     }
 
@@ -467,6 +468,7 @@
       gap: 6px 10px;
       font-size: 11.5px;
       color: var(--ui-muted);
+      overflow-wrap: anywhere;
     }
 
     .pill {
@@ -490,9 +492,125 @@
       color: var(--ui-warn);
     }
 
+    .pill.stale {
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+    }
+
     .pill.unscored {
       background: var(--ui-subtle);
       color: var(--ui-muted);
+    }
+
+    .tech-notes-box {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      font-size: 12px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .tech-notes-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ui-muted);
+      margin-bottom: 3px;
+    }
+
+    .stale-panel[hidden] {
+      display: none;
+    }
+
+    .stale-header-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ui-muted);
+    }
+
+    .stale-card {
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .stale-reason {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-warn);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .tokens-inline {
+      color: var(--ui-fg);
+      font-weight: 500;
+    }
+
+    .tokens-inline[data-live="true"] {
+      color: var(--ui-accent);
+    }
+
+    .token-meter {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--ui-subtle);
+    }
+
+    .token-meter-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+
+    .token-meter-val {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--ui-fg);
+    }
+
+    .token-bar-track {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--ui-border);
+      overflow: hidden;
+    }
+
+    .token-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--ui-accent);
+    }
+
+    .token-bar-fill[data-level="warn"] {
+      background: var(--ui-warn);
+    }
+
+    .token-bar-fill[data-level="err"] {
+      background: var(--ui-err);
+    }
+
+    .token-meter-breakdown {
+      font-size: 11px;
+      color: var(--ui-muted);
+      font-variant-numeric: tabular-nums;
     }
 
     .actions {
@@ -769,9 +887,9 @@
     </header>
 
     <div class="summary-bar">
-      <span id="mode-summary">Propose only — reviews ideas before touching code</span>
+      <span id="mode-summary">Propose only: reviews ideas before touching code</span>
       <span class="mono">
-        <span id="budget-inline">0/2 builds · 0/40 calls</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+        <span id="budget-inline">0/2 builds · 0/40 calls</span> · <span id="tokens-inline" class="tokens-inline">~0/150k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
       </span>
     </div>
 
@@ -798,9 +916,30 @@
       <div id="proposals-list" class="list"></div>
     </section>
 
+    <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
+      <summary id="stale-summary">Stale ideas to review (0)</summary>
+      <div class="detail-body">
+        <div class="stale-header-row">
+          <span>New sessions or branch changes flagged these older ideas as outdated or superseded.</span>
+          <button id="btn-dismiss-all-stale" class="danger" type="button">Dismiss all</button>
+        </div>
+        <div id="stale-list" class="list"></div>
+      </div>
+    </details>
+
     <details class="panel" data-detail-key="budget-settings">
       <summary>Budget &amp; calibration</summary>
       <div class="detail-body">
+        <div id="token-meter" class="token-meter">
+          <div class="token-meter-head">
+            <span class="kv-label">Speculation tokens today (approx)</span>
+            <span id="token-meter-val" class="token-meter-val mono">~0 / ~150k tok (0%)</span>
+          </div>
+          <div class="token-bar-track">
+            <div id="token-bar-fill" class="token-bar-fill" style="width: 0%;"></div>
+          </div>
+          <div id="token-meter-breakdown" class="token-meter-breakdown mono">Ideation ~0 · Scoring ~0 · Builds ~0 · Lifetime ~0</div>
+        </div>
         <div class="kv-grid" id="calibration-grid"></div>
         <form id="budget-form" class="budget-form">
           <label class="field">
@@ -855,12 +994,20 @@
     const syncLabel = document.getElementById('sync-label');
     const modeSummary = document.getElementById('mode-summary');
     const budgetInline = document.getElementById('budget-inline');
+    const tokensInline = document.getElementById('tokens-inline');
     const authSource = document.getElementById('auth-source');
     const setupCard = document.getElementById('setup-card');
     const btnCheckKey = document.getElementById('btn-check-key');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
     const proposalsList = document.getElementById('proposals-list');
+    const staleSection = document.getElementById('stale-section');
+    const staleSummary = document.getElementById('stale-summary');
+    const staleList = document.getElementById('stale-list');
+    const btnDismissAllStale = document.getElementById('btn-dismiss-all-stale');
+    const tokenMeterVal = document.getElementById('token-meter-val');
+    const tokenBarFill = document.getElementById('token-bar-fill');
+    const tokenMeterBreakdown = document.getElementById('token-meter-breakdown');
     const calibrationGrid = document.getElementById('calibration-grid');
     const budgetForm = document.getElementById('budget-form');
     const resolvedSection = document.getElementById('resolved-section');
@@ -912,6 +1059,17 @@
     function formatPct(value) {
       if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'n/a';
       return `${Math.round(Number(value) * 100)}%`;
+    }
+
+    function formatTokensCompact(value) {
+      const n = Math.max(0, Math.round(Number(value) || 0));
+      if (n < 1000) return String(n);
+      if (n < 100000) return `${(n / 1000).toFixed(1)}k`;
+      return `${Math.round(n / 1000)}k`;
+    }
+
+    function formatTokensApprox(value) {
+      return `~${formatTokensCompact(value)}`;
     }
 
     function formatAuthSource(view) {
@@ -1032,9 +1190,13 @@
 
     function buildDecisionBreakdown(proposal) {
       const wrap = el('div', { className: 'detail-body' });
-      if (proposal.implementationSketch) {
+      const techNotes = proposal.technicalNotes || proposal.implementationSketch || '';
+      if (techNotes) {
         wrap.append(
-          el('div', { className: 'meta-row', textContent: `Plan: ${proposal.implementationSketch}` }),
+          el('div', { className: 'tech-notes-box' }, [
+            el('span', { className: 'tech-notes-label', textContent: 'Technical notes' }),
+            techNotes,
+          ]),
         );
       }
       if (proposal.branchContext || (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0)) {
@@ -1045,7 +1207,7 @@
         }
         wrap.append(el('div', { className: 'meta-row mono', textContent: ctxParts.join(' · ') }));
       }
-      if (proposal.evidence && !proposal.rationale && !proposal.implementationSketch) {
+      if (proposal.evidence && !techNotes) {
         wrap.append(el('pre', { className: 'evidence-box', textContent: proposal.evidence }));
       }
       if (proposal.decision) {
@@ -1160,11 +1322,12 @@
 
       const detailKey = `proposal:${proposal.id}`;
       const details = el('details', { 'data-detail-key': detailKey }, [
-        el('summary', { textContent: 'Evidence & scoring' }),
+        el('summary', { textContent: 'Technical notes & scoring' }),
         buildDecisionBreakdown(proposal),
       ]);
       if (openDetailsKeys.has(detailKey)) details.open = true;
 
+      const impactText = proposal.impactSummary || proposal.rationale || '';
       const cardChildren = [
         el('div', { className: 'card-head' }, [
           el('h2', { className: 'card-title', textContent: proposal.title }),
@@ -1172,11 +1335,47 @@
         ]),
         el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
       ];
-      if (proposal.rationale) {
-        cardChildren.push(el('p', { className: 'card-rationale', textContent: proposal.rationale }));
+      if (impactText) {
+        cardChildren.push(el('p', { className: 'card-impact card-rationale', textContent: impactText }));
       }
       cardChildren.push(el('div', { className: 'actions' }, actionButtons), details);
       return el('article', { className: 'card' }, cardChildren);
+    }
+
+    function renderStaleCard(proposal) {
+      const metaItems = [];
+      if (proposal.repoName) metaItems.push(proposal.repoName);
+      const originLabel = formatOriginLabel(proposal);
+      if (originLabel) metaItems.push(originLabel);
+      if (proposal.staleAt) metaItems.push(`flagged ${formatRelativeTime(proposal.staleAt)}`);
+
+      const btnRestore = el('button', { type: 'button', textContent: 'Restore' });
+      btnRestore.addEventListener('click', () => runProposalAction(proposal.id, 'restore', btnRestore));
+
+      const btnDismiss = el('button', { className: 'danger', type: 'button', textContent: 'Dismiss' });
+      btnDismiss.addEventListener('click', () => runProposalAction(proposal.id, 'discard', btnDismiss));
+
+      const children = [
+        el('div', { className: 'card-head' }, [
+          el('h3', { className: 'card-title', textContent: proposal.title }),
+          el('span', { className: 'pill stale', textContent: 'Stale' }),
+        ]),
+      ];
+      if (metaItems.length > 0) {
+        children.push(el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }));
+      }
+      const reasonParts = [];
+      if (proposal.staleReason) reasonParts.push(proposal.staleReason);
+      if (proposal.supersededByTitle) reasonParts.push(`Superseded by: ${proposal.supersededByTitle}`);
+      if (reasonParts.length > 0) {
+        children.push(el('p', { className: 'stale-reason', textContent: reasonParts.join(' ') }));
+      }
+      const impactText = proposal.impactSummary || proposal.rationale || '';
+      if (impactText) {
+        children.push(el('p', { className: 'meta-row', textContent: impactText }));
+      }
+      children.push(el('div', { className: 'actions' }, [btnRestore, btnDismiss]));
+      return el('article', { className: 'stale-card' }, children);
     }
 
     function renderView(view) {
@@ -1191,12 +1390,29 @@
       }
 
       modeSummary.textContent = isAuto
-        ? 'Auto-budget — builds high-confidence branches in isolated worktrees'
-        : 'Propose only — scores ideas before touching any branch';
+        ? 'Auto-budget: builds high-confidence branches in isolated worktrees'
+        : 'Propose only: scores ideas before touching any branch';
 
       const b = view.budget || {};
       budgetInline.textContent =
         `${b.buildsUsed ?? 0}/${b.buildsCap ?? 2} builds · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 40} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 12} ideas`;
+
+      const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
+      const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
+      const tokCap = Number(b.tokensCap ?? 150000);
+      const tokPct = tokCap > 0 ? Math.min(100, Math.round((tokTotal / tokCap) * 100)) : 0;
+      const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
+      tokensInline.textContent = `${formatTokensApprox(tokTotal)}/${formatTokensApprox(tokCap)} tok${liveSuffix}`;
+      tokensInline.dataset.live = inFlightTok > 0 ? 'true' : 'false';
+      tokensInline.title = `Approximate speculation tokens today: Ideation ${formatTokensApprox(b.ideatorTokensUsed)}, Scoring ${formatTokensApprox(b.decisionTokensUsed)}, Builds ${formatTokensApprox(b.buildTokensUsed)}, Lifetime ${formatTokensApprox(b.lifetimeTokensUsed)}`;
+
+      tokenMeterVal.textContent = `${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)} tok (${tokPct}%)${liveSuffix}`;
+      tokenBarFill.style.width = `${tokPct}%`;
+      if (tokPct >= 95) tokenBarFill.dataset.level = 'err';
+      else if (tokPct >= 75) tokenBarFill.dataset.level = 'warn';
+      else delete tokenBarFill.dataset.level;
+      tokenMeterBreakdown.textContent =
+        `Ideation ${formatTokensApprox(b.ideatorTokensUsed)} · Scoring ${formatTokensApprox(b.decisionTokensUsed)} · Builds ${formatTokensApprox(b.buildTokensUsed)} · Lifetime ${formatTokensApprox(b.lifetimeTokensUsed)}`;
 
       const sourceText = formatAuthSource(view);
       authSource.textContent = sourceText;
@@ -1234,6 +1450,20 @@
         for (const p of active) {
           proposalsList.append(renderProposalCard(p));
         }
+      }
+
+      const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
+      const staleTotal = Math.max(stale.length, Number(view.counts?.stale ?? 0));
+      staleList.replaceChildren();
+      if (stale.length > 0) {
+        staleSection.hidden = false;
+        staleSummary.textContent = `Stale ideas to review (${staleTotal})`;
+        if (openDetailsKeys.has('stale-ideas')) staleSection.open = true;
+        for (const s of stale) {
+          staleList.append(renderStaleCard(s));
+        }
+      } else {
+        staleSection.hidden = true;
       }
 
       const cal = view.calibration || {};
@@ -1314,6 +1544,10 @@
           showFeedback(
             res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted',
           );
+        } else if (action === 'restore') {
+          showFeedback('Restored proposal to active inbox');
+        } else if (action === 'discard') {
+          showFeedback(res.cleanedWorktree ? 'Discarded and removed worktree' : 'Proposal dismissed');
         }
       } catch (err) {
         showFeedback(err.message || `Failed to ${action} proposal`, true);
@@ -1486,18 +1720,37 @@
       }
     });
 
+    btnDismissAllStale.addEventListener('click', async () => {
+      btnDismissAllStale.disabled = true;
+      try {
+        const res = await postJson('/api/proposals/stale/dismiss-all', {});
+        if (res.view) renderView(res.view);
+        showFeedback(
+          res.dismissedCount > 0
+            ? `Dismissed ${res.dismissedCount} stale proposal${res.dismissedCount === 1 ? '' : 's'}`
+            : 'No stale proposals to dismiss',
+        );
+      } catch (err) {
+        showFeedback(err.message || 'Failed to dismiss stale proposals', true);
+      } finally {
+        btnDismissAllStale.disabled = false;
+      }
+    });
+
     btnScan.addEventListener('click', async () => {
       btnScan.disabled = true;
       const prevText = btnScan.textContent;
       btnScan.textContent = 'Scanning...';
       syncDot.dataset.state = 'scanning';
       syncLabel.textContent = 'Scanning';
+      scheduleNextPoll(750);
       try {
         const res = await postJson('/api/scan', {});
         if (res.view) renderView(res.view);
         const creativePart = res.ideatorCount > 0 ? ` (${res.ideatorCount} synthesized)` : '';
+        const stalePart = res.staleMarkedCount > 0 ? `, ${res.staleMarkedCount} flagged stale` : '';
         showFeedback(
-          `Scan complete: ${res.harvestedCount ?? 0} candidates${creativePart}, ${res.scoredCount ?? 0} scored`,
+          `Scan complete: ${res.harvestedCount ?? 0} candidates${creativePart}, ${res.scoredCount ?? 0} scored${stalePart}`,
         );
       } catch (err) {
         updateSyncStatus(true, currentView);
@@ -1585,6 +1838,7 @@
 
     function nextPollDelayMs() {
       if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
+      if (currentView?.ambient?.scanning || btnScan.disabled) return 1000;
       const isRemote = window.__ANTIGRAVITY_SIDECAR_CONFIG__?.remoteHost === true;
       return isRemote ? REMOTE_POLL_MS : POLL_MS;
     }
