@@ -16,6 +16,9 @@ import {
   extractCandidatesFromTranscript,
   harvestCandidates,
   inspectRepoContext,
+  isNonBuildableGitAction,
+  isNonBuildableUiShortcut,
+  normalizeRepoFilePath,
   parseTranscriptFile,
   resolvePrimaryRepoRoot,
 } from '../scripts/harvester.mjs';
@@ -535,5 +538,155 @@ test('discoverLocalRepos finds local git repos sorted by activity and collectRep
     assert.ok(xr.repos.some((r) => r.repoName === 'alpha-game' && r.recentShipped.length >= 1));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('harvester filters sidecar UI deep links, manual settings steps, git ops, and ephemeral files while generating whats-new technicalNotes', () => {
+  const repo = makeTempGitRepo();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-harv-ui-link-'));
+  try {
+    const txPath = path.join(dir, '114e2d3a-test', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(txPath), { recursive: true });
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: 'Improve worker retry handling in src/worker.mjs.',
+          created_at: '2026-12-11T16:20:00Z',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: [
+            'Shipped the core change.',
+            '',
+            '### Next Steps to See Bigger Ideas Right Away',
+            '- Your saved config (~/.config/agent-skills/speculative-dev.json) currently has impactFocus set to refactors. Switch on Net-new features under Settings and click Scan now.',
+            '- [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)',
+            '- Push main to origin right now',
+            '- Add jittered exponential backoff in src/worker.mjs for HTTP 503 retries',
+          ].join('\n'),
+          tool_calls: [
+            { name: 'read_file', args: { Path: path.join(repo, '.ast-graph', 'last', 'outline.txt') } },
+            { name: 'read_file', args: { Path: path.join(repo, 'src', 'worker.mjs') } },
+          ],
+          created_at: '2026-12-11T16:26:39Z',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const parsed = parseTranscriptFile(txPath);
+    assert.ok(parsed);
+    assert.equal(
+      parsed.referencedFiles.some((f) => f.includes('.ast-graph')),
+      false,
+      'Ephemeral .ast-graph cache paths must be excluded from referencedFiles',
+    );
+
+    const ctx = inspectRepoContext(repo);
+    assert.ok(ctx.todoCandidates.length >= 1);
+    assert.match(ctx.todoCandidates[0].technicalNotes, /^What's new:/);
+    assert.match(ctx.todoCandidates[0].technicalNotes, /\(in run\)/);
+
+    const cands = extractCandidatesFromTranscript(parsed, ctx);
+    assert.equal(
+      cands.some((c) => /open speculative inbox/i.test(c.title)),
+      false,
+      'sidecar:// UI deep links must never be harvested as code ideas',
+    );
+    assert.equal(
+      cands.some((c) => /saved config|switch on/i.test(c.title)),
+      false,
+      'Manual Settings instructions must not be harvested as code ideas',
+    );
+    assert.equal(
+      cands.some((c) => /^push main/i.test(c.title)),
+      false,
+      'Git push actions in Next Steps lists must be filtered out',
+    );
+    const real = cands.find((c) => /jittered exponential backoff/i.test(c.title));
+    assert.ok(real, 'Genuine buildable next step must still be harvested');
+    assert.match(real.technicalNotes, /^What's new:/);
+    assert.match(real.technicalNotes, /Target files: src\/worker\.mjs/);
+    assert.match(real.technicalNotes, /Verify with npm test/);
+    assert.equal(real.technicalNotes.includes('.ast-graph'), false);
+    assert.equal(real.files.some((f) => f.includes('.ast-graph')), false);
+
+    // Worktree paths map to repo-relative source files, Godot .import assets are preserved,
+    // and real code tasks mentioning "open Speculative Inbox" or file:// links are NOT dropped
+    const wtTxPath = path.join(dir, 'wt-sess-2222', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(wtTxPath), { recursive: true });
+    fs.writeFileSync(
+      wtTxPath,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: 'Check sprite imports in assets/hero.png.import and worker retries.',
+          created_at: '2026-12-11T17:00:00Z',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: [
+            'Done.',
+            '',
+            'Next steps:',
+            '- Add a CLI open command to open Speculative Inbox from terminal via [worker.mjs](file:///tmp/worker.mjs)',
+            '- Verify assets/hero.png.import sidecars stay aligned with PNG sprites',
+          ].join('\n'),
+          tool_calls: [
+            {
+              name: 'edit_file',
+              args: { Path: path.join(repo, '.worktrees', 'feat-retry', 'src', 'worker.mjs') },
+            },
+            {
+              name: 'read_file',
+              args: { Path: path.join(repo, 'assets', 'hero.png.import') },
+            },
+          ],
+          created_at: '2026-12-11T17:01:00Z',
+        }),
+      ].join('\n') + '\n',
+    );
+    const wtParsed = parseTranscriptFile(wtTxPath);
+    assert.ok(wtParsed);
+    const wtCands = extractCandidatesFromTranscript(wtParsed, ctx);
+    assert.ok(
+      wtCands.some((c) => /CLI open command to open Speculative Inbox/i.test(c.title)),
+      'Real code task mentioning "open Speculative Inbox" and a file:// link must be kept',
+    );
+    const importCand = wtCands.find((c) => /hero\.png\.import/i.test(c.title));
+    assert.ok(importCand, 'Candidate touching Godot .import sidecars must be kept');
+    assert.ok(
+      importCand.files.includes('src/worker.mjs'),
+      `Linked worktree source path must map to src/worker.mjs, got: ${JSON.stringify(importCand.files)}`,
+    );
+    assert.ok(
+      importCand.files.includes('assets/hero.png.import'),
+      `Committed .import file must be preserved, got: ${JSON.stringify(importCand.files)}`,
+    );
+
+    // Boundary checks: real feature titles and nested tools/dist-release paths must never be falsely rejected
+    for (const realTitle of [
+      'Deploy script for staging worker (Terraform module + Cloud Run service)',
+      'Open settings deep-link support via ?tab=settings URL param',
+      'Open Speculative Inbox automatically after a scan finishes',
+      'Your saved config migrates to v2 schema automatically',
+      'Add a Scan now keyboard shortcut in the sidecar header',
+    ]) {
+      assert.equal(isNonBuildableUiShortcut(realTitle), false, `Must not flag UI shortcut: ${realTitle}`);
+      assert.equal(isNonBuildableGitAction(realTitle), false, `Must not flag git action: ${realTitle}`);
+    }
+    assert.equal(isNonBuildableUiShortcut('Open Speculative Inbox'), true);
+    assert.equal(isNonBuildableUiShortcut('[Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)'), true);
+    const wtRoot = path.join(repo, '.worktrees', 'feat-retry');
+    assert.equal(
+      normalizeRepoFilePath(path.join(wtRoot, 'src', 'worker.mjs'), wtRoot),
+      'src/worker.mjs',
+    );
+    assert.equal(normalizeRepoFilePath('tools/dist-release/build.mjs', repo), 'tools/dist-release/build.mjs');
+    assert.equal(normalizeRepoFilePath('dist-release/bundle.js', repo), '');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

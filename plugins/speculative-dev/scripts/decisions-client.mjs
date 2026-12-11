@@ -593,10 +593,10 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
         ? `Rationale: ${candidate.rationale}`
         : '',
     candidate.technicalNotes
-      ? `Technical notes: ${candidate.technicalNotes}`
+      ? `Technical notes (what's new): ${candidate.technicalNotes}`
       : candidate.implementationSketch
-        ? `Implementation sketch: ${candidate.implementationSketch}`
-        : '',
+        ? `Technical notes (what's new): ${candidate.implementationSketch}`
+        : "Technical notes (what's new): none provided",
     candidate.evidence ? `Evidence excerpt:\n${candidate.evidence}` : '',
     candidate.files?.length ? `Referenced files: ${candidate.files.join(', ')}` : '',
     candidate.testHint ? `Detected verification command: ${candidate.testHint}` : 'Detected verification command: none',
@@ -624,7 +624,7 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
           true_description:
             'Directly grounded in the repository and active direction: an unresolved request, active branch momentum, an unblocked roadmap deliverable, an untested high fan-in AST hub, unresolved review debt, a cross-session/cross-repo pattern, OR a substantive M/L/XL net-new feature, orthogonal product capability, or sharp adversarial challenge exposing a real blind spot or architectural ceiling.',
           false_description:
-            'Already done, generic platitude ungrounded in the repo, non-code git ops (push/commit), low-leverage busywork (cosmetic renames, trivial boilerplate tests), or likely to annoy the developer as review noise.',
+            'Already done or already exists in the repo, UI navigation/deep links (e.g. sidecar:// or "Open Speculative Inbox"), manual user settings clicks, generic platitude ungrounded in the repo, candidates whose technical notes fail to identify any net-new code or behavior change, non-code git ops (push/commit), low-leverage busywork (cosmetic renames, trivial boilerplate tests), or likely to annoy the developer as review noise.',
         },
       },
       execution_lane: {

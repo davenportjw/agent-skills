@@ -20,7 +20,13 @@ import {
   normalizeIdeaSize,
   resolveDecisionsAuth,
 } from './decisions-client.mjs';
-import { isNonBuildableGitAction, makeCandidate } from './harvester.mjs';
+import {
+  hasSubstantiveTechnicalNotes,
+  isEphemeralRepoFile,
+  isNonBuildableGitAction,
+  isNonBuildableRawItem,
+  makeCandidate,
+} from './harvester.mjs';
 import { AVOID_WORK_OPTIONS, IMPACT_FOCUS_OPTIONS } from './ledger.mjs';
 
 const IMPACT_LABEL_BY_ID = new Map(IMPACT_FOCUS_OPTIONS.map((o) => [o.id, o.label]));
@@ -29,7 +35,7 @@ const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label])
 export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_IDEATOR_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 export const DEFAULT_API_REVISION = '2026-05-20';
-export const IDEATOR_PROMPT_VERSION = 'v2-sized-adversarial';
+export const IDEATOR_PROMPT_VERSION = 'v3-whats-new-notes';
 export const VALID_ANGLES = new Set([
   'branch_momentum',
   'cross_session_pattern',
@@ -92,7 +98,7 @@ export const IDEATOR_RESPONSE_SCHEMA = {
           technicalNotes: {
             type: 'string',
             description:
-              'Concrete technical sketch (2-4 sentences): modules/subsystems to build or change, key architectural tradeoffs or risks, branch/session grounding, and how to validate or stage the first milestone (only S ideas need to fit <=250 lines).',
+              "Concrete technical sketch (2-4 sentences) leading with what's new: explicitly state what net-new capability, behavior, API, UI control, or guard is being added vs what already exists in the repo, the modules/files/subsystems to create or change, key architectural tradeoffs, and how to stage or verify the first milestone (only S ideas need to fit <=250 lines).",
           },
           files: {
             type: 'array',
@@ -346,7 +352,11 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
         p.rating === 'up' ? ' [rated: thumbs-up]' : p.rating === 'down' ? ' [rated: thumbs-down]' : '';
       const sizeTag = p.ideaSize ? ` size=${p.ideaSize}` : '';
       const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 160);
-      return `- [${p.id}] repo=${p.repoName || 'unknown'}${sizeTag}${brText}${scoreText}${rateText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}`;
+      const rawTech = p.technicalNotes || p.implementationSketch || '';
+      const techLine = hasSubstantiveTechnicalNotes(rawTech)
+        ? `\n  Technical notes: ${scrubSecrets(rawTech).slice(0, 180)}`
+        : '\n  Technical notes: [missing/thin — flag stale if already shipped, UI link, or lacks concrete net-new code work]';
+      return `- [${p.id}] repo=${p.repoName || 'unknown'}${sizeTag}${brText}${scoreText}${rateText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}${techLine}`;
     });
     sections.push(
       `## Current Active Proposals (Reduce Pass: Flag Stale, Shipped, or Superseded Ideas)\n${activeLines.join('\n')}`,
@@ -492,16 +502,16 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       '   Writing style for EVERY idea:',
       '   - `impactSummary`: write a clear, plain-English 45-65 word value statement (2-3 complete sentences) explaining: (1) what meaningful opportunity, capability, or blind spot this targets, (2) how it materially upgrades the product or architecture, and (3) why exploring it now beats incremental patching. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary`.',
       '   - `challengeNote`: for `bold_feature`, `adversarial_challenge`, and `L`/`XL` ideas, write 1 crisp, slightly provocative sentence (<= 200 chars) exposing the blind spot or assumption being challenged.',
-      '   - `technicalNotes`: put concrete engineering details here (architecture/subsystems to build or change, tradeoffs/risks, branch/session grounding, and how to stage or verify the first milestone).',
+      '   - `technicalNotes`: lead with **What\'s new** — explicitly state the net-new capability, behavior, or code delta being added vs what already exists in the repo/recent commits (so a builder never confuses it with already-shipped features), plus concrete files/subsystems to create or change, tradeoffs/risks, and how to stage or verify the first milestone. Never write metadata-only notes like "Harvested from session X touching Y".',
       '2. REDUCE (`staleReviews`): Actively audit the `Current Active Proposals` list above against the latest commits, branches, sessions, AND against each other.',
-      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger/larger new idea in `ideas`, or looks like repetitive low-leverage busywork (especially small test-only spam or `[rated: thumbs-down]` items).',
+      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, is a non-buildable UI navigation link or manual settings instruction (e.g. `sidecar://`, "Open Speculative Inbox", "Switch on X under Settings"), lacks concrete net-new code changes, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger/larger new idea in `ideas`, or looks like repetitive low-leverage busywork (especially small test-only spam or `[rated: thumbs-down]` items).',
       '   - Be conservative with `[rated: thumbs-up]` proposals: only flag them stale if already shipped/merged or their target branch was deleted.',
       '   - Only reference exact `proposalId` values from `Current Active Proposals`. Return an empty `staleReviews: []` array only if every active proposal is still fresh, distinct, and high value.',
       '',
       'Strict rules:',
       '- Every `repoName` MUST match one of the `### Repo:` names above verbatim.',
       '- If setting `branchContext`, ONLY use an exact live branch name listed under that repo\'s `Current branch`, `Recent branches`, or `Unmerged active feature/worktree branch diffs`. Never cite deleted or merged branch names from old transcripts; leave `branchContext` empty if the idea targets the default branch.',
-      '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"). Every idea must be a real product/code/architecture initiative.',
+      '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"), UI deep links or navigation shortcuts (no `sidecar://`, "Open Speculative Inbox", "Click Scan now"), manual user settings clicks, or features already implemented in the repo. Every idea must be a concrete net-new product/code/architecture initiative.',
       '- Never propose vague busywork ("improve docs", "clean up code", "add logging") or repetitive "add manifest/parity test" boilerplate unless guarding a severe live outage risk.',
       '- Include real 8-char `linkedSessionIds` from the sessions list whenever an idea draws from specific sessions.',
       '- If there is not enough grounded signal for a genuinely strong idea, return fewer ideas (or an empty array).',
@@ -681,6 +691,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
 
   for (const raw of rawIdeas) {
     if (!raw || typeof raw !== 'object') continue;
+    if (isNonBuildableRawItem(raw.title)) continue;
     const title = cleanIdeaTitle(raw.title);
     if (title.length < 16 || isNonBuildableGitAction(title)) continue;
 
@@ -697,7 +708,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       String(raw.technicalNotes || raw.implementationSketch || '').replace(/\s*[—–]\s*/g, ', '),
       520,
     );
-    if (!impactSummary || !technicalNotes) continue;
+    if (!impactSummary || !hasSubstantiveTechnicalNotes(technicalNotes)) continue;
     const rationale = impactSummary;
     const implementationSketch = technicalNotes;
     const challengeNote = truncateAtWord(
@@ -734,7 +745,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
     const files = Array.isArray(raw.files)
       ? raw.files
           .map((f) => String(f || '').trim())
-          .filter((f) => f && !f.startsWith('/') && !f.includes('..') && f.length <= 160)
+          .filter((f) => f && !f.startsWith('/') && !f.includes('..') && !isEphemeralRepoFile(f) && f.length <= 160)
           .slice(0, 6)
       : [];
 
@@ -1280,7 +1291,7 @@ export const BACKLOG_EXTRACT_SCHEMA = {
           },
           technicalNotes: {
             type: 'string',
-            description: 'Concrete implementation scope, files/crates/modules, and verification gates.',
+            description: "What's new / unshipped: concrete delta vs current code, target files/crates/modules, and verification gates.",
           },
           sourceDoc: {
             type: 'string',
@@ -1314,7 +1325,7 @@ export const BACKLOG_EXTRACT_SCHEMA = {
             description: 'Use in_progress if an active branch or worktree already started it; otherwise todo.',
           },
         },
-        required: ['key', 'title', 'summary', 'dependsOn', 'priority', 'status'],
+        required: ['key', 'title', 'summary', 'technicalNotes', 'dependsOn', 'priority', 'status'],
       },
     },
   },
@@ -1328,7 +1339,7 @@ Rules:
 2. Treat AST Graph Structural Signals and Cross-Review Debt as secondary hardening items (priority 2 or 3, at most 1-2 items when planning docs exist). Never fill the register exclusively with generic "Add tests for ..." items or let AST hubs crowd out real roadmap/checklist deliverables.
 3. Model real dependencies accurately with short kebab-case \`key\` IDs and \`dependsOn\` arrays (e.g. if Wave 5B is queued after Wave 3 / Showcase upgrades, or lookdev requires Stage 1 Greybox first, encode that exact dependency edge!).
 4. Leave \`dependsOn: []\` for items that are immediately unblocked and ready to start now.
-5. Write \`summary\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; put files, commands, and verification gates in \`technicalNotes\`.
+5. Write \`summary\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; in \`technicalNotes\`, clearly state what is net-new / unshipped vs existing code, plus target files, commands, and verification gates.
 6. Respect the developer's Setup Preferences and Taste Memory rules; omit work types they explicitly avoid.
 7. Keep deliverables concrete and bounded (no generic "improve codebase", no git commit/push chores).
 8. Return strictly valid JSON matching the schema.`;
@@ -1564,7 +1575,14 @@ export function parseBacklogExtractResponse(body, options = {}) {
       sourceDoc: String(item.sourceDoc || '').trim().slice(0, 120),
       files: Array.isArray(item.files)
         ? item.files
-            .filter((f) => typeof f === 'string' && f.trim() && !f.startsWith('/') && !f.includes('..'))
+            .filter(
+              (f) =>
+                typeof f === 'string' &&
+                f.trim() &&
+                !f.startsWith('/') &&
+                !f.includes('..') &&
+                !isEphemeralRepoFile(f),
+            )
             .map((f) => f.trim().slice(0, 160))
             .slice(0, 6)
         : [],

@@ -1611,6 +1611,18 @@
       overflow-wrap: anywhere;
     }
 
+    .backlog-item-notes {
+      margin: 0;
+      font-size: 11px;
+      color: var(--ui-muted);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      padding: 5px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
     .backlog-item-deps {
       font-size: 11px;
       color: var(--ui-warn);
@@ -1626,7 +1638,8 @@
       border-top: 1px solid var(--ui-border);
     }
 
-    .backlog-add-form input[name="itemTitle"] {
+    .backlog-add-form input[name="itemTitle"],
+    .backlog-add-form input[name="technicalNotes"] {
       grid-column: 1 / -1;
     }
 
@@ -2028,6 +2041,7 @@
             <div id="projects-list" class="project-cards"></div>
             <form id="backlog-add-form" class="backlog-add-form" hidden>
               <input id="backlog-item-title" name="itemTitle" type="text" placeholder="Add manual backlog deliverable..." maxlength="140" required>
+              <input id="backlog-item-notes" name="technicalNotes" type="text" placeholder="What's new vs existing code, target files, verification..." maxlength="420" aria-label="Technical notes about what is new">
               <select id="backlog-add-repo" name="repoPath" aria-label="Target repository"></select>
               <select id="backlog-add-depends" name="dependsOn" aria-label="Depends on item">
                 <option value="">No prerequisite (ready now)</option>
@@ -2401,6 +2415,7 @@
     const projectsList = document.getElementById('projects-list');
     const backlogAddForm = document.getElementById('backlog-add-form');
     const backlogItemTitle = document.getElementById('backlog-item-title');
+    const backlogItemNotes = document.getElementById('backlog-item-notes');
     const backlogAddRepo = document.getElementById('backlog-add-repo');
     const backlogAddDepends = document.getElementById('backlog-add-depends');
     const backlogAddPriority = document.getElementById('backlog-add-priority');
@@ -2864,12 +2879,23 @@
 
     function buildDecisionBreakdown(proposal) {
       const wrap = el('div', { className: 'detail-body' });
-      const techNotes = proposal.technicalNotes || proposal.implementationSketch || '';
-      if (techNotes) {
+      const rawTechNotes = proposal.technicalNotes || proposal.implementationSketch || '';
+      const isLegacyNotes =
+        proposal.technicalNotesQuality === 'legacy' ||
+        (/^harvested from session [a-f0-9]+ touching /i.test(rawTechNotes) && !/what'?s new:/i.test(rawTechNotes));
+      const techNotesDisplay = isLegacyNotes
+        ? rawTechNotes
+        : rawTechNotes.replace(/^what'?s new:\s*/i, '').trim();
+      if (techNotesDisplay) {
         wrap.append(
           el('div', { className: 'tech-notes-box' }, [
-            el('span', { className: 'tech-notes-label', textContent: 'Technical notes' }),
-            techNotes,
+            el('span', {
+              className: 'tech-notes-label',
+              textContent: isLegacyNotes
+                ? "Legacy notes (no what's-new delta)"
+                : "Technical notes (what's new)",
+            }),
+            techNotesDisplay,
           ]),
         );
       }
@@ -2898,7 +2924,7 @@
         }
         wrap.append(el('div', { className: 'meta-row mono', textContent: ctxParts.join(' · ') }));
       }
-      if (proposal.evidence && !techNotes) {
+      if (proposal.evidence && !techNotesDisplay) {
         wrap.append(el('pre', { className: 'evidence-box', textContent: proposal.evidence }));
       }
       if (proposal.decision) {
@@ -3161,6 +3187,16 @@
         ]),
         el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
       ];
+      if (proposal.nonBuildable) {
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note error',
+            textContent:
+              proposal.nonBuildableReason ||
+              'Non-buildable UI link or manual action (not a code task); discard to clear.',
+          }),
+        );
+      }
       if (proposal.status === 'queued' && proposal.queue?.lastError) {
         cardChildren.push(
           el('p', {
@@ -3530,6 +3566,15 @@
       ];
       if (item.summary) {
         children.push(el('p', { className: 'backlog-item-summary', textContent: item.summary }));
+      }
+      if (item.technicalNotes) {
+        const cleanNote = String(item.technicalNotes).replace(/^what'?s new:\s*/i, '').trim();
+        children.push(
+          el('p', { className: 'backlog-item-notes' }, [
+            el('strong', { textContent: "What's new: " }),
+            cleanNote,
+          ]),
+        );
       }
       if (item.cycleDetected && !isDone) {
         children.push(
@@ -4590,6 +4635,7 @@
       ev.preventDefault();
       const btn = document.getElementById('btn-add-backlog-item');
       const title = backlogItemTitle.value.trim();
+      const technicalNotes = backlogItemNotes ? backlogItemNotes.value.trim() : '';
       const repoPath = backlogAddRepo.value;
       if (!title || !repoPath) return;
       btn.disabled = true;
@@ -4598,11 +4644,13 @@
         const res = await postJson('/api/projects/items', {
           repoPath,
           title,
+          ...(technicalNotes ? { technicalNotes } : {}),
           dependsOn: dep ? [dep] : [],
           priority: Number(backlogAddPriority.value || 2),
           pinned: true,
         });
         backlogItemTitle.value = '';
+        if (backlogItemNotes) backlogItemNotes.value = '';
         backlogAddDepends.value = '';
         if (res.view) renderView(res.view);
         showFeedback(`Added backlog item to ${res.repo?.name || 'project'}`);

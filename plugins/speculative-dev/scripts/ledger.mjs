@@ -20,6 +20,13 @@ import {
   resolveDecisionsAuth,
 } from './decisions-client.mjs';
 
+import {
+  hasSubstantiveTechnicalNotes,
+  isEphemeralRepoFile,
+  isNonBuildableUiShortcut,
+  normalizeRepoFilePath,
+} from './harvester.mjs';
+
 export { IDEA_SIZE_CATALOG, VALID_IDEA_SIZES, inferIdeaSize, normalizeIdeaSize };
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1860,10 +1867,54 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
   const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
   const preferences = normalizePreferences(config.preferences || {});
-  const sanitizeProposalForView = (p) =>
-    p && p.targetedTestCommand && !isSafeTargetedTestCommand(p.targetedTestCommand)
-      ? { ...p, targetedTestCommand: '' }
-      : p;
+  const HARVESTED_UI_SOURCES = new Set(['assistant_next_step', 'assistant_offer', 'conversation']);
+  const sanitizeLegacyNoteFiles = (note) => {
+    const m = note.match(/^(Harvested from session [a-f0-9]+ touching )([\s\S]*?)((?:;\s*verify with [\s\S]*)?\.?)$/i);
+    if (!m) return note;
+    const kept = m[2]
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s && !isEphemeralRepoFile(s));
+    if (kept.length === 0) {
+      return `${m[1].replace(/\s+touching\s*$/i, '')}${m[3] || '.'}`;
+    }
+    return `${m[1]}${kept.join(', ')}${m[3]}`;
+  };
+  const sanitizeProposalForView = (p) => {
+    if (!p || typeof p !== 'object') return p;
+    const rawNotes = String(p.technicalNotes || p.implementationSketch || '').trim();
+    const technicalNotesQuality = !rawNotes
+      ? 'missing'
+      : hasSubstantiveTechnicalNotes(rawNotes)
+        ? 'substantive'
+        : 'legacy';
+    const isHarvestedSource = !p.sourceKind || HARVESTED_UI_SOURCES.has(p.sourceKind);
+    const nonBuildable = Boolean(isHarvestedSource && isNonBuildableUiShortcut(p.title));
+    const cleanedFiles = Array.isArray(p.files)
+      ? Array.from(new Set(p.files.map((f) => normalizeRepoFilePath(f, p.repoPath || '')).filter(Boolean))).slice(0, 8)
+      : p.files;
+    const cleanedTechNotes =
+      technicalNotesQuality === 'legacy' && p.technicalNotes
+        ? sanitizeLegacyNoteFiles(p.technicalNotes)
+        : p.technicalNotes;
+    const next = {
+      ...p,
+      ...(Array.isArray(p.files) ? { files: cleanedFiles } : {}),
+      ...(cleanedTechNotes !== p.technicalNotes ? { technicalNotes: cleanedTechNotes } : {}),
+      technicalNotesQuality,
+      ...(nonBuildable
+        ? {
+            nonBuildable: true,
+            nonBuildableReason:
+              'Non-buildable UI link or manual action (not a code task); discard to clear.',
+          }
+        : {}),
+    };
+    if (next.targetedTestCommand && !isSafeTargetedTestCommand(next.targetedTestCommand)) {
+      next.targetedTestCommand = '';
+    }
+    return next;
+  };
   const rawActiveProposals = state.proposals.filter((p) => {
     if (!['proposed', 'queued', 'building', 'ready_branch'].includes(p.status)) return false;
     if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;

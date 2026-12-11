@@ -927,3 +927,20 @@ test('ideaSize and challengeNote flow into Decisions prompt and L/XL ideas never
   };
   assert.equal(inferIdeaSize(heavyUnblocker), 'L');
 });
+
+test('buildDecisionRequest labels whats-new technical notes, signals missing notes, and penalizes UI deep links', () => {
+  const withNotes = buildDecisionRequest({
+    ...SAMPLE_CANDIDATE,
+    technicalNotes: "What's new: add exponential backoff jitter in src/worker.mjs and unit tests.",
+  });
+  assert.match(withNotes.input[0].text, /Technical notes \(what's new\): What's new: add exponential backoff/);
+  assert.match(withNotes.questions.worth_speculating.criteria.false_description, /sidecar:\/\//);
+  assert.match(withNotes.questions.worth_speculating.criteria.false_description, /net-new code or behavior change/i);
+
+  const withoutNotes = buildDecisionRequest({
+    ...SAMPLE_CANDIDATE,
+    technicalNotes: '',
+    implementationSketch: '',
+  });
+  assert.match(withoutNotes.input[0].text, /Technical notes \(what's new\): none provided/);
+});

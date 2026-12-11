@@ -8,7 +8,7 @@ Most coding sessions leave obvious, small follow-ups behind ("next we should add
 
 `speculative-dev` separates **branch ideation & prediction** from **branch execution**:
 
-1. **Harvest grounded signals & branch topology** (`scripts/harvester.mjs`): scans recent IDE (`~/.gemini/antigravity/brain`) and CLI (`~/.gemini/antigravity-cli/brain`) session transcripts (override with `SPECULATIVE_DEV_BRAIN_DIRS`, skipping subagents and self-referential verifier/build sessions), inspects active git branches, linked worktrees, per-branch diffs, untested changed files, and `TODO`/`FIXME` markers, and clusters cross-session file continuity.
+1. **Harvest grounded signals & branch topology** (`scripts/harvester.mjs`): scans recent IDE (`~/.gemini/antigravity/brain`) and CLI (`~/.gemini/antigravity-cli/brain`) session transcripts (override with `SPECULATIVE_DEV_BRAIN_DIRS`, skipping subagents, self-referential verifier/build sessions, non-buildable UI deep links like `sidecar://` / `Open Speculative Inbox`, and ephemeral cache paths like `.ast-graph/`), inspects active git branches, linked worktrees, per-branch diffs, untested changed files, and `TODO`/`FIXME` markers, and attaches concrete **What's new** `technicalNotes` plus cross-session file continuity.
 2. **Adversarial fan-out & reduce across sessions and branches** (`scripts/ideator.mjs`, optional): when a Gemini API key is configured and session/branch context has changed (or on manual **Scan now**), sends a compact, secret-scrubbed digest of up to 8 recent sessions, active branch/worktree diffs across up to 5 repos, and current `proposed` inbox items to **`gemini-4-hydrogen`** (`POST /v1beta/interactions`, `store: false`, `thinking_level: "medium"`, up to `4` ideas/scan):
    - **Fan-out (5 lenses + rough `S`/`M`/`L`/`XL` size rating)**: adopts a constructively adversarial Principal Engineer / Product Strategist stance to push past small test-only chores and surface **`bold_feature`** (`L`/`XL` net-new or orthogonal capabilities) and **`adversarial_challenge`** (`M`/`L`/`XL` blind-spot or architectural pushback) alongside **`creative_leverage`**, **`cross_session_pattern`**, and selective **`branch_momentum`** slices. Every idea carries a rough `ideaSize` rating (`S` <150 lines quick win, `M` ~150–400 lines focused slice, `L` ~400–1k+ lines feature/subsystem, `XL` multi-branch big bet/epic), an optional 1-sentence **`challengeNote`** naming the assumption being challenged, a ~50-word plain-English **`impactSummary`**, and structured **`technicalNotes`** validated against live repos and live git branches (`refs/heads/*`). Only `S` ideas are constrained to the `<=250`-line auto-build cap.
    - **Reduce**: flags existing `proposed` items that are now shipped, superseded, targeting deleted branches, or repetitive low-leverage busywork as `stale` (`staleReason`, optional `supersededByTitle`) inside a reviewable **Stale ideas to review** section (with **Restore** and **Dismiss** / **Dismiss all** actions; restored items get a 24-hour grace period).
@@ -104,7 +104,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs projects discover
 node plugins/speculative-dev/scripts/speculative-cli.mjs projects add ~/Github/turflight
 node plugins/speculative-dev/scripts/speculative-cli.mjs projects sync turflight
 node plugins/speculative-dev/scripts/speculative-cli.mjs backlog list turflight
-node plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Ship Wave 3 Dual Opus sign-off" --priority 1
+node plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Ship Wave 3 Dual Opus sign-off" --priority 1 --notes "Run dual-rater checks on practice_throwing and lock pass verdict."
 node plugins/speculative-dev/scripts/speculative-cli.mjs backlog done turflight <itemId>
 node plugins/speculative-dev/scripts/speculative-cli.mjs restore <id>
 node plugins/speculative-dev/scripts/speculative-cli.mjs dismiss-stale
@@ -134,8 +134,8 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/projects/register` — Add a local git repo to the watched Projects & backlog register (`{ "repoPath": "..." }`)
 - `POST /api/projects/unregister` — Remove a watched repo (`{ "repoPath": "..." }`)
 - `POST /api/projects/sync` — Sync repo planning docs (`STATUS.md`, `ROADMAP`, `docs/planning`, `docs/cards`, `.speculative/backlog.json`) into the dependency register (`{ "repoPath": "...", "force"?: true }`)
-- `POST /api/projects/items` — Add a manual pinned backlog item (`{ "repoPath": "...", "title": "...", "dependsOn"?: [...], "priority"?: 1|2|3 }`)
-- `POST /api/projects/items/:id` — Update a backlog item (`status`, `priority`, `dependsOn`, `title`, `summary`, `pinned`)
+- `POST /api/projects/items` — Add a manual pinned backlog item (`{ "repoPath": "...", "title": "...", "technicalNotes"?: "...", "dependsOn"?: [...], "priority"?: 1|2|3 }`)
+- `POST /api/projects/items/:id` — Update a backlog item (`status`, `priority`, `dependsOn`, `title`, `summary`, `technicalNotes`, `pinned`)
 - `POST /api/projects/items/:id/remove` — Remove a backlog item and clean dangling dependency references
 - `POST /api/scan` — Run harvest + creative cross-session/branch ideation (`gemini-4-hydrogen`, if enabled) + idle backlog backfill + Decisions scoring (`gemini-decision-1`)
 - `POST /api/auth/refresh` — Clear Keychain cache, re-check auth, and broadcast SSE

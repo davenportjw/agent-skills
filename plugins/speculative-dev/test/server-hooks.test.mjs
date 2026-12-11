@@ -3143,3 +3143,233 @@ test('Concurrent /build, /queue mid-dispatch, and /api/queue/drain requests enfo
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });
+
+test('manual backlog ideas, CLI status/add, UI form, and worktree briefs carry whats-new technicalNotes end-to-end', async () => {
+  const paths = makeTempPaths();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-notes-repo-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, 'README.md'), '# Notes Repo\n');
+  execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+  const srv = createSpeculativeServer({
+    port: 0,
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    env: { GEMINI_NO_KEYRING: '1' },
+    ambient: false,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'x-speculative-csrf': srv.csrfToken,
+  };
+
+  try {
+    // 1. UI HTML exposes technicalNotes input on manual add form and labeled breakdown
+    const html = await fetch(`${baseUrl}/`).then((r) => r.text());
+    assert.match(html, /id="backlog-item-notes"/);
+    assert.match(html, /name="technicalNotes"/);
+    assert.match(html, /Technical notes \(what's new\)/);
+
+    // 2. Register repo and add manual backlog item with technicalNotes via HTTP API
+    const regRes = await fetch(`${baseUrl}/api/projects/register`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ repoPath: repo }),
+    }).then((r) => r.json());
+    assert.equal(regRes.ok, true);
+
+    const httpAdd = await fetch(`${baseUrl}/api/projects/items`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoPath: repo,
+        title: 'Add webhook dead-letter replay endpoint',
+        technicalNotes: "What's new: persist failed webhook payloads and add POST /api/webhooks/replay.",
+        priority: 1,
+      }),
+    }).then((r) => r.json());
+    assert.equal(httpAdd.ok, true);
+    assert.match(httpAdd.item.technicalNotes, /POST \/api\/webhooks\/replay/);
+
+    // 3. CLI backlog add --notes & backlog list preserve and display technicalNotes
+    const cliEnv = {
+      GEMINI_API_KEY: 'test-notes-key',
+      SPECULATIVE_DEV_STATE_PATH: paths.statePath,
+      SPECULATIVE_DEV_CONFIG_PATH: paths.userConfigPath,
+    };
+    let cliOut = '';
+    const addCode = await runCli(
+      [
+        'backlog',
+        'add',
+        path.basename(repo),
+        'Add queue backpressure telemetry gauge',
+        '--notes',
+        "What's new: expose waiting queue depth gauge in /api/state (not tracked today).",
+      ],
+      {
+        env: cliEnv,
+        notify: false,
+        stdout: (s) => {
+          cliOut += s;
+        },
+        stderr: () => {},
+      },
+    );
+    assert.equal(addCode, 0);
+    assert.match(cliOut, /Added backlog item/);
+
+    let listOut = '';
+    const listCode = await runCli(['backlog', 'list', path.basename(repo)], {
+      env: cliEnv,
+      notify: false,
+      stdout: (s) => {
+        listOut += s;
+      },
+      stderr: () => {},
+    });
+    assert.equal(listCode, 0);
+    assert.match(listOut, /What's new: expose waiting queue depth gauge/);
+    assert.equal(
+      /What's new:\s*What's new:/i.test(listOut),
+      false,
+      'CLI backlog list must never double-prefix "What\'s new:"',
+    );
+
+    // 4. Legacy non-buildable building/proposed cards are flagged & sanitized; proposed ones sweep to stale on scan
+    const st = readState(paths.statePath);
+    st.proposals.push(
+      {
+        id: 'spec_notes001',
+        slug: 'webhook-replay',
+        fingerprint: 'fp_notes_001',
+        title: 'Add webhook dead-letter replay endpoint',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        impactSummary: 'Lets operators replay failed webhooks without manual database edits.',
+        technicalNotes: "What's new: persist failed deliveries and expose POST /api/webhooks/replay (current worker drops them).",
+        evidence: 'Roadmap item',
+      },
+      {
+        id: 'spec_legacy_bld',
+        slug: 'open-speculative-inbox',
+        fingerprint: 'fp_legacy_bld',
+        title: 'Open Speculative Inbox',
+        sourceKind: 'assistant_next_step',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'building',
+        files: ['.ast-graph/last/outline.txt', 'README.md'],
+        technicalNotes: 'Harvested from session 114e2d3a touching .ast-graph/last/outline.txt, README.md.',
+        evidence: 'Open next step from session 114e2d3a: "Open Speculative Inbox"',
+      },
+      {
+        id: 'spec_legacy_prop',
+        slug: 'open-speculative-inbox-prop',
+        fingerprint: 'fp_legacy_prop',
+        title: 'Open Speculative Inbox',
+        sourceKind: 'assistant_next_step',
+        branchContext: 'main',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        files: ['.ast-graph/last/outline.txt'],
+        technicalNotes: 'Harvested from session 114e2d3a touching .ast-graph/last/outline.txt.',
+      },
+      {
+        id: 'spec_backlog_deploy',
+        slug: 'deploy-script-staging',
+        fingerprint: 'fp_backlog_deploy',
+        title: 'Deploy script for staging worker (Terraform module + Cloud Run service)',
+        sourceKind: 'backlog',
+        branchContext: 'main',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        technicalNotes: 'Add infra/staging.tf and scripts/deploy-staging.sh.',
+      },
+    );
+    writeState(st, paths.statePath);
+
+    const preScanState = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    const legacyBldView = preScanState.activeProposals.find((p) => p.id === 'spec_legacy_bld');
+    assert.ok(legacyBldView);
+    assert.equal(legacyBldView.nonBuildable, true);
+    assert.equal(legacyBldView.technicalNotesQuality, 'legacy');
+    assert.deepEqual(legacyBldView.files, ['README.md']);
+    assert.equal(legacyBldView.technicalNotes.includes('.ast-graph'), false);
+
+    // Deterministic scan sweep marks saved harvested `proposed` UI link stale, never sweeps backlog items
+    const scanRes = await fetch(`${baseUrl}/api/scan`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ workspaceRoot: repo }),
+    }).then((r) => r.json());
+    assert.equal(scanRes.ok, true);
+    assert.ok(
+      scanRes.view.staleProposals.some((p) => p.id === 'spec_legacy_prop'),
+      'Saved proposed non-buildable UI link must deterministically move to stale on scan',
+    );
+    assert.equal(
+      scanRes.view.activeProposals.some((p) => p.id === 'spec_legacy_prop'),
+      false,
+    );
+    assert.ok(
+      scanRes.view.activeProposals.some((p) => p.id === 'spec_backlog_deploy'),
+      'Backlog proposal titled "Deploy script..." must NEVER be swept to stale',
+    );
+
+    // Restoring a swept item must be respected for the 24h restore grace period even when branchContext is set
+    const restoreRes = await fetch(`${baseUrl}/api/proposals/spec_legacy_prop/restore`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(restoreRes.ok, true);
+    const rescanAfterRestore = await fetch(`${baseUrl}/api/scan`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ workspaceRoot: repo }),
+    }).then((r) => r.json());
+    assert.equal(rescanAfterRestore.ok, true);
+    assert.ok(
+      rescanAfterRestore.view.activeProposals.some((p) => p.id === 'spec_legacy_prop'),
+      'Restored proposal must stay active inside its 24h restore grace window on subsequent scans',
+    );
+
+    let statusOut = '';
+    const stCode = await runCli(['status'], {
+      env: cliEnv,
+      notify: false,
+      stdout: (s) => {
+        statusOut += s;
+      },
+      stderr: () => {},
+    });
+    assert.equal(stCode, 0);
+    assert.match(statusOut, /Notes: What's new: persist failed deliveries/);
+    assert.match(statusOut, /Legacy notes: Harvested from session 114e2d3a/);
+    assert.match(statusOut, /Warning: Non-buildable UI link/);
+
+    const buildRes = await fetch(`${baseUrl}/api/proposals/spec_notes001/build`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(buildRes.ok, true);
+    const briefPath = path.join(buildRes.proposal.build.worktreePath, '.speculative-brief.md');
+    const briefText = fs.readFileSync(briefPath, 'utf8');
+    assert.match(briefText, /## What's New & Technical Notes/);
+    assert.match(briefText, /Technical notes \(what's new\): What's new: persist failed deliveries/);
+  } finally {
+    await srv.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});

@@ -64,15 +64,101 @@ const DEFERRED_CUE_RE =
 const ASSISTANT_OFFER_RE =
   /\b(?:want me to|would you like me to|shall I|should I|if you'?d like,?\s+I can|I can also|next,?\s+we can)\s+([^.!?\n]{16,180})/gi;
 
-const NON_BUILDABLE_ACTION_RE =
-  /^(?:(?:git\s+)?push\b|commit\s+(?:and\s+push|this|these|the\s+changes)\b|open\s+a\s+pr\b|create\s+a\s+(?:pr|pull\s+request)\b|deploy\b|publish\s+to\s+prod\b|restart\s+the\s+sidecar\b|delete\s+the\s+worktree\b)/i;
+const NON_BUILDABLE_GIT_OPS_RE =
+  /^(?:(?:git\s+)?push\b|commit\s+(?:and\s+push|this|these|the\s+changes)\b|open\s+a\s+pr\b|create\s+a\s+(?:pr|pull\s+request)\b|deploy\s+(?:to\s+prod|to\s+staging|this|it|now)\b|publish\s+to\s+prod\b|restart\s+the\s+sidecar\b|delete\s+the\s+worktree\b)/i;
+
+const NON_BUILDABLE_UI_ACTION_RE =
+  /^(?:open\s+(?:the\s+)?(?:speculative\s+inbox|sidecar(?:\s+(?:ui|pane))?|side\s*pane|inbox\s+(?:ui|pane)|settings(?:\s+pane)?)\s*[.!?]*$|(?:click|press|tap)\s+(?:scan\s+now|build(?:\s+branch)?|adopt|discard|restore|sync\s+docs|refresh|the\s+button)\s*[.!?]*$|run\s+\/[a-z0-9:_-]+(?:\s+if\s+you\b[\s\S]*)?$)/i;
+
+const NON_BUILDABLE_PHRASE_RE =
+  /(?:\bswitch\s+on\b[\s\S]{0,140}\bunder\s+settings\b|^your\s+saved\s+config\b[\s\S]{0,180}\b(?:switch\s+on|under\s+settings|click\s+\*{0,2}scan\s+now\*{0,2})\b)/i;
+
+const MARKDOWN_UI_LINK_RE = /\[[^\]]+\]\((?:sidecar|conversation|https?):\/\/[^)]+\)/gi;
+const HAS_MARKDOWN_UI_LINK_RE = /\[[^\]]+\]\((?:sidecar|conversation|https?):\/\/[^)]+\)/i;
+
+const EPHEMERAL_FILE_RE =
+  /(?:^|\/)(?:\.ast-graph|\.cross-reviews|\.git|\.system_generated|node_modules|\.DS_Store)(?:\/|$)|^dist-release\//i;
+
+const WORKTREE_SEGMENT_RE = /(?:^|\/)\.worktrees\/[^/]+\//;
+
+const THIN_BOILERPLATE_NOTES_RE =
+  /^(?:harvested from session [a-f0-9]+(?:\s+touching\b)?|backlog key:\s+\S+|marker at \S+:\d+|grounded in \S+\s+\([^)]+\))\.?$/i;
+
+export function isEphemeralRepoFile(filePath) {
+  return EPHEMERAL_FILE_RE.test(String(filePath || '').trim());
+}
+
+export function normalizeRepoFilePath(rawFile, repoPath = '') {
+  let s = String(rawFile || '').trim();
+  if (!s) return '';
+  // Map linked worktree paths (<repo>/.worktrees/<slug>/rest or .worktrees/<slug>/rest) back to repo-relative paths
+  if (WORKTREE_SEGMENT_RE.test(s)) {
+    s = s.replace(/\/\.worktrees\/[^/]+\//, '/').replace(/^\.worktrees\/[^/]+\//, '');
+  }
+  const rawRepo = repoPath ? repoPath.replace(/\/+$/, '') : '';
+  const normRepo = rawRepo ? rawRepo.replace(/\/\.worktrees\/[^/]+$/, '') : '';
+  if (normRepo) {
+    if (s.startsWith(normRepo + path.sep)) {
+      s = path.relative(normRepo, s);
+    } else {
+      const realRepo = safeRealpath(normRepo).replace(/\/+$/, '');
+      if (realRepo && s.startsWith(realRepo + path.sep)) {
+        s = path.relative(realRepo, s);
+      }
+    }
+  }
+  if (!s || s.startsWith('/Users/') || s.startsWith('/home/') || s.startsWith('/private/') || s.startsWith('/tmp/')) {
+    return '';
+  }
+  if (EPHEMERAL_FILE_RE.test(s)) return '';
+  return s;
+}
+
+export function hasSubstantiveTechnicalNotes(notes) {
+  const s = String(notes || '').replace(/\s+/g, ' ').trim();
+  if (s.length < 12) return false;
+  if (THIN_BOILERPLATE_NOTES_RE.test(s)) return false;
+  if (/^harvested from session [a-f0-9]+ touching /i.test(s) && !/what'?s new:/i.test(s)) return false;
+  return true;
+}
+
+export function isNonBuildableUiShortcut(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return true;
+  if (isNonBuildableRawItem(trimmed)) return true;
+  if (NON_BUILDABLE_UI_ACTION_RE.test(trimmed)) return true;
+  if (NON_BUILDABLE_PHRASE_RE.test(trimmed)) return true;
+  return false;
+}
 
 export function isNonBuildableGitAction(text) {
-  return NON_BUILDABLE_ACTION_RE.test(String(text || '').trim());
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return true;
+  if (NON_BUILDABLE_GIT_OPS_RE.test(trimmed)) return true;
+  if (NON_BUILDABLE_UI_ACTION_RE.test(trimmed)) return true;
+  if (NON_BUILDABLE_PHRASE_RE.test(trimmed)) return true;
+  return false;
+}
+
+export function isNonBuildableRawItem(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return true;
+  if (/^(?:sidecar|conversation|https?):\/\//i.test(raw)) return true;
+  // Reject standalone markdown UI/deep links (e.g. "- [Open Speculative Inbox](sidecar://...)")
+  // BEFORE cleanSnippet strips the scheme and leaves only the display label.
+  if (HAS_MARKDOWN_UI_LINK_RE.test(raw)) {
+    const withoutLinks = raw
+      .replace(MARKDOWN_UI_LINK_RE, ' ')
+      .replace(/[`*_~•\-–—:;,()[\]\s]+/g, ' ')
+      .trim();
+    if (withoutLinks.length < 14) return true;
+  }
+  if (NON_BUILDABLE_PHRASE_RE.test(raw)) return true;
+  return false;
 }
 
 const NON_ACTION_START_RE =
-  /^(?:\d+\s+(?:days?|hours?|mins?|minutes?|seconds?|weeks?|months?|years?|%|px|ms)\b|(?:or|and|but|if|then|than|of|in|on|at|for|with|is|are|was|were|that|this|it|its|as|so|because|while|when|where|from|about|into|rounds?\s+of|there(?:'s|\s+is|\s+are)?)\b|https?:\/\/|[,;:)\]])/i;
+  /^(?:\d+\s+(?:days?|hours?|mins?|minutes?|seconds?|weeks?|months?|years?|%|px|ms)\b|(?:or|and|but|if|then|than|of|in|on|at|for|with|is|are|was|were|that|this|it|its|as|so|because|while|when|where|from|about|into|rounds?\s+of|there(?:'s|\s+is|\s+are)?|note:|tip:)\b|(?:https?|sidecar|conversation):\/\/|[,;:)\]])/i;
 
 const SLASH_ONLY_RE = /^\/[a-z0-9:_-]+(?:\s+[a-z0-9:_-]{1,20})?$/i;
 
@@ -146,7 +232,7 @@ export function parseTranscriptFile(transcriptPath) {
             for (const p of absMatch) {
               const cleaned = p.replace(/\\"/g, '').replace(/[",}]+$/, '');
               if (cleaned.includes('/.gemini/')) continue;
-              referencedFiles.add(cleaned);
+              if (!EPHEMERAL_FILE_RE.test(cleaned)) referencedFiles.add(cleaned);
               const gitRoot = findGitRootFast(cleaned);
               if (gitRoot) bumpRepoHint(gitRoot);
             }
@@ -198,7 +284,7 @@ function collectPaths(text, set) {
   FILE_REF_RE.lastIndex = 0;
   let m;
   while ((m = FILE_REF_RE.exec(text)) !== null) {
-    if (m[1] && !m[1].startsWith('http')) set.add(m[1]);
+    if (m[1] && !m[1].startsWith('http') && !EPHEMERAL_FILE_RE.test(m[1])) set.add(m[1]);
   }
 }
 
@@ -637,15 +723,27 @@ export function inspectRepoContext(repoPath) {
         const m = lines[i].match(/(?:\/\/|#|\/\*|--)\s*\b(TODO|FIXME)\b[:\s-]*(.{8,140})/);
         if (m) {
           const text = m[2].replace(/\*\/\s*$/, '').trim();
+          const title = cleanTitle(text);
+          if (isNonBuildableGitAction(title)) continue;
+          let enclosing = '';
+          for (let j = i - 1; j >= Math.max(0, i - 12); j -= 1) {
+            const fnMatch = lines[j].match(
+              /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|def|fn|func)\s+([a-zA-Z0-9_]+)/,
+            );
+            if (fnMatch) {
+              enclosing = fnMatch[1];
+              break;
+            }
+          }
           todoCandidates.push({
-            title: cleanTitle(text),
+            title,
             category: m[1] === 'FIXME' ? 'bugfix' : 'todo_marker',
             sourceKind: 'repo_todo',
             repoPath,
             repoName,
             files: [rel],
             impactSummary: `Resolves an open ${m[1]} marker left inside recently changed ${repoName} code while the surrounding context is still fresh. Addressing it in a small isolated branch keeps known edge cases from turning into hidden bugs later.`,
-            technicalNotes: `Marker at ${rel}:${i + 1}${testHint ? `; verify with ${testHint}` : ''}.`,
+            technicalNotes: `What's new: resolve open ${m[1]} at ${rel}:${i + 1}${enclosing ? ` (in ${enclosing})` : ''}: ${cleanSnippet(text).slice(0, 180)}.${testHint ? ` Verify with ${testHint}.` : ''}`,
             evidence: `${rel}:${i + 1}: ${lines[i].trim()}`,
             testHint,
             recentCommits,
@@ -714,8 +812,49 @@ function isActionableTitle(title) {
   const words = trimmed.split(/\s+/).filter(Boolean);
   if (words.length < 3) return false;
   if (NON_ACTION_START_RE.test(trimmed)) return false;
+  if (isNonBuildableGitAction(trimmed)) return false;
   if (/^\s*[{[\]]/.test(trimmed)) return false;
   return true;
+}
+
+function extractInlineRelFiles(rawText, repoPath) {
+  const found = new Set();
+  collectPaths(String(rawText || ''), found);
+  return relativeFiles(Array.from(found), repoPath);
+}
+
+function buildHarvestedTechnicalNotes({
+  title,
+  rawDetail,
+  sourceKind,
+  shortId,
+  inlineFiles,
+  sessionFiles,
+  testHint,
+  branchName,
+}) {
+  const cleanedDetail = cleanSnippet(rawDetail || '').slice(0, 190);
+  const hasExtraDetail =
+    cleanedDetail && normalizeKey(cleanedDetail) !== normalizeKey(title) && cleanedDetail.length > title.length;
+  const originDesc =
+    sourceKind === 'assistant_next_step'
+      ? `unexecuted next step from session ${shortId}`
+      : sourceKind === 'assistant_offer'
+        ? `unbuilt closing offer from session ${shortId}`
+        : `deferred follow-up from session ${shortId}`;
+  const whatsNewCore = hasExtraDetail ? cleanedDetail : title;
+  const parts = [
+    `What's new: ${whatsNewCore} (${originDesc}${branchName ? ` on ${branchName}` : ''}).`,
+  ];
+  if (inlineFiles.length > 0) {
+    parts.push(`Target files: ${inlineFiles.slice(0, 4).join(', ')}.`);
+  } else if (sessionFiles.length > 0) {
+    parts.push(`Related session files: ${sessionFiles.slice(0, 3).join(', ')}.`);
+  }
+  if (testHint) {
+    parts.push(`Verify with ${testHint}.`);
+  }
+  return parts.join(' ').slice(0, 420);
 }
 
 /**
@@ -728,14 +867,17 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
   const repoPath = repoContext.repoPath || parsed.workspaceHints[0] || '';
   const repoName = repoContext.repoName || (repoPath ? path.basename(repoPath) : 'workspace');
 
-  const pushCandidate = (rawTitle, category, sourceKind, evidence) => {
+  const pushCandidate = (rawTitle, category, sourceKind, evidence, rawDetail = '') => {
+    if (isNonBuildableRawItem(rawTitle) || (rawDetail && isNonBuildableRawItem(rawDetail))) return false;
     const title = cleanTitle(rawTitle);
     if (!isActionableTitle(title)) return false;
     const key = normalizeKey(title);
     if (!key || seenKeys.has(key)) return false;
     seenKeys.add(key);
     const shortId = parsed.conversationId.slice(0, 8);
-    const relFiles = relativeFiles(parsed.referencedFiles, repoPath);
+    const inlineFiles = extractInlineRelFiles(rawDetail || rawTitle, repoPath);
+    const sessionFiles = relativeFiles(parsed.referencedFiles, repoPath);
+    const mergedFiles = Array.from(new Set([...inlineFiles, ...sessionFiles])).slice(0, 8);
     const impactSummary =
       sourceKind === 'assistant_offer' || sourceKind === 'assistant_next_step'
         ? `Follows through on an open next step left at the end of your recent ${repoName} session so the work does not slip through the cracks. Building and testing it in an isolated branch lets you review a ready diff without manually re-establishing context.`
@@ -748,9 +890,18 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
         conversationId: parsed.conversationId,
         repoPath,
         repoName,
-        files: relFiles,
+        files: mergedFiles,
         impactSummary,
-        technicalNotes: `Harvested from session ${shortId}${relFiles.length ? ` touching ${relFiles.slice(0, 4).join(', ')}` : ''}${repoContext.testHint ? `; verify with ${repoContext.testHint}` : ''}.`,
+        technicalNotes: buildHarvestedTechnicalNotes({
+          title,
+          rawDetail: rawDetail || rawTitle,
+          sourceKind,
+          shortId,
+          inlineFiles,
+          sessionFiles,
+          testHint: repoContext.testHint || '',
+          branchName: repoContext.currentBranch || repoContext.defaultBranch || '',
+        }),
         evidence,
         testHint: repoContext.testHint || '',
         recentCommits: repoContext.recentCommits || [],
@@ -783,11 +934,13 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
       let addedFromList = 0;
       for (const b of bullets) {
         if (results.length >= 3 || addedFromList >= 2) break;
+        if (isNonBuildableRawItem(b)) continue;
         const added = pushCandidate(
           b,
           'next_step',
           'assistant_next_step',
           `Open next step from session ${parsed.conversationId.slice(0, 8)}: "${cleanSnippet(b)}"`,
+          b,
         );
         if (added) addedFromList += 1;
       }
@@ -798,6 +951,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
       ASSISTANT_OFFER_RE.lastIndex = 0;
       let offerMatch;
       while ((offerMatch = ASSISTANT_OFFER_RE.exec(tail)) !== null) {
+        if (isNonBuildableRawItem(offerMatch[1])) continue;
         const offer = cleanSnippet(offerMatch[1]).replace(/\s+(?:right now|now|next)\??$/i, '').replace(/\?+$/, '');
         if (offer.length < 16 || isNonBuildableGitAction(offer)) continue;
         pushCandidate(
@@ -805,6 +959,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
           'next_step',
           'assistant_offer',
           `Assistant closing offer (${parsed.conversationId.slice(0, 8)}): "${cleanSnippet(offerMatch[0])}"`,
+          offerMatch[1],
         );
         if (results.length >= 3) break;
       }
@@ -836,6 +991,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
             category,
             'conversation',
             `User turn (${parsed.conversationId.slice(0, 8)}): "${snippet}"`,
+            cleanedSeg,
           );
           if (results.length >= 4) break;
         }
@@ -1101,7 +1257,15 @@ export function makeCandidate(input) {
     conversationId: input.conversationId || '',
     repoPath: input.repoPath || '',
     repoName: input.repoName || (input.repoPath ? path.basename(input.repoPath) : ''),
-    files: Array.isArray(input.files) ? input.files.slice(0, 8) : [],
+    files: Array.isArray(input.files)
+      ? Array.from(
+          new Set(
+            input.files
+              .map((f) => normalizeRepoFilePath(f, input.repoPath || ''))
+              .filter(Boolean),
+          ),
+        ).slice(0, 8)
+      : [],
     evidence: input.evidence || '',
     testHint: input.testHint || '',
     recentCommits: Array.isArray(input.recentCommits) ? input.recentCommits.slice(0, 5) : [],
@@ -1812,13 +1976,13 @@ export function buildCrossRepoContext(repoPaths = [], options = {}) {
 
 function relativeFiles(files, repoPath) {
   if (!Array.isArray(files)) return [];
-  return files
-    .map((f) => {
-      if (repoPath && f.startsWith(repoPath + path.sep)) return path.relative(repoPath, f);
-      return f;
-    })
-    .filter((f) => !f.startsWith('/Users/') && !f.startsWith('/home/'))
-    .slice(0, 8);
+  return Array.from(
+    new Set(
+      files
+        .map((f) => normalizeRepoFilePath(f, repoPath))
+        .filter(Boolean),
+    ),
+  ).slice(0, 8);
 }
 
 function cleanSnippet(s) {

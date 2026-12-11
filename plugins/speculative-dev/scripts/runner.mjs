@@ -43,6 +43,7 @@ import {
   findGitRootFast,
   harvestCandidates,
   inspectRepoContext,
+  isNonBuildableUiShortcut,
   makeCandidate,
   resolvePrimaryRepoRoot,
   slugify,
@@ -969,8 +970,8 @@ function buildSpeculativePrompt(proposal, worktreeInfo, config) {
       ? `Impact & value: ${proposal.impactSummary || proposal.rationale}`
       : '',
     proposal.technicalNotes || proposal.implementationSketch
-      ? `Technical notes: ${proposal.technicalNotes || proposal.implementationSketch}`
-      : '',
+      ? `Technical notes (what's new): ${proposal.technicalNotes || proposal.implementationSketch}`
+      : `Technical notes (what's new): implement "${proposal.title}" as a scoped net-new change (confirm it is not already implemented before editing).`,
     proposal.astBlastRadius?.summary ? `AST blast radius: ${proposal.astBlastRadius.summary}` : '',
     symbolLines,
     laws?.digest ? `Project laws & guardrails (${(laws.files || []).join(', ')}):\n${laws.digest.slice(0, 1200)}` : '',
@@ -1007,6 +1008,9 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     proposal.decision
       ? `- **Decisions score:** P(adopt)=${proposal.decision.pAdopt}, lane=${proposal.decision.lane}, review_tax=${proposal.decision.reviewTax}`
       : '- **Decisions score:** unscored',
+    '',
+    "## What's New & Technical Notes",
+    proposal.technicalNotes || proposal.implementationSketch || 'No technical notes recorded.',
     '',
     '## Evidence',
     proposal.evidence || 'No excerpt recorded.',
@@ -3587,7 +3591,15 @@ export async function runSpeculativeScan(options = {}) {
               `Next unblocked deliverable in ${reg.name}${item.unblocksCount > 0 ? `, unblocking ${item.unblocksCount} downstream item${item.unblocksCount === 1 ? '' : 's'}` : ''}.`,
             technicalNotes:
               item.technicalNotes ||
-              (item.sourceDoc ? `Grounded in ${item.sourceDoc} (${item.key}).` : `Backlog key: ${item.key}.`),
+              [
+                `What's new: implement unblocked backlog item "${item.title}" (${item.key})${item.summary ? ` - ${item.summary}` : ''}.`,
+                item.sourceDoc ? `Source: ${item.sourceDoc}.` : '',
+                Array.isArray(item.files) && item.files.length > 0 ? `Target files: ${item.files.slice(0, 4).join(', ')}.` : '',
+                repoCtx.testHint ? `Verify with ${repoCtx.testHint}.` : '',
+              ]
+                .filter(Boolean)
+                .join(' ')
+                .slice(0, 420),
             testHint: repoCtx.testHint || '',
             recentCommits: repoCtx.recentCommits || [],
             branchContext: repoCtx.currentBranch || repoCtx.defaultBranch || 'main',
@@ -3889,11 +3901,26 @@ export async function runSpeculativeScan(options = {}) {
   } else {
     state = upsertProposals(mergedState, scoredCandidates, { now });
 
-    // Deterministic staleness sweep: flag any `proposed` item whose target branch was merged/deleted.
+    // Deterministic staleness sweep:
+    // 1. Flag harvested transcript `proposed` items that are non-buildable UI links/shortcuts
+    //    (never sweeps backlog/manual/ideator items, and honors 24h restore grace).
+    // 2. Flag any `proposed` item whose target branch was merged/deleted.
+    const HARVESTED_SWEEP_SOURCES = new Set(['assistant_next_step', 'assistant_offer', 'conversation']);
+    const preStaleProposedIds = new Set(
+      state.proposals.filter((p) => p.status === 'proposed').map((p) => p.id),
+    );
     const staleEntries = [...reducerStaleReviews];
     if (!Array.isArray(options.candidates)) {
       for (const p of state.proposals) {
-        if (p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
+        if (p.status !== 'proposed') continue;
+        if (HARVESTED_SWEEP_SOURCES.has(p.sourceKind) && isNonBuildableUiShortcut(p.title)) {
+          staleEntries.push({
+            proposalId: p.id,
+            reason: 'Non-buildable UI navigation link or manual action (not a code task).',
+          });
+          continue;
+        }
+        if (!p.branchContext || !p.repoPath) continue;
         if (!fs.existsSync(p.repoPath)) continue;
         if (!branchExists(p.repoPath, p.branchContext)) {
           staleEntries.push({
@@ -3908,7 +3935,7 @@ export async function runSpeculativeScan(options = {}) {
     const staleRes = markProposalsStale(state, staleEntries, { now });
     state = staleRes.state;
     staleMarkedCount = state.proposals.filter(
-      (p) => p.status === 'stale' && prevProposedIds.has(p.id),
+      (p) => p.status === 'stale' && (prevProposedIds.has(p.id) || preStaleProposedIds.has(p.id)),
     ).length;
   }
   const nowIso = now.toISOString();

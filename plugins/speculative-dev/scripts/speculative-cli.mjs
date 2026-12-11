@@ -221,6 +221,14 @@ function printStatus(view) {
       if (p.impactSummary) {
         lines.push(`    Impact: ${p.impactSummary}`);
       }
+      const techNotes = p.technicalNotes || p.implementationSketch;
+      if (p.nonBuildable) {
+        lines.push(`    Warning: ${p.nonBuildableReason || 'Non-buildable UI link or manual action.'}`);
+      }
+      if (techNotes) {
+        const noteLabel = p.technicalNotesQuality === 'legacy' ? 'Legacy notes' : 'Notes';
+        lines.push(`    ${noteLabel}: ${techNotes}`);
+      }
     }
   }
   if (Array.isArray(view.staleProposals) && view.staleProposals.length > 0) {
@@ -359,7 +367,7 @@ function usageText() {
     '  memory [list|distill|add|pin|unpin|forget]     Manage auto-distilled & pinned taste memory rules',
     '  projects [list|discover|add <dir>|remove <r>|sync [r] [--force]]',
     '                                                 Manage watched repos & sync planning docs into backlog',
-    '  backlog [list [repo]|add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3]]',
+    '  backlog [list [repo]|add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--notes "..."]]',
     '          [done <repo> <id>|todo <repo> <id>|remove <repo> <id>]',
     '                                                 Inspect or update dependency-ordered backlog items',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
@@ -1553,6 +1561,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               lines.push(
                 `  ${item.id}  [${item.effectiveStatus.toUpperCase()} P${item.priority}${item.pinned ? ' pinned' : ''}]  ${item.key}: ${item.title}${depStr}`,
               );
+              if (item.technicalNotes) {
+                const cleanNote = String(item.technicalNotes).replace(/^what'?s new:\s*/i, '').trim();
+                lines.push(`    What's new: ${cleanNote}`);
+              }
             }
           }
           out(lines.join('\n'));
@@ -1564,18 +1576,27 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       const repo = args[1];
       const title = args.slice(2).join(' ').trim();
       if (!repo || !title) {
-        errOut('Usage: speculative-cli.mjs backlog add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--summary "..."]');
+        errOut(
+          'Usage: speculative-cli.mjs backlog add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--summary "..."] [--notes "..."]',
+        );
         return 1;
       }
       const deps =
         typeof flags.depends === 'string' && flags.depends.trim()
           ? flags.depends.split(',').map((s) => s.trim()).filter(Boolean)
           : [];
+      const technicalNotes =
+        typeof flags['technical-notes'] === 'string'
+          ? flags['technical-notes']
+          : typeof flags.notes === 'string'
+            ? flags.notes
+            : '';
       const res = addBacklogItem(
         repo,
         {
           title,
           summary: typeof flags.summary === 'string' ? flags.summary : '',
+          ...(technicalNotes ? { technicalNotes } : {}),
           dependsOn: deps,
           priority: flags.priority !== undefined ? Number(flags.priority) : 2,
           pinned: true,

@@ -862,3 +862,76 @@ test('ideator grounds bold_feature/adversarial_challenge angles, rough ideaSize 
   assert.equal(grounded[1].angle, 'adversarial_challenge');
   assert.equal(grounded[1].ideaSize, 'L');
 });
+
+test('ideator requires whats-new technicalNotes, flags thin active notes in reduce pass, and filters UI links/ephemeral files', () => {
+  const snap = makeSampleSnapshot();
+  const req = buildIdeatorRequest(snap, {
+    activeProposals: [
+      {
+        id: 'spec_thin1',
+        title: 'Open Speculative Inbox',
+        repoName: 'repo-alpha',
+        status: 'proposed',
+        technicalNotes: 'Harvested from session 114e2d3a touching .ast-graph/last/outline.txt.',
+      },
+      {
+        id: 'spec_rich1',
+        title: 'Add webhook replay dead-letter queue',
+        repoName: 'repo-alpha',
+        status: 'proposed',
+        technicalNotes: "What's new: persist failed webhooks in sqlite and add replay CLI command.",
+      },
+    ],
+  });
+
+  assert.match(req.response_format.schema.properties.ideas.items.properties.technicalNotes.description, /what's new/i);
+  assert.match(req.input, /lead with \*\*What's new\*\*/i);
+  assert.match(req.input, /\[spec_thin1\][\s\S]*\[missing\/thin/);
+  assert.match(req.input, /\[spec_rich1\][\s\S]*Technical notes: What's new: persist failed webhooks/);
+
+  const backlogReq = buildBacklogExtractRequest({
+    repoContext: { repoName: 'repo-alpha' },
+    roadmapDocs: { files: [{ relPath: 'docs/STATUS.md', excerpt: 'Next: ship queue UI' }], manifestItems: [] },
+  });
+  assert.ok(
+    backlogReq.response_format.schema.properties.items.items.required.includes('technicalNotes'),
+    'Backlog extraction schema must require technicalNotes',
+  );
+
+  const grounded = groundIdeatorCandidates(
+    [
+      {
+        title: '[Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)',
+        repoName: 'repo-alpha',
+        angle: 'creative_leverage',
+        ideaSize: 'S',
+        impactSummary: 'Opens the inbox pane.',
+        technicalNotes: 'Open the sidecar pane to review proposals.',
+      },
+      {
+        title: 'Add retry metrics panel for sidecar daemon',
+        repoName: 'repo-alpha',
+        angle: 'creative_leverage',
+        ideaSize: 'M',
+        impactSummary: 'Surfaces retry latency histograms.',
+        technicalNotes: 'Harvested from session 114e2d3a touching scripts/server.mjs.',
+      },
+      {
+        title: 'Add live retry histogram endpoint and drawer to sidecar',
+        repoName: 'repo-alpha',
+        angle: 'bold_feature',
+        ideaSize: 'L',
+        impactSummary: 'Adds live visibility into reconnect storms that current counters hide.',
+        technicalNotes:
+          "What's new: add ring-buffered retry latency buckets in scripts/server.mjs and a collapsible sparkline drawer in ui/index.html (existing status only tracks total count).",
+        files: ['.ast-graph/last/outline.txt', 'scripts/server.mjs', 'ui/index.html'],
+      },
+    ],
+    snap,
+    { maxIdeas: 4 },
+  );
+
+  assert.equal(grounded.length, 1);
+  assert.match(grounded[0].title, /retry histogram/i);
+  assert.deepEqual(grounded[0].files, ['scripts/server.mjs', 'ui/index.html']);
+});
