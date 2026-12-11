@@ -41,6 +41,7 @@ import {
   addBacklogItem,
   addMemoryRule,
   adoptProposal,
+  clearAllProposals,
   discardProposal,
   discoverBacklogRepos,
   dismissAllStaleProposals,
@@ -639,7 +640,10 @@ export function createSpeculativeServer(options = {}) {
           url.pathname === '/index.html' ||
           url.pathname === '/how-it-works' ||
           url.pathname === '/how-it-works/' ||
-          url.pathname === '/how-it-works.html') &&
+          url.pathname === '/how-it-works.html' ||
+          url.pathname === '/settings' ||
+          url.pathname === '/settings/' ||
+          url.pathname === '/settings.html') &&
         fetchMode === 'navigate'
       ) {
         return true;
@@ -1262,6 +1266,23 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/proposals/clear') {
+        await readJsonBody(req);
+        const result = clearAllProposals(runnerOpts);
+        const view = broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          clearedCount: result.clearedCount,
+          activeCleared: result.activeCleared,
+          staleCleared: result.staleCleared,
+          resolvedCleared: result.resolvedCleared,
+          droppedCleared: result.droppedCleared,
+          cleanedWorktrees: result.cleanedWorktrees,
+          view,
+        });
+        return;
+      }
+
       const proposalMatch = pathname.match(
         /^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard|restore|rate)$/,
       );
@@ -1491,6 +1512,9 @@ export function createSpeculativeServer(options = {}) {
         (req.method === 'GET' || req.method === 'HEAD') &&
         (pathname === '/' ||
           pathname === '/index.html' ||
+          pathname === '/settings' ||
+          pathname === '/settings/' ||
+          pathname === '/settings.html' ||
           pathname === '/how-it-works' ||
           pathname === '/how-it-works/' ||
           pathname === '/how-it-works.html')

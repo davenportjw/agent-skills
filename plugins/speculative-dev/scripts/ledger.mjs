@@ -640,6 +640,7 @@ export function emptyState(now = new Date()) {
     lastIdeatorStatus: 'idle',
     lastIdeatorError: '',
     lastScanSessionsCount: 0,
+    proposalsClearedAt: null,
     onboardingNotifiedAt: null,
     sessions: [],
     proposals: [],
@@ -701,6 +702,10 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
         : null,
     sessions: Array.isArray(parsed.sessions) ? parsed.sessions.slice(-50) : [],
     lastScanSessionsCount: Math.max(0, Number(parsed.lastScanSessionsCount || 0)),
+    proposalsClearedAt:
+      typeof parsed.proposalsClearedAt === 'string' && parsed.proposalsClearedAt.trim()
+        ? parsed.proposalsClearedAt
+        : null,
     proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
@@ -969,6 +974,52 @@ export function markProposalsStale(state, staleEntries = [], options = {}) {
   return {
     state: { ...state, proposals: nextProposals, stats: nextStats },
     markedIds,
+  };
+}
+
+/**
+ * Clears all proposals from the inbox ledger (plus dropped-fingerprint and scan-cooldown caches)
+ * for fast testing and clean rescans without inflating discard calibration stats or wiping
+ * user preferences, taste memory, or watched project backlogs.
+ */
+export function clearProposalsInState(state, options = {}) {
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const proposals = Array.isArray(state.proposals) ? state.proposals : [];
+  let activeCleared = 0;
+  let staleCleared = 0;
+  let resolvedCleared = 0;
+  for (const p of proposals) {
+    if (p.status === 'stale') staleCleared += 1;
+    else if (TERMINAL_PROPOSAL_STATUSES.has(p.status)) resolvedCleared += 1;
+    else activeCleared += 1;
+  }
+  const droppedCleared = Object.keys(state.droppedFingerprints || {}).length;
+  const clearedIds = new Set(proposals.map((p) => p.id));
+  const nextRatings = (Array.isArray(state.ratings) ? state.ratings : []).map((r) =>
+    clearedIds.has(r.id) ? { ...r, settled: true } : r,
+  );
+  const stats = {
+    ...state.stats,
+    unsettledThumbsUp: nextRatings.filter((r) => !r.settled && r.rating === 'up').length,
+    unsettledThumbsDown: nextRatings.filter((r) => !r.settled && r.rating === 'down').length,
+  };
+  return {
+    state: {
+      ...state,
+      proposals: [],
+      droppedFingerprints: {},
+      lastIdeatorContextHash: '',
+      lastScanByWorkspace: {},
+      proposalsClearedAt: nowIso,
+      ratings: nextRatings,
+      stats,
+    },
+    clearedCount: proposals.length,
+    activeCleared,
+    staleCleared,
+    resolvedCleared,
+    droppedCleared,
   };
 }
 

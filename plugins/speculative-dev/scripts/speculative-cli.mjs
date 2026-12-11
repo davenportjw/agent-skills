@@ -22,6 +22,7 @@
  *   backlog [list|add|done|todo|remove]            Inspect or edit dependency-ordered backlog items per repo
  *   restore <id>                                   Restore a stale proposal back to active inbox
  *   dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review
+ *   clear                                          Clear all proposals & scan caches (useful when testing)
  *   stats                                          Show empirical calibration & token ROI
  *   serve [--port N]                               Start local sidecar HTTP/SSE server
  *
@@ -51,6 +52,7 @@ import {
   addBacklogItem,
   addMemoryRule,
   adoptProposal,
+  clearAllProposals,
   discardProposal,
   discoverBacklogRepos,
   dismissAllStaleProposals,
@@ -321,6 +323,7 @@ function usageText() {
     '                                                 Inspect or update dependency-ordered backlog items',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
+    '  clear                                          Clear all proposals & scan caches (useful when testing)',
     '  stats                                          Show empirical hit rate and token ROI',
     '  serve [--port N]                               Run local HTTP + SSE sidecar daemon',
     '',
@@ -1378,6 +1381,31 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               2,
             )
           : `Dismissed ${res.dismissedCount} stale proposal${res.dismissedCount === 1 ? '' : 's'}.`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'clear') {
+    const res = clearAllProposals(runnerOpts);
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: true,
+                clearedCount: res.clearedCount,
+                activeCleared: res.activeCleared,
+                staleCleared: res.staleCleared,
+                resolvedCleared: res.resolvedCleared,
+                droppedCleared: res.droppedCleared,
+                cleanedWorktrees: res.cleanedWorktrees,
+              },
+              null,
+              2,
+            )
+          : `Cleared ${res.clearedCount} proposal${res.clearedCount === 1 ? '' : 's'} (${res.activeCleared} active, ${res.staleCleared} stale, ${res.resolvedCleared} resolved${res.cleanedWorktrees > 0 ? `, removed ${res.cleanedWorktrees} worktree${res.cleanedWorktrees === 1 ? '' : 's'}` : ''}).`,
       );
     }
     return 0;

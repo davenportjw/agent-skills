@@ -881,8 +881,14 @@
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
     }
 
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
     dialog::backdrop {
       background: rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+      overscroll-behavior: contain;
     }
 
     .dialog-title {
@@ -905,6 +911,7 @@
 
     .pane-nav {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 4px;
       padding: 3px;
@@ -1529,6 +1536,123 @@
         justify-self: start;
       }
     }
+
+    .proposals-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .proposals-heading {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-muted);
+    }
+
+    .proposals-toolbar-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    button.compact-btn {
+      padding: 3px 9px;
+      min-block-size: 26px;
+      font-size: 11.5px;
+    }
+
+    .score-guide-panel > summary {
+      font-size: 12px;
+      color: var(--ui-muted);
+    }
+
+    .score-guide-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 8px;
+    }
+
+    .score-guide-block {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--ui-fg);
+    }
+
+    .score-guide-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .score-guide-list {
+      margin: 2px 0 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .score-guide-list li {
+      display: flex;
+      gap: 6px;
+      align-items: baseline;
+    }
+
+    .score-scale-tag {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .score-guide-note {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .settings-intro {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ui-muted);
+    }
+
+    .testing-card-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+    }
+
+    .testing-card-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-muted);
+      line-height: 1.45;
+      flex: 1 1 220px;
+    }
   </style>
 </head>
 <body>
@@ -1552,8 +1676,11 @@
 
     <nav class="pane-nav" role="tablist" aria-label="Speculative Dev views">
       <button id="tab-inbox" class="pane-tab" type="button" role="tab" aria-selected="true" aria-controls="inbox-pane">Inbox</button>
+      <button id="tab-settings" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane">Settings</button>
       <button id="tab-how-it-works" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="how-it-works-pane">How it works</button>
     </nav>
+
+    <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
 
     <div id="inbox-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-inbox">
       <div class="summary-bar">
@@ -1580,7 +1707,6 @@
       </section>
 
       <div id="api-notice" class="notice" role="status" hidden></div>
-      <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
 
       <section id="prefs-setup-card" class="prefs-banner" aria-label="Personalize speculative ideas" hidden>
         <div class="prefs-banner-text">
@@ -1593,8 +1719,43 @@
         </div>
       </section>
 
+      <details id="score-guide-panel" class="panel score-guide-panel" data-detail-key="score-guide">
+        <summary>Score &amp; rating guide · P(adopt), Review tax (0–3), and thumbs feedback</summary>
+        <div class="detail-body">
+          <div class="score-guide-grid">
+            <div class="score-guide-block">
+              <span class="score-guide-title">P(adopt) &amp; lane</span>
+              <span>Predicted chance (0–100%) you will keep the change, blended with your past outcomes.</span>
+              <span class="score-guide-note"><strong>auto_build</strong> = safe to build in Auto-build mode · <strong>propose_only</strong> = needs your review first · <strong>skip</strong> = filtered out.</span>
+            </div>
+            <div class="score-guide-block">
+              <span class="score-guide-title">Review tax (0–3 scale)</span>
+              <span>Expected human review effort (lower is faster to check):</span>
+              <ul class="score-guide-list">
+                <li><span class="score-scale-tag">0</span><span><strong>Trivial</strong> (&lt;1 min): isolated fix or test with clear pass/fail proof</span></li>
+                <li><span class="score-scale-tag">1</span><span><strong>Light</strong> (2–5 min): focused single-module diff under 120 lines</span></li>
+                <li><span class="score-scale-tag">2</span><span><strong>Moderate</strong> (5–15 min): multi-file logic or design choices</span></li>
+                <li><span class="score-scale-tag">3</span><span><strong>Heavy</strong> (15+ min): cross-cutting refactor or high conflict risk</span></li>
+              </ul>
+              <span class="score-guide-note">Auto-build only runs on ideas with review tax &le; <span id="guide-max-tax">1.25</span>.</span>
+            </div>
+            <div class="score-guide-block">
+              <span class="score-guide-title">Thumbs up / down ratings</span>
+              <span>Train future scans without building or discarding yet.</span>
+              <span class="score-guide-note"><strong>Thumbs up</strong> boosts similar ideas and nudges your prior up. <strong>Thumbs down</strong> steers future scans away and blocks Auto-build on that card. Every 5 ratings/outcomes refreshes your Taste memory rules. Click an active thumb again to clear it.</span>
+            </div>
+          </div>
+        </div>
+      </details>
+
       <section aria-label="Speculative proposals">
-        <div id="proposals-list" class="list"></div>
+        <div class="proposals-toolbar">
+          <span id="proposals-heading" class="proposals-heading">Proposals (0)</span>
+          <div class="proposals-toolbar-actions">
+            <button id="btn-clear-proposals" class="danger compact-btn" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
+          </div>
+        </div>
+        <div id="proposals-list" class="list" style="margin-top: 8px;"></div>
       </section>
 
       <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
@@ -1607,8 +1768,15 @@
           <div id="stale-list" class="list"></div>
         </div>
       </details>
+    </div>
 
-      <details id="taste-panel" class="panel" data-detail-key="taste-memory">
+    <section id="settings-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div class="settings-intro">
+        <span>Configure preferences, Taste memory, watched project backlogs, daily caps, and testing cleanup.</span>
+        <button id="btn-settings-back-inbox" class="compact-btn" type="button">Back to inbox</button>
+      </div>
+
+      <details id="taste-panel" class="panel" data-detail-key="taste-memory" open>
         <summary id="taste-summary">Taste &amp; memory</summary>
         <div class="detail-body">
           <form id="prefs-form" class="taste-section">
@@ -1702,7 +1870,7 @@
         </div>
       </details>
 
-      <details class="panel" data-detail-key="budget-settings">
+      <details id="budget-panel" class="panel" data-detail-key="budget-settings" open>
         <summary>Budget &amp; calibration</summary>
         <div class="detail-body">
           <div id="token-meter" class="token-meter">
@@ -1749,7 +1917,20 @@
           </div>
         </div>
       </details>
-    </div>
+
+      <article class="card" aria-labelledby="testing-cleanup-title">
+        <div class="card-head">
+          <h2 id="testing-cleanup-title" class="card-title">Testing &amp; inbox cleanup</h2>
+          <span id="settings-proposals-pill" class="pill mono">0 proposals</span>
+        </div>
+        <div class="testing-card-row">
+          <p class="testing-card-desc">
+            Remove all active, stale, and resolved proposals and reset dropped-fingerprint &amp; scan caches so your next <strong>Scan now</strong> starts clean. Your preferences, Taste memory, and watched projects stay intact.
+          </p>
+          <button id="btn-clear-proposals-settings" class="danger" type="button" disabled>Clear all proposals</button>
+        </div>
+      </article>
+    </section>
 
     <section id="how-it-works-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-how-it-works" hidden>
       <article class="card hiw-diagram-card">
@@ -1803,8 +1984,8 @@
           <ul class="hiw-bullets">
             <li><strong>Session transcripts:</strong> Reads recent IDE and CLI chats from local brain folders, automatically ignoring subagents and internal self-sessions.</li>
             <li><strong>Live git topology:</strong> Inspects active branches, linked worktrees, unmerged feature diffs, uncommitted WIP files, recently changed code without matching tests, and in-repo TODO/FIXME markers.</li>
-            <li><strong>Watched project backlogs:</strong> For opt-in repos under <strong>Projects &amp; backlog</strong> with no recent chat (or when the inbox is low), reads planning docs (STATUS.md, ROADMAP, docs/planning, docs/cards) into a hash-cached dependency register and backfills top unblocked deliverables.</li>
-            <li><strong>Triggers &amp; timer:</strong> Stop hooks record chats immediately while ambient scans batch settled transcripts on a calm <span id="hiw-cooldown-min">15</span>-minute timer (polling every <span id="hiw-poll-sec">20</span>s, configurable under Budget &amp; calibration). <strong>Scan now</strong> runs immediately and reuses existing scores.</li>
+            <li><strong>Watched project backlogs:</strong> For opt-in repos under <strong>Settings &rarr; Projects &amp; backlog</strong> with no recent chat (or when the inbox is low), reads planning docs (STATUS.md, ROADMAP, docs/planning, docs/cards) into a hash-cached dependency register and backfills top unblocked deliverables.</li>
+            <li><strong>Triggers &amp; timer:</strong> Stop hooks record chats immediately while ambient scans batch settled transcripts on a calm <span id="hiw-cooldown-min">15</span>-minute timer (polling every <span id="hiw-poll-sec">20</span>s, configurable under <strong>Settings &rarr; Budget &amp; calibration</strong>). <strong>Scan now</strong> runs immediately and reuses existing scores.</li>
             <li><strong>Local privacy scrub:</strong> Common API keys and auth tokens are redacted before any digest is sent for ideation or scoring.</li>
           </ul>
         </article>
@@ -1850,7 +2031,7 @@
             <span id="hiw-judge-pill" class="pill mono">0/200 decisions · Prior 50%</span>
           </div>
           <ul class="hiw-bullets">
-            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax</strong> (0 to 3 human verification effort). Existing active scores are reused on ambient rescans to save budget.</li>
+            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save budget.</li>
             <li><strong>Calibration &amp; re-ranking:</strong> Raw P(adopt) blends with your Beta-Binomial empirical prior (from past Adopted/Discarded/Flushed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
             <li><strong>Reduce &amp; consolidation:</strong> Active proposals are audited against new commits, live branches, and each other. Shipped work, deleted branches, overlapping duplicates, and low re-scores move to <strong>Stale ideas to review</strong> (never silently deleted) where you can <strong>Restore</strong> (24-hour grace) or <strong>Dismiss</strong>.</li>
           </ul>
@@ -1928,17 +2109,28 @@
     </section>
   </main>
 
-  <dialog id="discard-dialog" aria-labelledby="discard-dialog-title">
+  <dialog id="discard-dialog" aria-labelledby="discard-dialog-title" closedby="any">
     <form method="dialog" id="discard-form">
-      <h2 id="discard-dialog-title" class="dialog-title">Discard proposal</h2>
+      <h1 id="discard-dialog-title" class="dialog-title">Discard proposal</h1>
       <p id="discard-target-title" class="meta-row" style="margin: 0 0 10px;"></p>
       <label class="field">
         Reason (optional, improves future scoring)
         <input id="discard-reason" type="text" placeholder="e.g. Already handled, wrong priority" maxlength="160">
       </label>
       <div class="dialog-actions">
-        <button type="button" id="btn-discard-cancel">Cancel</button>
+        <button type="button" id="btn-discard-cancel" autofocus>Cancel</button>
         <button type="submit" class="danger" id="btn-discard-confirm">Discard</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="clear-proposals-dialog" aria-labelledby="clear-dialog-title" closedby="any">
+    <form method="dialog" id="clear-proposals-form">
+      <h1 id="clear-dialog-title" class="dialog-title">Clear all proposals?</h1>
+      <p id="clear-dialog-desc" class="meta-row" style="margin: 0 0 12px; line-height: 1.45;"></p>
+      <div class="dialog-actions">
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="confirm" class="danger" id="btn-clear-confirm">Clear all</button>
       </div>
     </form>
   </dialog>
@@ -1947,10 +2139,20 @@
     const modeSwitch = document.getElementById('mode-switch');
     const btnScan = document.getElementById('btn-scan');
     const tabInbox = document.getElementById('tab-inbox');
+    const tabSettings = document.getElementById('tab-settings');
     const tabHowItWorks = document.getElementById('tab-how-it-works');
     const inboxPane = document.getElementById('inbox-pane');
+    const settingsPane = document.getElementById('settings-pane');
     const howItWorksPane = document.getElementById('how-it-works-pane');
     const btnBackInbox = document.getElementById('btn-back-inbox');
+    const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
+    const proposalsHeading = document.getElementById('proposals-heading');
+    const btnClearProposals = document.getElementById('btn-clear-proposals');
+    const btnClearProposalsSettings = document.getElementById('btn-clear-proposals-settings');
+    const settingsProposalsPill = document.getElementById('settings-proposals-pill');
+    const guideMaxTax = document.getElementById('guide-max-tax');
+    const clearProposalsDialog = document.getElementById('clear-proposals-dialog');
+    const clearDialogDesc = document.getElementById('clear-dialog-desc');
     const hiwModePill = document.getElementById('hiw-mode-pill');
     const hiwIngestPill = document.getElementById('hiw-ingest-pill');
     const hiwFanoutPill = document.getElementById('hiw-fanout-pill');
@@ -2086,32 +2288,54 @@
       ],
     };
 
+    const PANE_TABS = [
+      { id: 'inbox', tab: tabInbox, panel: inboxPane },
+      { id: 'settings', tab: tabSettings, panel: settingsPane },
+      { id: 'how-it-works', tab: tabHowItWorks, panel: howItWorksPane },
+    ];
+
     function setActivePane(pane, { syncUrl = true } = {}) {
-      const showHow = pane === 'how-it-works';
-      tabInbox.setAttribute('aria-selected', String(!showHow));
-      tabHowItWorks.setAttribute('aria-selected', String(showHow));
-      tabInbox.tabIndex = showHow ? -1 : 0;
-      tabHowItWorks.tabIndex = showHow ? 0 : -1;
-      inboxPane.hidden = showHow;
-      howItWorksPane.hidden = !showHow;
+      const activeId = PANE_TABS.some((p) => p.id === pane) ? pane : 'inbox';
+      for (const entry of PANE_TABS) {
+        const isActive = entry.id === activeId;
+        entry.tab.setAttribute('aria-selected', String(isActive));
+        entry.tab.tabIndex = isActive ? 0 : -1;
+        entry.panel.hidden = !isActive;
+      }
+      if (activeId === 'settings') {
+        loadDiscoveredRepos(false);
+      }
       if (syncUrl && typeof window.history?.replaceState === 'function') {
         try {
           const nextUrl = new URL(window.location.href);
-          if (showHow) {
+          const isSpecialPath =
+            nextUrl.pathname === '/how-it-works' ||
+            nextUrl.pathname === '/how-it-works/' ||
+            nextUrl.pathname === '/how-it-works.html' ||
+            nextUrl.pathname === '/settings' ||
+            nextUrl.pathname === '/settings/' ||
+            nextUrl.pathname === '/settings.html';
+          if (activeId === 'how-it-works') {
             if (
               nextUrl.pathname !== '/how-it-works' &&
               nextUrl.pathname !== '/how-it-works/' &&
               nextUrl.pathname !== '/how-it-works.html'
             ) {
+              if (isSpecialPath) nextUrl.pathname = '/';
               nextUrl.searchParams.set('pane', 'how-it-works');
+            }
+          } else if (activeId === 'settings') {
+            if (
+              nextUrl.pathname !== '/settings' &&
+              nextUrl.pathname !== '/settings/' &&
+              nextUrl.pathname !== '/settings.html'
+            ) {
+              if (isSpecialPath) nextUrl.pathname = '/';
+              nextUrl.searchParams.set('pane', 'settings');
             }
           } else {
             nextUrl.searchParams.delete('pane');
-            if (
-              nextUrl.pathname === '/how-it-works' ||
-              nextUrl.pathname === '/how-it-works/' ||
-              nextUrl.pathname === '/how-it-works.html'
-            ) {
+            if (isSpecialPath) {
               nextUrl.pathname = '/';
             }
           }
@@ -2122,28 +2346,40 @@
       }
     }
 
-    tabInbox.addEventListener('click', () => setActivePane('inbox'));
-    tabHowItWorks.addEventListener('click', () => setActivePane('how-it-works'));
+    for (const entry of PANE_TABS) {
+      entry.tab.addEventListener('click', () => setActivePane(entry.id));
+    }
     btnBackInbox.addEventListener('click', () => {
       setActivePane('inbox');
       tabInbox.focus();
     });
-    for (const tabBtn of [tabInbox, tabHowItWorks]) {
-      tabBtn.addEventListener('keydown', (ev) => {
-        if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+    btnSettingsBackInbox.addEventListener('click', () => {
+      setActivePane('inbox');
+      tabInbox.focus();
+    });
+    PANE_TABS.forEach((entry, idx) => {
+      entry.tab.addEventListener('keydown', (ev) => {
+        let nextIdx = -1;
+        if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % PANE_TABS.length;
+        else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + PANE_TABS.length) % PANE_TABS.length;
+        else if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = PANE_TABS.length - 1;
+        if (nextIdx >= 0) {
           ev.preventDefault();
-          const next = tabBtn === tabInbox ? tabHowItWorks : tabInbox;
-          setActivePane(next === tabHowItWorks ? 'how-it-works' : 'inbox');
-          next.focus();
+          const target = PANE_TABS[nextIdx];
+          setActivePane(target.id);
+          target.tab.focus();
         }
       });
-    }
+    });
 
     const initialPane = (() => {
       try {
         const p = window.location.pathname || '/';
         if (p === '/how-it-works' || p === '/how-it-works/' || p === '/how-it-works.html') return 'how-it-works';
-        if (new URLSearchParams(window.location.search).get('pane') === 'how-it-works') return 'how-it-works';
+        if (p === '/settings' || p === '/settings/' || p === '/settings.html') return 'settings';
+        const q = new URLSearchParams(window.location.search).get('pane');
+        if (q === 'how-it-works' || q === 'settings') return q;
       } catch {
         // ignore
       }
@@ -2191,6 +2427,15 @@
     function formatPct(value) {
       if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'n/a';
       return `${Math.round(Number(value) * 100)}%`;
+    }
+
+    function formatReviewTaxBucket(tax) {
+      const n = Number(tax);
+      if (!Number.isFinite(n)) return { label: 'Unknown', detail: 'Unknown' };
+      if (n < 0.5) return { label: 'Trivial', detail: 'Trivial (<1 min)' };
+      if (n < 1.5) return { label: 'Light', detail: 'Light (2–5 min)' };
+      if (n < 2.5) return { label: 'Moderate', detail: 'Moderate (5–15 min)' };
+      return { label: 'Heavy', detail: 'Heavy (15+ min)' };
     }
 
     function formatTokensCompact(value) {
@@ -2370,8 +2615,11 @@
             }),
           ]),
           el('div', { className: 'kv-item' }, [
-            el('span', { className: 'kv-label', textContent: 'Review tax (0-3)' }),
-            el('span', { className: 'kv-val', textContent: `${Number(d.reviewTax).toFixed(2)} / 3` }),
+            el('span', { className: 'kv-label', textContent: 'Review tax (0–3)' }),
+            el('span', {
+              className: 'kv-val',
+              textContent: `${Number(d.reviewTax).toFixed(2)} / 3 · ${formatReviewTaxBucket(d.reviewTax).detail}`,
+            }),
           ]),
           el('div', { className: 'kv-item' }, [
             el('span', { className: 'kv-label', textContent: 'Expected value' }),
@@ -2408,6 +2656,12 @@
         if (g.reason) {
           wrap.append(el('div', { className: 'meta-row', textContent: g.reason }));
         }
+        wrap.append(
+          el('div', {
+            className: 'score-guide-note',
+            textContent: 'Review tax scale: 0 = Trivial (<1m) · 1 = Light (2–5m) · 2 = Moderate (5–15m) · 3 = Heavy (15m+).',
+          }),
+        );
       } else if (proposal.decisionError) {
         wrap.append(el('div', { className: 'meta-row', textContent: proposal.decisionError }));
       }
@@ -2513,7 +2767,10 @@
       if (originLabel) metaItems.push(originLabel);
       if (pVal !== null) metaItems.push(`P(adopt) ${formatPct(pVal)}`);
       if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
-      if (proposal.decision) metaItems.push(`tax ${Number(proposal.decision.reviewTax).toFixed(1)}/3`);
+      if (proposal.decision) {
+        const taxBucket = formatReviewTaxBucket(proposal.decision.reviewTax);
+        metaItems.push(`tax ${Number(proposal.decision.reviewTax).toFixed(1)}/3 (${taxBucket.label})`);
+      }
       if (proposal.build?.branch) metaItems.push(proposal.build.branch);
 
       const actionButtons = [];
@@ -3158,6 +3415,32 @@
 
       proposalsList.replaceChildren();
       const active = Array.isArray(view.activeProposals) ? view.activeProposals : [];
+      const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
+      const staleTotal = Math.max(stale.length, Number(view.counts?.stale ?? 0));
+      const resolved = Array.isArray(view.resolvedProposals) ? view.resolvedProposals : [];
+      const droppedRemembered = Number(view.droppedRemembered ?? 0);
+      const totalTrackedProposals = active.length + staleTotal + resolved.length;
+      const canClear = totalTrackedProposals > 0 || droppedRemembered > 0;
+
+      if (proposalsHeading) {
+        proposalsHeading.textContent = `Proposals (${active.length})`;
+      }
+      if (btnClearProposals) {
+        btnClearProposals.disabled = !canClear;
+      }
+      if (btnClearProposalsSettings) {
+        btnClearProposalsSettings.disabled = !canClear;
+      }
+      if (settingsProposalsPill) {
+        settingsProposalsPill.textContent =
+          staleTotal > 0
+            ? `${active.length} active · ${staleTotal} stale`
+            : `${active.length} active proposal${active.length === 1 ? '' : 's'}`;
+      }
+      if (guideMaxTax) {
+        guideMaxTax.textContent = String(view.policy?.maxAutoReviewTax ?? 1.25);
+      }
+
       if (active.length === 0) {
         proposalsList.append(
           el('div', {
@@ -3174,8 +3457,6 @@
         }
       }
 
-      const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
-      const staleTotal = Math.max(stale.length, Number(view.counts?.stale ?? 0));
       staleList.replaceChildren();
       if (stale.length > 0) {
         staleSection.hidden = false;
@@ -3229,7 +3510,6 @@
         document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
       }
 
-      const resolved = Array.isArray(view.resolvedProposals) ? view.resolvedProposals : [];
       resolvedList.replaceChildren();
       if (resolved.length > 0) {
         resolvedSection.hidden = false;
@@ -3420,6 +3700,79 @@
       await submitDiscard();
     });
 
+    async function executeClearAllProposals() {
+      if (btnClearProposals) btnClearProposals.disabled = true;
+      if (btnClearProposalsSettings) btnClearProposalsSettings.disabled = true;
+      try {
+        const res = await postJson('/api/proposals/clear', {});
+        if (res.view) renderView(res.view);
+        const wtSuffix =
+          res.cleanedWorktrees > 0
+            ? ` and removed ${res.cleanedWorktrees} speculative worktree${res.cleanedWorktrees === 1 ? '' : 's'}`
+            : '';
+        showFeedback(
+          res.clearedCount > 0
+            ? `Cleared ${res.clearedCount} proposal${res.clearedCount === 1 ? '' : 's'}${wtSuffix}. Ready for a fresh scan.`
+            : 'Cleared scan caches. Ready for a fresh scan.',
+        );
+      } catch (err) {
+        showFeedback(err.message || 'Failed to clear proposals', true);
+        if (currentView) renderView(currentView);
+      }
+    }
+
+    function openClearProposalsDialog() {
+      const active = Array.isArray(currentView?.activeProposals) ? currentView.activeProposals : [];
+      const staleCount = Math.max(
+        Array.isArray(currentView?.staleProposals) ? currentView.staleProposals.length : 0,
+        Number(currentView?.counts?.stale ?? 0),
+      );
+      const worktreeCount = active.filter((p) => p.build?.worktreePath).length;
+      const parts = [];
+      if (active.length > 0) parts.push(`${active.length} active`);
+      if (staleCount > 0) parts.push(`${staleCount} stale`);
+      const countText = parts.length > 0 ? `${parts.join(' and ')} proposals` : 'stored proposals and scan caches';
+      const wtNote =
+        worktreeCount > 0
+          ? ` Also removes ${worktreeCount} isolated speculative worktree${worktreeCount === 1 ? '' : 's'}.`
+          : '';
+      clearDialogDesc.textContent = `This will remove ${countText} and reset dropped-fingerprint & scan caches so the next Scan now runs fresh.${wtNote} Your preferences, Taste memory, and watched projects stay intact.`;
+      if (typeof clearProposalsDialog.showModal === 'function') {
+        clearProposalsDialog.returnValue = '';
+        clearProposalsDialog.showModal();
+      } else {
+        executeClearAllProposals();
+      }
+    }
+
+    clearProposalsDialog.addEventListener('close', async () => {
+      const choice = clearProposalsDialog.returnValue;
+      clearProposalsDialog.returnValue = '';
+      if (choice === 'confirm') {
+        await executeClearAllProposals();
+      }
+    });
+
+    btnClearProposals.addEventListener('click', openClearProposalsDialog);
+    btnClearProposalsSettings.addEventListener('click', openClearProposalsDialog);
+
+    // Progressive enhancement for <dialog closedby="any"> light-dismiss where unsupported
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const isOutsideDialog = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dialog.addEventListener('pointerdown', (e) => {
+          pressedOutside = isOutsideDialog(e, dialog);
+        });
+        dialog.addEventListener('pointerup', (e) => {
+          if (pressedOutside && isOutsideDialog(e, dialog)) dialog.close();
+        });
+      }
+    }
+
     modeSwitch.addEventListener('change', async () => {
       const targetMode = modeSwitch.checked ? 'auto-budget' : 'propose';
       if (!supportsNativeSwitch) {
@@ -3592,8 +3945,10 @@
     });
 
     btnOpenPrefsSetup.addEventListener('click', () => {
+      setActivePane('settings');
       tastePanel.open = true;
       openDetailsKeys.add('taste-memory');
+      persistOpenDetailsKeys();
       tastePanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
 
@@ -3602,7 +3957,7 @@
       try {
         const res = await postJson('/api/preferences', { dismissedSetup: true });
         if (res.view) renderView(res.view);
-        showFeedback('Setup skipped. You can configure preferences anytime under Taste & memory.');
+        showFeedback('Setup skipped. You can configure preferences anytime under Settings.');
       } catch (err) {
         showFeedback(err.message || 'Failed to skip setup', true);
       } finally {

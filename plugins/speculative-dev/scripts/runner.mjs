@@ -46,6 +46,7 @@ import {
   applySyncedBacklogItems,
   buildFeedbackSummary,
   buildViewPayload,
+  clearProposalsInState,
   evaluateBacklogGraph,
   forgetTasteMemoryRule,
   getBudgetSnapshot,
@@ -1901,6 +1902,44 @@ export function dismissAllStaleProposals(options = {}) {
 }
 
 /**
+ * Clears all proposals from the inbox ledger (active, stale, and resolved) plus
+ * dropped-fingerprint and scan-cooldown caches so testing rescans start fresh.
+ * Safely removes any active isolated `.worktrees/spec-*` worktrees first and keeps
+ * preferences, Taste Memory, watched projects, and calibration stats intact.
+ */
+export function clearAllProposals(options = {}) {
+  const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
+  let cleanedWorktrees = 0;
+  for (const existing of initialState.proposals || []) {
+    if (
+      !TERMINAL_STATUSES.has(existing.status) &&
+      existing.build?.worktreePath &&
+      isSpeculativeWorktreePath(existing.build.worktreePath)
+    ) {
+      const res = removeSpeculativeWorktree(
+        existing.build.repoRoot || existing.repoPath,
+        existing.build.worktreePath,
+        existing.build.branch,
+      );
+      if (res.removed) cleanedWorktrees += 1;
+    }
+  }
+  const cleared = clearProposalsInState(initialState, { now: options.now });
+  const saved = writeState(cleared.state, statePath);
+  return {
+    ok: true,
+    clearedCount: cleared.clearedCount,
+    activeCleared: cleared.activeCleared,
+    staleCleared: cleared.staleCleared,
+    resolvedCleared: cleared.resolvedCleared,
+    droppedCleared: cleared.droppedCleared,
+    cleanedWorktrees,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
  * Runs a full speculative harvest -> Decisions API scoring -> policy gate -> optional auto-build cycle.
  * Never fabricates or mocks scores: if credentials are missing or the API fails, records
  * `decisionStatus` + `decisionError` with `decision: null` so auto-build fails closed.
@@ -2634,32 +2673,45 @@ export async function runSpeculativeScan(options = {}) {
     }
   }
 
+  const clearedMidScan = Boolean(
+    latest.state.proposalsClearedAt &&
+      latest.state.proposalsClearedAt !== initialState.proposalsClearedAt,
+  );
   const prevProposedIds = new Set(
     mergedState.proposals.filter((p) => p.status === 'proposed').map((p) => p.id),
   );
-  state = upsertProposals(mergedState, scoredCandidates, { now });
+  let staleMarkedCount = 0;
+  if (clearedMidScan) {
+    state = {
+      ...mergedState,
+      lastIdeatorContextHash: '',
+      droppedFingerprints: {},
+    };
+  } else {
+    state = upsertProposals(mergedState, scoredCandidates, { now });
 
-  // Deterministic staleness sweep: flag any `proposed` item whose target branch was merged/deleted.
-  const staleEntries = [...reducerStaleReviews];
-  if (!Array.isArray(options.candidates)) {
-    for (const p of state.proposals) {
-      if (p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
-      if (!fs.existsSync(p.repoPath)) continue;
-      if (!branchExists(p.repoPath, p.branchContext)) {
-        staleEntries.push({
-          proposalId: p.id,
-          reason: `Target branch "${p.branchContext}" was merged or deleted since this proposal was created.`,
-          clearBranch: true,
-          forceBranchGone: true,
-        });
+    // Deterministic staleness sweep: flag any `proposed` item whose target branch was merged/deleted.
+    const staleEntries = [...reducerStaleReviews];
+    if (!Array.isArray(options.candidates)) {
+      for (const p of state.proposals) {
+        if (p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
+        if (!fs.existsSync(p.repoPath)) continue;
+        if (!branchExists(p.repoPath, p.branchContext)) {
+          staleEntries.push({
+            proposalId: p.id,
+            reason: `Target branch "${p.branchContext}" was merged or deleted since this proposal was created.`,
+            clearBranch: true,
+            forceBranchGone: true,
+          });
+        }
       }
     }
+    const staleRes = markProposalsStale(state, staleEntries, { now });
+    state = staleRes.state;
+    staleMarkedCount = state.proposals.filter(
+      (p) => p.status === 'stale' && prevProposedIds.has(p.id),
+    ).length;
   }
-  const staleRes = markProposalsStale(state, staleEntries, { now });
-  state = staleRes.state;
-  const staleMarkedCount = state.proposals.filter(
-    (p) => p.status === 'stale' && prevProposedIds.has(p.id),
-  ).length;
   const nowIso = now.toISOString();
   state.lastScanAt = nowIso;
   if (options.workspaceRoot) {

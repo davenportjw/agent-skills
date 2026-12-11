@@ -401,8 +401,16 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /Thumbs down/);
     assert.match(html, /ratings-summary/);
     assert.match(html, /id="tab-inbox"/);
+    assert.match(html, /id="tab-settings"/);
+    assert.match(html, /id="settings-pane"/);
     assert.match(html, /id="tab-how-it-works"/);
     assert.match(html, /id="how-it-works-pane"/);
+    assert.match(html, /id="score-guide-panel"/);
+    assert.match(html, /Review tax \(0–3\)/);
+    assert.match(html, /id="btn-clear-proposals"/);
+    assert.match(html, /id="btn-clear-proposals-settings"/);
+    assert.match(html, /id="clear-proposals-dialog"/);
+    assert.match(html, /\/api\/proposals\/clear/);
     assert.match(html, /class="hiw-flow-grid"/);
     assert.match(html, /id="hiw-count-ready"/);
     assert.match(html, /id="hiw-count-proposed"/);
@@ -445,6 +453,24 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     );
     assert.equal(
       await rawStatus('/how-it-works', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors' }),
+      403,
+    );
+
+    // GET /settings serves the same CSRF-injected HTML pane directly and enforces cross-site rules
+    const settingsRes = await fetch(`${baseUrl}/settings`);
+    assert.equal(settingsRes.status, 200);
+    assert.match(String(settingsRes.headers.get('content-type')), /text\/html/);
+    assert.equal(await settingsRes.text(), html);
+    assert.equal(
+      await rawStatus('/settings', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' }),
+      200,
+    );
+    assert.equal(
+      await rawStatus('/settings/', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' }),
+      200,
+    );
+    assert.equal(
+      await rawStatus('/settings', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors' }),
       403,
     );
 
@@ -1885,6 +1911,13 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     });
     assert.equal(noCsrfDismissAll.status, 403);
 
+    const noCsrfClearAll = await fetch(`${baseUrl}/api/proposals/clear`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noCsrfClearAll.status, 403);
+
     // 2. Restore unknown -> 404; restore non-stale -> 409; restore stale -> 200
     const nfRes = await fetch(`${baseUrl}/api/proposals/spec_missing/restore`, {
       method: 'POST',
@@ -2578,6 +2611,36 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
         ),
         0,
       );
+
+      // Clear all proposals via HTTP preserves stats.discarded, preferences, and taste memory while clearing proposals & dropped cache
+      const beforeClearState = readState(paths.statePath);
+      const discardedBeforeClear = beforeClearState.stats.discarded;
+      const rulesBeforeClear = (beforeClearState.tasteMemory?.rules || []).length;
+      const clearRes = await fetch(`${baseUrl}/api/proposals/clear`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(clearRes.ok, true);
+      assert.ok(clearRes.clearedCount >= 1, 'Expected at least 1 proposal cleared');
+      assert.equal(clearRes.view.activeProposals.length, 0);
+      assert.equal(clearRes.view.staleProposals.length, 0);
+      assert.equal(clearRes.view.droppedRemembered, 0);
+      assert.equal(clearRes.view.stats.discarded, discardedBeforeClear);
+      assert.equal((clearRes.view.tasteMemory?.rules || []).length, rulesBeforeClear);
+
+      // CLI clear parity (idempotent on empty inbox)
+      let cliClearOut = '';
+      assert.equal(
+        await runCli(
+          ['clear', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+          { stdout: (s) => { cliClearOut += s; }, stderr: () => {}, env: {}, notify: false },
+        ),
+        0,
+      );
+      const parsedClear = JSON.parse(cliClearOut);
+      assert.equal(parsedClear.ok, true);
+      assert.equal(parsedClear.clearedCount, 0);
     } finally {
       fs.rmSync(projRoot, { recursive: true, force: true });
     }
