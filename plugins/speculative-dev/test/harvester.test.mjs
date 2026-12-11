@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  buildCrossRepoContext,
   buildCrossSessionSnapshot,
+  collectRepoProjectLaws,
+  collectRepoReviewDebt,
   collectRepoRoadmapDocs,
   detectTestCommand,
   discoverLocalRepos,
@@ -472,6 +475,64 @@ test('discoverLocalRepos finds local git repos sorted by activity and collectRep
     fs.appendFileSync(path.join(repoA, 'docs', 'STATUS.md'), '- Wave 4: Added new milestone\n');
     const docs2 = collectRepoRoadmapDocs(repoA);
     assert.notEqual(docs2.docHash, docs1.docHash);
+
+    // Smart doc discovery finds HANDOFF.md, docs/design/gap-analysis.md, open checklists, and skips history/drafts
+    fs.writeFileSync(path.join(repoA, 'HANDOFF.md'), '# Handoff\n- [ ] Wire retry jitter on webhook\n- [x] Done item\n');
+    fs.mkdirSync(path.join(repoA, 'docs', 'design', 'history'), { recursive: true });
+    fs.writeFileSync(path.join(repoA, 'docs', 'design', 'gap-analysis.md'), '# Gap Analysis\nRemaining: add 4:3 layout test\n');
+    fs.writeFileSync(path.join(repoA, 'docs', 'design', 'history', 'old-plan.md'), '# Old Plan\nArchived\n');
+    const smartDocs = collectRepoRoadmapDocs(repoA);
+    assert.ok(smartDocs.files.some((f) => f.relPath === 'HANDOFF.md'));
+    assert.ok(smartDocs.files.some((f) => f.relPath === 'docs/design/gap-analysis.md'));
+    assert.equal(smartDocs.files.some((f) => f.relPath.includes('history/')), false);
+    assert.ok(smartDocs.openChecklists.some((c) => /Wire retry jitter/.test(c.text)));
+
+    // smartDocs: false preserves legacy docs/planning/* and docs/cards/* alongside priority files
+    const legacyDocs = collectRepoRoadmapDocs(repoA, { smartDocs: false });
+    assert.ok(legacyDocs.files.some((f) => f.relPath === 'docs/STATUS.md'));
+    assert.ok(legacyDocs.files.some((f) => f.relPath === 'docs/cards/target_bay.md'));
+    assert.equal(legacyDocs.files.some((f) => f.relPath === 'docs/design/gap-analysis.md'), false);
+
+    // Project laws digest reads AGENTS.md & DESIGN.md cleanly
+    fs.writeFileSync(path.join(repoA, 'AGENTS.md'), '# Repo Laws\n- Zero em-dashes in UI copy.\n- Never mock hardware state.\n');
+    fs.writeFileSync(path.join(repoA, 'DESIGN.md'), '# Design\n- Keep one primary action per view.\n');
+    const laws = collectRepoProjectLaws(repoA);
+    assert.deepEqual(laws.files, ['AGENTS.md', 'DESIGN.md']);
+    assert.match(laws.digest, /Zero em-dashes/);
+    assert.ok(laws.lawsHash.length === 16);
+
+    // Cross-review debt harvester parses Non-Blocking Notes & Unverified Gaps, skipping None.
+    const revDir = path.join(repoA, '.cross-reviews', 'runs', '20261210T100000Z-r1');
+    fs.mkdirSync(revDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(revDir, 'review.md'),
+      [
+        'VERDICT: APPROVED',
+        '## Non-Blocking Notes',
+        '- Add overflow menu for secondary row actions.',
+        '- Surface fallback warning cleanly on partial sync.',
+        '## Unverified Gaps',
+        '- None.',
+        '- Safari/WebKit not verified.',
+        '- Webhook retry backoff under 503 burst not yet tested.',
+      ].join('\n'),
+    );
+    const debt = collectRepoReviewDebt(repoA);
+    assert.equal(debt.items.length, 3);
+    assert.ok(debt.items.some((i) => i.section === 'non_blocking' && /overflow menu/.test(i.text)));
+    assert.ok(debt.items.some((i) => i.section === 'unverified_gap' && /Webhook retry backoff/.test(i.text)));
+    assert.equal(
+      debt.items.some((i) => /Safari\/WebKit/.test(i.text)),
+      false,
+      'Generic Safari-not-verified boilerplate should be filtered out of review debt',
+    );
+    assert.ok(debt.reviewDebtHash.length === 16);
+
+    // Cross-repo context aggregates recent shipped commits across sibling repos
+    const xr = buildCrossRepoContext([repoA, repoB]);
+    assert.equal(xr.repos.length, 2);
+    assert.ok(xr.crossRepoHash.length === 16);
+    assert.ok(xr.repos.some((r) => r.repoName === 'alpha-game' && r.recentShipped.length >= 1));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

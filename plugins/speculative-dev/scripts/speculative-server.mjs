@@ -1096,8 +1096,11 @@ export function createSpeculativeServer(options = {}) {
         sendJson(res, 200, {
           ok: true,
           cached: Boolean(result.cached),
+          partial: Boolean(result.partial),
+          warning: result.warning || '',
           repo: result.repo,
           items: result.items,
+          ambientSummary: result.ambientSummary || null,
           usage: result.usage,
           view,
         });

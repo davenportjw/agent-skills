@@ -613,7 +613,21 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
     repoContext: { repoName: 'turflight', currentBranch: 'main', recentCommits: ['abc123 Ship Wave 2'] },
     roadmapDocs: {
       files: [{ relPath: 'docs/STATUS.md', excerpt: 'Next: Wave 3 sign-off. Secret AIzaSyBacklogSecret1234567890' }],
+      openChecklists: [{ relPath: 'HANDOFF.md', line: 12, text: 'Add 4:3 reflow check' }],
       manifestItems: [],
+    },
+    projectLaws: { files: ['AGENTS.md'], digest: '- Zero em-dashes in UI copy.' },
+    reviewDebt: { items: [{ reviewId: 'r1', section: 'non_blocking', text: 'Move Pin into menu' }] },
+    astInsights: {
+      available: true,
+      untestedHighFanInHubs: [{ name: 'syncUi', filePath: 'src/panel.ts', startLine: 100, fanIn: 8, complexity: 40, riskScore: 320 }],
+      driftFindings: [{ kind: 'untested_behavior', feature: 'Lobby', behavior: 'Handles reconnect', detail: 'No linked tests' }],
+    },
+    crossRepoContext: {
+      repos: [
+        { repoName: 'turflight', recentShipped: ['abc123 Ship Wave 2'] },
+        { repoName: 'davenporter-site', recentShipped: ['def456 Publish notes'], hasContentPlan: true },
+      ],
     },
     preferences: { impactFocus: ['edge_case_tests'], avoidWork: ['docs_copy'] },
     tasteRules: [{ kind: 'prefer', text: 'Keep gameplay PRs focused and verifiable.' }],
@@ -624,6 +638,101 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
   assert.ok(req.response_format.schema?.properties?.items);
   assert.equal(req.input.includes('AIzaSyBacklogSecret1234567890'), false);
   assert.match(req.input, /\[REDACTED\]/);
+  assert.match(req.input, /## Open Markdown Checklists/);
+  assert.match(req.input, /Add 4:3 reflow check/);
+  assert.match(req.input, /## Project Laws & Rater Constraints/);
+  assert.match(req.input, /Zero em-dashes/);
+  assert.match(req.input, /## Unresolved Cross-Review Debt/);
+  assert.match(req.input, /## AST Graph Structural & Intent Signals/);
+  assert.match(req.input, /syncUi at src\/panel\.ts#L100/);
+  assert.match(req.input, /## Recent Sibling Repo Milestones/);
+  assert.match(req.input, /davenporter-site/);
+
+  // 4c. When both manifest and docs succeed, explicit manifest dependsOn/priority win for matching keys
+  const mergeWinRes = await extractRepoBacklog(
+    {
+      repoContext: { repoName: 'hybrid-repo' },
+      roadmapDocs: {
+        files: [{ relPath: 'docs/STATUS.md', excerpt: 'Status' }],
+        manifestItems: [
+          { key: 'dangling-item', title: 'Dangling task', dependsOn: ['missing-prereq'], priority: 1, status: 'todo' },
+        ],
+      },
+    },
+    {
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            outputs: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  items: [
+                    { key: 'dangling-item', title: 'Dangling task', summary: 'LLM version', dependsOn: [], priority: 3, status: 'todo' },
+                  ],
+                }),
+              },
+            ],
+            usage: { input_tokens: 100, output_tokens: 40 },
+          }),
+      }),
+    },
+  );
+  assert.equal(mergeWinRes.ok, true);
+  assert.deepEqual(mergeWinRes.items[0].dependsOn, ['missing-prereq'], 'Manifest dependsOn must win over LLM');
+  assert.equal(mergeWinRes.items[0].priority, 1, 'Manifest priority must win over LLM');
+
+  // 4a2. Items derived from AST untested hubs with empty sourceDoc are tagged source='ast' & sourceDoc='ast-graph'
+  const astSourceRes = await extractRepoBacklog(
+    {
+      repoContext: { repoName: 'ast-only-repo' },
+      roadmapDocs: { files: [], manifestItems: [] },
+      astInsights: {
+        available: true,
+        untestedHighFanInHubs: [
+          { name: 'startSidecarDaemon', filePath: 'plugins/ast-graph/src/daemon.ts', startLine: 26, fanIn: 2, complexity: 101, riskScore: 202 },
+        ],
+        deadExports: [],
+        driftFindings: [],
+      },
+    },
+    {
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            outputs: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  items: [
+                    {
+                      key: 'ast-daemon-tests',
+                      title: 'Add unit tests for startSidecarDaemon',
+                      summary: 'Cover daemon startup and recovery.',
+                      technicalNotes: 'Test startSidecarDaemon (fanIn=2, riskScore=202).',
+                      sourceDoc: '',
+                      files: ['plugins/ast-graph/src/daemon.ts'],
+                      dependsOn: [],
+                      priority: 2,
+                      status: 'todo',
+                    },
+                  ],
+                }),
+              },
+            ],
+          }),
+      }),
+    },
+  );
+  assert.equal(astSourceRes.ok, true);
+  assert.equal(astSourceRes.items[0].source, 'ast');
+  assert.equal(astSourceRes.items[0].sourceDoc, 'ast-graph');
 
   // 4b. When both markdown docs AND manifest exist and LLM fails, falls back to manifest_fallback cleanly
   const fallbackRes = await extractRepoBacklog(

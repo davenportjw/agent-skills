@@ -66,5 +66,12 @@
     "maxUnblockedPerRepo": 2,
     "maxItemsPerRepo": 18,
     "docRefreshCooldownMinutes": 60
+  },
+  "ambientContext": {
+    "smartDocs": true,
+    "projectLaws": true,
+    "reviewDebt": true,
+    "astGraph": true,
+    "crossRepo": true
   }
 }

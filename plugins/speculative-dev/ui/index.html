@@ -1842,7 +1842,7 @@
               <span id="projects-status" class="mono hiw-muted">0 watched</span>
             </div>
             <div class="memory-empty">
-              Register projects so Speculative Dev can read planning docs (STATUS.md, ROADMAP, docs/planning, docs/cards) and propose the next unblocked work when a repo has no recent chat.
+              Register projects so Speculative Dev can scan planning docs (STATUS, ROADMAP, HANDOFF, gap/parity docs, checklists), project laws, cross-review debt, and AST graph hotspots to propose unblocked work when a repo has no recent chat.
             </div>
             <div id="projects-discover-row" class="project-discover-row" aria-label="Quick-add local repositories"></div>
             <form id="project-register-form" class="project-register-form">
@@ -1984,7 +1984,7 @@
           <ul class="hiw-bullets">
             <li><strong>Session transcripts:</strong> Reads recent IDE and CLI chats from local brain folders, automatically ignoring subagents and internal self-sessions.</li>
             <li><strong>Live git topology:</strong> Inspects active branches, linked worktrees, unmerged feature diffs, uncommitted WIP files, recently changed code without matching tests, and in-repo TODO/FIXME markers.</li>
-            <li><strong>Watched project backlogs:</strong> For opt-in repos under <strong>Settings &rarr; Projects &amp; backlog</strong> with no recent chat (or when the inbox is low), reads planning docs (STATUS.md, ROADMAP, docs/planning, docs/cards) into a hash-cached dependency register and backfills top unblocked deliverables.</li>
+            <li><strong>Watched project backlogs &amp; ambient sources:</strong> For opt-in repos under <strong>Settings &rarr; Projects &amp; backlog</strong> with no recent chat (or when the inbox is low), scans planning docs, open checklists, project laws (AGENTS/DESIGN/RATERS), cross-review debt, cross-repo milestones, and read-only AST graph hotspots into a hash-cached dependency register.</li>
             <li><strong>Triggers &amp; timer:</strong> Stop hooks record chats immediately while ambient scans batch settled transcripts on a calm <span id="hiw-cooldown-min">15</span>-minute timer (polling every <span id="hiw-poll-sec">20</span>s, configurable under <strong>Settings &rarr; Budget &amp; calibration</strong>). <strong>Scan now</strong> runs immediately and reuses existing scores.</li>
             <li><strong>Local privacy scrub:</strong> Common API keys and auth tokens are redacted before any digest is sent for ideation or scoring.</li>
           </ul>
@@ -2560,6 +2560,15 @@
         const unblocks = Number(proposal.unblocksCount || 0);
         return unblocks > 0 ? `roadmap · unblocks ${unblocks}` : 'roadmap · unblocked';
       }
+      if (proposal.angle === 'structural_health') {
+        return 'AST · structural';
+      }
+      if (proposal.angle === 'review_debt') {
+        return 'review debt';
+      }
+      if (proposal.angle === 'cross_repo_synergy') {
+        return 'cross-repo';
+      }
       if (proposal.angle === 'cross_session_pattern' || proposal.sourceKind === 'cross_session_synthesis') {
         return count >= 2 ? `cross-session (${count} chats)` : 'cross-session';
       }
@@ -2586,6 +2595,8 @@
       if (
         proposal.branchContext ||
         proposal.sourceDoc ||
+        proposal.astBlastRadius?.summary ||
+        proposal.targetedTestCommand ||
         Number(proposal.unblocksCount || 0) > 0 ||
         (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0)
       ) {
@@ -2594,6 +2605,12 @@
         if (proposal.sourceDoc) ctxParts.push(`Roadmap: ${proposal.sourceDoc}`);
         if (Number(proposal.unblocksCount || 0) > 0) {
           ctxParts.push(`Unblocks ${proposal.unblocksCount} downstream`);
+        }
+        if (proposal.astBlastRadius?.summary) {
+          ctxParts.push(`AST blast: ${proposal.astBlastRadius.summary}`);
+        }
+        if (proposal.targetedTestCommand) {
+          ctxParts.push(`Targeted test: ${proposal.targetedTestCommand}`);
         }
         if (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0) {
           ctxParts.push(`Sessions: ${proposal.linkedSessionIds.join(', ')}`);
@@ -3074,6 +3091,10 @@
       }
       if (item.source === 'manual') {
         tags.push(el('span', { className: 'pill unscored', textContent: 'manual' }));
+      } else if (item.source === 'ast') {
+        tags.push(el('span', { className: 'pill unscored', textContent: 'AST' }));
+      } else if (item.source === 'review') {
+        tags.push(el('span', { className: 'pill unscored', textContent: 'review' }));
       }
 
       const isDone = item.status === 'done';
@@ -3193,10 +3214,14 @@
       if (quickCandidates.length > 0) {
         projectsDiscoverRow.append(el('span', { className: 'mono hiw-muted', textContent: 'Quick add:' }));
         for (const cand of quickCandidates) {
+          const tags = [
+            cand.hasPlanningDocs ? 'docs' : '',
+            cand.hasAstGraph ? 'AST' : '',
+          ].filter(Boolean);
           const btn = el('button', {
             type: 'button',
             className: 'pref-chip',
-            textContent: `+ ${cand.repoName}${cand.hasPlanningDocs ? ' (docs)' : ''}`,
+            textContent: `+ ${cand.repoName}${tags.length ? ` (${tags.join(', ')})` : ''}`,
             title: `Watch ${cand.repoPath}`,
           });
           btn.addEventListener('click', async () => {
@@ -3260,7 +3285,12 @@
           try {
             const res = await postJson('/api/projects/sync', { repoPath: repo.repoPath, force: true });
             if (res.view) renderView(res.view);
-            showFeedback(`Synced ${repo.repoName} (${res.items?.length ?? 0} backlog items)`);
+            showFeedback(
+              res.partial
+                ? `Loaded ${res.items?.length ?? 0} manifest items for ${repo.repoName} (markdown doc scan fell back).`
+                : `Synced ${repo.repoName} (${res.items?.length ?? 0} backlog items)`,
+              Boolean(res.partial),
+            );
           } catch (err) {
             showFeedback(err.message || `Failed to sync ${repo.repoName}`, true);
           } finally {
@@ -3305,13 +3335,38 @@
           ]),
         ];
 
+        if (repo.ambientSummary) {
+          const s = repo.ambientSummary;
+          const srcParts = [];
+          if (s.docsCount > 0) srcParts.push(`${s.docsCount} doc${s.docsCount === 1 ? '' : 's'}`);
+          if (s.openChecklistsCount > 0) srcParts.push(`${s.openChecklistsCount} checklist${s.openChecklistsCount === 1 ? '' : 's'}`);
+          if (s.hasProjectLaws) srcParts.push('laws');
+          if (s.hasAstGraph) {
+            srcParts.push(
+              s.untestedHubsCount > 0 ? `AST (${s.untestedHubsCount} hubs)` : 'AST',
+            );
+          }
+          if (s.reviewDebtCount > 0) srcParts.push(`${s.reviewDebtCount} review note${s.reviewDebtCount === 1 ? '' : 's'}`);
+          if (s.crossRepoLinked) srcParts.push('cross-repo');
+          if (srcParts.length > 0) {
+            cardNodes.push(
+              el('div', {
+                className: 'meta-row mono',
+                textContent: `Sources: ${srcParts.join(' · ')}`,
+              }),
+            );
+          }
+        }
+
         if (repo.lastError && repo.lastStatus !== 'ok') {
           const friendlyErr =
-            repo.lastStatus === 'unconfigured'
-              ? 'Connect a Gemini API key to scan markdown planning docs.'
-              : repo.lastStatus === 'no_docs'
-                ? 'No planning docs found yet. Add manual items below or create docs/STATUS.md.'
-                : 'Could not read planning docs. Click Sync docs to retry.';
+            repo.lastStatus === 'partial'
+              ? 'Loaded manifest items; markdown doc scan failed. Click Sync docs to retry.'
+              : repo.lastStatus === 'unconfigured'
+                ? 'Connect a Gemini API key to scan markdown planning docs.'
+                : repo.lastStatus === 'no_docs'
+                  ? 'No planning docs found yet. Add manual items below or create docs/STATUS.md.'
+                  : 'Could not read planning docs. Click Sync docs to retry.';
           cardNodes.push(
             el('div', {
               className: 'backlog-item-deps',

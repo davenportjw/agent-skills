@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
 import { computeEmpiricalPrior, resolveDecisionsAuth } from './decisions-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -287,6 +288,7 @@ function slugifyBacklogKey(raw) {
 }
 
 const VALID_BACKLOG_STATUSES = new Set(['todo', 'in_progress', 'done', 'dismissed']);
+const VALID_BACKLOG_SOURCES = new Set(['manual', 'doc', 'ast', 'review']);
 
 export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new Date().toISOString()) {
   if (!raw || typeof raw !== 'object') return null;
@@ -327,7 +329,7 @@ export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new 
     priority,
     status,
     pinned: Boolean(raw.pinned),
-    source: raw.source === 'manual' ? 'manual' : 'doc',
+    source: VALID_BACKLOG_SOURCES.has(raw.source) ? raw.source : 'doc',
     createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : fallbackIso,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : fallbackIso,
   };
@@ -362,6 +364,10 @@ export function normalizeBacklogState(raw = {}) {
       sourceHash: typeof entry.sourceHash === 'string' ? entry.sourceHash : '',
       lastStatus: typeof entry.lastStatus === 'string' && entry.lastStatus ? entry.lastStatus : 'idle',
       lastError: typeof entry.lastError === 'string' ? entry.lastError : '',
+      ambientSummary:
+        entry.ambientSummary && typeof entry.ambientSummary === 'object' && !Array.isArray(entry.ambientSummary)
+          ? entry.ambientSummary
+          : null,
       items,
     };
   }
@@ -566,6 +572,7 @@ export function loadConfig(options = {}) {
     preferences: normalizePreferences({ ...(defaults.preferences || {}), ...(user.preferences || {}) }),
     memory: { ...(defaults.memory || {}), ...(user.memory || {}) },
     backlog: normalizeBacklogConfig({ ...(defaults.backlog || {}), ...(user.backlog || {}) }),
+    ambientContext: { ...(defaults.ambientContext || {}), ...(user.ambientContext || {}) },
   };
 }
 
@@ -582,6 +589,7 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     preferences: { ...(current.preferences || {}), ...(patch.preferences || {}) },
     memory: { ...(current.memory || {}), ...(patch.memory || {}) },
     backlog: { ...(current.backlog || {}), ...(patch.backlog || {}) },
+    ambientContext: { ...(current.ambientContext || {}), ...(patch.ambientContext || {}) },
   };
   writeJsonAtomic(userConfigPath, next);
   return next;
@@ -868,6 +876,15 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         ...(Number.isFinite(Number(item.unblocksCount)) && Number(item.unblocksCount) > 0
           ? { unblocksCount: Math.round(Number(item.unblocksCount)) }
           : {}),
+        ...(item.astBlastRadius && typeof item.astBlastRadius === 'object'
+          ? { astBlastRadius: item.astBlastRadius }
+          : {}),
+        ...(item.targetedTestCommand && isSafeTargetedTestCommand(item.targetedTestCommand)
+          ? { targetedTestCommand: item.targetedTestCommand }
+          : {}),
+        ...(Array.isArray(item.astSymbols) && item.astSymbols.length > 0
+          ? { astSymbols: item.astSymbols }
+          : {}),
         decision: preserveScored ? existing.decision : item.decision || existing.decision,
         decisionStatus: preserveScored
           ? existing.decisionStatus
@@ -879,6 +896,9 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
       if (item.angle && !item.branchContext) {
         delete merged.branchContext;
       }
+      if (merged.targetedTestCommand && !isSafeTargetedTestCommand(merged.targetedTestCommand)) {
+        delete merged.targetedTestCommand;
+      }
     } else {
       merged = {
         ...item,
@@ -886,6 +906,9 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      if (merged.targetedTestCommand && !isSafeTargetedTestCommand(merged.targetedTestCommand)) {
+        delete merged.targetedTestCommand;
+      }
     }
     byFingerprint.set(item.fingerprint, merged);
   }
@@ -1551,7 +1574,9 @@ export function applySyncedBacklogItems(state, repoPath, repoName, rawItems = []
 
   for (const raw of Array.isArray(rawItems) ? rawItems : []) {
     if (syncedDocItems.length >= slotsLeft) break;
-    const candidate = normalizeBacklogItem({ ...raw, source: 'doc', pinned: false }, abs, nowIso);
+    const itemSource =
+      raw && (raw.source === 'ast' || raw.source === 'review') ? raw.source : 'doc';
+    const candidate = normalizeBacklogItem({ ...raw, source: itemSource, pinned: false }, abs, nowIso);
     if (!candidate) continue;
     const kLower = candidate.key.toLowerCase();
     const tLower = candidate.title.toLowerCase();
@@ -1593,6 +1618,10 @@ export function applySyncedBacklogItems(state, repoPath, repoName, rawItems = []
     sourceHash: typeof options.sourceHash === 'string' ? options.sourceHash : entry.sourceHash,
     lastStatus: options.status || 'ok',
     lastError: options.error || '',
+    ambientSummary:
+      options.ambientSummary && typeof options.ambientSummary === 'object'
+        ? options.ambientSummary
+        : entry.ambientSummary || null,
     items: [...pinnedItems, ...syncedDocItems, ...retainedDone].slice(0, maxItems),
   };
 
@@ -1749,18 +1778,25 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
   const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
   const preferences = normalizePreferences(config.preferences || {});
-  const activeProposals = state.proposals.filter((p) => {
-    if (!['proposed', 'building', 'ready_branch'].includes(p.status)) return false;
-    if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;
-    return true;
-  });
-  const allStaleProposals = state.proposals.filter(
-    (p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos),
-  );
+  const sanitizeProposalForView = (p) =>
+    p && p.targetedTestCommand && !isSafeTargetedTestCommand(p.targetedTestCommand)
+      ? { ...p, targetedTestCommand: '' }
+      : p;
+  const activeProposals = state.proposals
+    .filter((p) => {
+      if (!['proposed', 'building', 'ready_branch'].includes(p.status)) return false;
+      if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;
+      return true;
+    })
+    .map(sanitizeProposalForView);
+  const allStaleProposals = state.proposals
+    .filter((p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos))
+    .map(sanitizeProposalForView);
   const staleProposals = allStaleProposals.slice(0, 20);
   const resolvedProposals = state.proposals
     .filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status))
-    .slice(0, 15);
+    .slice(0, 15)
+    .map(sanitizeProposalForView);
   const linkedSessionIds = new Set();
   for (const p of state.proposals) {
     if (p.sourceSessionId) linkedSessionIds.add(p.sourceSessionId);
@@ -1817,6 +1853,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       sourceHash: stored.sourceHash,
       lastStatus: stored.lastStatus,
       lastError: stored.lastError,
+      ambientSummary: stored.ambientSummary || null,
       counts: evaluated.counts,
       items: evaluated.items,
     };
@@ -1879,6 +1916,13 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       readyTotal: backlogReadyTotal,
       blockedTotal: backlogBlockedTotal,
       registeredRepos: registeredBacklogRepos,
+    },
+    ambientContext: {
+      smartDocs: config.ambientContext?.smartDocs !== false,
+      projectLaws: config.ambientContext?.projectLaws !== false,
+      reviewDebt: config.ambientContext?.reviewDebt !== false,
+      astGraph: config.ambientContext?.astGraph !== false,
+      crossRepo: config.ambientContext?.crossRepo !== false,
     },
     knownRepos,
     calibration: prior,

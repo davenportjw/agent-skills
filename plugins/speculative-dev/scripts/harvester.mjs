@@ -1117,6 +1117,14 @@ export function makeCandidate(input) {
     ...(Number.isFinite(Number(input.unblocksCount)) && Number(input.unblocksCount) > 0
       ? { unblocksCount: Math.round(Number(input.unblocksCount)) }
       : {}),
+    ...(input.astBlastRadius && typeof input.astBlastRadius === 'object'
+      ? { astBlastRadius: input.astBlastRadius }
+      : {}),
+    ...(input.targetedTestCommand ? { targetedTestCommand: input.targetedTestCommand } : {}),
+    ...(Array.isArray(input.astSymbols) && input.astSymbols.length > 0
+      ? { astSymbols: input.astSymbols.slice(0, 6) }
+      : {}),
+    ...(input.projectLawsDigest ? { projectLawsDigest: input.projectLawsDigest } : {}),
   };
 }
 
@@ -1204,6 +1212,7 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
         '.speculative/backlog.json',
         'docs/STATUS.md',
         'ROADMAP.md',
+        'HANDOFF.md',
         'docs/ROADMAP.md',
         'docs/SWARM_PLAN.md',
         'TODO.md',
@@ -1211,12 +1220,15 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
         'BACKLOG.md',
         'docs/planning',
         'docs/cards',
+        'docs/design',
+        'docs/gameplay_design.md',
       ]) {
         if (fs.existsSync(path.join(primary, rel))) {
           hasPlanningDocs = true;
           break;
         }
       }
+      const hasAstGraph = fs.existsSync(path.join(primary, '.ast-graph', 'ast.db'));
       discovered.push({
         repoPath: primary,
         repoName,
@@ -1224,6 +1236,7 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
         lastCommitAt: lastCommitTs > 0 ? new Date(lastCommitTs).toISOString() : null,
         lastCommitMs: lastCommitTs,
         hasPlanningDocs,
+        hasAstGraph,
         registered: registeredSet.has(primary),
         ignored: ignoreSet.has(repoName.toLowerCase()),
       });
@@ -1235,11 +1248,13 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
     .slice(0, maxRepos);
 }
 
-const PRIORITY_ROADMAP_FILES = [
+const PRIORITY_ROADMAP_FILES = new Set([
   'docs/STATUS.md',
   'STATUS.md',
   'ROADMAP.md',
   'docs/ROADMAP.md',
+  'HANDOFF.md',
+  'docs/HANDOFF.md',
   'BACKLOG.md',
   'docs/BACKLOG.md',
   'TASKS.md',
@@ -1249,45 +1264,111 @@ const PRIORITY_ROADMAP_FILES = [
   'docs/SWARM_PLAN.md',
   'docs/PLAN.md',
   'docs/TODO.md',
+]);
+
+const PROJECT_LAW_FILES = [
+  'AGENTS.md',
+  'CLAUDE.md',
+  'DESIGN.md',
+  'RATERS.md',
+  'docs/RATERS.md',
+  'docs/UI_DESIGN_SYSTEM.md',
 ];
 
-const SECONDARY_ROADMAP_DIRS = ['docs/planning', 'docs/cards', 'docs/swarms'];
+const PROJECT_LAW_SET = new Set(PROJECT_LAW_FILES.map((f) => f.toLowerCase()));
 
-/**
- * Collects high-signal roadmap, status, and planning docs (plus optional
- * `.speculative/backlog.json` manifest) from a repository within a strict
- * byte budget so LLM dependency extraction stays grounded and low-cost.
- */
-export function collectRepoRoadmapDocs(repoPath, options = {}) {
-  const primary = repoPath ? resolvePrimaryRepoRoot(findGitRootFast(repoPath) || repoPath) : '';
-  const repoName = primary ? path.basename(primary) : '';
-  const maxFiles = Math.max(1, Math.min(12, Number(options.maxFiles ?? 8)));
-  const maxTotalChars = Math.max(2000, Math.min(28000, Number(options.maxTotalChars ?? 14000)));
-  const maxCharsPerFile = Math.max(1000, Math.min(8000, Number(options.maxCharsPerFile ?? 4200)));
+const DOC_SIGNAL_KEYWORD_RE =
+  /(?:roadmap|plan|gap|parity|handoff|status|spike|track|critique|audit|checklist|backlog|todo|task|spec|design|rfc|validation|cleanup|brief|next|entitlement|gameplay|swarm|cards?)/i;
 
-  if (!primary || !fs.existsSync(primary)) {
-    return { repoPath: primary, repoName, files: [], manifestItems: [], docHash: '', totalChars: 0 };
-  }
+const DOC_CONTENT_SIGNAL_RE =
+  /(?:^\s*[-*]\s*\[\s\]\s+|(?:^|\n)#{1,4}\s+[^\n]*(?:next|queued|remaining|unscheduled|gap|blocked|todo|follow[- ]?up|roadmap|parity|open issues?))/im;
 
+const SKIP_SCAN_DIRS = new Set([
+  '.git',
+  '.worktrees',
+  '.cross-reviews',
+  '.ast-graph',
+  '.intent-graph',
+  '.pytest_cache',
+  'node_modules',
+  'dist',
+  'dist-release',
+  'build',
+  'target',
+  'coverage',
+  'archive',
+  'history',
+  'drafts',
+  'vendor',
+  'content',
+]);
+
+function makeSafeRepoContainmentCheck(primary) {
   let repoRealPath = primary;
   try {
     repoRealPath = fs.realpathSync(primary);
   } catch {
     repoRealPath = primary;
   }
-  const isInsideRepoSafe = (absPath) => {
+  return (absPath) => {
     try {
-      const lst = fs.lstatSync(absPath);
-      if (lst.isSymbolicLink()) {
-        const real = fs.realpathSync(absPath);
-        return real.startsWith(repoRealPath + path.sep);
-      }
+      fs.lstatSync(absPath);
       const real = fs.realpathSync(absPath);
       return real.startsWith(repoRealPath + path.sep);
     } catch {
       return false;
     }
   };
+}
+
+function extractOpenChecklistsFromText(text, relPath, maxPerFile = 6) {
+  const out = [];
+  const lines = String(text || '').split('\n');
+  let inFence = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/^\s*[-*]\s*\[\s\]\s+(.+)$/);
+    if (!m) continue;
+    const itemText = cleanSnippet(m[1]).slice(0, 160);
+    if (itemText.length < 5) continue;
+    out.push({ relPath, line: i + 1, text: itemText });
+    if (out.length >= maxPerFile) break;
+  }
+  return out;
+}
+
+/**
+ * Smartly discovers high-signal roadmap, status, handoff, gap-analysis, spike,
+ * design, and open-checklist docs across root + `docs/**` (up to depth 3) +
+ * `artifacts/**` (reports), plus optional `.speculative/backlog.json`, within a
+ * strict byte budget and symlink containment guard.
+ */
+export function collectRepoRoadmapDocs(repoPath, options = {}) {
+  const primary = repoPath ? resolvePrimaryRepoRoot(findGitRootFast(repoPath) || repoPath) : '';
+  const repoName = primary ? path.basename(primary) : '';
+  const maxFiles = Math.max(1, Math.min(12, Number(options.maxFiles ?? 10)));
+  const maxTotalChars = Math.max(2000, Math.min(30000, Number(options.maxTotalChars ?? 16000)));
+  const maxCharsPerFile = Math.max(1000, Math.min(8000, Number(options.maxCharsPerFile ?? 4000)));
+  const smartDocs = options.smartDocs !== false;
+
+  if (!primary || !fs.existsSync(primary)) {
+    return {
+      repoPath: primary,
+      repoName,
+      files: [],
+      manifestItems: [],
+      openChecklists: [],
+      docHash: '',
+      totalChars: 0,
+    };
+  }
+
+  const isInsideRepoSafe = makeSafeRepoContainmentCheck(primary);
 
   // 1. Optional explicit repo-local backlog manifest `.speculative/backlog.json`
   const manifestItems = [];
@@ -1318,82 +1399,129 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
     }
   }
 
-  // 2. Collect prioritized planning/roadmap markdown files (blocking symlinks outside repo root)
-  const candidateFiles = [];
+  // 2. Discover candidate markdown docs safely across root + docs/** (depth <= 3) + artifacts/** (depth <= 2)
+  const discovered = [];
   const seenRel = new Set();
+  const nowMs = Date.now();
+  const fourteenDaysMs = 14 * 24 * 3600 * 1000;
 
-  for (const rel of PRIORITY_ROADMAP_FILES) {
-    const abs = path.join(primary, rel);
-    if (!fs.existsSync(abs) || !isInsideRepoSafe(abs)) continue;
+  const considerFile = (relPath, absPath) => {
+    const normRel = relPath.replace(/\\/g, '/');
+    if (seenRel.has(normRel)) return;
+    if (PROJECT_LAW_SET.has(normRel.toLowerCase())) return;
+    if (!isInsideRepoSafe(absPath)) return;
+    let st;
     try {
-      const st = fs.statSync(abs);
-      if (!st.isFile() || st.size === 0) continue;
-      seenRel.add(rel);
-      candidateFiles.push({ relPath: rel, absPath: abs, mtimeMs: st.mtimeMs, tier: 1 });
+      st = fs.statSync(absPath);
+      if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return;
     } catch {
-      // ignore
+      return;
     }
+    const baseName = path.basename(normRel);
+    const isPriorityExact = PRIORITY_ROADMAP_FILES.has(normRel);
+    const isLegacyPlanningDir = /^docs\/(?:planning|cards)\/[^/]+\.md$/i.test(normRel);
+    const matchesKeyword = DOC_SIGNAL_KEYWORD_RE.test(normRel);
+    const isReadme = baseName.toLowerCase() === 'readme.md';
+    if (!smartDocs && !isPriorityExact && !isLegacyPlanningDir) {
+      return;
+    }
+    let raw = '';
+    try {
+      raw = fs.readFileSync(absPath, 'utf8').replace(/\r\n/g, '\n').trim();
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    const checklists = extractOpenChecklistsFromText(raw, normRel, 6);
+    const hasContentSignal = DOC_CONTENT_SIGNAL_RE.test(raw);
+    if (!isPriorityExact && !isLegacyPlanningDir && !matchesKeyword && checklists.length === 0 && !hasContentSignal) {
+      return;
+    }
+    let score = 0;
+    if (isPriorityExact) score += 100;
+    if (normRel.toLowerCase().includes('status') || normRel.toLowerCase().includes('roadmap')) score += 45;
+    if (normRel.toLowerCase().includes('handoff') || normRel.toLowerCase().includes('gap') || normRel.toLowerCase().includes('parity')) score += 40;
+    if (matchesKeyword) score += 25;
+    if (checklists.length > 0) score += 20 + Math.min(15, checklists.length * 3);
+    if (hasContentSignal) score += 12;
+    if (isReadme) score -= 35;
+    if (nowMs - st.mtimeMs <= fourteenDaysMs) score += 15;
+    seenRel.add(normRel);
+    discovered.push({
+      relPath: normRel,
+      mtimeMs: st.mtimeMs,
+      score,
+      raw,
+      checklists,
+    });
+  };
+
+  // Root-level markdown files
+  try {
+    for (const entry of fs.readdirSync(primary, { withFileTypes: true })) {
+      if (!entry.name.toLowerCase().endsWith('.md')) continue;
+      considerFile(entry.name, path.join(primary, entry.name));
+    }
+  } catch {
+    // ignore
   }
 
-  const secondary = [];
-  for (const relDir of SECONDARY_ROADMAP_DIRS) {
+  // Recursive bounded walk of `docs/` (depth <= 3) and `artifacts/` (depth <= 2)
+  const walkDocs = (relDir, maxDepth, depth = 0) => {
+    if (depth > maxDepth) return;
     const absDir = path.join(primary, relDir);
-    if (!fs.existsSync(absDir) || !isInsideRepoSafe(absDir)) continue;
+    if (!fs.existsSync(absDir) || !isInsideRepoSafe(absDir)) return;
     let entries;
     try {
       entries = fs.readdirSync(absDir, { withFileTypes: true });
     } catch {
-      continue;
+      return;
     }
     for (const entry of entries) {
-      if (!entry.name.toLowerCase().endsWith('.md')) continue;
-      const rel = `${relDir}/${entry.name}`;
-      if (seenRel.has(rel)) continue;
-      const abs = path.join(absDir, entry.name);
-      if (!isInsideRepoSafe(abs)) continue;
-      try {
-        const st = fs.statSync(abs);
-        if (!st.isFile() || st.size === 0) continue;
-        seenRel.add(rel);
-        const isReadme = entry.name.toLowerCase() === 'readme.md';
-        secondary.push({ relPath: rel, absPath: abs, mtimeMs: st.mtimeMs, tier: isReadme ? 3 : 2 });
-      } catch {
-        // ignore
+      if (entry.name.startsWith('.')) continue;
+      const childRel = `${relDir}/${entry.name}`;
+      const childAbs = path.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_SCAN_DIRS.has(entry.name.toLowerCase())) continue;
+        walkDocs(childRel, maxDepth, depth + 1);
+      } else if (entry.name.toLowerCase().endsWith('.md')) {
+        considerFile(childRel, childAbs);
       }
     }
-  }
-  secondary.sort((a, b) => a.tier - b.tier || b.mtimeMs - a.mtimeMs);
+  };
+  walkDocs('docs', 3);
+  if (smartDocs) walkDocs('artifacts', 2);
 
-  const ordered = [...candidateFiles, ...secondary].slice(0, maxFiles);
+  discovered.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+
   const files = [];
+  const openChecklists = [];
   const hashParts = manifestHashPart ? [manifestHashPart] : [];
   let totalChars = 0;
 
-  for (const entry of ordered) {
-    if (totalChars >= maxTotalChars) break;
-    let raw = '';
-    try {
-      raw = fs.readFileSync(entry.absPath, 'utf8');
-    } catch {
-      continue;
+  for (const entry of discovered) {
+    for (const chk of entry.checklists) {
+      if (openChecklists.length < 18) openChecklists.push(chk);
     }
-    const trimmed = raw.replace(/\r\n/g, '\n').trim();
-    if (!trimmed) continue;
+  }
+
+  for (const entry of discovered.slice(0, maxFiles)) {
+    if (totalChars >= maxTotalChars) break;
     const budgetLeft = maxTotalChars - totalChars;
     const limit = Math.min(maxCharsPerFile, budgetLeft);
-    let excerpt = trimmed;
+    let excerpt = entry.raw;
     if (excerpt.length > limit) {
-      // Keep top 75% (status tables / active sections) + bottom 25% (queued/next items)
       const headLen = Math.floor(limit * 0.72);
       const tailLen = Math.max(200, limit - headLen - 28);
-      excerpt = `${trimmed.slice(0, headLen).trimEnd()}\n\n... [middle omitted] ...\n\n${trimmed.slice(-tailLen).trimStart()}`;
+      excerpt = `${entry.raw.slice(0, headLen).trimEnd()}\n\n... [middle omitted] ...\n\n${entry.raw.slice(-tailLen).trimStart()}`;
     }
     totalChars += excerpt.length;
-    const contentDigest = crypto.createHash('sha1').update(trimmed).digest('hex').slice(0, 12);
+    const contentDigest = crypto.createHash('sha1').update(entry.raw).digest('hex').slice(0, 12);
     hashParts.push(`${entry.relPath}:${contentDigest}`);
     files.push({
       relPath: entry.relPath,
       mtimeMs: entry.mtimeMs,
+      score: entry.score,
       excerpt,
     });
   }
@@ -1408,9 +1536,270 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
     repoName,
     files,
     manifestItems,
+    openChecklists,
     docHash,
     totalChars,
   };
+}
+
+/**
+ * Extracts a compact Project Laws & Rater Constraints digest from `AGENTS.md`,
+ * `DESIGN.md`, `RATERS.md`, and `docs/UI_DESIGN_SYSTEM.md` (symlink-safe, strictly bounded).
+ */
+export function collectRepoProjectLaws(repoPath, options = {}) {
+  const primary = repoPath ? resolvePrimaryRepoRoot(findGitRootFast(repoPath) || repoPath) : '';
+  if (!primary || !fs.existsSync(primary)) {
+    return { files: [], digest: '', lawsHash: '' };
+  }
+  const maxTotalChars = Math.max(600, Math.min(6000, Number(options.maxTotalChars ?? 2600)));
+  const isInsideRepoSafe = makeSafeRepoContainmentCheck(primary);
+  const files = [];
+  const chunks = [];
+  const hashParts = [];
+  let usedChars = 0;
+
+  for (const rel of PROJECT_LAW_FILES) {
+    if (usedChars >= maxTotalChars) break;
+    const abs = path.join(primary, rel);
+    if (!fs.existsSync(abs) || !isInsideRepoSafe(abs)) continue;
+    let raw = '';
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+      raw = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n').trim();
+    } catch {
+      continue;
+    }
+    if (!raw) continue;
+    // Extract headings + bullet/numbered rule lines for maximum rule density
+    const ruleLines = [];
+    let inFence = false;
+    for (const line of raw.split('\n')) {
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^#{1,3}\s+/.test(trimmed) || /^[-*]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
+        ruleLines.push(trimmed.slice(0, 220));
+      }
+      if (ruleLines.length >= 28) break;
+    }
+    const perFileBudget = Math.min(1100, maxTotalChars - usedChars);
+    const compact = (ruleLines.length > 0 ? ruleLines.join('\n') : raw).slice(0, perFileBudget).trim();
+    if (!compact) continue;
+    files.push(rel);
+    chunks.push(`[${rel}]\n${compact}`);
+    usedChars += compact.length;
+    hashParts.push(`${rel}:${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 12)}`);
+  }
+
+  const digest = chunks.join('\n\n').slice(0, maxTotalChars);
+  const lawsHash =
+    hashParts.length > 0
+      ? crypto.createHash('sha1').update(hashParts.join('\n')).digest('hex').slice(0, 16)
+      : '';
+  return { files, digest, lawsHash };
+}
+
+const NON_ACTIONABLE_REVIEW_NOTE_RE =
+  /(?:\bsafari\b.*(?:not verified|not tested|not checked)|(?:not checked|not verified|not tested)[^.]*\bsafari\b|\ball worked\b.*\bno xss\b|\balready worked this way before\b|^i did(?:n't| not) run\b)/i;
+
+function parseReviewMarkdownSection(md, sectionHeading) {
+  const re = new RegExp(`^##\\s+${sectionHeading}\\s*$`, 'im');
+  const match = md.match(re);
+  if (!match || match.index === undefined) return [];
+  const rest = md.slice(match.index + match[0].length);
+  const nextHeading = rest.search(/^##\s+/m);
+  const block = nextHeading >= 0 ? rest.slice(0, nextHeading) : rest;
+  const items = [];
+  for (const line of block.split('\n')) {
+    const m = line.match(/^\s*[-*]\s+(.+)$/);
+    if (!m) continue;
+    const text = cleanSnippet(m[1]).slice(0, 220);
+    if (!text || text.length < 10) continue;
+    if (/^none\.?$/i.test(text) || /^n\/a\.?$/i.test(text)) continue;
+    if (NON_ACTIONABLE_REVIEW_NOTE_RE.test(text)) continue;
+    items.push(text);
+    if (items.length >= 6) break;
+  }
+  return items;
+}
+
+/**
+ * Harvests unresolved `Non-Blocking Notes` and `Unverified Gaps` from recent
+ * `.cross-reviews/runs/<review_id>/review.md` artifacts inside a repository.
+ */
+export function collectRepoReviewDebt(repoPath, options = {}) {
+  const primary = repoPath ? resolvePrimaryRepoRoot(findGitRootFast(repoPath) || repoPath) : '';
+  if (!primary || !fs.existsSync(primary)) {
+    return { items: [], reviewDebtHash: '' };
+  }
+  const runsDir = path.join(primary, '.cross-reviews', 'runs');
+  const isInsideRepoSafe = makeSafeRepoContainmentCheck(primary);
+  if (!fs.existsSync(runsDir) || !isInsideRepoSafe(runsDir)) {
+    return { items: [], reviewDebtHash: '' };
+  }
+
+  const maxRuns = Math.max(1, Math.min(6, Number(options.maxRuns ?? 3)));
+  const maxItems = Math.max(1, Math.min(16, Number(options.maxItems ?? 10)));
+  const maxAgeMs = Math.max(1, Number(options.maxAgeDays ?? 30)) * 24 * 3600 * 1000;
+  const nowMs = options.now instanceof Date ? options.now.getTime() : Date.now();
+
+  let runEntries = [];
+  try {
+    for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const reviewFile = path.join(runsDir, entry.name, 'review.md');
+      if (!fs.existsSync(reviewFile) || !isInsideRepoSafe(reviewFile)) continue;
+      try {
+        const st = fs.statSync(reviewFile);
+        if (!st.isFile() || st.size === 0 || nowMs - st.mtimeMs > maxAgeMs) continue;
+        runEntries.push({ reviewId: entry.name, reviewFile, mtimeMs: st.mtimeMs });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    return { items: [], reviewDebtHash: '' };
+  }
+
+  runEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const items = [];
+  const seenTexts = new Set();
+  const hashParts = [];
+
+  for (const run of runEntries.slice(0, maxRuns)) {
+    let md = '';
+    try {
+      md = fs.readFileSync(run.reviewFile, 'utf8');
+    } catch {
+      continue;
+    }
+    hashParts.push(`${run.reviewId}:${Math.round(run.mtimeMs)}`);
+    for (const [secName, secKey] of [
+      ['Non-Blocking Notes', 'non_blocking'],
+      ['Unverified Gaps', 'unverified_gap'],
+    ]) {
+      for (const text of parseReviewMarkdownSection(md, secName)) {
+        const norm = text.toLowerCase();
+        if (seenTexts.has(norm)) continue;
+        seenTexts.add(norm);
+        items.push({
+          reviewId: run.reviewId,
+          section: secKey,
+          text,
+          at: new Date(run.mtimeMs).toISOString(),
+        });
+        if (items.length >= maxItems) break;
+      }
+      if (items.length >= maxItems) break;
+    }
+    if (items.length >= maxItems) break;
+  }
+
+  const reviewDebtHash =
+    items.length > 0
+      ? crypto
+          .createHash('sha1')
+          .update(items.map((i) => `${i.reviewId}:${i.section}:${i.text}`).join('\n'))
+          .digest('hex')
+          .slice(0, 16)
+      : '';
+  return { items, reviewDebtHash };
+}
+
+/**
+ * Builds a compact read-only cross-repo milestone digest across watched and active
+ * sibling repos so ambient scans can spot natural cross-repo follow-ups (for example,
+ * connecting a shipped milestone in `turflight` or `agent-skills` to `davenporter-site`'s
+ * content plan or `turflight-installer`).
+ */
+export function buildCrossRepoContext(repoPaths = [], options = {}) {
+  const uniquePaths = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(repoPaths) ? repoPaths : []) {
+    if (!raw || typeof raw !== 'string') continue;
+    const primary = resolvePrimaryRepoRoot(findGitRootFast(raw) || raw);
+    if (!primary || seen.has(primary) || !fs.existsSync(path.join(primary, '.git'))) continue;
+    seen.add(primary);
+    uniquePaths.push(primary);
+    if (uniquePaths.length >= 8) break;
+  }
+  if (uniquePaths.length < 2) {
+    return { repos: [], crossRepoHash: '' };
+  }
+
+  const backlogRepos = options.backlogRepos || {};
+  const repos = [];
+  const hashParts = [];
+
+  for (const rp of uniquePaths) {
+    const repoName = path.basename(rp);
+    let recentShipped = [];
+    try {
+      const rawLog = execFileSync(
+        'git',
+        ['-C', rp, 'log', '--no-merges', '--since=14 days ago', '-n', '6', '--format=%h %s'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500 },
+      ).trim();
+      if (rawLog) {
+        recentShipped = rawLog
+          .split('\n')
+          .map((l) => l.trim().slice(0, 120))
+          .filter(Boolean);
+      }
+    } catch {
+      recentShipped = [];
+    }
+
+    let purpose = '';
+    const readmePath = path.join(rp, 'README.md');
+    const isInside = makeSafeRepoContainmentCheck(rp);
+    if (fs.existsSync(readmePath) && isInside(readmePath)) {
+      try {
+        const lines = fs
+          .readFileSync(readmePath, 'utf8')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('![') && !l.startsWith('[!'));
+        purpose = cleanSnippet(lines.slice(0, 2).join(' - ')).slice(0, 160);
+      } catch {
+        purpose = '';
+      }
+    }
+
+    const doneBacklog = Array.isArray(backlogRepos[rp]?.items)
+      ? backlogRepos[rp].items
+          .filter((i) => i.status === 'done')
+          .slice(0, 4)
+          .map((i) => i.title)
+      : [];
+
+    const hasContentPlan =
+      fs.existsSync(path.join(rp, 'docs', 'planning', 'content_plan.md')) ||
+      fs.existsSync(path.join(rp, 'content', 'essays'));
+
+    if (recentShipped.length > 0 || doneBacklog.length > 0 || hasContentPlan) {
+      repos.push({
+        repoPath: rp,
+        repoName,
+        purpose,
+        recentShipped,
+        doneBacklog,
+        hasContentPlan,
+      });
+      hashParts.push(`${repoName}:${recentShipped[0] || ''}:${doneBacklog.join(',')}`);
+    }
+  }
+
+  const crossRepoHash =
+    repos.length >= 2
+      ? crypto.createHash('sha1').update(hashParts.sort().join('\n')).digest('hex').slice(0, 16)
+      : '';
+  return { repos: repos.length >= 2 ? repos : [], crossRepoHash };
 }
 
 function relativeFiles(files, repoPath) {

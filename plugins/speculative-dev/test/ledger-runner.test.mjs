@@ -16,6 +16,7 @@ import {
   readState,
   restoreStaleProposal,
   saveUserConfig,
+  upsertProposals,
   writeState,
 } from '../scripts/ledger.mjs';
 import {
@@ -1832,9 +1833,183 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
     const unreg = unregisterBacklogRepo(quietRepo, cfg);
     assert.equal(unreg.ok, true);
     assert.equal(unreg.view.backlog.watchedCount, 0);
+
+    // 3. Partial manifest fallback marks lastStatus='partial' with warning instead of silently caching 'ok'
+    fs.mkdirSync(path.join(quietRepo, '.speculative'), { recursive: true });
+    fs.writeFileSync(
+      path.join(quietRepo, '.speculative', 'backlog.json'),
+      JSON.stringify({ items: [{ key: 'm1', title: 'Manifest item 1', dependsOn: [], priority: 1 }] }),
+    );
+    registerBacklogRepo(quietRepo, cfg);
+    const partialRes = await syncRepoBacklog(quietRepo, {
+      ...cfg,
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: async () => ({
+        ok: false,
+        status: 503,
+        text: async () => JSON.stringify({ error: { message: 'overloaded' } }),
+      }),
+    });
+    assert.equal(partialRes.ok, true);
+    assert.equal(partialRes.partial, true);
+    assert.equal(partialRes.view.backlog.registeredRepos[0].lastStatus, 'partial');
+    assert.ok(partialRes.view.backlog.registeredRepos[0].lastError.length > 0);
+    assert.equal(partialRes.view.backlog.registeredRepos[0].ambientSummary.docsCount >= 1, true);
   } finally {
     fs.rmSync(quietRepo, { recursive: true, force: true });
     fs.rmSync(emptyBrain, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Silent Flush catches an untracked failing test inside a brand-new directory with no root test suite', async () => {
+  // Monorepo-style repo with NO root package.json (detectTestCommand returns ''), only a subpackage
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-untracked-dir-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(repo, 'plugins', 'sub', 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'plugins', 'sub', 'test'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'plugins', 'sub', 'package.json'),
+      JSON.stringify({ name: 'sub', scripts: { test: 'node --test test/*.test.mjs' } }),
+    );
+    fs.writeFileSync(path.join(repo, 'plugins', 'sub', 'scripts', 'core.mjs'), 'export const val = 1;\n');
+    fs.writeFileSync(
+      path.join(repo, 'plugins', 'sub', 'test', 'existing.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('passes', () => { assert.equal(1, 1); });\n",
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init subpackage'], { cwd: repo, stdio: 'ignore' });
+
+    const proposal = makeCandidate({
+      title: 'Add regression tests for core in subpackage',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      files: ['plugins/sub/scripts/core.mjs'],
+      targetedTestCommand: 'node --test plugins/sub/test/existing.test.mjs',
+      evidence: 'Add tests for core',
+    });
+    const state = readState(cfg.statePath);
+    const nextState = upsertProposals(state, [{ ...proposal, status: 'proposed' }]);
+    writeState(nextState, cfg.statePath);
+    const propId = nextState.proposals[0].id;
+
+    const built = await launchSpeculativeBuild(propId, {
+      ...cfg,
+      force: true,
+      dispatchConversation: false,
+    });
+    assert.equal(built.ok, true);
+
+    // Builder adds an UNTRACKED failing test inside a brand-new directory `plugins/sub/test2/`
+    // (without `git status --porcelain -uall`, git collapses this to `?? plugins/sub/test2/`!)
+    fs.mkdirSync(path.join(built.worktreePath, 'plugins', 'sub', 'test2'), { recursive: true });
+    fs.writeFileSync(
+      path.join(built.worktreePath, 'plugins', 'sub', 'test2', 'new.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails', () => { assert.equal(1, 2); });\n",
+    );
+
+    const flushed = flushWorktreeForProposal(propId, cfg);
+    assert.equal(flushed.ok, false, 'Untracked failing test in new directory must fail Silent Flush');
+    assert.equal(flushed.outcome, 'flushed_red');
+    assert.equal(flushed.verification.flushed, true);
+    assert.equal(fs.existsSync(built.worktreePath), false, 'Worktree must be deleted on red flush');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Silent Flush batches >6 new test files and fails closed on unexecutable test paths when no root suite exists', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-batch-failclosed-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(repo, 'plugins', 'sub', 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'plugins', 'sub', 'test'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'plugins', 'sub', 'package.json'),
+      JSON.stringify({ name: 'sub', scripts: { test: 'node --test test/*.test.mjs' } }),
+    );
+    fs.writeFileSync(path.join(repo, 'plugins', 'sub', 'scripts', 'core.mjs'), 'export const val = 1;\n');
+    fs.writeFileSync(
+      path.join(repo, 'plugins', 'sub', 'test', 'existing.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.equal(1, 1); });\n",
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init subpackage'], { cwd: repo, stdio: 'ignore' });
+
+    const makeBuiltProposal = async (title) => {
+      const p = makeCandidate({
+        title,
+        repoPath: repo,
+        repoName: path.basename(repo),
+        files: ['plugins/sub/scripts/core.mjs'],
+        targetedTestCommand: 'node --test plugins/sub/test/existing.test.mjs',
+        evidence: title,
+      });
+      const st = upsertProposals(readState(cfg.statePath), [{ ...p, status: 'proposed' }]);
+      writeState(st, cfg.statePath);
+      const propId = st.proposals.find((x) => x.title === title).id;
+      const built = await launchSpeculativeBuild(propId, {
+        ...cfg,
+        force: true,
+        dispatchConversation: false,
+      });
+      assert.equal(built.ok, true);
+      return { propId, built };
+    };
+
+    // Case 1 (R4 Case G): 6 passing + 1 broken new test file (=7 total > MAX_TARGETED_FILES) -> MUST flush red
+    const { propId: idG, built: builtG } = await makeBuiltProposal('Add 7 subpackage tests with 1 broken');
+    fs.mkdirSync(path.join(builtG.worktreePath, 'plugins', 'sub', 't2'), { recursive: true });
+    for (let i = 1; i <= 6; i += 1) {
+      fs.writeFileSync(
+        path.join(builtG.worktreePath, 'plugins', 'sub', 't2', `pass_${i}.test.mjs`),
+        `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('p${i}', () => { assert.equal(1, 1); });\n`,
+      );
+    }
+    fs.writeFileSync(
+      path.join(builtG.worktreePath, 'plugins', 'sub', 't2', 'broken_7.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('broken', () => { assert.equal(1, 2); });\n",
+    );
+    const resG = flushWorktreeForProposal(idG, cfg);
+    assert.equal(resG.ok, false, '7th broken test file must be executed via batching and flush red');
+    assert.equal(resG.outcome, 'flushed_red');
+    assert.equal(fs.existsSync(builtG.worktreePath), false);
+
+    // Case 2 (control): 7 passing new test files -> MUST pass ready_branch
+    const { propId: idPass, built: builtPass } = await makeBuiltProposal('Add 7 passing subpackage tests');
+    fs.mkdirSync(path.join(builtPass.worktreePath, 'plugins', 'sub', 't3'), { recursive: true });
+    for (let i = 1; i <= 7; i += 1) {
+      fs.writeFileSync(
+        path.join(builtPass.worktreePath, 'plugins', 'sub', 't3', `ok_${i}.test.mjs`),
+        `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok${i}', () => { assert.equal(1, 1); });\n`,
+      );
+    }
+    const resPass = flushWorktreeForProposal(idPass, cfg);
+    assert.equal(resPass.ok, true, 'All 7 passing batched test files should reach ready_branch');
+    assert.equal(resPass.outcome, 'ready_branch');
+
+    // Case 3 (R4 Case D5): broken test inside a directory with spaces -> MUST fail closed (flushed_red)
+    const { propId: idSpace, built: builtSpace } = await makeBuiltProposal('Add test in spaced directory');
+    fs.mkdirSync(path.join(builtSpace.worktreePath, 'plugins', 'sub', 'my tests'), { recursive: true });
+    fs.writeFileSync(
+      path.join(builtSpace.worktreePath, 'plugins', 'sub', 'my tests', 'broken.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('broken', () => { assert.equal(1, 2); });\n",
+    );
+    const resSpace = flushWorktreeForProposal(idSpace, cfg);
+    assert.equal(resSpace.ok, false, 'Unexecutable test path with spaces must fail closed');
+    assert.equal(resSpace.outcome, 'flushed_red');
+    assert.match(resSpace.verification.reason, /failed closed/i);
+    assert.equal(fs.existsSync(builtSpace.worktreePath), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

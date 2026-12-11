@@ -12,13 +12,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildTargetedTestCommand,
+  buildTargetedTestCommandsBatched,
+  getFileLanguageFamily,
+  isSafeTargetedTestCommand,
+  isTestFilePath,
+  queryAstBlastAndTests,
+  queryAstRepoInsights,
+  verifyTargetedTestCommandForRepo,
+} from './ast-graph-bridge.mjs';
+import {
   evaluateBranchPrediction,
   formatUnconfiguredDecisionsError,
   resolveDecisionsAuth,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
 import {
+  buildCrossRepoContext,
   buildCrossSessionSnapshot,
+  collectRepoProjectLaws,
+  collectRepoReviewDebt,
   collectRepoRoadmapDocs,
   detectTestCommand,
   discoverLocalRepos,
@@ -80,13 +93,252 @@ const SAFE_HTTP_TEST_COMMANDS = new Set([
   'cargo test',
 ]);
 
-export function resolveSafeTestCommand(repoRoot, proposalTestHint = '') {
+function extractMentionedTestFiles(text, repoPath = '', existingFiles = []) {
+  if (typeof text !== 'string' || !text) return [];
+  const existing = Array.isArray(existingFiles) ? existingFiles : [];
+  const subPrefixes = Array.from(
+    new Set(
+      existing
+        .map((f) => {
+          const segs = String(f || '').split('/');
+          return segs.length >= 3 ? `${segs[0]}/${segs[1]}/` : '';
+        })
+        .filter(Boolean),
+    ),
+  );
+  const out = [];
+  const seen = new Set();
+  const re = /(?:^|[\s`'"(])([a-zA-Z0-9._/-]*(?:test|spec)[a-zA-Z0-9._/-]*\.(?:py|[cm]?[jt]sx?|go|rs))\b/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const clean = String(m[1] || '').trim().replace(/^\.\//, '');
+    if (!clean || clean.startsWith('/') || clean.includes('..') || !isTestFilePath(clean)) continue;
+    // Skip shorthand paths already covered by a full repo-relative path in candidate.files
+    if (existing.some((f) => f === clean || f.endsWith(`/${clean}`))) continue;
+    let resolved = clean;
+    if (repoPath && !fs.existsSync(path.join(repoPath, clean))) {
+      const subHit = subPrefixes.find((p) => fs.existsSync(path.join(repoPath, `${p}${clean}`)));
+      if (subHit) {
+        resolved = `${subHit}${clean}`;
+      } else {
+        const parentDir = path.dirname(clean);
+        const parentExists =
+          (parentDir !== '.' && fs.existsSync(path.join(repoPath, parentDir))) ||
+          subPrefixes.some((p) => parentDir !== '.' && fs.existsSync(path.join(repoPath, p, parentDir)));
+        if (!parentExists) continue;
+      }
+    }
+    if (seen.has(resolved) || existing.includes(resolved)) continue;
+    seen.add(resolved);
+    out.push(resolved);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function listWorktreeChangedFiles(worktreePath, baseCommit = '') {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return [];
+  const out = new Set();
+  const addPath = (raw) => {
+    const clean = String(raw || '')
+      .trim()
+      .replace(/^.* -> /, '')
+      .replace(/^"|"$/g, '');
+    if (!clean || clean === BRIEF_FILENAME) return;
+    if (clean.endsWith('/')) {
+      // Defensive expansion if git ever reports a directory entry
+      try {
+        const absDir = path.join(worktreePath, clean);
+        const stack = [clean.replace(/\/+$/, '')];
+        while (stack.length > 0 && out.size < 200) {
+          const relDir = stack.pop();
+          const dirFull = path.join(worktreePath, relDir);
+          if (!fs.existsSync(dirFull) || !fs.statSync(dirFull).isDirectory()) continue;
+          for (const ent of fs.readdirSync(dirFull, { withFileTypes: true })) {
+            const childRel = `${relDir}/${ent.name}`;
+            if (ent.isDirectory()) stack.push(childRel);
+            else if (ent.isFile() && childRel !== BRIEF_FILENAME) out.add(childRel);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    out.add(clean);
+  };
+  try {
+    const diffOut = runGit(worktreePath, ['diff', '--name-only', baseCommit || 'HEAD']);
+    for (const line of diffOut.split(/\r?\n/)) addPath(line);
+  } catch {
+    // ignore
+  }
+  try {
+    const statusOut = runGit(worktreePath, ['status', '--porcelain', '-uall']);
+    for (const line of statusOut.split(/\r?\n/)) {
+      const m = line.match(/^..\s+(.+)$/);
+      if (m) addPath(m[1]);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const untrackedOut = runGit(worktreePath, ['ls-files', '--others', '--exclude-standard']);
+    for (const line of untrackedOut.split(/\r?\n/)) addPath(line);
+  } catch {
+    // ignore
+  }
+  return Array.from(out);
+}
+
+function extractTestFilesFromCommand(cmd) {
+  if (!isSafeTargetedTestCommand(cmd)) return [];
+  const trimmed = cmd.trim();
+  const tokens = trimmed.split(/\s+/);
+  return tokens.filter((t) => !t.startsWith('-') && isTestFilePath(t));
+}
+
+export function resolveSafeTestCommand(
+  repoRoot,
+  proposalTestHint = '',
+  targetedTestCommand = '',
+  targetFiles = [],
+) {
+  if (targetedTestCommand && verifyTargetedTestCommandForRepo(repoRoot, targetedTestCommand, targetFiles)) {
+    return targetedTestCommand.trim();
+  }
   const detected = repoRoot ? detectTestCommand(repoRoot) : '';
   if (detected && SAFE_HTTP_TEST_COMMANDS.has(detected)) return detected;
   if (proposalTestHint && SAFE_HTTP_TEST_COMMANDS.has(proposalTestHint.trim())) {
     return proposalTestHint.trim();
   }
   return '';
+}
+
+function doesFullSuiteCoverTestFile(effectiveRoot, fullSuiteCmd, relTestFile) {
+  if (!fullSuiteCmd || !relTestFile) return false;
+  const lang = getFileLanguageFamily(relTestFile);
+  if (fullSuiteCmd === 'npm test') {
+    if (lang !== 'js_ts') return false;
+    // Root `npm test` only covers test files owned by the root package.json (not nested subpackages)
+    if (!effectiveRoot || !fs.existsSync(effectiveRoot)) return true;
+    try {
+      const rootReal = fs.realpathSync(effectiveRoot);
+      let dir = path.dirname(path.resolve(rootReal, relTestFile));
+      for (let d = 0; d < 12; d += 1) {
+        if (!dir.startsWith(rootReal)) break;
+        if (fs.existsSync(path.join(dir, 'package.json'))) {
+          return dir === rootReal;
+        }
+        if (dir === rootReal) break;
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  if (fullSuiteCmd === 'uv run pytest -q') return lang === 'python';
+  if (fullSuiteCmd === 'go test ./...') return lang === 'go';
+  if (fullSuiteCmd === 'cargo test') return lang === 'rust';
+  return false;
+}
+
+/**
+ * Resolves the full Silent Flush verification plan for a worktree:
+ *   1. Validated targeted command(s), batching >6 test files and mixed runners so
+ *      every executable changed/created test file runs even when no root suite exists.
+ *   2. Repo's full safe test suite (`detectTestCommand` or safe `proposalTestHint`), when
+ *      present and distinct from the targeted commands.
+ *   3. `uncoveredTestFiles`: any changed/created test file in the worktree that could NOT
+ *      be executed by any verified command or full suite, so Silent Flush fails closed
+ *      instead of returning a false-green `ready_branch`.
+ */
+export function resolveVerificationPlan(
+  repoRoot,
+  proposalTestHint = '',
+  targetedTestCommand = '',
+  targetFiles = [],
+  worktreePath = '',
+  changedWorktreeFiles = null,
+) {
+  const effectiveRoot = worktreePath && fs.existsSync(worktreePath) ? worktreePath : repoRoot;
+  const commands = [];
+  const seen = new Set();
+  const coveredFiles = new Set();
+  const pushCmd = (cmd) => {
+    const clean = typeof cmd === 'string' ? cmd.trim() : '';
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    commands.push(clean);
+  };
+
+  if (targetedTestCommand && verifyTargetedTestCommandForRepo(effectiveRoot, targetedTestCommand, targetFiles)) {
+    pushCmd(targetedTestCommand);
+    for (const f of extractTestFilesFromCommand(targetedTestCommand)) {
+      coveredFiles.add(f);
+    }
+  } else if (effectiveRoot && Array.isArray(targetFiles) && targetFiles.length > 0) {
+    // Synthesize batched verified commands covering every existing changed/created test file
+    // (including >6 files and mixed runners) plus any prior covering tests.
+    const existingChangedTests = targetFiles.filter(
+      (f) => isTestFilePath(f) && fs.existsSync(path.join(effectiveRoot, f)),
+    );
+    if (existingChangedTests.length > 0) {
+      const priorCmdTests = extractTestFilesFromCommand(targetedTestCommand);
+      const combinedTests = Array.from(new Set([...existingChangedTests, ...priorCmdTests]));
+      const batched = buildTargetedTestCommandsBatched(effectiveRoot, combinedTests);
+      for (const cmd of batched.commands) pushCmd(cmd);
+      for (const f of batched.coveredFiles) coveredFiles.add(f);
+    }
+  }
+
+  let fullSuiteCmd = '';
+  const detected = effectiveRoot ? detectTestCommand(effectiveRoot) : '';
+  if (detected && SAFE_HTTP_TEST_COMMANDS.has(detected)) {
+    fullSuiteCmd = detected;
+    pushCmd(detected);
+  } else if (proposalTestHint && SAFE_HTTP_TEST_COMMANDS.has(proposalTestHint.trim())) {
+    fullSuiteCmd = proposalTestHint.trim();
+    pushCmd(fullSuiteCmd);
+  }
+
+  // Fail-closed audit: every existing changed/created test file in the worktree MUST be covered
+  // by either a validated targeted batch command or a matching full suite command.
+  const auditSource = Array.isArray(changedWorktreeFiles) ? changedWorktreeFiles : [];
+  const uncoveredTestFiles = [];
+  for (const raw of auditSource) {
+    const clean = String(raw || '').trim().replace(/^\.\//, '');
+    if (!clean || !isTestFilePath(clean)) continue;
+    // Deleted test files don't exist to run
+    if (effectiveRoot && !fs.existsSync(path.join(effectiveRoot, clean))) continue;
+    if (coveredFiles.has(clean)) continue;
+    if (doesFullSuiteCoverTestFile(effectiveRoot, fullSuiteCmd, clean)) continue;
+    uncoveredTestFiles.push(clean);
+  }
+
+  return { commands, uncoveredTestFiles, fullSuiteCmd };
+}
+
+/**
+ * Resolves the ordered Silent Flush verification commands for a worktree.
+ */
+export function resolveVerificationCommands(
+  repoRoot,
+  proposalTestHint = '',
+  targetedTestCommand = '',
+  targetFiles = [],
+  worktreePath = '',
+) {
+  return resolveVerificationPlan(
+    repoRoot,
+    proposalTestHint,
+    targetedTestCommand,
+    targetFiles,
+    worktreePath,
+  ).commands;
 }
 
 function resolvePaths(options = {}) {
@@ -341,7 +593,14 @@ function normalizeMaxDiffLines(value, fallback = 250) {
  */
 export function verifyAndGateWorktree(worktreePath, options = {}) {
   const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
-  const testCommand = typeof options.testCommand === 'string' ? options.testCommand.trim() : '';
+  const rawCommands = Array.isArray(options.testCommands)
+    ? options.testCommands
+    : typeof options.testCommand === 'string' && options.testCommand.trim()
+      ? [options.testCommand]
+      : [];
+  const testCommands = rawCommands
+    .map((c) => (typeof c === 'string' ? c.trim() : ''))
+    .filter(Boolean);
   const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
 
   if (!worktreePath || !fs.existsSync(worktreePath)) {
@@ -393,39 +652,62 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
     };
   }
 
-  if (testCommand) {
-    const res = spawnSync('/bin/sh', ['-lc', testCommand], {
-      cwd: worktreePath,
-      encoding: 'utf8',
-      timeout: testTimeoutMs,
-      env: options.env || process.env,
-    });
-    const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
-    const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
-    if (res.error || res.status !== 0) {
-      const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
-      const errDetail = res.error
-        ? res.error.message
-        : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
-      return {
-        ok: false,
-        outcome: 'flushed_red',
-        reason: `Verification command failed (${errDetail}); flushed worktree.`,
-        diffLines,
-        maxDiffLines,
-        testExitCode: res.status ?? 1,
-        testOutput: tail,
-        flushed: cleanup.removed,
-      };
+  const uncoveredTestFiles = Array.isArray(options.uncoveredTestFiles)
+    ? options.uncoveredTestFiles.filter(Boolean)
+    : [];
+  if (uncoveredTestFiles.length > 0) {
+    const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+    return {
+      ok: false,
+      outcome: 'flushed_red',
+      reason: `Verification failed closed: changed test file(s) could not be safely executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); flushed worktree.`,
+      diffLines,
+      maxDiffLines,
+      testExitCode: 1,
+      testOutput: '',
+      flushed: cleanup.removed,
+    };
+  }
+
+  if (testCommands.length > 0) {
+    const childEnv = { ...(options.env || process.env) };
+    delete childEnv.NODE_TEST_CONTEXT;
+    let lastTail = '';
+    for (const cmd of testCommands) {
+      const res = spawnSync('/bin/sh', ['-lc', cmd], {
+        cwd: worktreePath,
+        encoding: 'utf8',
+        timeout: testTimeoutMs,
+        env: childEnv,
+      });
+      const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+      const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
+      lastTail = tail;
+      if (res.error || res.status !== 0) {
+        const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+        const errDetail = res.error
+          ? res.error.message
+          : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+        return {
+          ok: false,
+          outcome: 'flushed_red',
+          reason: `Verification command failed (${cmd}: ${errDetail}); flushed worktree.`,
+          diffLines,
+          maxDiffLines,
+          testExitCode: res.status ?? 1,
+          testOutput: tail,
+          flushed: cleanup.removed,
+        };
+      }
     }
     return {
       ok: true,
       outcome: 'ready_branch',
-      reason: `Tests passed and diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
+      reason: `Tests passed (${testCommands.length} command${testCommands.length === 1 ? '' : 's'}) and diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
       diffLines,
       maxDiffLines,
       testExitCode: 0,
-      testOutput: tail,
+      testOutput: lastTail,
       flushed: false,
     };
   }
@@ -489,7 +771,14 @@ function runCommandAsync(command, cwd, timeoutMs, env) {
  */
 export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
   const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
-  const testCommand = typeof options.testCommand === 'string' ? options.testCommand.trim() : '';
+  const rawCommands = Array.isArray(options.testCommands)
+    ? options.testCommands
+    : typeof options.testCommand === 'string' && options.testCommand.trim()
+      ? [options.testCommand]
+      : [];
+  const testCommands = rawCommands
+    .map((c) => (typeof c === 'string' ? c.trim() : ''))
+    .filter(Boolean);
   const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
 
   if (!worktreePath || !fs.existsSync(worktreePath)) {
@@ -539,34 +828,57 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
     };
   }
 
-  if (testCommand) {
-    const res = await runCommandAsync(testCommand, worktreePath, testTimeoutMs, options.env);
-    const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
-    const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
-    if (res.error || res.status !== 0) {
-      const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
-      const errDetail = res.error
-        ? res.error.message
-        : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
-      return {
-        ok: false,
-        outcome: 'flushed_red',
-        reason: `Verification command failed (${errDetail}); flushed worktree.`,
-        diffLines,
-        maxDiffLines,
-        testExitCode: res.status ?? 1,
-        testOutput: tail,
-        flushed: cleanup.removed,
-      };
+  const uncoveredTestFiles = Array.isArray(options.uncoveredTestFiles)
+    ? options.uncoveredTestFiles.filter(Boolean)
+    : [];
+  if (uncoveredTestFiles.length > 0) {
+    const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+    return {
+      ok: false,
+      outcome: 'flushed_red',
+      reason: `Verification failed closed: changed test file(s) could not be safely executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); flushed worktree.`,
+      diffLines,
+      maxDiffLines,
+      testExitCode: 1,
+      testOutput: '',
+      flushed: cleanup.removed,
+    };
+  }
+
+  if (testCommands.length > 0) {
+    const childEnv = { ...(options.env || process.env) };
+    delete childEnv.NODE_TEST_CONTEXT;
+    let lastTail = '';
+    for (const cmd of testCommands) {
+      const res = await runCommandAsync(cmd, worktreePath, testTimeoutMs, childEnv);
+      const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+      const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
+      lastTail = tail;
+      if (res.error || res.status !== 0) {
+        const cleanup = removeSpeculativeWorktree(repoRoot, worktreePath, branch);
+        const errDetail = res.error
+          ? res.error.message
+          : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+        return {
+          ok: false,
+          outcome: 'flushed_red',
+          reason: `Verification command failed (${cmd}: ${errDetail}); flushed worktree.`,
+          diffLines,
+          maxDiffLines,
+          testExitCode: res.status ?? 1,
+          testOutput: tail,
+          flushed: cleanup.removed,
+        };
+      }
     }
     return {
       ok: true,
       outcome: 'ready_branch',
-      reason: `Tests passed and diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
+      reason: `Tests passed (${testCommands.length} command${testCommands.length === 1 ? '' : 's'}) and diff (${diffLines} lines) is within cap (${maxDiffLines}).`,
       diffLines,
       maxDiffLines,
       testExitCode: 0,
-      testOutput: tail,
+      testOutput: lastTail,
       flushed: false,
     };
   }
@@ -586,9 +898,22 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
 function buildSpeculativePrompt(proposal, worktreeInfo, config) {
   const maxDiff = Number(config.budget?.maxDiffLines ?? 250);
   const filesLine = proposal.files?.length ? `Referenced files: ${proposal.files.join(', ')}\n` : '';
-  const testLine = proposal.testHint
-    ? `Verification command: ${proposal.testHint}\n`
+  const verifyCmd = resolveSafeTestCommand(
+    proposal.repoPath,
+    proposal.testHint,
+    proposal.targetedTestCommand,
+    proposal.files || [],
+  );
+  const testLine = verifyCmd
+    ? `Verification command: ${verifyCmd}\n`
     : 'Verification: run the repo test suite for touched files.\n';
+  const laws =
+    config.ambientContext?.projectLaws !== false && proposal.repoPath
+      ? collectRepoProjectLaws(proposal.repoPath)
+      : null;
+  const symbolLines = Array.isArray(proposal.astSymbols) && proposal.astSymbols.length > 0
+    ? `Key AST symbols:\n${proposal.astSymbols.map((s) => `- ${s.kind} ${s.name} (${s.filePath}#L${s.startLine}-L${s.endLine})`).join('\n')}`
+    : '';
   return [
     `Speculative task: ${proposal.title}`,
     `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
@@ -604,6 +929,9 @@ function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     proposal.technicalNotes || proposal.implementationSketch
       ? `Technical notes: ${proposal.technicalNotes || proposal.implementationSketch}`
       : '',
+    proposal.astBlastRadius?.summary ? `AST blast radius: ${proposal.astBlastRadius.summary}` : '',
+    symbolLines,
+    laws?.digest ? `Project laws & guardrails (${(laws.files || []).join(', ')}):\n${laws.digest.slice(0, 1200)}` : '',
     filesLine.trim(),
     testLine.trim(),
     proposal.evidence ? `Grounded evidence:\n${proposal.evidence}` : '',
@@ -615,6 +943,12 @@ function buildSpeculativePrompt(proposal, worktreeInfo, config) {
 
 function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   const briefPath = path.join(worktreeInfo.worktreePath, BRIEF_FILENAME);
+  const verifyCmd = resolveSafeTestCommand(
+    proposal.repoPath,
+    proposal.testHint,
+    proposal.targetedTestCommand,
+    proposal.files || [],
+  );
   const content = [
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
@@ -622,7 +956,8 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     `- **Branch:** \`${worktreeInfo.branch}\`${worktreeInfo.baseBranch ? ` (based on \`${worktreeInfo.baseBranch}\`)` : ''}`,
     `- **Worktree:** \`${worktreeInfo.worktreePath}\``,
     `- **Diff cap:** ${Number(config.budget?.maxDiffLines ?? 250)} lines`,
-    proposal.testHint ? `- **Verification:** \`${proposal.testHint}\`` : '',
+    verifyCmd ? `- **Verification:** \`${verifyCmd}\`` : '',
+    proposal.astBlastRadius?.summary ? `- **AST blast radius:** ${proposal.astBlastRadius.summary}` : '',
     proposal.decision
       ? `- **Decisions score:** P(adopt)=${proposal.decision.pAdopt}, lane=${proposal.decision.lane}, review_tax=${proposal.decision.reviewTax}`
       : '- **Decisions score:** unscored',
@@ -1126,25 +1461,77 @@ export function unregisterBacklogRepo(rawRepoOrName, options = {}) {
   };
 }
 
+function collectRepoAmbientBundle(repoPath, config, state, crossRepoContext = null, options = {}) {
+  const amb = config.ambientContext || {};
+  const repoCtx = inspectRepoContext(repoPath);
+  const roadmapDocs = collectRepoRoadmapDocs(repoPath, { smartDocs: amb.smartDocs !== false });
+  const projectLaws = amb.projectLaws !== false ? collectRepoProjectLaws(repoPath) : { files: [], digest: '', lawsHash: '' };
+  const reviewDebt = amb.reviewDebt !== false ? collectRepoReviewDebt(repoPath, { now: options.now }) : { items: [], reviewDebtHash: '' };
+  const astInsights = amb.astGraph !== false ? queryAstRepoInsights(repoPath) : null;
+  const xrHash = amb.crossRepo !== false && crossRepoContext?.crossRepoHash ? crossRepoContext.crossRepoHash : '';
+  const sourceHash = crypto
+    .createHash('sha1')
+    .update(
+      [
+        repoCtx.headSha || '',
+        roadmapDocs.docHash || '',
+        projectLaws.lawsHash || '',
+        reviewDebt.reviewDebtHash || '',
+        astInsights?.astHash || '',
+        xrHash,
+      ].join('|'),
+    )
+    .digest('hex')
+    .slice(0, 16);
+  const ambientSummary = {
+    docsCount: roadmapDocs.files.length,
+    manifestCount: roadmapDocs.manifestItems.length,
+    openChecklistsCount: roadmapDocs.openChecklists?.length || 0,
+    hasProjectLaws: Boolean(projectLaws.files.length > 0),
+    reviewDebtCount: reviewDebt.items.length,
+    hasAstGraph: Boolean(astInsights?.available),
+    untestedHubsCount: astInsights?.untestedHighFanInHubs?.length || 0,
+    driftCount: astInsights?.driftFindings?.length || 0,
+    crossRepoLinked: Boolean(xrHash),
+  };
+  return {
+    repoCtx,
+    roadmapDocs,
+    projectLaws,
+    reviewDebt,
+    astInsights,
+    crossRepoContext: amb.crossRepo !== false ? crossRepoContext : null,
+    sourceHash,
+    ambientSummary,
+  };
+}
+
 /**
- * Syncs a repository's dependency register from its roadmap/status planning docs
- * and optional `.speculative/backlog.json`. Uses git HEAD + docHash caching unless
+ * Syncs a repository's dependency register from its roadmap/status planning docs,
+ * open checklists, project laws, cross-review debt, AST structural insights, and
+ * optional `.speculative/backlog.json`. Uses combined sourceHash caching unless
  * `options.force === true`.
  */
 export async function syncRepoBacklog(rawRepoOrName, options = {}) {
   const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
   const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
   if (!target || !fs.existsSync(target.path)) {
-    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+    return {
+      ok: false,
+      code: 'NOT_FOUND',
+      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+    };
   }
   const now = options.now || new Date();
-  const repoCtx = inspectRepoContext(target.path);
-  const roadmapDocs = collectRepoRoadmapDocs(target.path);
-  const sourceHash = crypto
-    .createHash('sha1')
-    .update(`${repoCtx.headSha || ''}|${roadmapDocs.docHash || ''}`)
-    .digest('hex')
-    .slice(0, 16);
+  const regPaths = (config.backlog?.registeredRepos || [])
+    .filter((r) => !isRepoIgnored({ repoPath: r.path, repoName: r.name }, config.preferences?.ignoreRepos))
+    .map((r) => r.path);
+  const crossRepoContext =
+    config.ambientContext?.crossRepo !== false
+      ? buildCrossRepoContext(regPaths, { backlogRepos: initialState.backlog?.repos })
+      : null;
+  const bundle = collectRepoAmbientBundle(target.path, config, initialState, crossRepoContext, { now });
+  const { repoCtx, roadmapDocs, projectLaws, reviewDebt, astInsights, sourceHash, ambientSummary } = bundle;
 
   const backlogState = normalizeBacklogState(initialState.backlog);
   const existingEntry = backlogState.repos[target.path];
@@ -1165,7 +1552,14 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
     };
   }
 
-  const needsLlm = roadmapDocs.files.length > 0;
+  const needsLlm =
+    roadmapDocs.files.length > 0 ||
+    (roadmapDocs.openChecklists?.length || 0) > 0 ||
+    reviewDebt.items.length > 0 ||
+    Boolean(
+      astInsights?.available &&
+        ((astInsights.untestedHighFanInHubs || []).length > 0 || (astInsights.driftFindings || []).length > 0),
+    );
   const budget = getBudgetSnapshot(initialState, config);
   if (needsLlm && budget.ideatorCallsRemaining <= 0) {
     return {
@@ -1187,6 +1581,10 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
     {
       repoContext: repoCtx,
       roadmapDocs,
+      projectLaws,
+      reviewDebt,
+      astInsights,
+      crossRepoContext: bundle.crossRepoContext,
       existingItems: existingEntry?.items || [],
       preferences: feedbackSummary.preferences,
       tasteRules: feedbackSummary.tasteRules,
@@ -1230,6 +1628,7 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
               lastAttemptAt: now.toISOString(),
               lastStatus: extractRes.status || 'error',
               lastError: extractRes.error || 'Backlog sync failed.',
+              ambientSummary,
             },
           },
         },
@@ -1251,14 +1650,16 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
     };
   }
 
+  const isPartialFallback = extractRes.model === 'manifest_fallback';
   const applied = applySyncedBacklogItems(latest.state, target.path, target.name, extractRes.items, {
     now,
     maxItemsPerRepo: latest.config.backlog?.maxItemsPerRepo ?? 18,
-    sourceHash,
-    status: 'ok',
-    error: '',
+    sourceHash: isPartialFallback ? existingEntry?.sourceHash || '' : sourceHash,
+    status: isPartialFallback ? 'partial' : 'ok',
+    error: isPartialFallback ? extractRes.warning || 'Loaded manifest fallback; markdown doc scan failed.' : '',
+    ambientSummary,
   });
-  const usedLlm = extractRes.model !== 'manifest' && extractRes.model !== 'manifest_fallback';
+  const usedLlm = extractRes.model !== 'manifest' && !isPartialFallback;
   const tokens = Number(extractRes.usage?.inputTokens || 0) + Number(extractRes.usage?.outputTokens || 0);
   const merged = usedLlm
     ? {
@@ -1280,8 +1681,11 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
   return {
     ok: true,
     cached: false,
+    partial: isPartialFallback,
+    warning: isPartialFallback ? extractRes.warning || '' : '',
     repo: target,
     items: evaluateBacklogGraph(applied.entry.items).items,
+    ambientSummary,
     usage: extractRes.usage,
     state: saved,
     view: buildViewPayload(saved, latest.config, options.env, authOpts(options)),
@@ -1295,7 +1699,11 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
   const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
   if (!target) {
-    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+    return {
+      ok: false,
+      code: 'NOT_FOUND',
+      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+    };
   }
   const res = addBacklogItemInState(state, target.path, target.name, input, {
     now: options.now,
@@ -1321,7 +1729,11 @@ export function updateBacklogItem(rawRepoOrName, itemId, patch = {}, options = {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
   const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
   if (!target) {
-    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+    return {
+      ok: false,
+      code: 'NOT_FOUND',
+      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+    };
   }
   const res = updateBacklogItemInState(state, target.path, itemId, patch, { now: options.now });
   if (res.code !== 'OK' || !res.item) {
@@ -1361,7 +1773,11 @@ export function removeBacklogItem(rawRepoOrName, itemId, options = {}) {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
   const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
   if (!target) {
-    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+    return {
+      ok: false,
+      code: 'NOT_FOUND',
+      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+    };
   }
   const res = removeBacklogItemInState(state, target.path, itemId);
   if (res.code !== 'OK' || !res.removed) {
@@ -1605,14 +2021,29 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     };
   }
 
-  const testCommand =
+  const worktreeChangedFiles = listWorktreeChangedFiles(build.worktreePath, build.baseCommit || '');
+  const effectiveTargetFiles = Array.from(
+    new Set([...(Array.isArray(proposal.files) ? proposal.files : []), ...worktreeChangedFiles]),
+  );
+  const plan =
     options.testCommand !== undefined
-      ? options.testCommand
-      : resolveSafeTestCommand(build.repoRoot || proposal.repoPath, proposal.testHint);
+      ? {
+          commands: options.testCommand ? [options.testCommand] : [],
+          uncoveredTestFiles: [],
+        }
+      : resolveVerificationPlan(
+          build.repoRoot || proposal.repoPath,
+          proposal.testHint,
+          proposal.targetedTestCommand,
+          effectiveTargetFiles,
+          build.worktreePath,
+          worktreeChangedFiles,
+        );
   const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
   const verification = verifyAndGateWorktree(build.worktreePath, {
     maxDiffLines,
-    testCommand,
+    testCommands: plan.commands,
+    uncoveredTestFiles: plan.uncoveredTestFiles,
     baseCommit: build.baseCommit,
     repoRoot: build.repoRoot || proposal.repoPath,
     branch: build.branch,
@@ -1661,14 +2092,29 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     };
   }
 
-  const testCommand =
+  const worktreeChangedFiles = listWorktreeChangedFiles(build.worktreePath, build.baseCommit || '');
+  const effectiveTargetFiles = Array.from(
+    new Set([...(Array.isArray(proposal.files) ? proposal.files : []), ...worktreeChangedFiles]),
+  );
+  const plan =
     options.testCommand !== undefined
-      ? options.testCommand
-      : resolveSafeTestCommand(build.repoRoot || proposal.repoPath, proposal.testHint);
+      ? {
+          commands: options.testCommand ? [options.testCommand] : [],
+          uncoveredTestFiles: [],
+        }
+      : resolveVerificationPlan(
+          build.repoRoot || proposal.repoPath,
+          proposal.testHint,
+          proposal.targetedTestCommand,
+          effectiveTargetFiles,
+          build.worktreePath,
+          worktreeChangedFiles,
+        );
   const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
   const verification = await verifyAndGateWorktreeAsync(build.worktreePath, {
     maxDiffLines,
-    testCommand,
+    testCommands: plan.commands,
+    uncoveredTestFiles: plan.uncoveredTestFiles,
     baseCommit: build.baseCommit,
     repoRoot: build.repoRoot || proposal.repoPath,
     branch: build.branch,
@@ -2145,6 +2591,38 @@ export async function runSpeculativeScan(options = {}) {
         if (s?.conversationId) scannedSessionIds.add(s.conversationId);
         if (s?.repoPath) snapshotSessionRepos.add(path.resolve(s.repoPath));
       }
+      // Enrich active snapshot repos with optional read-only Project Laws, Cross-Review Debt, AST insights & Cross-Repo context
+      const ambCfg = config.ambientContext || {};
+      const ambientHashParts = [];
+      for (const r of snapshot.repos || []) {
+        if (!r?.repoPath) continue;
+        if (ambCfg.projectLaws !== false) {
+          r.projectLaws = collectRepoProjectLaws(r.repoPath);
+          if (r.projectLaws.lawsHash) ambientHashParts.push(`law:${r.repoName}:${r.projectLaws.lawsHash}`);
+        }
+        if (ambCfg.reviewDebt !== false) {
+          r.reviewDebt = collectRepoReviewDebt(r.repoPath, { now });
+          if (r.reviewDebt.reviewDebtHash) ambientHashParts.push(`debt:${r.repoName}:${r.reviewDebt.reviewDebtHash}`);
+        }
+        if (ambCfg.astGraph !== false) {
+          r.astInsights = queryAstRepoInsights(r.repoPath);
+          if (r.astInsights?.astHash) ambientHashParts.push(`ast:${r.repoName}:${r.astInsights.astHash}`);
+        }
+      }
+      if (ambCfg.crossRepo !== false) {
+        const xrRepoPaths = [
+          ...(snapshot.repos || []).map((r) => r.repoPath),
+          ...(config.backlog?.registeredRepos || [])
+            .filter((r) => !isRepoIgnored({ repoPath: r.path, repoName: r.name }, prefs.ignoreRepos))
+            .map((r) => r.path),
+        ];
+        snapshot.crossRepoContext = buildCrossRepoContext(xrRepoPaths, {
+          backlogRepos: state.backlog?.repos,
+        });
+        if (snapshot.crossRepoContext.crossRepoHash) {
+          ambientHashParts.push(`xr:${snapshot.crossRepoContext.crossRepoHash}`);
+        }
+      }
       const ratingsSig = (state.ratings || [])
         .slice(-20)
         .map((r) => `${r.id}:${r.rating}:${r.at || ''}`)
@@ -2156,6 +2634,7 @@ export async function runSpeculativeScan(options = {}) {
         prefs.ignoreRepos.join(','),
         prefs.customGuidance,
         (state.tasteMemory?.rules || []).map((r) => `${r.id}:${r.pinned ? 1 : 0}:${r.text}`).join('|'),
+        ...ambientHashParts,
       ]
         .filter(Boolean)
         .join('\n');
@@ -2294,6 +2773,16 @@ export async function runSpeculativeScan(options = {}) {
         : '';
       const backoffMs = Math.max(0, Number(backlogCfg.docRefreshCooldownMinutes ?? 60)) * 60 * 1000;
       const maxBacklogTotal = Math.max(2, Math.min(6, backlogCfg.maxUnblockedPerRepo * 2));
+      const allActiveAndWatchedPaths = [
+        ...Array.from(activeChatRepos),
+        ...backlogCfg.registeredRepos
+          .filter((r) => !isRepoIgnored({ repoPath: r.path, repoName: r.name }, prefs.ignoreRepos))
+          .map((r) => r.path),
+      ];
+      const idleCrossRepoContext =
+        config.ambientContext?.crossRepo !== false
+          ? buildCrossRepoContext(allActiveAndWatchedPaths, { backlogRepos: state.backlog?.repos })
+          : null;
       let addedFromBacklog = 0;
 
       for (const reg of backlogCfg.registeredRepos) {
@@ -2307,13 +2796,8 @@ export async function runSpeculativeScan(options = {}) {
           isQuietRepo || activeVisibleCount + addedFromBacklog < backlogCfg.idleBackfillThreshold;
         if (!needsBackfill) continue;
 
-        const repoCtx = inspectRepoContext(reg.path);
-        const roadmapDocs = collectRepoRoadmapDocs(reg.path);
-        const sourceHash = crypto
-          .createHash('sha1')
-          .update(`${repoCtx.headSha || ''}|${roadmapDocs.docHash || ''}`)
-          .digest('hex')
-          .slice(0, 16);
+        const bundle = collectRepoAmbientBundle(reg.path, config, state, idleCrossRepoContext, { now });
+        const { repoCtx, roadmapDocs, projectLaws, reviewDebt, astInsights, sourceHash, ambientSummary } = bundle;
 
         let curBacklogState = normalizeBacklogState(state.backlog);
         let entry = curBacklogState.repos[reg.path];
@@ -2327,9 +2811,18 @@ export async function runSpeculativeScan(options = {}) {
           lastAttemptMs > 0 &&
           now.getTime() - lastAttemptMs < backoffMs;
 
-        const hasPlanningSource = roadmapDocs.files.length > 0 || roadmapDocs.manifestItems.length > 0;
-        const hashChanged = !entry || !entry.sourceHash || entry.sourceHash !== sourceHash;
-        const needsLlmExtract = roadmapDocs.files.length > 0;
+        const hasLlmSignals =
+          roadmapDocs.files.length > 0 ||
+          (roadmapDocs.openChecklists?.length || 0) > 0 ||
+          reviewDebt.items.length > 0 ||
+          Boolean(
+            astInsights?.available &&
+              ((astInsights.untestedHighFanInHubs || []).length > 0 || (astInsights.driftFindings || []).length > 0),
+          );
+        const hasPlanningSource = hasLlmSignals || roadmapDocs.manifestItems.length > 0;
+        const hashChanged =
+          !entry || !entry.sourceHash || entry.sourceHash !== sourceHash || entry.lastStatus === 'partial';
+        const needsLlmExtract = hasLlmSignals;
 
         if (
           hasPlanningSource &&
@@ -2341,6 +2834,10 @@ export async function runSpeculativeScan(options = {}) {
             {
               repoContext: repoCtx,
               roadmapDocs,
+              projectLaws,
+              reviewDebt,
+              astInsights,
+              crossRepoContext: bundle.crossRepoContext,
               existingItems: entry?.items || [],
               preferences: historySummary.preferences,
               tasteRules: historySummary.tasteRules,
@@ -2379,20 +2876,26 @@ export async function runSpeculativeScan(options = {}) {
             reportProgress({ phase: 'synced_backlog', approxTokens: deltaTokensUsed });
           }
           if (extractRes.ok) {
+            const isPartial = extractRes.model === 'manifest_fallback';
+            const nextStatus = isPartial ? 'partial' : 'ok';
+            const nextHash = isPartial ? entry?.sourceHash || '' : sourceHash;
+            const nextError = isPartial ? extractRes.warning || 'Loaded manifest fallback; markdown doc scan failed.' : '';
             pendingBacklogSyncs.push({
               repoPath: reg.path,
               repoName: reg.name,
               items: extractRes.items,
-              sourceHash,
-              status: 'ok',
-              error: '',
+              sourceHash: nextHash,
+              status: nextStatus,
+              error: nextError,
+              ambientSummary,
             });
             const preview = applySyncedBacklogItems(state, reg.path, reg.name, extractRes.items, {
               now,
               maxItemsPerRepo: backlogCfg.maxItemsPerRepo,
-              sourceHash,
-              status: 'ok',
-              error: '',
+              sourceHash: nextHash,
+              status: nextStatus,
+              error: nextError,
+              ambientSummary,
             });
             state = preview.state;
             entry = preview.entry;
@@ -2404,6 +2907,7 @@ export async function runSpeculativeScan(options = {}) {
               sourceHash: entry?.sourceHash || '',
               status: extractRes.status,
               error: extractRes.error || '',
+              ambientSummary,
             });
           }
         }
@@ -2481,17 +2985,56 @@ export async function runSpeculativeScan(options = {}) {
   let firstError = '';
   let deltaDecisionCalls = 0;
 
-  for (const candidate of candidates) {
-    const existing = existingByFingerprint.get(candidate.fingerprint);
+  const lawsCacheByRepo = new Map();
+  const astEnabled = config.ambientContext?.astGraph !== false;
+  const lawsEnabled = config.ambientContext?.projectLaws !== false;
+
+  for (const rawCandidate of candidates) {
+    const existing = existingByFingerprint.get(rawCandidate.fingerprint);
     if (existing && TERMINAL_STATUSES.has(existing.status)) {
       continue;
     }
     if (
       !existing &&
       options.includeDropped !== true &&
-      state.droppedFingerprints?.[candidate.fingerprint]
+      state.droppedFingerprints?.[rawCandidate.fingerprint]
     ) {
       continue;
+    }
+
+    // Enrich candidate with fast read-only AST blast radius + targeted tests + compact Project Laws
+    let candidate = rawCandidate;
+    if (candidate.repoPath && fs.existsSync(candidate.repoPath)) {
+      const enrich = {};
+      if (astEnabled && Array.isArray(candidate.files) && candidate.files.length > 0 && !candidate.astBlastRadius) {
+        const mentionedTests = extractMentionedTestFiles(
+          `${candidate.title || ''}\n${candidate.technicalNotes || ''}\n${candidate.implementationSketch || ''}`,
+          candidate.repoPath,
+          candidate.files,
+        );
+        const filesForAst = Array.from(new Set([...candidate.files, ...mentionedTests]));
+        const astInfo = queryAstBlastAndTests(candidate.repoPath, filesForAst);
+        if (astInfo) {
+          if (astInfo.blastRadius) enrich.astBlastRadius = astInfo.blastRadius;
+          if (
+            astInfo.targetedTestCommand &&
+            verifyTargetedTestCommandForRepo(candidate.repoPath, astInfo.targetedTestCommand, filesForAst)
+          ) {
+            enrich.targetedTestCommand = astInfo.targetedTestCommand;
+          }
+          if (astInfo.symbols?.length) enrich.astSymbols = astInfo.symbols;
+        }
+      }
+      if (lawsEnabled && !candidate.projectLawsDigest) {
+        if (!lawsCacheByRepo.has(candidate.repoPath)) {
+          lawsCacheByRepo.set(candidate.repoPath, collectRepoProjectLaws(candidate.repoPath));
+        }
+        const laws = lawsCacheByRepo.get(candidate.repoPath);
+        if (laws?.digest) enrich.projectLawsDigest = laws.digest.slice(0, 400);
+      }
+      if (Object.keys(enrich).length > 0) {
+        candidate = { ...candidate, ...enrich };
+      }
     }
 
     let decision = null;
@@ -2642,6 +3185,7 @@ export async function runSpeculativeScan(options = {}) {
           sourceHash: syncOp.sourceHash,
           status: syncOp.status || 'ok',
           error: syncOp.error || '',
+          ambientSummary: syncOp.ambientSummary,
         },
       ).state;
     } else if (syncOp.status) {
@@ -2666,6 +3210,7 @@ export async function runSpeculativeScan(options = {}) {
               lastAttemptAt: now.toISOString(),
               lastStatus: syncOp.status,
               lastError: syncOp.error || '',
+              ...(syncOp.ambientSummary ? { ambientSummary: syncOp.ambientSummary } : {}),
             },
           },
         },

@@ -30,6 +30,9 @@ export const VALID_ANGLES = new Set([
   'branch_momentum',
   'cross_session_pattern',
   'creative_leverage',
+  'structural_health',
+  'review_debt',
+  'cross_repo_synergy',
 ]);
 
 export const IDEATOR_RESPONSE_SCHEMA = {
@@ -51,8 +54,15 @@ export const IDEATOR_RESPONSE_SCHEMA = {
           },
           angle: {
             type: 'string',
-            enum: ['branch_momentum', 'cross_session_pattern', 'creative_leverage'],
-            description: 'Whether this idea extends active branch work, connects 2+ sessions, or adds creative leverage.',
+            enum: [
+              'branch_momentum',
+              'cross_session_pattern',
+              'creative_leverage',
+              'structural_health',
+              'review_debt',
+              'cross_repo_synergy',
+            ],
+            description: 'Whether this idea extends active branch work, connects 2+ sessions, adds creative leverage, hardens an untested AST hub / drift, closes cross-review debt, or connects a sibling repo milestone.',
           },
           impactSummary: {
             type: 'string',
@@ -233,9 +243,57 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       } else if (Array.isArray(r.recentCommits) && r.recentCommits.length > 0) {
         lines.push(`- Recent commits: ${r.recentCommits.slice(0, 5).join(' | ')}`);
       }
+      if (r.projectLaws?.digest) {
+        lines.push(`- Project laws & constraints (${(r.projectLaws.files || []).join(', ')}):\n${scrubSecrets(r.projectLaws.digest).slice(0, 1200)}`);
+      }
+      if (Array.isArray(r.reviewDebt?.items) && r.reviewDebt.items.length > 0) {
+        lines.push(
+          `- Recent cross-review debt (Non-Blocking Notes / Unverified Gaps):\n${r.reviewDebt.items
+            .slice(0, 5)
+            .map((d) => `  * [${d.section}] ${scrubSecrets(d.text)}`)
+            .join('\n')}`,
+        );
+      }
+      if (r.astInsights?.available) {
+        const hubs = r.astInsights.untestedHighFanInHubs || [];
+        if (hubs.length > 0) {
+          lines.push(
+            `- AST graph untested high fan-in hubs:\n${hubs
+              .slice(0, 4)
+              .map((h) => `  * ${h.name} (${h.filePath}#L${h.startLine}, fanIn=${h.fanIn}, complexity=${h.complexity}, risk=${h.riskScore})`)
+              .join('\n')}`,
+          );
+        }
+        const drift = r.astInsights.driftFindings || [];
+        if (drift.length > 0) {
+          lines.push(
+            `- Intent graph drift findings:\n${drift
+              .slice(0, 4)
+              .map((d) => `  * [${d.kind}] ${d.feature}: ${scrubSecrets(d.behavior)} (${scrubSecrets(d.detail)})`)
+              .join('\n')}`,
+          );
+        }
+      }
       return lines.join('\n');
     });
     sections.push(`## Active Repositories & Branch Topology\n${repoBlocks.join('\n\n')}`);
+  }
+
+  if (Array.isArray(snapshot?.crossRepoContext?.repos) && snapshot.crossRepoContext.repos.length >= 2) {
+    const xrLines = snapshot.crossRepoContext.repos.map((xr) => {
+      const parts = [`- ${xr.repoName}${xr.hasContentPlan ? ' (has content plan / essays)' : ''}`];
+      if (xr.purpose) parts.push(`  Purpose: ${scrubSecrets(xr.purpose)}`);
+      if (xr.recentShipped?.length) {
+        parts.push(`  Recent shipped: ${xr.recentShipped.slice(0, 4).map((c) => scrubSecrets(c)).join(' | ')}`);
+      }
+      if (xr.doneBacklog?.length) {
+        parts.push(`  Recently completed backlog: ${xr.doneBacklog.slice(0, 3).map((t) => scrubSecrets(t)).join('; ')}`);
+      }
+      return parts.join('\n');
+    });
+    sections.push(
+      `## Cross-Repo Recent Milestones (connect sibling milestones to a target repo ONLY when grounded in real files/docs of that target repo)\n${xrLines.join('\n')}`,
+    );
   }
 
   if (Array.isArray(snapshot?.crossSessionThemes) && snapshot.crossSessionThemes.length > 0) {
@@ -382,6 +440,7 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       '   - `branch_momentum`: a sharp next slice, edge-case guard, stress test, or missing sibling handler directly implied by what an active branch/worktree or recent commit series is doing right now.',
       '   - `cross_session_pattern`: an idea that connects dots across 2+ sessions (recurring friction, a fix solved in one repo/module that has the same gap in another, or an unfinished multi-session arc).',
       '   - `creative_leverage`: a non-obvious, high-payoff small ergonomics or reliability upgrade grounded in the actual files and branch direction.',
+      '   - `structural_health`, `review_debt`, `cross_repo_synergy`: use these sparingly when AST signals, unresolved review notes, or sibling repo milestones expose a concrete high-value gap; never let them crowd out active branch work or roadmap deliverables.',
       '   Writing style for EVERY idea:',
       '   - `impactSummary`: write a clear, plain-English 45-60 word value statement (2-3 complete sentences) explaining: (1) what concrete problem or gap this addresses, (2) what measurably improves for the user or product, and (3) why acting now prevents rework or silent bugs. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary` — a non-specialist skimming in 5 seconds should immediately understand why it matters.',
       '   - `technicalNotes`: put all concrete engineering details here (specific files/modules, branch/session grounding, edge cases, and the <=250-line verification plan).',
@@ -1196,13 +1255,14 @@ export const BACKLOG_EXTRACT_SCHEMA = {
 const BACKLOG_EXTRACT_SYSTEM_INSTRUCTION = `You are a Principal Technical Program Manager building a dependency-ordered work register for a software repository from its planning docs and git state.
 
 Rules:
-1. Extract ONLY remaining, unshipped, prototype, queued, or follow-up work grounded directly in the provided repository docs and git context. Never extract work already marked shipped or complete.
-2. Model real dependencies accurately with short kebab-case \`key\` IDs and \`dependsOn\` arrays (e.g. if Wave 5B is queued after Wave 3 / Showcase upgrades, or lookdev requires Stage 1 Greybox first, encode that exact dependency edge!).
-3. Leave \`dependsOn: []\` for items that are immediately unblocked and ready to start now.
-4. Write \`summary\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; put files, commands, and verification gates in \`technicalNotes\`.
-5. Respect the developer's Setup Preferences and Taste Memory rules; omit work types they explicitly avoid.
-6. Keep deliverables concrete and bounded (no generic "improve codebase", no git commit/push chores).
-7. Return strictly valid JSON matching the schema.`;
+1. Prioritize explicit Planning & Status Documents, Repo Manifests, and Open Markdown Checklists FIRST for product and roadmap deliverables (priority 1 or 2). Extract ONLY remaining, unshipped, prototype, queued, or follow-up work grounded directly in the provided docs and git context. Never extract work already marked shipped or complete.
+2. Treat AST Graph Structural Signals and Cross-Review Debt as secondary hardening items (priority 2 or 3, at most 1-2 items when planning docs exist). Never fill the register exclusively with generic "Add tests for ..." items or let AST hubs crowd out real roadmap/checklist deliverables.
+3. Model real dependencies accurately with short kebab-case \`key\` IDs and \`dependsOn\` arrays (e.g. if Wave 5B is queued after Wave 3 / Showcase upgrades, or lookdev requires Stage 1 Greybox first, encode that exact dependency edge!).
+4. Leave \`dependsOn: []\` for items that are immediately unblocked and ready to start now.
+5. Write \`summary\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; put files, commands, and verification gates in \`technicalNotes\`.
+6. Respect the developer's Setup Preferences and Taste Memory rules; omit work types they explicitly avoid.
+7. Keep deliverables concrete and bounded (no generic "improve codebase", no git commit/push chores).
+8. Return strictly valid JSON matching the schema.`;
 
 /**
  * Formats the Interactions API request to synthesize a dependency-ordered backlog
@@ -1275,6 +1335,66 @@ export function buildBacklogExtractRequest(context = {}, options = {}) {
       (f) => `### File: ${f.relPath}\n${scrubSecrets(f.excerpt)}`,
     );
     sections.push(`## Planning & Status Documents\n${docBlocks.join('\n\n')}`);
+  }
+
+  if (Array.isArray(docs.openChecklists) && docs.openChecklists.length > 0) {
+    const chkLines = docs.openChecklists
+      .slice(0, 14)
+      .map((c) => `- [ ] (${c.relPath}#L${c.line}) ${scrubSecrets(c.text)}`);
+    sections.push(`## Open Markdown Checklists\n${chkLines.join('\n')}`);
+  }
+
+  if (context.projectLaws?.digest) {
+    sections.push(
+      `## Project Laws & Rater Constraints (${(context.projectLaws.files || []).join(', ')})\nFollow these non-negotiables and surface high-impact compliance gaps if any are open:\n${scrubSecrets(context.projectLaws.digest)}`,
+    );
+  }
+
+  if (Array.isArray(context.reviewDebt?.items) && context.reviewDebt.items.length > 0) {
+    const debtLines = context.reviewDebt.items
+      .slice(0, 8)
+      .map((d) => `- [${d.section} · ${d.reviewId}] ${scrubSecrets(d.text)}`);
+    sections.push(`## Unresolved Cross-Review Debt (Non-Blocking Notes & Unverified Gaps)\n${debtLines.join('\n')}`);
+  }
+
+  if (context.astInsights?.available) {
+    const astLines = [];
+    for (const h of (context.astInsights.untestedHighFanInHubs || []).slice(0, 5)) {
+      astLines.push(
+        `- Untested high fan-in hub: ${h.name} at ${h.filePath}#L${h.startLine} (fanIn=${h.fanIn}, complexity=${h.complexity}, riskScore=${h.riskScore})`,
+      );
+    }
+    for (const d of (context.astInsights.driftFindings || []).slice(0, 4)) {
+      astLines.push(
+        `- Intent drift [${d.kind}]: ${d.feature}: ${scrubSecrets(d.behavior)} (${scrubSecrets(d.detail)})`,
+      );
+    }
+    for (const dead of (context.astInsights.deadExports || []).slice(0, 3)) {
+      astLines.push(`- Unused export: ${dead.name} at ${dead.filePath}#L${dead.startLine}`);
+    }
+    if (astLines.length > 0) {
+      sections.push(
+        `## AST Graph Structural & Intent Signals (read-only, secondary hardening: cap at 1-2 P2/P3 items so planning docs & checklists stay primary)\n${astLines.join('\n')}`,
+      );
+    }
+  }
+
+  if (Array.isArray(context.crossRepoContext?.repos) && context.crossRepoContext.repos.length >= 2) {
+    const curName = String(repo.repoName || docs.repoName || '').toLowerCase();
+    const siblingLines = context.crossRepoContext.repos
+      .filter((xr) => xr.repoName.toLowerCase() !== curName)
+      .slice(0, 5)
+      .map((xr) => {
+        const shipped = (xr.recentShipped || []).slice(0, 3).map((s) => scrubSecrets(s)).join(' | ');
+        const done = (xr.doneBacklog || []).slice(0, 2).map((s) => scrubSecrets(s)).join('; ');
+        return `- Sibling repo ${xr.repoName}: ${[shipped ? `shipped: ${shipped}` : '', done ? `done: ${done}` : ''].filter(Boolean).join(' ; ')}`;
+      })
+      .filter((l) => l.includes('shipped:') || l.includes('done:'));
+    if (siblingLines.length > 0) {
+      sections.push(
+        `## Recent Sibling Repo Milestones (propose a cross-repo follow-up ONLY if this repo has a relevant doc, content plan, or integration target)\n${siblingLines.join('\n')}`,
+      );
+    }
   }
 
   sections.push(
@@ -1414,19 +1534,27 @@ export async function extractRepoBacklog(context = {}, options = {}) {
   const docs = context.roadmapDocs || {};
   const hasDocFiles = Array.isArray(docs.files) && docs.files.length > 0;
   const hasManifest = Array.isArray(docs.manifestItems) && docs.manifestItems.length > 0;
+  const hasOpenChecklists = Array.isArray(docs.openChecklists) && docs.openChecklists.length > 0;
+  const hasReviewDebt = Array.isArray(context.reviewDebt?.items) && context.reviewDebt.items.length > 0;
+  const hasAstSignals = Boolean(
+    context.astInsights?.available &&
+      ((context.astInsights.untestedHighFanInHubs || []).length > 0 ||
+        (context.astInsights.driftFindings || []).length > 0),
+  );
+  const hasLlmSources = hasDocFiles || hasOpenChecklists || hasReviewDebt || hasAstSignals;
 
-  if (!hasDocFiles && !hasManifest) {
+  if (!hasLlmSources && !hasManifest) {
     return {
       ok: false,
       status: 'no_docs',
-      error: 'No roadmap, STATUS.md, planning docs, or .speculative/backlog.json found in this repository.',
+      error: 'No planning docs, open checklists, review debt, AST signals, or .speculative/backlog.json found in this repository.',
       items: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   }
 
-  // Fast deterministic path when repo provides an explicit .speculative/backlog.json and no markdown docs
-  if (!hasDocFiles && hasManifest) {
+  // Fast deterministic path when repo provides an explicit .speculative/backlog.json and no other LLM sources
+  if (!hasLlmSources && hasManifest) {
     return {
       ok: true,
       status: 'ok',
@@ -1544,7 +1672,53 @@ export async function extractRepoBacklog(context = {}, options = {}) {
       ...(hasManifest ? docs.manifestItems.map((i) => i.key) : []),
     ].filter(Boolean);
     const decoded = parseBacklogExtractResponse(parsedBody, { knownKeys });
-    const mergedItems = [...decoded.items];
+    // Explicit .speculative/backlog.json manifest fields (dependsOn, status, priority) win for matching keys
+    const manifestByKey = new Map();
+    if (hasManifest) {
+      for (const m of docs.manifestItems) {
+        const mk = String(m.key || m.title).toLowerCase();
+        manifestByKey.set(mk, m);
+      }
+    }
+    const astHubFiles = new Set([
+      ...(context.astInsights?.untestedHighFanInHubs || []).map((h) => h.filePath),
+      ...(context.astInsights?.deadExports || []).map((d) => d.filePath),
+      ...(context.astInsights?.driftFindings || []).flatMap((d) => d.files || []),
+    ]);
+    const mergedItems = decoded.items.map((it) => {
+      const m = manifestByKey.get(it.key.toLowerCase());
+      if (m) {
+        return {
+          ...it,
+          dependsOn: Array.isArray(m.dependsOn) ? m.dependsOn : it.dependsOn,
+          status: m.status || it.status,
+          priority: m.priority ?? it.priority,
+          sourceDoc: m.sourceDoc || it.sourceDoc,
+          source: 'doc',
+        };
+      }
+      const noDoc = !it.sourceDoc || /^ast[-_ ]?graph$/i.test(it.sourceDoc);
+      const matchesAstFile =
+        Array.isArray(it.files) && it.files.some((f) => astHubFiles.has(f));
+      const mentionsAstMetric = /\b(?:fanIn|riskScore|untested high fan-in|intent drift)\b/i.test(
+        it.technicalNotes || '',
+      );
+      if (noDoc && hasAstSignals && (matchesAstFile || mentionsAstMetric)) {
+        return {
+          ...it,
+          source: 'ast',
+          sourceDoc: it.sourceDoc || 'ast-graph',
+        };
+      }
+      if (noDoc && hasReviewDebt && !hasDocFiles) {
+        return {
+          ...it,
+          source: 'review',
+          sourceDoc: it.sourceDoc || 'cross-review',
+        };
+      }
+      return { ...it, source: 'doc' };
+    });
     if (hasManifest) {
       const seenK = new Set(mergedItems.map((i) => i.key.toLowerCase()));
       for (const m of docs.manifestItems) {

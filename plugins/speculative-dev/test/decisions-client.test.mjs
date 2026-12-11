@@ -847,8 +847,21 @@ test('Setup preferences and learned Taste Memory rules feed Decisions prompt and
     angle: 'roadmap_unblocked',
     sourceDoc: 'docs/STATUS.md',
     unblocksCount: 3,
+    astBlastRadius: {
+      callers: 4,
+      affectedFiles: 2,
+      affectedRoutes: ['/api/throw'],
+      riskLevel: 'low',
+      summary: '4 callers across 2 files (low blast radius)',
+    },
+    targetedTestCommand: 'npx --no -- vitest run tests/throwing.test.ts',
+    projectLawsDigest: 'Zero em-dashes. Secret AIzaSyLawSecretLeak1234567890 must scrub.',
     impactSummary: 'Promotes the 3-stage throwing bay prototype to shipped kiosk status.',
   });
   assert.match(backlogReq.input[0].text, /Source roadmap doc: docs\/STATUS\.md/);
   assert.match(backlogReq.input[0].text, /Dependency impact: Unblocks 3 downstream project items/);
+  assert.match(backlogReq.input[0].text, /AST blast radius: 4 callers across 2 files \(low blast radius\) \(routes: \/api\/throw\)/);
+  assert.match(backlogReq.input[0].text, /AST targeted test command: npx --no -- vitest run tests\/throwing\.test\.ts/);
+  assert.match(backlogReq.input[0].text, /Project laws reminder:/);
+  assert.equal(backlogReq.input[0].text.includes('AIzaSyLawSecretLeak1234567890'), false);
 });
