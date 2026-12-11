@@ -472,6 +472,111 @@
       overflow-wrap: anywhere;
     }
 
+    .provenance-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 6px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .provenance-time {
+      font-variant-numeric: tabular-nums;
+      color: var(--ui-muted);
+    }
+
+    .provenance-sep {
+      opacity: 0.55;
+      user-select: none;
+    }
+
+    .provenance-origin {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .provenance-code {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    .session-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      text-decoration: none;
+    }
+
+    a.session-link {
+      color: var(--ui-accent);
+    }
+
+    a.session-link:hover {
+      text-decoration: underline;
+    }
+
+    a.session-link:focus-visible {
+      outline: 2px solid var(--ui-accent);
+      outline-offset: 1px;
+    }
+
+    .session-topic {
+      color: var(--ui-muted);
+    }
+
+    .provenance-detail {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .provenance-detail-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 6px;
+    }
+
+    .provenance-detail-label {
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .provenance-session-list {
+      margin: 2px 0 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .provenance-session-list li {
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
     .pill {
       display: inline-flex;
       align-items: center;
@@ -2768,7 +2873,14 @@
       for (const [k, v] of Object.entries(props)) {
         if (k === 'className') node.className = v;
         else if (k === 'textContent') node.textContent = v;
-        else if (k.startsWith('data-') || k.startsWith('aria-') || k === 'role' || k === 'type' || k === 'title') {
+        else if (
+          k.startsWith('data-') ||
+          k.startsWith('aria-') ||
+          k === 'role' ||
+          k === 'type' ||
+          k === 'title' ||
+          k === 'datetime'
+        ) {
           node.setAttribute(k, v);
         } else {
           node[k] = v;
@@ -2844,6 +2956,214 @@
       return data;
     }
 
+    const SAFE_UI_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/;
+
+    function formatTimestampShort(iso) {
+      if (!iso) return '';
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return '';
+      try {
+        const dt = new Date(ts);
+        const now = new Date();
+        const sameDay =
+          dt.getFullYear() === now.getFullYear() &&
+          dt.getMonth() === now.getMonth() &&
+          dt.getDate() === now.getDate();
+        if (sameDay) {
+          return new Intl.DateTimeFormat(undefined, {
+            hour: 'numeric',
+            minute: '2-digit',
+          }).format(dt);
+        }
+        return new Intl.DateTimeFormat(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        }).format(dt);
+      } catch {
+        return String(iso).slice(0, 16).replace('T', ' ');
+      }
+    }
+
+    function formatTimestampFull(iso) {
+      if (!iso) return '';
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return '';
+      try {
+        return new Intl.DateTimeFormat(undefined, {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        }).format(new Date(ts));
+      } catch {
+        return String(iso);
+      }
+    }
+
+    function buildTimeEl(iso, { prefix = '', style = 'card' } = {}) {
+      if (!iso) return null;
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return null;
+      const rel = formatRelativeTime(iso);
+      const short = formatTimestampShort(iso);
+      const full = formatTimestampFull(iso);
+      let text = `${prefix}${rel}`;
+      if (style === 'card' && short) {
+        text = `${prefix}${rel} (${short})`;
+      } else if (style === 'detail' && full) {
+        text = `${prefix}${full} (${rel})`;
+      }
+      return el('time', {
+        className: 'provenance-time',
+        datetime: iso,
+        'aria-label': full ? `${prefix}${full} (${rel})` : text,
+        title: full ? `${full} · ${iso}` : iso,
+        textContent: text,
+      });
+    }
+
+    function resolveUiProvenance(proposal) {
+      if (proposal?.provenance && typeof proposal.provenance === 'object') {
+        const p = proposal.provenance;
+        const sessions = Array.isArray(p.sessions) ? p.sessions : [];
+        return {
+          kind: p.kind || (sessions.length >= 2 ? 'multi_session' : sessions.length === 1 ? 'session' : 'code'),
+          label: p.label || '',
+          codeSource: p.codeSource || 'Repository code',
+          sessions,
+        };
+      }
+      const sessions = [];
+      const seen = new Set();
+      const pushRaw = (raw) => {
+        if (!raw) return;
+        const id = typeof raw === 'string' ? raw.trim() : String(raw.id || raw.conversationId || raw.shortId || '').trim();
+        if (!id) return;
+        const shortId = typeof raw === 'object' && raw.shortId ? String(raw.shortId).slice(0, 8) : id.slice(0, 8);
+        const key = SAFE_UI_CONVERSATION_ID_RE.test(id) ? id : shortId;
+        if (seen.has(key)) return;
+        seen.add(key);
+        sessions.push({
+          id,
+          shortId,
+          hasFullId: SAFE_UI_CONVERSATION_ID_RE.test(id),
+          label: typeof raw === 'object' && raw.label ? String(raw.label) : '',
+          observedAt: typeof raw === 'object' && raw.observedAt ? String(raw.observedAt) : null,
+        });
+      };
+      if (Array.isArray(proposal?.linkedSessions)) proposal.linkedSessions.forEach(pushRaw);
+      if (Array.isArray(proposal?.linkedSessionIds)) proposal.linkedSessionIds.forEach(pushRaw);
+      if (proposal?.conversationId) pushRaw(proposal.conversationId);
+      if (proposal?.sourceSessionId) pushRaw(proposal.sourceSessionId);
+      const codeSource =
+        proposal?.sourceKind === 'repo_todo'
+          ? 'TODO/FIXME in code'
+          : proposal?.sourceKind === 'backlog' || proposal?.angle === 'roadmap_unblocked'
+            ? proposal?.sourceDoc
+              ? `Roadmap (${proposal.sourceDoc})`
+              : 'Project backlog'
+            : proposal?.angle === 'structural_health'
+              ? 'AST structural analysis'
+              : proposal?.angle === 'review_debt'
+                ? 'Cross-review debt'
+                : proposal?.angle === 'cross_repo_synergy'
+                  ? 'Cross-repo analysis'
+                  : proposal?.branchContext
+                    ? `Branch ${proposal.branchContext}`
+                    : 'Repository code';
+      if (sessions.length === 0) {
+        return {
+          kind: 'code',
+          label: codeSource === 'Repository code' ? 'Code only' : `Code only · ${codeSource}`,
+          codeSource,
+          sessions: [],
+        };
+      }
+      if (sessions.length === 1) {
+        return {
+          kind: 'session',
+          label: `Session ${sessions[0].shortId}`,
+          codeSource,
+          sessions,
+        };
+      }
+      return {
+        kind: 'multi_session',
+        label: `${sessions.length} sessions (${sessions.map((s) => s.shortId).join(', ')})`,
+        codeSource,
+        sessions,
+      };
+    }
+
+    function buildSessionTokenEl(sess) {
+      const id = String(sess?.id || '').trim();
+      const shortId = String(sess?.shortId || id).slice(0, 8);
+      const displayText = String(sess?.displayId || shortId).trim() || shortId;
+      const label = String(sess?.label || '').trim();
+      const canLink = Boolean(sess?.hasFullId && SAFE_UI_CONVERSATION_ID_RE.test(id));
+      const desc = label ? `Session ${displayText}: ${label}` : `Session ${displayText}`;
+      if (canLink) {
+        return el('a', {
+          className: 'session-chip session-link',
+          href: `conversation://${id}`,
+          'aria-label': `Open ${desc}`,
+          title: label ? `${label} (${id})` : `Open session ${id}`,
+          textContent: displayText,
+        });
+      }
+      return el('span', {
+        className: 'session-chip',
+        title: label ? `${label} (${id || shortId})` : `Session ${displayText}`,
+        textContent: displayText,
+      });
+    }
+
+    function buildCardProvenanceRow(proposal, { compact = false } = {}) {
+      const proposedAt = proposal?.proposedAt || proposal?.createdAt || null;
+      const prov = resolveUiProvenance(proposal);
+      const parts = [];
+      const timeEl = proposedAt ? buildTimeEl(proposedAt, { prefix: 'Proposed ', style: 'card' }) : null;
+      if (timeEl) parts.push(timeEl);
+
+      const originChildren = [];
+      if (prov.kind === 'code') {
+        originChildren.push(
+          el('span', {
+            className: 'provenance-code',
+            textContent: prov.label || 'Code only',
+            title: `No spawning chat session — originated from ${prov.codeSource}`,
+          }),
+        );
+      } else if (prov.kind === 'session' && prov.sessions[0]) {
+        const s = prov.sessions[0];
+        originChildren.push('From session ', buildSessionTokenEl(s));
+        if (!compact && s.label) {
+          const shortTopic = s.label.length > 48 ? `${s.label.slice(0, 47).trimEnd()}…` : s.label;
+          originChildren.push(el('span', { className: 'session-topic', textContent: `“${shortTopic}”` }));
+        }
+      } else if (prov.sessions.length >= 2) {
+        originChildren.push(`From ${prov.sessions.length} sessions:`);
+        prov.sessions.slice(0, 4).forEach((s) => {
+          originChildren.push(buildSessionTokenEl(s));
+        });
+        if (prov.sessions.length > 4) {
+          originChildren.push(`+${prov.sessions.length - 4}`);
+        }
+      }
+
+      if (originChildren.length > 0) {
+        if (parts.length > 0) {
+          parts.push(el('span', { className: 'provenance-sep', 'aria-hidden': 'true', textContent: '·' }));
+        }
+        parts.push(el('span', { className: 'provenance-origin' }, originChildren));
+      }
+      if (parts.length === 0) return null;
+      return el('div', { className: 'provenance-row', 'data-provenance-kind': prov.kind }, parts);
+    }
+
     function formatOriginLabel(proposal) {
       const count = Array.isArray(proposal.linkedSessionIds) ? proposal.linkedSessionIds.length : 0;
       if (proposal.angle === 'bold_feature' || proposal.sourceKind === 'bold_feature') {
@@ -2874,6 +3194,16 @@
       if (proposal.angle === 'creative_leverage' || proposal.sourceKind === 'creative_synthesis') {
         return 'creative idea';
       }
+      if (proposal.sourceKind === 'repo_todo') {
+        return 'code TODO';
+      }
+      if (
+        proposal.sourceKind === 'assistant_next_step' ||
+        proposal.sourceKind === 'assistant_offer' ||
+        proposal.sourceKind === 'conversation'
+      ) {
+        return 'session follow-up';
+      }
       return '';
     }
 
@@ -2899,13 +3229,61 @@
           ]),
         );
       }
+      const proposedAt = proposal.proposedAt || proposal.createdAt || null;
+      const prov = resolveUiProvenance(proposal);
+      const provBoxChildren = [];
+      if (proposedAt) {
+        const fullTimeEl = buildTimeEl(proposedAt, { style: 'detail' });
+        if (fullTimeEl) {
+          provBoxChildren.push(
+            el('div', { className: 'provenance-detail-line' }, [
+              el('span', { className: 'provenance-detail-label', textContent: 'Proposed:' }),
+              fullTimeEl,
+            ]),
+          );
+        }
+      }
+      if (prov.kind === 'code') {
+        provBoxChildren.push(
+          el('div', { className: 'provenance-detail-line' }, [
+            el('span', { className: 'provenance-detail-label', textContent: 'Origin:' }),
+            `Code only (no spawning session) · ${prov.codeSource}`,
+          ]),
+        );
+      } else if (prov.sessions.length > 0) {
+        const sessionHeading =
+          prov.sessions.length === 1
+            ? 'Spawned by 1 session:'
+            : `Spawned by ${prov.sessions.length} sessions:`;
+        provBoxChildren.push(
+          el('div', { className: 'provenance-detail-line' }, [
+            el('span', { className: 'provenance-detail-label', textContent: 'Origin:' }),
+            sessionHeading,
+          ]),
+        );
+        const listEl = el('ul', { className: 'provenance-session-list' });
+        for (const s of prov.sessions) {
+          const itemChildren = [buildSessionTokenEl(s)];
+          if (s.label) {
+            itemChildren.push(` “${s.label}”`);
+          }
+          if (s.observedAt) {
+            const sTime = buildTimeEl(s.observedAt, { prefix: ' · active ', style: 'relative' });
+            if (sTime) itemChildren.push(sTime);
+          }
+          listEl.append(el('li', {}, itemChildren));
+        }
+        provBoxChildren.push(listEl);
+      }
+      if (provBoxChildren.length > 0) {
+        wrap.append(el('div', { className: 'provenance-detail' }, provBoxChildren));
+      }
       if (
         proposal.branchContext ||
         proposal.sourceDoc ||
         proposal.astBlastRadius?.summary ||
         proposal.targetedTestCommand ||
-        Number(proposal.unblocksCount || 0) > 0 ||
-        (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0)
+        Number(proposal.unblocksCount || 0) > 0
       ) {
         const ctxParts = [];
         if (proposal.branchContext) ctxParts.push(`Branch: ${proposal.branchContext}`);
@@ -2918,9 +3296,6 @@
         }
         if (proposal.targetedTestCommand) {
           ctxParts.push(`Targeted test: ${proposal.targetedTestCommand}`);
-        }
-        if (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0) {
-          ctxParts.push(`Sessions: ${proposal.linkedSessionIds.join(', ')}`);
         }
         wrap.append(el('div', { className: 'meta-row mono', textContent: ctxParts.join(' · ') }));
       }
@@ -3190,6 +3565,10 @@
         ]),
         el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
       ];
+      const provenanceRow = buildCardProvenanceRow(proposal);
+      if (provenanceRow) {
+        cardChildren.push(provenanceRow);
+      }
       if (proposal.nonBuildable) {
         cardChildren.push(
           el('p', {
@@ -3253,6 +3632,10 @@
       ];
       if (metaItems.length > 0) {
         children.push(el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }));
+      }
+      const staleProvenance = buildCardProvenanceRow(proposal, { compact: true });
+      if (staleProvenance) {
+        children.push(staleProvenance);
       }
       const reasonParts = [];
       if (proposal.staleReason) reasonParts.push(proposal.staleReason);
@@ -4694,14 +5077,28 @@
 
     function formatRelativeTime(iso) {
       if (!iso) return 'never';
-      const ts = Date.parse(iso);
-      if (!Number.isFinite(ts)) return 'never';
-      const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+      let diffSec = NaN;
+      if (typeof Temporal !== 'undefined' && Temporal?.Instant && Temporal?.Now?.instant) {
+        try {
+          const thenInst = Temporal.Instant.from(iso);
+          const nowInst = Temporal.Now.instant();
+          diffSec = Math.max(0, Math.round(nowInst.since(thenInst, { largestUnit: 'second' }).total({ unit: 'second' })));
+        } catch {
+          diffSec = NaN;
+        }
+      }
+      if (!Number.isFinite(diffSec)) {
+        const ts = Date.parse(iso);
+        if (!Number.isFinite(ts)) return 'never';
+        diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+      }
       if (diffSec < 60) return `${diffSec}s ago`;
       const diffMin = Math.round(diffSec / 60);
       if (diffMin < 60) return `${diffMin}m ago`;
       const diffHr = Math.round(diffMin / 60);
-      return `${diffHr}h ago`;
+      if (diffHr < 24) return `${diffHr}h ago`;
+      const diffDays = Math.round(diffHr / 24);
+      return `${diffDays}d ago`;
     }
 
     function updateSyncStatus(online, view = currentView) {

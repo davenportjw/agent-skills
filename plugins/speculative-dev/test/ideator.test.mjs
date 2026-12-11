@@ -4,6 +4,7 @@ import {
   DEFAULT_API_REVISION,
   DEFAULT_IDEATOR_MODEL,
   buildBacklogExtractRequest,
+  buildIdeatorPrompt,
   buildIdeatorRequest,
   buildTasteDistillRequest,
   distillTasteMemory,
@@ -934,4 +935,103 @@ test('ideator requires whats-new technicalNotes, flags thin active notes in redu
   assert.equal(grounded.length, 1);
   assert.match(grounded[0].title, /retry histogram/i);
   assert.deepEqual(grounded[0].files, ['scripts/server.mjs', 'ui/index.html']);
+});
+
+test('ideator grounds full session metadata for single/multi-session ideas and preserves code-only ideas', () => {
+  const fullA = 'aaaa1111-1111-4111-8111-111111111111';
+  const fullB = 'bbbb2222-2222-4222-8222-222222222222';
+  const snap = {
+    repos: [
+      {
+        repoPath: '/tmp/repo-prov',
+        repoName: 'repo-prov',
+        currentBranch: 'feat/sync',
+        defaultBranch: 'main',
+        activeBranches: [{ name: 'feat/sync', updated: '10 minutes ago', subject: 'sync queue' }],
+        worktrees: [],
+        branchDiffs: [],
+        dirtyFiles: [],
+        untestedChangedFiles: [],
+        recentCommits: [],
+        testHint: 'npm test',
+      },
+    ],
+    sessions: [
+      {
+        conversationId: fullA,
+        shortId: 'aaaa1111',
+        label: 'Debug offline queue replay ordering',
+        repoName: 'repo-prov',
+        turnCount: 5,
+        latestAt: '2026-12-11T16:00:00.000Z',
+        userGoals: ['Debug offline queue replay ordering'],
+        assistantSummary: 'Added replay test.',
+        files: ['src/queue.mjs'],
+      },
+      {
+        conversationId: fullB,
+        shortId: 'bbbb2222',
+        label: 'Harden SSE reconnect backfill cursor',
+        repoName: 'repo-prov',
+        turnCount: 3,
+        latestAt: '2026-12-11T18:30:00.000Z',
+        userGoals: ['Harden SSE reconnect backfill cursor'],
+        assistantSummary: 'Tracked cursor state.',
+        files: ['src/sse.mjs'],
+      },
+    ],
+    crossSessionThemes: [],
+    contextHash: 'prov1234',
+  };
+
+  const prompt = buildIdeatorPrompt(snap);
+  assert.match(prompt, /active 2026-12-11T16:00:00\.000Z/);
+  assert.match(prompt, /Leave `linkedSessionIds` empty \(`\[\]`\) when no session spawned it/);
+
+  const grounded = groundIdeatorCandidates(
+    [
+      {
+        title: 'Unify offline queue cursor with SSE reconnect sequence numbers',
+        repoName: 'repo-prov',
+        angle: 'cross_session_pattern',
+        ideaSize: 'L',
+        impactSummary: 'Connects queue replay and SSE reconnect cursors so clients never drop events.',
+        technicalNotes:
+          "What's new: share monotonic sequence IDs across src/queue.mjs and src/sse.mjs instead of independent timestamps; verify with npm test.",
+        linkedSessionIds: ['aaaa1111', 'bbbb2222', 'deadbeef'],
+        files: ['src/queue.mjs', 'src/sse.mjs'],
+      },
+      {
+        title: 'Split monolithic sync branch state machine into explicit phases',
+        repoName: 'repo-prov',
+        angle: 'structural_health',
+        ideaSize: 'M',
+        impactSummary: 'Reduces branch state complexity flagged by static analysis.',
+        technicalNotes:
+          "What's new: extract pure phase transition table from src/sync.mjs without touching public exports; verify with npm test.",
+        linkedSessionIds: [],
+        branchContext: 'feat/sync',
+        files: ['src/sync.mjs'],
+      },
+    ],
+    snap,
+    { maxIdeas: 4 },
+  );
+
+  assert.equal(grounded.length, 2);
+  const multi = grounded[0];
+  assert.equal(multi.conversationId, fullA);
+  assert.deepEqual(multi.linkedSessionIds, ['aaaa1111', 'bbbb2222']);
+  assert.equal(multi.linkedSessions.length, 2);
+  assert.equal(multi.linkedSessions[0].id, fullA);
+  assert.equal(multi.linkedSessions[0].hasFullId, true);
+  assert.equal(multi.linkedSessions[0].label, 'Debug offline queue replay ordering');
+  assert.equal(multi.linkedSessions[1].id, fullB);
+  assert.equal(multi.linkedSessions[1].observedAt, '2026-12-11T18:30:00.000Z');
+
+  const codeOnly = grounded[1];
+  assert.equal(codeOnly.conversationId, '');
+  assert.equal(codeOnly.linkedSessionIds, undefined);
+  assert.equal(codeOnly.linkedSessions, undefined);
+  assert.equal(codeOnly.branchContext, 'feat/sync');
 });

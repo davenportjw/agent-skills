@@ -18,9 +18,11 @@ import {
   inspectRepoContext,
   isNonBuildableGitAction,
   isNonBuildableUiShortcut,
+  mergeLinkedSessions,
   normalizeRepoFilePath,
   parseTranscriptFile,
   resolvePrimaryRepoRoot,
+  sanitizeSessionLabel,
 } from '../scripts/harvester.mjs';
 
 function makeTempGitRepo() {
@@ -688,5 +690,96 @@ test('harvester filters sidecar UI deep links, manual settings steps, git ops, a
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('harvester extracts session labels, merges multi-session candidates, and keeps repo TODOs code-only', () => {
+  const repo = makeTempGitRepo();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-harv-prov-'));
+  try {
+    fs.writeFileSync(
+      path.join(repo, 'src', 'retry.mjs'),
+      '// TODO: add exponential backoff jitter to retry queue\nexport function runRetry() {}\n',
+    );
+    const idA = '1111aaaa-2222-4333-8444-555555555555';
+    const idB = '2222bbbb-3333-4444-8555-666666666666';
+    const writeTr = (convId, userPrompt, assistantText, ts) => {
+      const logDir = path.join(brainDir, convId, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const file = path.join(logDir, 'transcript.jsonl');
+      const lines = [
+        JSON.stringify({ type: 'USER_INPUT', content: '/compact', created_at: ts }),
+        JSON.stringify({ type: 'USER_INPUT', content: userPrompt, created_at: ts }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: assistantText,
+          created_at: ts,
+          tool_calls: [{ name: 'read_file', args: { Path: path.join(repo, 'src', 'retry.mjs') } }],
+        }),
+      ];
+      fs.writeFileSync(file, `${lines.join('\n')}\n`);
+      return file;
+    };
+
+    const trA = writeTr(
+      idA,
+      'Investigate retry queue failures with AIzaSyDUMMYSECRETKEY1234567890abcd in logs',
+      'Done.\n\n### Next steps\n- Add circuit breaker metrics to retry queue worker in src/retry.mjs\n',
+      '2026-12-10T18:00:00.000Z',
+    );
+    const trB = writeTr(
+      idB,
+      'Audit retry queue worker behavior under burst load',
+      'Done.\n\n### Next steps\n- Add circuit breaker metrics to retry queue worker in src/retry.mjs\n',
+      '2026-12-11T12:00:00.000Z',
+    );
+
+    const parsedA = parseTranscriptFile(trA);
+    assert.ok(parsedA.sessionLabel.includes('Investigate retry queue failures'));
+    assert.ok(!parsedA.sessionLabel.includes('AIzaSyDUMMY'), 'Session label must scrub API keys');
+    assert.ok(parsedA.sessionLabel.includes('[REDACTED]'));
+    assert.equal(sanitizeSessionLabel('3'), '');
+    assert.equal(sanitizeSessionLabel('/swarm'), '');
+
+    const cands = harvestCandidates({
+      workspaceRoot: repo,
+      brainDirs: [brainDir],
+      maxCandidates: 6,
+    });
+    const multi = cands.find((c) => /circuit breaker metrics/i.test(c.title));
+    assert.ok(multi, 'Expected deduplicated candidate from both transcripts');
+    assert.equal(multi.linkedSessions.length, 2);
+    assert.deepEqual(
+      multi.linkedSessions.map((s) => s.id).sort(),
+      [idA, idB].sort(),
+    );
+    assert.equal(multi.linkedSessions[0].hasFullId, true);
+    assert.equal(multi.linkedSessions[1].hasFullId, true);
+    assert.deepEqual([...multi.linkedSessionIds].sort(), ['1111aaaa', '2222bbbb']);
+
+    const todo = cands.find((c) => c.sourceKind === 'repo_todo');
+    assert.ok(todo, 'Expected code-only repo TODO candidate');
+    assert.equal(todo.conversationId, '');
+    assert.equal(todo.linkedSessions, undefined);
+    assert.equal(todo.linkedSessionIds, undefined);
+
+    // Prefix collision protection: two distinct full IDs sharing an 8-char prefix stay separate,
+    // while an 8-char shortId upgrades cleanly into a matching full UUID.
+    const merged = mergeLinkedSessions(
+      ['e7f8d6e1'],
+      [{ id: 'e7f8d6e1-1111-4222-8333-444444444444', label: 'Refactor auth' }],
+      ['session-alpha-0001', 'session-beta-0002'],
+    );
+    assert.equal(merged.length, 3);
+    assert.equal(merged[0].id, 'e7f8d6e1-1111-4222-8333-444444444444');
+    assert.equal(merged[0].hasFullId, true);
+    assert.equal(merged[0].label, 'Refactor auth');
+    assert.deepEqual(
+      merged.slice(1).map((s) => s.id),
+      ['session-alpha-0001', 'session-beta-0002'],
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
   }
 });

@@ -571,9 +571,25 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
     candidate.activeBranches?.length
       ? `Active repo branches: ${candidate.activeBranches.slice(0, 6).join(', ')}`
       : '',
-    candidate.linkedSessionIds?.length
-      ? `Cross-session references: ${candidate.linkedSessionIds.length} sessions (${candidate.linkedSessionIds.join(', ')})`
-      : '',
+    (() => {
+      const ids =
+        Array.isArray(candidate.linkedSessions) && candidate.linkedSessions.length > 0
+          ? candidate.linkedSessions
+              .map((s) => String(s?.shortId || s?.id || '').trim().slice(0, 8))
+              .filter(Boolean)
+          : Array.isArray(candidate.linkedSessionIds) && candidate.linkedSessionIds.length > 0
+            ? candidate.linkedSessionIds.map((s) => String(s || '').trim().slice(0, 8)).filter(Boolean)
+            : candidate.conversationId
+              ? [String(candidate.conversationId).trim().slice(0, 8)]
+              : [];
+      if (ids.length >= 2) {
+        return `Cross-session references: ${ids.length} sessions (${ids.join(', ')})`;
+      }
+      if (ids.length === 1) {
+        return `Spawning session: ${ids[0]}`;
+      }
+      return 'Origin: Code only (no spawning session)';
+    })(),
     candidate.sourceDoc ? `Source roadmap doc: ${candidate.sourceDoc}` : '',
     Number(candidate.unblocksCount || 0) > 0
       ? `Dependency impact: Unblocks ${candidate.unblocksCount} downstream project item${candidate.unblocksCount === 1 ? '' : 's'}`

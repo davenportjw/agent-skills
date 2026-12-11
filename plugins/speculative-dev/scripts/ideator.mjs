@@ -26,6 +26,8 @@ import {
   isNonBuildableGitAction,
   isNonBuildableRawItem,
   makeCandidate,
+  mergeLinkedSessions,
+  sanitizeSessionLabel,
 } from './harvester.mjs';
 import { AVOID_WORK_OPTIONS, IMPACT_FOCUS_OPTIONS } from './ledger.mjs';
 
@@ -337,8 +339,9 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
     const sessionLines = snapshot.sessions.map((s) => {
       const goals = s.userGoals.length > 0 ? scrubSecrets(s.userGoals.join(' / ')) : '(none)';
       const filesText = s.files.length > 0 ? ` | files: ${s.files.slice(0, 6).join(', ')}` : '';
+      const activeText = s.latestAt ? `, active ${s.latestAt}` : '';
       const lastText = s.assistantSummary ? `\n  Last outcome: ${scrubSecrets(s.assistantSummary)}` : '';
-      return `- [${s.shortId}] repo=${s.repoName} (${s.turnCount} turns)${filesText}\n  User goals: ${goals}${lastText}`;
+      return `- [${s.shortId}] repo=${s.repoName} (${s.turnCount} turns${activeText})${filesText}\n  User goals: ${goals}${lastText}`;
     });
     sections.push(`## Recent Coding Sessions (IDE + CLI, newest first)\n${sessionLines.join('\n')}`);
   }
@@ -513,7 +516,7 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       '- If setting `branchContext`, ONLY use an exact live branch name listed under that repo\'s `Current branch`, `Recent branches`, or `Unmerged active feature/worktree branch diffs`. Never cite deleted or merged branch names from old transcripts; leave `branchContext` empty if the idea targets the default branch.',
       '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"), UI deep links or navigation shortcuts (no `sidecar://`, "Open Speculative Inbox", "Click Scan now"), manual user settings clicks, or features already implemented in the repo. Every idea must be a concrete net-new product/code/architecture initiative.',
       '- Never propose vague busywork ("improve docs", "clean up code", "add logging") or repetitive "add manifest/parity test" boilerplate unless guarding a severe live outage risk.',
-      '- Include real 8-char `linkedSessionIds` from the sessions list whenever an idea draws from specific sessions.',
+      '- Include real 8-char `linkedSessionIds` from the sessions list whenever 1 or more sessions spawned or reinforced this idea (list 2-4 IDs when multiple sessions contributed). Leave `linkedSessionIds` empty (`[]`) when no session spawned it and it came purely from repository code, branches, AST hubs, review debt, or roadmap docs.',
       '- If there is not enough grounded signal for a genuinely strong idea, return fewer ideas (or an empty array).',
     ].join('\n'),
   );
@@ -676,15 +679,14 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
   }
   if (repoByLower.size === 0) return [];
 
-  const validSessionIds = new Set();
-  const fullConversationIdByShort = new Map();
+  const sessionById = new Map();
+  const sessionByShortId = new Map();
   for (const s of snapshot?.sessions || []) {
-    if (s?.shortId) {
-      validSessionIds.add(s.shortId);
-      if (s.conversationId) {
-        fullConversationIdByShort.set(s.shortId, String(s.conversationId).trim());
-      }
-    }
+    if (!s || typeof s !== 'object') continue;
+    const fullId = String(s.conversationId || '').trim();
+    const shortId = String(s.shortId || fullId).trim().slice(0, 8);
+    if (fullId) sessionById.set(fullId, s);
+    if (shortId && !sessionByShortId.has(shortId)) sessionByShortId.set(shortId, s);
   }
   const excludeFingerprints = new Set(
     options.excludeFingerprints instanceof Set
@@ -725,26 +727,32 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       240,
     );
 
-    const linkedSessionIds = Array.isArray(raw.linkedSessionIds)
-      ? Array.from(
-          new Set(
-            raw.linkedSessionIds
-              .map((id) => String(id || '').trim().slice(0, 8))
-              .filter((id) => validSessionIds.has(id)),
-          ),
-        ).slice(0, 4)
-      : [];
+    const resolvedSessions = [];
+    if (Array.isArray(raw.linkedSessionIds)) {
+      for (const rawId of raw.linkedSessionIds) {
+        const cleanId = String(rawId || '').trim();
+        if (!cleanId) continue;
+        const matched = sessionById.get(cleanId) || sessionByShortId.get(cleanId.slice(0, 8));
+        if (!matched) continue;
+        const id = String(matched.conversationId || matched.shortId || cleanId).trim();
+        const shortId = String(matched.shortId || id).trim().slice(0, 8);
+        const label = sanitizeSessionLabel(
+          matched.label || (Array.isArray(matched.userGoals) ? matched.userGoals[0] : ''),
+        );
+        resolvedSessions.push({
+          id,
+          shortId,
+          ...(label ? { label } : {}),
+          ...(matched.latestAt ? { observedAt: matched.latestAt } : {}),
+          ...(matched.repoName ? { repoName: matched.repoName } : {}),
+        });
+      }
+    }
+    const linkedSessions = mergeLinkedSessions(resolvedSessions).slice(0, 4);
+    const linkedSessionIds = Array.from(new Set(linkedSessions.map((s) => s.shortId))).slice(0, 4);
     const linkedConversationIds = Array.from(
-      new Set(
-        linkedSessionIds
-          .map((sid) => fullConversationIdByShort.get(sid) || '')
-          .filter(Boolean),
-      ),
-    );
-    const primaryConversationId =
-      (linkedSessionIds[0] ? fullConversationIdByShort.get(linkedSessionIds[0]) : '') ||
-      linkedSessionIds[0] ||
-      '';
+      new Set(linkedSessions.map((s) => s.id).filter(Boolean)),
+    ).slice(0, 4);
 
     const validBranches = new Set();
     if (repoCtx.currentBranch && repoCtx.currentBranch !== 'HEAD') {
@@ -784,7 +792,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       title,
       category: angleToCategory(angle),
       sourceKind: angleToSourceKind(angle),
-      conversationId: primaryConversationId,
+      conversationId: linkedSessions[0]?.id || '',
       repoPath: repoCtx.repoPath,
       repoName: repoCtx.repoName,
       files,
@@ -800,6 +808,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       implementationSketch,
       linkedSessionIds,
       linkedConversationIds,
+      linkedSessions,
       branchContext,
       activeBranches: (repoCtx.activeBranches || []).map((b) => b.name),
     });

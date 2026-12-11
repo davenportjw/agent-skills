@@ -167,6 +167,141 @@ const SELF_SESSION_RE =
 
 const FILE_REF_RE = /(?:^|[\s(`'"])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
 
+export const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,80}$/;
+
+const TRIVIAL_SESSION_LABEL_RE =
+  /^(?:\d+|y|yes|n|no|ok|okay|sure|thanks|thx|go|continue|proceed|done|lgtm|looks good|ship it)\.?$/i;
+
+const SESSION_LABEL_SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bsk-[0-9A-Za-z_-]{16,}\b/g,
+  /\bgh[pousr]_[0-9A-Za-z]{16,}\b/g,
+  /\b(?:xox[baprs]-[0-9A-Za-z-]{10,}|Bearer\s+[0-9A-Za-z._-]{16,})\b/g,
+  /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\s*[:=]\s*(['"]?)[^\s'"]{8,}\2/gi,
+];
+
+export function isFullConversationId(rawId) {
+  const id = String(rawId || '').trim();
+  return id.length >= 12 && SAFE_CONVERSATION_ID_RE.test(id);
+}
+
+export function sanitizeSessionLabel(rawText, maxLen = 76) {
+  if (!rawText) return '';
+  let text = stripWrapperTags(rawText)
+    .replace(/\[([^\]]+)\]\((?:sidecar|conversation|https?|file):\/\/[^)]+\)/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || text.length < 6) return '';
+  if (SLASH_ONLY_RE.test(text) || TRIVIAL_SESSION_LABEL_RE.test(text)) return '';
+  for (const re of SESSION_LABEL_SECRET_PATTERNS) {
+    text = text.replace(re, '[REDACTED]');
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  if (text.length <= maxLen) return text;
+  const cut = text.slice(0, maxLen - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  const trimmed = lastSpace > Math.floor(maxLen * 0.55) ? cut.slice(0, lastSpace) : cut;
+  return `${trimmed.trimEnd()}…`;
+}
+
+export function deriveTranscriptLabel(userTurns = []) {
+  if (!Array.isArray(userTurns) || userTurns.length === 0) return '';
+  for (const turn of userTurns) {
+    const label = sanitizeSessionLabel(turn?.text || '');
+    if (label) return label;
+  }
+  return '';
+}
+
+export function normalizeLinkedSessionEntry(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const id = raw.trim();
+    if (!SAFE_CONVERSATION_ID_RE.test(id)) return null;
+    return {
+      id,
+      shortId: id.slice(0, 8),
+      hasFullId: isFullConversationId(id),
+    };
+  }
+  if (typeof raw !== 'object') return null;
+  const rawId = String(raw.id || raw.conversationId || raw.shortId || '').trim();
+  if (!SAFE_CONVERSATION_ID_RE.test(rawId)) return null;
+  const shortId = String(raw.shortId || rawId).trim().slice(0, 8);
+  const label = sanitizeSessionLabel(raw.label || raw.summary || '');
+  const observedAtRaw = String(raw.observedAt || raw.latestAt || '').trim();
+  const observedAt =
+    observedAtRaw && Number.isFinite(Date.parse(observedAtRaw)) ? observedAtRaw : '';
+  const repoName = typeof raw.repoName === 'string' ? raw.repoName.trim().slice(0, 80) : '';
+  return {
+    id: rawId,
+    shortId,
+    hasFullId: isFullConversationId(rawId),
+    ...(label ? { label } : {}),
+    ...(observedAt ? { observedAt } : {}),
+    ...(repoName ? { repoName } : {}),
+  };
+}
+
+export function mergeLinkedSessions(...lists) {
+  const entries = [];
+  const mergeInto = (target, incoming) => {
+    const preferIncomingId = !target.hasFullId && incoming.hasFullId;
+    const id = preferIncomingId ? incoming.id : target.id;
+    const shortId = preferIncomingId ? incoming.shortId : target.shortId;
+    const hasFullId = target.hasFullId || incoming.hasFullId;
+    const label = target.label || incoming.label || '';
+    const repoName = target.repoName || incoming.repoName || '';
+    let observedAt = target.observedAt || '';
+    if (incoming.observedAt) {
+      if (!observedAt || Date.parse(incoming.observedAt) > Date.parse(observedAt)) {
+        observedAt = incoming.observedAt;
+      }
+    }
+    return {
+      id,
+      shortId,
+      hasFullId,
+      ...(label ? { label } : {}),
+      ...(observedAt ? { observedAt } : {}),
+      ...(repoName ? { repoName } : {}),
+    };
+  };
+
+  for (const list of lists) {
+    const arr = Array.isArray(list) ? list : list ? [list] : [];
+    for (const raw of arr) {
+      const entry = normalizeLinkedSessionEntry(raw);
+      if (!entry) continue;
+      let matchIdx = entries.findIndex((e) => e.id === entry.id);
+      if (matchIdx < 0) {
+        if (!entry.hasFullId) {
+          const prefixMatches = entries
+            .map((e, idx) => ({ e, idx }))
+            .filter(({ e }) => e.shortId === entry.shortId || e.id.startsWith(entry.id));
+          if (prefixMatches.length === 1) {
+            matchIdx = prefixMatches[0].idx;
+          }
+        } else {
+          const shortMatchIdx = entries.findIndex(
+            (e) => !e.hasFullId && (entry.shortId === e.shortId || entry.id.startsWith(e.id)),
+          );
+          if (shortMatchIdx >= 0) {
+            matchIdx = shortMatchIdx;
+          }
+        }
+      }
+      if (matchIdx >= 0) {
+        entries[matchIdx] = mergeInto(entries[matchIdx], entry);
+      } else {
+        entries.push(entry);
+      }
+    }
+  }
+  return entries.slice(0, 6);
+}
+
 export function stripWrapperTags(rawText) {
   if (!rawText) return '';
   let text = String(rawText);
@@ -193,6 +328,7 @@ export function parseTranscriptFile(transcriptPath) {
   const repoHintCounts = new Map();
   let inputTokens = 0;
   let outputTokens = 0;
+  let startedAt = '';
   let latestAt = '';
   let stepSeq = 0;
 
@@ -210,7 +346,10 @@ export function parseTranscriptFile(transcriptPath) {
       continue;
     }
     stepSeq += 1;
-    if (step.created_at && step.created_at > latestAt) latestAt = step.created_at;
+    if (step.created_at) {
+      if (!startedAt || step.created_at < startedAt) startedAt = step.created_at;
+      if (step.created_at > latestAt) latestAt = step.created_at;
+    }
     if (typeof step.input_tokens === 'number') inputTokens += step.input_tokens;
     if (typeof step.output_tokens === 'number') outputTokens += step.output_tokens;
 
@@ -263,12 +402,14 @@ export function parseTranscriptFile(transcriptPath) {
   return {
     transcriptPath,
     conversationId: inferConversationId(transcriptPath),
+    sessionLabel: deriveTranscriptLabel(userTurns),
     userTurns,
     assistantTurns,
     referencedFiles: Array.from(referencedFiles).slice(0, 25),
     workspaceHints,
     repoHintCounts: Object.fromEntries(repoHintCounts),
     tokens: { input: inputTokens, output: outputTokens },
+    startedAt,
     latestAt,
   };
 }
@@ -920,12 +1061,21 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
       sourceKind === 'assistant_offer' || sourceKind === 'assistant_next_step'
         ? `Follows through on an open next step left at the end of your recent ${repoName} session so the work does not slip through the cracks. Building and testing it in an isolated branch lets you review a ready diff without manually re-establishing context.`
         : `Turns a deferred follow-up you mentioned during your ${repoName} session into a scoped, testable branch. Capturing it now prevents small reliability or cleanup work from piling up across future sessions.`;
+    const sessionMeta = {
+      id: parsed.conversationId,
+      shortId,
+      ...(parsed.sessionLabel ? { label: parsed.sessionLabel } : {}),
+      ...(parsed.latestAt ? { observedAt: parsed.latestAt } : {}),
+      ...(repoName ? { repoName } : {}),
+    };
     results.push(
       makeCandidate({
         title,
         category,
         sourceKind,
         conversationId: parsed.conversationId,
+        linkedSessionIds: [shortId],
+        linkedSessions: [sessionMeta],
         repoPath,
         repoName,
         files: mergedFiles,
@@ -1097,10 +1247,28 @@ export function harvestCandidates(options = {}) {
   };
 
   const candidates = [];
-  const seenFingerprints = new Set();
+  const seenByFingerprint = new Map();
   const addUnique = (c) => {
-    if (!c || seenFingerprints.has(c.fingerprint) || excludeFingerprints.has(c.fingerprint)) return;
-    seenFingerprints.add(c.fingerprint);
+    if (!c || excludeFingerprints.has(c.fingerprint)) return;
+    const existing = seenByFingerprint.get(c.fingerprint);
+    if (existing) {
+      const mergedSessions = mergeLinkedSessions(
+        existing.linkedSessions || [],
+        existing.linkedSessionIds || [],
+        existing.conversationId ? [existing.conversationId] : [],
+        c.linkedSessions || [],
+        c.linkedSessionIds || [],
+        c.conversationId ? [c.conversationId] : [],
+      );
+      if (mergedSessions.length > 0) {
+        existing.linkedSessions = mergedSessions;
+        existing.linkedSessionIds = Array.from(new Set(mergedSessions.map((s) => s.shortId))).slice(0, 6);
+        const primary = mergedSessions.find((s) => s.hasFullId) || mergedSessions[0];
+        if (primary) existing.conversationId = primary.id;
+      }
+      return;
+    }
+    seenByFingerprint.set(c.fingerprint, c);
     candidates.push(c);
   };
 
@@ -1224,6 +1392,7 @@ export function buildCrossSessionSnapshot(options = {}) {
     sessions.push({
       conversationId: parsed.conversationId,
       shortId,
+      label: parsed.sessionLabel || '',
       repoPath,
       repoName,
       latestAt: parsed.latestAt || (item.mtimeMs ? new Date(item.mtimeMs).toISOString() : ''),
@@ -1307,6 +1476,19 @@ export function makeCandidate(input) {
     typeof input.challengeNote === 'string'
       ? input.challengeNote.replace(/\s+/g, ' ').trim().slice(0, 260)
       : '';
+  const mergedSessions = mergeLinkedSessions(
+    input.linkedSessions || [],
+    input.linkedSessionIds || [],
+    input.conversationId ? [input.conversationId] : [],
+  );
+  const resolvedConversationId =
+    mergedSessions.length > 0
+      ? (mergedSessions.find((s) => s.hasFullId) || mergedSessions[0]).id
+      : input.conversationId || '';
+  const resolvedLinkedSessionIds =
+    mergedSessions.length > 0
+      ? Array.from(new Set(mergedSessions.map((s) => s.shortId))).slice(0, 6)
+      : [];
   return {
     id: `spec_${fingerprint.slice(0, 8)}`,
     slug,
@@ -1314,7 +1496,7 @@ export function makeCandidate(input) {
     title: input.title,
     category: input.category || 'follow_up',
     sourceKind: input.sourceKind || 'conversation',
-    conversationId: input.conversationId || '',
+    conversationId: resolvedConversationId,
     ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
     repoPath: input.repoPath || '',
     repoName: input.repoName || (input.repoPath ? path.basename(input.repoPath) : ''),
@@ -1337,12 +1519,13 @@ export function makeCandidate(input) {
     ...(input.technicalNotes ? { technicalNotes: input.technicalNotes } : {}),
     ...(input.rationale ? { rationale: input.rationale } : {}),
     ...(input.implementationSketch ? { implementationSketch: input.implementationSketch } : {}),
-    ...(Array.isArray(input.linkedSessionIds) && input.linkedSessionIds.length > 0
-      ? { linkedSessionIds: input.linkedSessionIds.slice(0, 6) }
-      : {}),
+    ...(resolvedLinkedSessionIds.length > 0 ? { linkedSessionIds: resolvedLinkedSessionIds } : {}),
     ...(Array.isArray(input.linkedConversationIds) && input.linkedConversationIds.length > 0
       ? { linkedConversationIds: input.linkedConversationIds.slice(0, 6) }
-      : {}),
+      : mergedSessions.some((s) => s.hasFullId)
+        ? { linkedConversationIds: mergedSessions.filter((s) => s.hasFullId).map((s) => s.id).slice(0, 6) }
+        : {}),
+    ...(mergedSessions.length > 0 ? { linkedSessions: mergedSessions } : {}),
     ...(Number.isFinite(Number(input.sourceThreadTurnSeq)) && Number(input.sourceThreadTurnSeq) > 0
       ? { sourceThreadTurnSeq: Math.round(Number(input.sourceThreadTurnSeq)) }
       : {}),

@@ -83,6 +83,7 @@ import {
   rateProposalInState,
   readJsonSafe,
   readState,
+  recordSessionObservation,
   removeBacklogItemInState,
   resolveProposalOutcome,
   restoreStaleProposal,
@@ -4034,10 +4035,23 @@ export async function runSpeculativeScan(options = {}) {
   let builtSnapshot = null;
   let discoveredTranscripts = null;
   const scannedSessionIds = new Set(state.sessions.map((s) => s.conversationId).filter(Boolean));
+  const observedSessionsToPersist = new Map();
+  const trackObservedSession = (sess) => {
+    if (!sess || !sess.conversationId || String(sess.conversationId).trim().length < 12) return;
+    const id = String(sess.conversationId).trim();
+    const prev = observedSessionsToPersist.get(id);
+    observedSessionsToPersist.set(id, {
+      conversationId: id,
+      workspaceRoot: sess.workspaceRoot || prev?.workspaceRoot || '',
+      label: sess.label || prev?.label || '',
+      observedAt: sess.observedAt || prev?.observedAt || '',
+    });
+  };
   if (Array.isArray(options.candidates)) {
     candidates = options.candidates;
     for (const c of candidates) {
       if (c?.sourceSessionId) scannedSessionIds.add(c.sourceSessionId);
+      if (c?.conversationId) scannedSessionIds.add(c.conversationId);
       if (Array.isArray(c?.linkedSessionIds)) {
         for (const sid of c.linkedSessionIds) if (sid) scannedSessionIds.add(sid);
       }
@@ -4059,6 +4073,19 @@ export async function runSpeculativeScan(options = {}) {
     });
     for (const c of literalCandidates) {
       if (c?.sourceSessionId) scannedSessionIds.add(c.sourceSessionId);
+      if (c?.conversationId) scannedSessionIds.add(c.conversationId);
+      if (Array.isArray(c?.linkedSessions)) {
+        for (const ls of c.linkedSessions) {
+          if (ls?.hasFullId) {
+            trackObservedSession({
+              conversationId: ls.id,
+              workspaceRoot: c.repoPath || '',
+              label: ls.label || '',
+              observedAt: ls.observedAt || '',
+            });
+          }
+        }
+      }
     }
 
     let snapshotBuilt = false;
@@ -4081,7 +4108,15 @@ export async function runSpeculativeScan(options = {}) {
       builtSnapshot = snapshot;
       snapshotBuilt = true;
       for (const s of snapshot.sessions || []) {
-        if (s?.conversationId) scannedSessionIds.add(s.conversationId);
+        if (s?.conversationId) {
+          scannedSessionIds.add(s.conversationId);
+          trackObservedSession({
+            conversationId: s.conversationId,
+            workspaceRoot: s.repoPath || '',
+            label: s.label || '',
+            observedAt: s.latestAt || '',
+          });
+        }
         if (s?.repoPath) snapshotSessionRepos.add(path.resolve(s.repoPath));
       }
       // Enrich active snapshot repos with optional read-only Project Laws, Cross-Review Debt, AST insights & Cross-Repo context
@@ -4704,6 +4739,9 @@ export async function runSpeculativeScan(options = {}) {
       latest.state.sessions.length,
     ),
   };
+  for (const obs of observedSessionsToPersist.values()) {
+    mergedState = recordSessionObservation(mergedState, { ...obs, metadataOnly: true }, now);
+  }
   if (autoDistilledRules) {
     mergedState = applyDistilledTasteRules(mergedState, autoDistilledRules, {
       now,

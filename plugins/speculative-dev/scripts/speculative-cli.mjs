@@ -165,6 +165,36 @@ function formatTokensApprox(value) {
   return `~${Math.round(n / 1000)}k`;
 }
 
+function formatProposalOriginCli(proposal) {
+  const prov = proposal?.provenance;
+  if (prov && typeof prov === 'object') {
+    const sessions = Array.isArray(prov.sessions) ? prov.sessions : [];
+    if (prov.kind === 'code' || sessions.length === 0) {
+      return prov.label || `Code only · ${prov.codeSource || 'Repository code'}`;
+    }
+    if (sessions.length === 1) {
+      const s = sessions[0];
+      const sid = s.displayId || s.shortId;
+      return s.label ? `Session ${sid} ("${s.label}")` : `Session ${sid}`;
+    }
+    return `${sessions.length} sessions (${sessions.map((s) => s.displayId || s.shortId).join(', ')})`;
+  }
+  const ids = Array.isArray(proposal?.linkedSessionIds) ? proposal.linkedSessionIds : [];
+  if (ids.length >= 2) return `${ids.length} sessions (${ids.join(', ')})`;
+  if (ids.length === 1) return `Session ${ids[0]}`;
+  if (proposal?.conversationId) return `Session ${String(proposal.conversationId).slice(0, 8)}`;
+  return 'Code only';
+}
+
+function formatProposedLineCli(proposal) {
+  const proposedAt = proposal?.proposedAt || proposal?.createdAt || '';
+  const origin = formatProposalOriginCli(proposal);
+  const parts = [];
+  if (proposedAt) parts.push(`Proposed: ${proposedAt}`);
+  if (origin) parts.push(`Origin: ${origin}`);
+  return parts.join(' | ');
+}
+
 function printStatus(view) {
   const sourceLabel =
     view.decisionsAuthSource && view.decisionsAuthSource !== 'none'
@@ -221,6 +251,10 @@ function printStatus(view) {
       lines.push(
         `  ${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
       );
+      const proposedLine = formatProposedLineCli(p);
+      if (proposedLine) {
+        lines.push(`    ${proposedLine}`);
+      }
       if (p.challengeNote) {
         lines.push(`    Challenge: ${p.challengeNote}`);
       }
@@ -243,6 +277,10 @@ function printStatus(view) {
     for (const p of view.staleProposals) {
       const sizeTag = `[${inferIdeaSize(p)}]`;
       lines.push(`  ${p.id}  [stale] ${sizeTag}  ${p.title}`);
+      const proposedLine = formatProposedLineCli(p);
+      if (proposedLine) {
+        lines.push(`    ${proposedLine}`);
+      }
       if (p.staleReason) {
         lines.push(`    Why stale: ${p.staleReason}`);
       }

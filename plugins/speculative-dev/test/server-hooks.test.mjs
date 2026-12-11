@@ -3373,3 +3373,167 @@ test('manual backlog ideas, CLI status/add, UI form, and worktree briefs carry w
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });
+
+test('server /api/state, CLI status, and UI HTML expose proposedAt timestamps and single/multi-session/code-only provenance', async () => {
+  const paths = makeTempPaths();
+  try {
+    const fullA = 'e7f8d6e1-1111-4222-8333-444444444444';
+    const fullB = '563990a9-5555-4666-8777-888888888888';
+    const st = readState(paths.statePath);
+    st.sessions.push(
+      {
+        conversationId: fullA,
+        workspaceRoot: '/tmp/demo-repo',
+        label: 'Investigate queue race conditions',
+        lastUserInput: 'Investigate queue race conditions',
+        observedAt: '2026-12-11T14:00:00.000Z',
+      },
+      {
+        conversationId: fullB,
+        workspaceRoot: '/tmp/demo-repo',
+        label: 'Audit build slot starvation',
+        lastUserInput: 'Audit build slot starvation',
+        observedAt: '2026-12-11T15:00:00.000Z',
+      },
+    );
+    st.proposals.push(
+      {
+        id: 'spec_prov_one',
+        fingerprint: 'fp_prov_one_01',
+        title: 'Add single-session correlation proposal',
+        status: 'proposed',
+        sourceKind: 'assistant_next_step',
+        conversationId: 'e7f8d6e1',
+        repoPath: '/tmp/demo-repo',
+        repoName: 'demo-repo',
+        technicalNotes: "What's new: wire correlation ID through queue events in scripts/runner.mjs.",
+        createdAt: '2026-12-11T14:15:00.000Z',
+        updatedAt: '2026-12-11T14:15:00.000Z',
+        decision: { pAdopt: 0.74, reviewTax: 0.8, lane: 'propose_only' },
+        decisionStatus: 'scored',
+        gate: { action: 'propose', effectivePAdopt: 0.74 },
+      },
+      {
+        id: 'spec_prov_two',
+        fingerprint: 'fp_prov_two_02',
+        title: 'Unify multi-session queue mutexes',
+        status: 'proposed',
+        sourceKind: 'cross_session_synthesis',
+        angle: 'cross_session_pattern',
+        linkedSessionIds: ['e7f8d6e1', '563990a9'],
+        repoPath: '/tmp/demo-repo',
+        repoName: 'demo-repo',
+        technicalNotes: "What's new: combine state and queue mutex guards across scripts/runner.mjs.",
+        proposedAt: '2026-12-11T15:20:00.000Z',
+        createdAt: '2026-12-11T15:20:00.000Z',
+        updatedAt: '2026-12-11T15:25:00.000Z',
+        decision: { pAdopt: 0.81, reviewTax: 1.0, lane: 'propose_only' },
+        decisionStatus: 'scored',
+        gate: { action: 'propose', effectivePAdopt: 0.81 },
+      },
+      {
+        id: 'spec_prov_code',
+        fingerprint: 'fp_prov_code_03',
+        title: 'Resolve AST high fan-in hub without tests',
+        status: 'proposed',
+        sourceKind: 'creative_synthesis',
+        angle: 'structural_health',
+        repoPath: '/tmp/demo-repo',
+        repoName: 'demo-repo',
+        technicalNotes: "What's new: add edge-case tests for buildViewPayload in test/ledger-runner.test.mjs.",
+        proposedAt: '2026-12-10T20:00:00.000Z',
+        createdAt: '2026-12-10T20:00:00.000Z',
+        updatedAt: '2026-12-10T20:00:00.000Z',
+        decision: { pAdopt: 0.68, reviewTax: 0.7, lane: 'propose_only' },
+        decisionStatus: 'scored',
+        gate: { action: 'propose', effectivePAdopt: 0.68 },
+      },
+      {
+        id: 'spec_prov_stale',
+        fingerprint: 'fp_prov_stale_04',
+        title: 'Old stale roadmap idea',
+        status: 'stale',
+        sourceKind: 'backlog',
+        angle: 'roadmap_unblocked',
+        sourceDoc: 'ROADMAP.md',
+        repoPath: '/tmp/demo-repo',
+        repoName: 'demo-repo',
+        staleReason: 'Superseded by newer design.',
+        staleAt: '2026-12-11T16:00:00.000Z',
+        createdAt: '2026-12-09T10:00:00.000Z',
+        updatedAt: '2026-12-11T16:00:00.000Z',
+      },
+    );
+    writeState(st, paths.statePath);
+
+    const srv = createSpeculativeServer({
+      port: 0,
+      statePath: paths.statePath,
+      userConfigPath: paths.userConfigPath,
+      env: { GEMINI_API_KEY: 'test-key', GEMINI_NO_KEYRING: '1' },
+      ambient: false,
+    });
+    await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+    try {
+      const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+      const view = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      const pOne = view.activeProposals.find((p) => p.id === 'spec_prov_one');
+      const pTwo = view.activeProposals.find((p) => p.id === 'spec_prov_two');
+      const pCode = view.activeProposals.find((p) => p.id === 'spec_prov_code');
+      const pStale = view.staleProposals.find((p) => p.id === 'spec_prov_stale');
+
+      assert.equal(pOne.proposedAt, '2026-12-11T14:15:00.000Z');
+      assert.equal(pOne.provenance.kind, 'session');
+      assert.equal(pOne.provenance.sessions[0].id, fullA);
+      assert.equal(pOne.provenance.sessions[0].hasFullId, true);
+
+      assert.equal(pTwo.proposedAt, '2026-12-11T15:20:00.000Z');
+      assert.equal(pTwo.provenance.kind, 'multi_session');
+      assert.deepEqual(
+        pTwo.provenance.sessions.map((s) => s.id),
+        [fullA, fullB],
+      );
+
+      assert.equal(pCode.proposedAt, '2026-12-10T20:00:00.000Z');
+      assert.equal(pCode.provenance.kind, 'code');
+      assert.equal(pCode.provenance.label, 'Code only · AST structural analysis');
+
+      assert.equal(pStale.proposedAt, '2026-12-09T10:00:00.000Z');
+      assert.equal(pStale.provenance.kind, 'code');
+      assert.equal(pStale.provenance.label, 'Code only · Roadmap (ROADMAP.md)');
+
+      const html = await fetch(`${baseUrl}/`).then((r) => r.text());
+      assert.match(html, /function buildCardProvenanceRow\(/);
+      assert.match(html, /function buildTimeEl\(/);
+      assert.match(html, /SAFE_UI_CONVERSATION_ID_RE/);
+      assert.match(html, /conversation:\/\//);
+      assert.match(html, /Code only \(no spawning session\)/);
+      assert.match(html, /Spawned by \$\{prov\.sessions\.length\} sessions:/);
+    } finally {
+      await srv.close();
+    }
+
+    let statusOut = '';
+    const cliEnv = {
+      ...process.env,
+      GEMINI_API_KEY: 'test-key',
+      SPECULATIVE_DEV_STATE_PATH: paths.statePath,
+      SPECULATIVE_DEV_CONFIG_PATH: paths.userConfigPath,
+    };
+    const code = await runCli(['status'], {
+      env: cliEnv,
+      notify: false,
+      stdout: (s) => {
+        statusOut += s;
+      },
+      stderr: () => {},
+    });
+    assert.equal(code, 0);
+    assert.match(statusOut, /Proposed: 2026-12-11T14:15:00\.000Z \| Origin: Session e7f8d6e1 \("Investigate queue race conditions"\)/);
+    assert.match(statusOut, /Proposed: 2026-12-11T15:20:00\.000Z \| Origin: 2 sessions \(e7f8d6e1, 563990a9\)/);
+    assert.match(statusOut, /Proposed: 2026-12-10T20:00:00\.000Z \| Origin: Code only · AST structural analysis/);
+    assert.match(statusOut, /Proposed: 2026-12-09T10:00:00\.000Z \| Origin: Code only · Roadmap \(ROADMAP\.md\)/);
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});

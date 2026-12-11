@@ -14,6 +14,8 @@ import {
   loadConfig,
   markProposalsStale,
   readState,
+  recordSessionObservation,
+  resolveProposalProvenance,
   restoreStaleProposal,
   saveUserConfig,
   upsertProposals,
@@ -2348,4 +2350,199 @@ test('pollActiveBuildsAndDrain auto-verifies idle dispatched builders, drains ne
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
+});
+
+test('proposedAt stays immutable across rescans while spawning sessions merge and legacy shortIds enrich from state.sessions', () => {
+  const t1 = new Date('2026-12-10T14:00:00.000Z');
+  const t2 = new Date('2026-12-11T09:30:00.000Z');
+  let state = emptyState(t1);
+  const config = loadConfig({ userConfigPath: path.join(os.tmpdir(), 'nonexistent-spec-prov-cfg.json') });
+
+  const fullA = 'e7f8d6e1-aaaa-4bbb-8ccc-111111111111';
+  const fullB = '563990a9-bbbb-4ccc-8ddd-222222222222';
+  const ambig1 = 'ambig123-1111-4111-8111-111111111111';
+  const ambig2 = 'ambig123-2222-4222-8222-222222222222';
+
+  state = recordSessionObservation(state, {
+    conversationId: fullA,
+    workspaceRoot: '/tmp/agent-skills',
+    lastUserInput: 'Add timestamps and session provenance to speculative proposals',
+    observedAt: '2026-12-10T13:55:00.000Z',
+  });
+  state = recordSessionObservation(state, {
+    conversationId: fullA,
+    workspaceRoot: '/tmp/agent-skills',
+    lastUserInput: '3',
+    observedAt: '2026-12-10T13:50:00.000Z',
+  });
+  state = recordSessionObservation(state, {
+    conversationId: fullB,
+    workspaceRoot: '/tmp/agent-skills',
+    lastUserInput: 'Wire multi-session provenance chips in the sidecar UI',
+    observedAt: '2026-12-11T09:20:00.000Z',
+  });
+  state = recordSessionObservation(state, {
+    conversationId: ambig1,
+    workspaceRoot: '/tmp/agent-skills',
+    lastUserInput: 'First ambiguous prefix session',
+    observedAt: '2026-12-11T08:00:00.000Z',
+  });
+  state = recordSessionObservation(state, {
+    conversationId: ambig2,
+    workspaceRoot: '/tmp/agent-skills',
+    lastUserInput: 'Second ambiguous prefix session',
+    observedAt: '2026-12-11T08:05:00.000Z',
+  });
+  const obsA = state.sessions.find((s) => s.conversationId === fullA);
+  assert.equal(obsA.label, 'Add timestamps and session provenance to speculative proposals');
+  assert.equal(obsA.observedAt, '2026-12-10T13:55:00.000Z');
+
+  const candSessionA = makeCandidate({
+    title: 'Add session provenance timeline to proposal cards',
+    sourceKind: 'assistant_next_step',
+    conversationId: fullA,
+    repoPath: '/tmp/agent-skills',
+    repoName: 'agent-skills',
+    technicalNotes: "What's new: render proposedAt and session chips on cards in ui/index.html.",
+  });
+  const candCodeTodo = makeCandidate({
+    title: 'Resolve retry backoff TODO in queue dispatcher',
+    sourceKind: 'repo_todo',
+    repoPath: '/tmp/agent-skills',
+    repoName: 'agent-skills',
+    technicalNotes: "What's new: add exponential backoff jitter at scripts/runner.mjs:42.",
+  });
+  state = upsertProposals(
+    state,
+    [
+      { ...candSessionA, decision: { pAdopt: 0.72, reviewTax: 0.6, lane: 'propose_only' }, decisionStatus: 'scored', gate: { action: 'propose', effectivePAdopt: 0.72 } },
+      { ...candCodeTodo, decision: { pAdopt: 0.65, reviewTax: 0.5, lane: 'propose_only' }, decisionStatus: 'scored', gate: { action: 'propose', effectivePAdopt: 0.65 } },
+    ],
+    { now: t1 },
+  );
+
+  state.proposals.push(
+    {
+      id: 'spec_legacy01',
+      fingerprint: 'legacy01abcdef',
+      title: 'Legacy proposal with only shortId and createdAt',
+      status: 'proposed',
+      sourceKind: 'creative_synthesis',
+      angle: 'creative_leverage',
+      conversationId: 'e7f8d6e1',
+      linkedSessionIds: ['e7f8d6e1'],
+      repoPath: '/tmp/agent-skills',
+      repoName: 'agent-skills',
+      createdAt: '2026-12-09T11:00:00.000Z',
+      updatedAt: '2026-12-09T11:00:00.000Z',
+    },
+    {
+      id: 'spec_ambig001',
+      fingerprint: 'ambig001abcdef',
+      title: 'Legacy proposal with ambiguous 8-char prefix',
+      status: 'proposed',
+      sourceKind: 'creative_synthesis',
+      conversationId: 'ambig123',
+      linkedSessionIds: ['ambig123'],
+      repoPath: '/tmp/agent-skills',
+      repoName: 'agent-skills',
+      createdAt: '2026-12-09T12:00:00.000Z',
+      updatedAt: '2026-12-09T12:00:00.000Z',
+    },
+  );
+
+  const candSessionB = makeCandidate({
+    title: 'Add session provenance timeline to proposal cards',
+    sourceKind: 'cross_session_synthesis',
+    angle: 'cross_session_pattern',
+    conversationId: fullB,
+    linkedSessionIds: ['563990a9'],
+    repoPath: '/tmp/agent-skills',
+    repoName: 'agent-skills',
+    technicalNotes: "What's new: render proposedAt and multi-session chips on cards in ui/index.html.",
+  });
+  state = upsertProposals(
+    state,
+    [
+      { ...candSessionB, decision: { pAdopt: 0.78, reviewTax: 0.6, lane: 'propose_only' }, decisionStatus: 'scored', gate: { action: 'propose', effectivePAdopt: 0.78 } },
+    ],
+    { now: t2 },
+  );
+
+  const view = buildViewPayload(state, config, {});
+  const mergedCard = view.activeProposals.find((p) => p.fingerprint === candSessionA.fingerprint);
+  assert.equal(mergedCard.proposedAt, t1.toISOString(), 'proposedAt must remain original creation timestamp');
+  assert.equal(mergedCard.updatedAt, t2.toISOString(), 'updatedAt should advance on rescan');
+  assert.equal(mergedCard.provenance.kind, 'multi_session');
+  assert.equal(mergedCard.provenance.sessions.length, 2);
+  assert.deepEqual(
+    mergedCard.provenance.sessions.map((s) => s.id),
+    [fullA, fullB],
+  );
+  assert.equal(mergedCard.provenance.sessions[0].label, 'Add timestamps and session provenance to speculative proposals');
+  assert.equal(mergedCard.provenance.sessions[1].label, 'Wire multi-session provenance chips in the sidecar UI');
+
+  const todoCard = view.activeProposals.find((p) => p.fingerprint === candCodeTodo.fingerprint);
+  assert.equal(todoCard.proposedAt, t1.toISOString());
+  assert.equal(todoCard.provenance.kind, 'code');
+  assert.equal(todoCard.provenance.sessions.length, 0);
+  assert.match(todoCard.provenance.label, /Code only · TODO\/FIXME/);
+
+  const legacyCard = view.activeProposals.find((p) => p.id === 'spec_legacy01');
+  assert.equal(legacyCard.proposedAt, '2026-12-09T11:00:00.000Z');
+  assert.equal(legacyCard.provenance.kind, 'session');
+  assert.equal(legacyCard.provenance.sessions[0].id, fullA);
+  assert.equal(legacyCard.provenance.sessions[0].hasFullId, true);
+  assert.equal(legacyCard.provenance.sessions[0].label, 'Add timestamps and session provenance to speculative proposals');
+
+  const ambigCard = view.activeProposals.find((p) => p.id === 'spec_ambig001');
+  assert.equal(ambigCard.provenance.kind, 'session');
+  assert.equal(ambigCard.provenance.sessions[0].id, 'ambig123', 'Ambiguous 8-char prefix must not falsely bind to either session');
+  assert.equal(ambigCard.provenance.sessions[0].hasFullId, false);
+
+  const branchProv = resolveProposalProvenance({
+    sourceKind: 'creative_synthesis',
+    angle: 'creative_leverage',
+    branchContext: 'feat/resend-subscribe',
+  });
+  assert.equal(branchProv.kind, 'code');
+  assert.equal(branchProv.label, 'Code only · Branch feat/resend-subscribe');
+
+  // Future proposedAt clamps to now; malformed proposedAt falls back to createdAt; colliding prefixes disambiguate
+  const futureCand = makeCandidate({
+    title: 'Clamp future proposedAt timestamp cleanly',
+    sourceKind: 'repo_todo',
+    repoPath: '/tmp/agent-skills',
+    repoName: 'agent-skills',
+  });
+  const clampedState = upsertProposals(
+    emptyState(t1),
+    [{ ...futureCand, proposedAt: '2099-01-01T00:00:00.000Z', gate: { action: 'propose' } }],
+    { now: t1 },
+  );
+  assert.equal(clampedState.proposals[0].proposedAt, t1.toISOString());
+
+  clampedState.proposals.push({
+    id: 'spec_bad_ts',
+    fingerprint: 'bad_ts_fp_0001',
+    title: 'Proposal with malformed proposedAt falls back to createdAt',
+    status: 'proposed',
+    sourceKind: 'repo_todo',
+    repoPath: '/tmp/agent-skills',
+    repoName: 'agent-skills',
+    proposedAt: 'not-a-date',
+    createdAt: '2026-12-08T10:00:00.000Z',
+    updatedAt: '2026-12-08T10:00:00.000Z',
+  });
+  const clampedView = buildViewPayload(clampedState, config, {});
+  const badTsCard = clampedView.activeProposals.find((p) => p.id === 'spec_bad_ts');
+  assert.equal(badTsCard.proposedAt, '2026-12-08T10:00:00.000Z');
+
+  const collidingProv = resolveProposalProvenance({
+    linkedSessions: [{ id: 'session-alpha-0001' }, { id: 'session-beta-0002' }],
+  });
+  assert.equal(collidingProv.kind, 'multi_session');
+  assert.equal(collidingProv.sessions.length, 2);
+  assert.notEqual(collidingProv.sessions[0].displayId, collidingProv.sessions[1].displayId);
+  assert.match(collidingProv.label, /session-alpha-0001.*session-beta-0002/);
 });

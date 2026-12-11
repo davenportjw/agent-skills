@@ -24,7 +24,10 @@ import {
   hasSubstantiveTechnicalNotes,
   isEphemeralRepoFile,
   isNonBuildableUiShortcut,
+  mergeLinkedSessions,
+  normalizeLinkedSessionEntry,
   normalizeRepoFilePath,
+  sanitizeSessionLabel,
 } from './harvester.mjs';
 
 export { IDEA_SIZE_CATALOG, VALID_IDEA_SIZES, inferIdeaSize, normalizeIdeaSize };
@@ -849,6 +852,11 @@ export function proposalLinksToConversation(proposal, conversationId) {
       if (sessionIdsMatch(sid, conversationId)) return true;
     }
   }
+  if (Array.isArray(proposal.linkedSessions)) {
+    for (const s of proposal.linkedSessions) {
+      if (sessionIdsMatch(s?.id || s?.shortId, conversationId)) return true;
+    }
+  }
   return false;
 }
 
@@ -863,8 +871,44 @@ export function recordSessionObservation(state, session, now = new Date()) {
   const prev = prevList.find((s) => s && s.conversationId === convId);
   const existing = prevList.filter((s) => s && s.conversationId !== convId);
 
+  const observedAtRaw = String(session.observedAt || '').trim();
+  const incomingObservedAt =
+    observedAtRaw && Number.isFinite(Date.parse(observedAtRaw)) ? observedAtRaw : nowIso;
+  const prevObservedAt =
+    typeof prev?.observedAt === 'string' && Number.isFinite(Date.parse(prev.observedAt))
+      ? prev.observedAt
+      : '';
+  const observedAt =
+    prevObservedAt && Date.parse(prevObservedAt) > Date.parse(incomingObservedAt)
+      ? prevObservedAt
+      : incomingObservedAt;
+
+  const explicitLabel = sanitizeSessionLabel(session.label || '');
+  const prevLabel = sanitizeSessionLabel(prev?.label || '');
+  const inputLabel = sanitizeSessionLabel(session.lastUserInput || '');
+  const label = explicitLabel || prevLabel || inputLabel || '';
+
+  const rawWorkspace =
+    typeof session.workspaceRoot === 'string' && !session.workspaceRoot.includes('\0')
+      ? session.workspaceRoot.trim()
+      : '';
+
+  if (session.metadataOnly === true && prev) {
+    existing.push({
+      ...prev,
+      workspaceRoot: rawWorkspace || prev.workspaceRoot || '',
+      ...(label ? { label } : {}),
+      observedAt,
+    });
+    return { ...state, sessions: existing.slice(-50) };
+  }
+
   const status =
-    session.status === 'active' || session.status === 'idle' ? session.status : 'idle';
+    session.status === 'active' || session.status === 'idle'
+      ? session.status
+      : prev?.status === 'active' && session.metadataOnly === true
+        ? 'active'
+        : 'idle';
   const prevStatus = prev?.status === 'active' ? 'active' : 'idle';
   const prevUserInput = String(prev?.lastUserInput || '').trim();
   const nextUserInputRaw =
@@ -909,21 +953,17 @@ export function recordSessionObservation(state, session, now = new Date()) {
       ? session.branch.trim()
       : String(prev?.branch || '').trim();
 
-  const rawWorkspace =
-    typeof session.workspaceRoot === 'string' && !session.workspaceRoot.includes('\0')
-      ? session.workspaceRoot.trim()
-      : '';
-
   existing.push({
     conversationId: convId,
     workspaceRoot: rawWorkspace || prev?.workspaceRoot || '',
     transcriptPath,
     lastUserInput: nextUserInputRaw,
+    ...(label ? { label } : {}),
     status,
-    startedAt: prev?.startedAt || nowIso,
+    startedAt: prev?.startedAt || session.startedAt || observedAt,
     lastActivityAt: nowIso,
     stoppedAt: status === 'active' ? null : nowIso,
-    observedAt: nowIso,
+    observedAt,
     turnSeq,
     transcriptMtimeMs,
     branch,
@@ -977,6 +1017,140 @@ export function holdAutoQueuedBuildsForThread(state, conversationId, reason = ''
   });
   if (!changed) return { state, heldIds };
   return { state: { ...state, proposals: nextProposals }, heldIds };
+}
+
+export function buildSessionLookupIndex(sessions = []) {
+  const byId = new Map();
+  const byShortId = new Map();
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    if (!s || typeof s !== 'object' || !s.conversationId) continue;
+    const id = String(s.conversationId).trim();
+    if (!id) continue;
+    const shortId = id.slice(0, 8);
+    const label = sanitizeSessionLabel(s.label || s.lastUserInput || '');
+    const observedAt =
+      typeof s.observedAt === 'string' && Number.isFinite(Date.parse(s.observedAt))
+        ? s.observedAt
+        : '';
+    const repoName = s.workspaceRoot ? path.basename(String(s.workspaceRoot)) : '';
+    const entry = {
+      id,
+      shortId,
+      ...(label ? { label } : {}),
+      ...(observedAt ? { observedAt } : {}),
+      ...(repoName ? { repoName } : {}),
+    };
+    byId.set(id, entry);
+    if (!byShortId.has(shortId)) {
+      byShortId.set(shortId, entry);
+    } else {
+      const existingShort = byShortId.get(shortId);
+      if (existingShort && existingShort.id !== id) {
+        byShortId.set(shortId, null); // ambiguous 8-char prefix across distinct full IDs
+      } else if (!existingShort) {
+        // already marked ambiguous
+      } else {
+        byShortId.set(shortId, entry);
+      }
+    }
+  }
+  return { byId, byShortId };
+}
+
+export function resolveProposalCodeSource(proposal = {}) {
+  const sourceKind = String(proposal?.sourceKind || '').trim();
+  const angle = String(proposal?.angle || '').trim();
+  if (sourceKind === 'repo_todo') return 'TODO/FIXME in code';
+  if (sourceKind === 'backlog' || angle === 'roadmap_unblocked') {
+    return proposal?.sourceDoc ? `Roadmap (${proposal.sourceDoc})` : 'Project backlog';
+  }
+  if (angle === 'structural_health') return 'AST structural analysis';
+  if (angle === 'review_debt') return 'Cross-review debt';
+  if (angle === 'cross_repo_synergy') return 'Cross-repo analysis';
+  if (proposal?.branchContext) return `Branch ${proposal.branchContext}`;
+  return 'Repository code';
+}
+
+function parseValidIsoTimestamp(raw, maxMs = Infinity) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms > maxMs) return '';
+  return trimmed;
+}
+
+export function resolveProposalProvenance(proposal = {}, sessionIndex = null) {
+  const idx = sessionIndex || { byId: new Map(), byShortId: new Map() };
+  const rawSessions = mergeLinkedSessions(
+    proposal?.linkedSessions || [],
+    proposal?.linkedConversationIds || [],
+    proposal?.linkedSessionIds || [],
+    proposal?.conversationId ? [proposal.conversationId] : [],
+    proposal?.sourceSessionId ? [proposal.sourceSessionId] : [],
+  );
+  const enriched = [];
+  for (const entry of rawSessions) {
+    const known = idx.byId.get(entry.id) || idx.byShortId.get(entry.shortId);
+    if (known) {
+      enriched.push({
+        id: entry.hasFullId ? entry.id : known.id,
+        shortId: entry.hasFullId ? entry.shortId : known.shortId,
+        label: entry.label || known.label || '',
+        observedAt: entry.observedAt || known.observedAt || '',
+        repoName: entry.repoName || known.repoName || '',
+      });
+    } else {
+      enriched.push(entry);
+    }
+  }
+  const mergedList = mergeLinkedSessions(enriched);
+  const shortCounts = new Map();
+  for (const s of mergedList) {
+    shortCounts.set(s.shortId, (shortCounts.get(s.shortId) || 0) + 1);
+  }
+  const sessions = mergedList.map((s) => {
+    const collides = (shortCounts.get(s.shortId) || 0) > 1 && s.id.length > 8;
+    const displayId = collides
+      ? s.id.length <= 18
+        ? s.id
+        : `${s.id.slice(0, 8)}…${s.id.slice(-4)}`
+      : s.shortId;
+    return {
+      id: s.id,
+      shortId: s.shortId,
+      ...(collides ? { displayId } : {}),
+      hasFullId: Boolean(s.hasFullId),
+      label: s.label || '',
+      observedAt: s.observedAt || null,
+      ...(s.repoName ? { repoName: s.repoName } : {}),
+    };
+  });
+  const codeSource = resolveProposalCodeSource(proposal);
+  if (sessions.length === 0) {
+    const compactCode =
+      codeSource === 'Repository code' ? 'Code only' : `Code only · ${codeSource}`;
+    return {
+      kind: 'code',
+      label: compactCode,
+      codeSource,
+      sessions: [],
+    };
+  }
+  if (sessions.length === 1) {
+    return {
+      kind: 'session',
+      label: `Session ${sessions[0].displayId || sessions[0].shortId}`,
+      codeSource,
+      sessions,
+    };
+  }
+  return {
+    kind: 'multi_session',
+    label: `${sessions.length} sessions (${sessions.map((s) => s.displayId || s.shortId).join(', ')})`,
+    codeSource,
+    sessions,
+  };
 }
 
 const TERMINAL_PROPOSAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
@@ -1133,6 +1307,23 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
                 'Held: source conversation thread continued after this idea was generated; requires manual approval.',
         };
       }
+      const mergedSessions = mergeLinkedSessions(
+        existing.linkedSessions || [],
+        existing.linkedConversationIds || [],
+        existing.linkedSessionIds || [],
+        existing.conversationId ? [existing.conversationId] : [],
+        existing.sourceSessionId ? [existing.sourceSessionId] : [],
+        item.linkedSessions || [],
+        item.linkedConversationIds || [],
+        item.linkedSessionIds || [],
+        item.conversationId ? [item.conversationId] : [],
+        item.sourceSessionId ? [item.sourceSessionId] : [],
+      );
+      const mergedLinkedSessionIds = Array.from(new Set(mergedSessions.map((s) => s.shortId))).slice(0, 6);
+      const mergedLinkedConversationIds = Array.from(
+        new Set(mergedSessions.filter((s) => s.hasFullId).map((s) => s.id)),
+      ).slice(0, 6);
+      const primarySession = mergedSessions.find((s) => s.hasFullId) || mergedSessions[0] || null;
       merged = {
         ...existing,
         title: item.title,
@@ -1144,14 +1335,15 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         ...(item.technicalNotes ? { technicalNotes: item.technicalNotes } : {}),
         ...(item.rationale ? { rationale: item.rationale } : {}),
         ...(item.implementationSketch ? { implementationSketch: item.implementationSketch } : {}),
-        ...(item.conversationId ? { conversationId: item.conversationId } : {}),
+        ...(primarySession ? { conversationId: primarySession.id } : item.conversationId ? { conversationId: item.conversationId } : {}),
         ...(item.sourceSessionId ? { sourceSessionId: item.sourceSessionId } : {}),
-        ...(Array.isArray(item.linkedSessionIds) && item.linkedSessionIds.length > 0
-          ? { linkedSessionIds: item.linkedSessionIds }
-          : {}),
-        ...(Array.isArray(item.linkedConversationIds) && item.linkedConversationIds.length > 0
-          ? { linkedConversationIds: item.linkedConversationIds }
-          : {}),
+        ...(mergedLinkedSessionIds.length > 0 ? { linkedSessionIds: mergedLinkedSessionIds } : {}),
+        ...(mergedLinkedConversationIds.length > 0
+          ? { linkedConversationIds: mergedLinkedConversationIds }
+          : Array.isArray(item.linkedConversationIds) && item.linkedConversationIds.length > 0
+            ? { linkedConversationIds: item.linkedConversationIds }
+            : {}),
+        ...(mergedSessions.length > 0 ? { linkedSessions: mergedSessions } : {}),
         ...(mergedTurnSeq > 0 ? { sourceThreadTurnSeq: mergedTurnSeq } : {}),
         ...(mergedEvaluatedAt ? { sourceThreadEvaluatedAt: mergedEvaluatedAt } : {}),
         ...(mergedMtimeMs > 0 ? { sourceThreadMtimeMs: mergedMtimeMs } : {}),
@@ -1191,6 +1383,14 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           : item.decisionStatus || existing.decisionStatus,
         decisionError: preserveScored ? '' : item.decisionError || '',
         gate: nextGate,
+        proposedAt:
+          parseValidIsoTimestamp(existing.proposedAt, nowMs) ||
+          parseValidIsoTimestamp(existing.createdAt, nowMs) ||
+          nowIso,
+        createdAt:
+          parseValidIsoTimestamp(existing.createdAt, nowMs) ||
+          parseValidIsoTimestamp(existing.proposedAt, nowMs) ||
+          nowIso,
         updatedAt: nowIso,
       };
       if (item.angle && !item.branchContext) {
@@ -1200,9 +1400,22 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         delete merged.targetedTestCommand;
       }
     } else {
+      const initialSessions = mergeLinkedSessions(
+        item.linkedSessions || [],
+        item.linkedSessionIds || [],
+        item.conversationId ? [item.conversationId] : [],
+        item.sourceSessionId ? [item.sourceSessionId] : [],
+      );
+      const initialLinkedSessionIds = Array.from(new Set(initialSessions.map((s) => s.shortId))).slice(0, 6);
+      const primarySession = initialSessions.find((s) => s.hasFullId) || initialSessions[0] || null;
+      const proposedAt = parseValidIsoTimestamp(item.proposedAt, nowMs) || nowIso;
       merged = {
         ...item,
+        ...(primarySession ? { conversationId: primarySession.id } : {}),
+        ...(initialLinkedSessionIds.length > 0 ? { linkedSessionIds: initialLinkedSessionIds } : {}),
+        ...(initialSessions.length > 0 ? { linkedSessions: initialSessions } : {}),
         status: item.status || 'proposed',
+        proposedAt,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -2094,6 +2307,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
   const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
   const preferences = normalizePreferences(config.preferences || {});
+  const sessionIndex = buildSessionLookupIndex(state.sessions || []);
   const HARVESTED_UI_SOURCES = new Set(['assistant_next_step', 'assistant_offer', 'conversation']);
   const sanitizeLegacyNoteFiles = (note) => {
     const m = note.match(/^(Harvested from session [a-f0-9]+ touching )([\s\S]*?)((?:;\s*verify with [\s\S]*)?\.?)$/i);
@@ -2124,8 +2338,24 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       technicalNotesQuality === 'legacy' && p.technicalNotes
         ? sanitizeLegacyNoteFiles(p.technicalNotes)
         : p.technicalNotes;
+    const proposedAt =
+      parseValidIsoTimestamp(p.proposedAt) ||
+      parseValidIsoTimestamp(p.createdAt) ||
+      null;
+    const provenance = resolveProposalProvenance(p, sessionIndex);
+    const enrichedSessionIds =
+      provenance.sessions.length > 0
+        ? Array.from(new Set(provenance.sessions.map((s) => s.shortId))).slice(0, 6)
+        : undefined;
+    const primaryResolvedSession =
+      provenance.sessions.find((s) => s.hasFullId) || provenance.sessions[0] || null;
     const next = {
       ...p,
+      proposedAt,
+      provenance,
+      linkedSessions: provenance.sessions,
+      ...(primaryResolvedSession ? { conversationId: primaryResolvedSession.id } : {}),
+      ...(enrichedSessionIds ? { linkedSessionIds: enrichedSessionIds } : {}),
       ...(Array.isArray(p.files) ? { files: cleanedFiles } : {}),
       ...(cleanedTechNotes !== p.technicalNotes ? { technicalNotes: cleanedTechNotes } : {}),
       technicalNotesQuality,
@@ -2191,10 +2421,16 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     .map(sanitizeProposalForView);
   const linkedSessionIds = new Set();
   for (const p of state.proposals) {
-    if (p.sourceSessionId) linkedSessionIds.add(p.sourceSessionId);
+    if (p.sourceSessionId) linkedSessionIds.add(String(p.sourceSessionId).slice(0, 8));
+    if (p.conversationId) linkedSessionIds.add(String(p.conversationId).slice(0, 8));
     if (Array.isArray(p.linkedSessionIds)) {
       for (const sid of p.linkedSessionIds) {
-        if (sid) linkedSessionIds.add(sid);
+        if (sid) linkedSessionIds.add(String(sid).slice(0, 8));
+      }
+    }
+    if (Array.isArray(p.linkedSessions)) {
+      for (const s of p.linkedSessions) {
+        if (s?.shortId) linkedSessionIds.add(s.shortId);
       }
     }
   }
