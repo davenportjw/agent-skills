@@ -98,6 +98,14 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory pin <ruleId>
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory forget <ruleId>
 
+# Watch quiet projects and manage dependency-ordered backlogs (idle backfill)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects discover
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects add ~/Github/turflight
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects sync turflight
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog list turflight
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Next deliverable" --depends prereq-key --priority 1
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog done turflight <itemId>
+
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
 

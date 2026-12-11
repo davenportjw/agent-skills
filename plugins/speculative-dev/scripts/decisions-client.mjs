@@ -505,6 +505,10 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
     candidate.linkedSessionIds?.length
       ? `Cross-session references: ${candidate.linkedSessionIds.length} sessions (${candidate.linkedSessionIds.join(', ')})`
       : '',
+    candidate.sourceDoc ? `Source roadmap doc: ${candidate.sourceDoc}` : '',
+    Number(candidate.unblocksCount || 0) > 0
+      ? `Dependency impact: Unblocks ${candidate.unblocksCount} downstream project item${candidate.unblocksCount === 1 ? '' : 's'}`
+      : '',
     candidate.impactSummary
       ? `Impact & value: ${candidate.impactSummary}`
       : candidate.rationale
@@ -540,7 +544,7 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
           'Is this candidate branch a genuine, high-signal next step that the developer is likely to adopt rather than discard?',
         criteria: {
           true_description:
-            'Directly grounded in an unresolved request, deferred task, active branch momentum/edge-case hardening, or a concrete cross-session pattern backed by real files and tests.',
+            'Directly grounded in an unresolved request, deferred task, active branch momentum/edge-case hardening, an unblocked roadmap/backlog deliverable from a watched project, or a concrete cross-session pattern backed by real files and tests.',
           false_description:
             'Already done, vague brainstorm, non-code git ops (push/commit), low-priority busywork, or likely to annoy the developer as review noise.',
         },

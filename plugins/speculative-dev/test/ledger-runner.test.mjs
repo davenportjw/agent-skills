@@ -10,6 +10,7 @@ import {
   buildFeedbackSummary,
   buildViewPayload,
   emptyState,
+  evaluateBacklogGraph,
   loadConfig,
   markProposalsStale,
   readState,
@@ -18,6 +19,7 @@ import {
   writeState,
 } from '../scripts/ledger.mjs';
 import {
+  addBacklogItem,
   addMemoryRule,
   adoptProposal,
   createSpeculativeWorktree,
@@ -29,9 +31,14 @@ import {
   pinMemoryRule,
   rateProposal,
   refreshTasteMemory,
+  registerBacklogRepo,
+  removeBacklogItem,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
+  syncRepoBacklog,
+  unregisterBacklogRepo,
+  updateBacklogItem,
   updateSpeculativePreferences,
   verifyAndGateWorktree,
 } from '../scripts/runner.mjs';
@@ -1578,6 +1585,256 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
     fs.rmSync(repoA, { recursive: true, force: true });
     fs.rmSync(repoIgnored, { recursive: true, force: true });
     fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Watched project dependency graph, cycle detection, doc-sync preservation, and quiet-repo idle backfill work end-to-end', async () => {
+  // 1. Pure dependency graph evaluation: unblocked vs blocked, unblocksCount, cascade unblock, and cycles
+  const g1 = evaluateBacklogGraph([
+    { id: 'blk_a', key: 'step-a', title: 'Step A foundation', dependsOn: [], status: 'todo', priority: 1 },
+    { id: 'blk_b', key: 'step-b', title: 'Step B feature', dependsOn: ['step-a'], status: 'todo', priority: 1 },
+    { id: 'blk_c', key: 'step-c', title: 'Step C polish', dependsOn: ['step-b'], status: 'todo', priority: 2 },
+    { id: 'blk_x', key: 'cyc-x', title: 'Cycle X', dependsOn: ['cyc-y'], status: 'todo', priority: 2 },
+    { id: 'blk_y', key: 'cyc-y', title: 'Cycle Y', dependsOn: ['cyc-x'], status: 'todo', priority: 2 },
+    { id: 'blk_m', key: 'missing-dep', title: 'Missing dep item', dependsOn: ['does-not-exist'], status: 'todo', priority: 1 },
+  ]);
+  assert.equal(g1.readyItems.length, 1);
+  assert.equal(g1.readyItems[0].key, 'step-a');
+  assert.equal(g1.readyItems[0].unblocksCount, 1);
+  assert.equal(g1.blockedItems.length, 5);
+  assert.equal(g1.items.find((i) => i.key === 'cyc-x').cycleDetected, true);
+  assert.equal(g1.items.find((i) => i.key === 'cyc-y').cycleDetected, true);
+  const missingItem = g1.items.find((i) => i.key === 'missing-dep');
+  assert.equal(missingItem.effectiveStatus, 'blocked', 'Missing prerequisite key must block instead of showing ready');
+  assert.equal(missingItem.blockedBy[0].status, 'unresolved');
+
+  // Marking Step A done unblocks Step B (while Step C remains blocked on Step B)
+  const g2 = evaluateBacklogGraph([
+    { id: 'blk_a', key: 'step-a', title: 'Step A foundation', dependsOn: [], status: 'done', priority: 1 },
+    { id: 'blk_b', key: 'step-b', title: 'Step B feature', dependsOn: ['step-a'], status: 'todo', priority: 1 },
+    { id: 'blk_c', key: 'step-c', title: 'Step C polish', dependsOn: ['step-b'], status: 'todo', priority: 2 },
+  ]);
+  assert.deepEqual(
+    g2.readyItems.map((i) => i.key),
+    ['step-b'],
+  );
+  assert.deepEqual(
+    g2.blockedItems.map((i) => i.key),
+    ['step-c'],
+  );
+
+  // 2. End-to-end quiet watched repo idle backfill with zero recent transcripts!
+  const quietRepo = makeTempGitRepo();
+  const emptyBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-empty-brain-'));
+  const cfg = makeTempConfigPaths();
+  try {
+    fs.mkdirSync(path.join(quietRepo, 'docs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(quietRepo, 'docs', 'STATUS.md'),
+      '# Roadmap\n- Phase 1: Ship target bay (ready now)\n- Phase 2: Ship Nerf co-op (depends on Phase 1)\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: quietRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'Add STATUS roadmap'], { cwd: quietRepo, stdio: 'ignore' });
+
+    // Adding an item before registering the repo must fail with NOT_FOUND (no ghost entries)
+    const unwatchedAdd = addBacklogItem(quietRepo, { title: 'Ghost item before watch' }, cfg);
+    assert.equal(unwatchedAdd.ok, false);
+    assert.equal(unwatchedAdd.code, 'NOT_FOUND');
+
+    const reg = registerBacklogRepo(quietRepo, cfg);
+    assert.equal(reg.ok, true);
+    assert.equal(reg.view.backlog.watchedCount, 1);
+
+    // Add a manual pinned item to verify doc sync preserves it verbatim
+    const manual = addBacklogItem(
+      quietRepo,
+      { title: 'Audit custom controller calibration', priority: 3, pinned: true },
+      cfg,
+    );
+    assert.equal(manual.ok, true);
+
+    let extractCalls = 0;
+    const backlogFetch = async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      if (parsed.response_format?.schema?.properties?.items) {
+        extractCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              outputs: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    items: [
+                      {
+                        key: 'phase1-target-bay',
+                        title: 'Ship Phase 1 Target Bay',
+                        summary: 'Promotes the target bay prototype to kiosk-ready and unblocks Phase 2.',
+                        technicalNotes: 'Run rater checks against docs/STATUS.md targets.',
+                        sourceDoc: 'docs/STATUS.md',
+                        files: ['docs/STATUS.md'],
+                        dependsOn: [],
+                        priority: 1,
+                        status: 'todo',
+                      },
+                      {
+                        key: 'phase2-nerf-coop',
+                        title: 'Ship Phase 2 Nerf Co-Op',
+                        summary: 'Adds asymmetric Nerf multiplayer modes after Phase 1 lands.',
+                        technicalNotes: 'Implement multi-track vision after target bay.',
+                        sourceDoc: 'docs/STATUS.md',
+                        files: ['docs/STATUS.md'],
+                        dependsOn: ['phase1-target-bay'],
+                        priority: 2,
+                        status: 'todo',
+                      },
+                    ],
+                  }),
+                },
+              ],
+              usage: { input_tokens: 320, output_tokens: 90 },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ outputs: [{ type: 'text', text: JSON.stringify({ ideas: [], staleReviews: [] }) }] }),
+      };
+    };
+
+    const scoredPrompts = [];
+    const decisionsFetch = async (_url, init) => {
+      scoredPrompts.push(JSON.parse(init.body));
+      const body = {
+        model: 'gemini-decision-1',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.86, confidence: 0.85 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 110, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    // First scan: quiet repo has ZERO recent chats, yet idle backfill syncs docs & surfaces ONLY unblocked items!
+    const scan1 = await runSpeculativeScan({
+      ...cfg,
+      brainDir: emptyBrain,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: backlogFetch,
+    });
+    assert.equal(extractCalls, 1, 'First scan should extract dependency register from docs/STATUS.md');
+    assert.ok(scan1.backlogCount >= 1);
+    assert.ok(
+      scan1.view.activeProposals.some((p) => p.backlogKey === 'phase1-target-bay' && p.unblocksCount === 1),
+      'Unblocked Phase 1 item should be proposed with unblocksCount=1',
+    );
+    assert.equal(
+      scan1.view.activeProposals.some((p) => p.backlogKey === 'phase2-nerf-coop'),
+      false,
+      'Blocked Phase 2 item must NOT be proposed while Phase 1 is incomplete',
+    );
+    assert.ok(
+      scoredPrompts.some((p) => p.input[0].text.includes('Dependency impact: Unblocks 1 downstream project item')),
+      'Decisions API prompt should receive unblocksCount impact metadata',
+    );
+    // Manual pinned item survived doc sync verbatim
+    const regView = scan1.view.backlog.registeredRepos[0];
+    assert.ok(regView.items.some((i) => i.id === manual.item.id && i.pinned === true));
+
+    // Second scan with unchanged docs/HEAD uses sourceHash cache (extractCalls stays 1!)
+    await runSpeculativeScan({
+      ...cfg,
+      brainDir: emptyBrain,
+      reuseExistingScores: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: backlogFetch,
+    });
+    assert.equal(extractCalls, 1, 'Unchanged docs and HEAD must hit sourceHash cache');
+
+    // Failed manual sync must preserve existing synced items instead of wiping them
+    const failSync = await syncRepoBacklog(quietRepo, {
+      ...cfg,
+      force: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: async () => ({
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({ error: { message: 'transient error' } }),
+      }),
+    });
+    assert.equal(failSync.ok, false);
+    assert.equal(
+      failSync.view.backlog.registeredRepos[0].items.length,
+      3,
+      'Failed doc sync must preserve all previously synced and manual items',
+    );
+
+    // Mark Phase 1 done -> old Phase 1 proposal becomes stale, Phase 2 becomes unblocked and proposed on next scan!
+    const doneRes = updateBacklogItem(quietRepo, 'phase1-target-bay', { status: 'done' }, cfg);
+    assert.equal(doneRes.ok, true);
+    assert.equal(
+      doneRes.view.staleProposals.some((p) => p.backlogKey === 'phase1-target-bay'),
+      true,
+      'Marking a backlog item done should move its active proposed card to stale review',
+    );
+    const p2AfterDone = doneRes.view.backlog.registeredRepos[0].items.find((i) => i.key === 'phase2-nerf-coop');
+    assert.equal(p2AfterDone.effectiveStatus, 'ready', 'Completing Phase 1 must immediately unblock Phase 2');
+
+    // Force doc re-sync preserves user-marked `done` status on Phase 1!
+    const resync = await syncRepoBacklog(quietRepo, {
+      ...cfg,
+      force: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: backlogFetch,
+    });
+    assert.equal(resync.ok, true);
+    assert.equal(
+      resync.items.find((i) => i.key === 'phase1-target-bay').status,
+      'done',
+      'Re-syncing docs must preserve user-marked done status',
+    );
+
+    const scan3 = await runSpeculativeScan({
+      ...cfg,
+      brainDir: emptyBrain,
+      reuseExistingScores: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: decisionsFetch,
+      ideatorFetchImpl: backlogFetch,
+    });
+    assert.ok(
+      scan3.view.activeProposals.some((p) => p.backlogKey === 'phase2-nerf-coop'),
+      'Newly unblocked Phase 2 item should now be proposed automatically on scan',
+    );
+
+    // Ignoring the watched repo in preferences immediately suppresses its backlog proposals and idle backfill
+    const ignRes = updateSpeculativePreferences({ ignoreRepos: [path.basename(quietRepo)] }, cfg);
+    assert.equal(ignRes.ok, true);
+    assert.equal(ignRes.view.backlog.registeredRepos[0].ignored, true);
+    assert.equal(ignRes.view.activeProposals.some((p) => p.backlogKey === 'phase2-nerf-coop'), false);
+
+    // Cleanup: remove item & unregister repo
+    const rmItem = removeBacklogItem(quietRepo, manual.item.id, cfg);
+    assert.equal(rmItem.ok, true);
+    const unreg = unregisterBacklogRepo(quietRepo, cfg);
+    assert.equal(unreg.ok, true);
+    assert.equal(unreg.view.backlog.watchedCount, 0);
+  } finally {
+    fs.rmSync(quietRepo, { recursive: true, force: true });
+    fs.rmSync(emptyBrain, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

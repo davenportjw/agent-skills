@@ -217,6 +217,317 @@ export function normalizeTasteMemory(raw = {}, fallbackSignalCount = 0) {
   };
 }
 
+export function normalizeBacklogConfig(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const scanRootsRaw = Array.isArray(src.scanRoots) ? src.scanRoots : ['~/Github'];
+  const scanRoots = [];
+  const seenRoots = new Set();
+  for (const r of scanRootsRaw) {
+    if (typeof r !== 'string') continue;
+    const clean = r.trim().slice(0, 200);
+    if (!clean || seenRoots.has(clean)) continue;
+    seenRoots.add(clean);
+    scanRoots.push(clean);
+    if (scanRoots.length >= 8) break;
+  }
+  if (scanRoots.length === 0) scanRoots.push('~/Github');
+
+  const registeredRepos = [];
+  const seenRepos = new Set();
+  for (const entry of Array.isArray(src.registeredRepos) ? src.registeredRepos : []) {
+    const rawPath = typeof entry === 'string' ? entry : typeof entry?.path === 'string' ? entry.path : '';
+    const trimmed = rawPath.trim();
+    if (!trimmed) continue;
+    const expanded =
+      trimmed === '~'
+        ? os.homedir()
+        : trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+          ? path.join(os.homedir(), trimmed.slice(2))
+          : trimmed;
+    const absPath = path.resolve(expanded);
+    if (seenRepos.has(absPath)) continue;
+    seenRepos.add(absPath);
+    const name =
+      typeof entry === 'object' && typeof entry?.name === 'string' && entry.name.trim()
+        ? entry.name.trim().slice(0, 80)
+        : path.basename(absPath);
+    registeredRepos.push({
+      path: absPath,
+      name,
+      addedAt:
+        typeof entry === 'object' && typeof entry?.addedAt === 'string' && entry.addedAt
+          ? entry.addedAt
+          : null,
+    });
+    if (registeredRepos.length >= 20) break;
+  }
+
+  return {
+    enabled: src.enabled !== false,
+    scanRoots,
+    registeredRepos,
+    idleBackfillThreshold: Math.max(0, Math.min(12, Math.round(Number(src.idleBackfillThreshold ?? 3)))),
+    maxUnblockedPerRepo: Math.max(1, Math.min(5, Math.round(Number(src.maxUnblockedPerRepo ?? 2)))),
+    maxItemsPerRepo: Math.max(4, Math.min(32, Math.round(Number(src.maxItemsPerRepo ?? 18)))),
+    docRefreshCooldownMinutes: Math.max(
+      0,
+      Math.min(1440, Math.round(Number(src.docRefreshCooldownMinutes ?? 60))),
+    ),
+  };
+}
+
+function slugifyBacklogKey(raw) {
+  return (
+    String(raw || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'item'
+  );
+}
+
+const VALID_BACKLOG_STATUSES = new Set(['todo', 'in_progress', 'done', 'dismissed']);
+
+export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new Date().toISOString()) {
+  if (!raw || typeof raw !== 'object') return null;
+  const title = typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+  if (!title) return null;
+  const key = slugifyBacklogKey(raw.key || title);
+  const id =
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim().slice(0, 32)
+      : `blk_${crypto.createHash('sha1').update(`${repoPath}|${key}`).digest('hex').slice(0, 8)}`;
+  const deps = [];
+  const seenDeps = new Set([id.toLowerCase(), key.toLowerCase()]);
+  for (const d of Array.isArray(raw.dependsOn) ? raw.dependsOn : []) {
+    if (typeof d !== 'string') continue;
+    const clean = d.trim().slice(0, 64);
+    if (!clean) continue;
+    const norm = clean.toLowerCase();
+    if (seenDeps.has(norm)) continue;
+    seenDeps.add(norm);
+    deps.push(clean);
+    if (deps.length >= 8) break;
+  }
+  const priorityNum = Number(raw.priority);
+  const priority = priorityNum === 1 || priorityNum === 3 ? priorityNum : 2;
+  const status = VALID_BACKLOG_STATUSES.has(raw.status) ? raw.status : 'todo';
+  return {
+    id,
+    key,
+    title,
+    summary: typeof raw.summary === 'string' ? raw.summary.replace(/\s+/g, ' ').trim().slice(0, 360) : '',
+    technicalNotes:
+      typeof raw.technicalNotes === 'string' ? raw.technicalNotes.replace(/\s+/g, ' ').trim().slice(0, 420) : '',
+    sourceDoc: typeof raw.sourceDoc === 'string' ? raw.sourceDoc.trim().slice(0, 120) : '',
+    files: Array.isArray(raw.files)
+      ? raw.files.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim().slice(0, 160)).slice(0, 6)
+      : [],
+    dependsOn: deps,
+    priority,
+    status,
+    pinned: Boolean(raw.pinned),
+    source: raw.source === 'manual' ? 'manual' : 'doc',
+    createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : fallbackIso,
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : fallbackIso,
+  };
+}
+
+export function normalizeBacklogState(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const reposIn = src.repos && typeof src.repos === 'object' && !Array.isArray(src.repos) ? src.repos : {};
+  const repos = {};
+  const nowIso = new Date().toISOString();
+  for (const [rawKey, entry] of Object.entries(reposIn).slice(0, 30)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const repoPath = path.resolve(String(entry.repoPath || rawKey || '').trim());
+    if (!repoPath) continue;
+    const repoName =
+      typeof entry.repoName === 'string' && entry.repoName.trim()
+        ? entry.repoName.trim().slice(0, 80)
+        : path.basename(repoPath);
+    const items = [];
+    const seenIds = new Set();
+    for (const rawItem of Array.isArray(entry.items) ? entry.items.slice(0, 40) : []) {
+      const item = normalizeBacklogItem(rawItem, repoPath, nowIso);
+      if (!item || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      items.push(item);
+    }
+    repos[repoPath] = {
+      repoPath,
+      repoName,
+      lastSyncedAt: typeof entry.lastSyncedAt === 'string' && entry.lastSyncedAt ? entry.lastSyncedAt : null,
+      lastAttemptAt: typeof entry.lastAttemptAt === 'string' && entry.lastAttemptAt ? entry.lastAttemptAt : null,
+      sourceHash: typeof entry.sourceHash === 'string' ? entry.sourceHash : '',
+      lastStatus: typeof entry.lastStatus === 'string' && entry.lastStatus ? entry.lastStatus : 'idle',
+      lastError: typeof entry.lastError === 'string' ? entry.lastError : '',
+      items,
+    };
+  }
+  return { repos };
+}
+
+/**
+ * Evaluates a repository's backlog dependency graph deterministically:
+ * resolves `dependsOn` links (by ID or key), detects cycles defensively,
+ * calculates `unblocksCount` (how many downstream non-done items wait on each item),
+ * and classifies active items as `ready` (unblocked) vs `blocked` vs `in_progress` vs `done`.
+ */
+export function evaluateBacklogGraph(items = []) {
+  const list = Array.isArray(items) ? items : [];
+  const byId = new Map();
+  const byKey = new Map();
+  for (const item of list) {
+    if (!item || !item.id) continue;
+    byId.set(item.id, item);
+    if (item.key) byKey.set(String(item.key).toLowerCase(), item);
+  }
+  const resolveDep = (ref) => {
+    if (!ref) return null;
+    if (byId.has(ref)) return byId.get(ref);
+    const lower = String(ref).toLowerCase();
+    return byKey.get(lower) || null;
+  };
+
+  // Build adjacency for cycle detection across active (todo / in_progress) items
+  const activeEdges = new Map();
+  const dependentsCount = new Map();
+  for (const item of list) {
+    const resolvedDeps = [];
+    for (const ref of item.dependsOn || []) {
+      const target = resolveDep(ref);
+      if (!target || target.id === item.id) continue;
+      resolvedDeps.push(target);
+      if (item.status !== 'done' && item.status !== 'dismissed') {
+        dependentsCount.set(target.id, (dependentsCount.get(target.id) || 0) + 1);
+      }
+    }
+    if (item.status === 'todo' || item.status === 'in_progress') {
+      activeEdges.set(
+        item.id,
+        resolvedDeps.filter((d) => d.status === 'todo' || d.status === 'in_progress').map((d) => d.id),
+      );
+    }
+  }
+
+  // Detect nodes participating in or depending on a cycle
+  const cycleIds = new Set();
+  const color = new Map(); // 0=unvisited, 1=visiting, 2=done
+  const inCycleMemo = new Map();
+  const dfsCycle = (id, stack) => {
+    if (inCycleMemo.has(id)) return inCycleMemo.get(id);
+    color.set(id, 1);
+    stack.push(id);
+    let hitsCycle = false;
+    for (const nextId of activeEdges.get(id) || []) {
+      const c = color.get(nextId) || 0;
+      if (c === 1) {
+        hitsCycle = true;
+        const idx = stack.indexOf(nextId);
+        for (let i = Math.max(0, idx); i < stack.length; i += 1) {
+          cycleIds.add(stack[i]);
+        }
+      } else if (c === 0) {
+        if (dfsCycle(nextId, stack)) hitsCycle = true;
+      } else if (inCycleMemo.get(nextId)) {
+        hitsCycle = true;
+      }
+    }
+    stack.pop();
+    color.set(id, 2);
+    if (hitsCycle) cycleIds.add(id);
+    inCycleMemo.set(id, hitsCycle);
+    return hitsCycle;
+  };
+  for (const id of activeEdges.keys()) {
+    if (!color.get(id)) dfsCycle(id, []);
+  }
+
+  const evaluated = list.map((item) => {
+    const blockingDeps = [];
+    const seenBlock = new Set();
+    for (const ref of item.dependsOn || []) {
+      const target = resolveDep(ref);
+      if (!target) {
+        const missingKey = `missing:${String(ref).toLowerCase()}`;
+        if (!seenBlock.has(missingKey)) {
+          seenBlock.add(missingKey);
+          blockingDeps.push({
+            id: '',
+            key: String(ref),
+            title: `Missing prerequisite: ${ref}`,
+            status: 'unresolved',
+          });
+        }
+        continue;
+      }
+      if (target.id === item.id || seenBlock.has(target.id)) continue;
+      if (target.status === 'todo' || target.status === 'in_progress') {
+        seenBlock.add(target.id);
+        blockingDeps.push({ id: target.id, key: target.key, title: target.title, status: target.status });
+      }
+    }
+    const cycleDetected = cycleIds.has(item.id);
+    let effectiveStatus;
+    let unblocked = false;
+    if (item.status === 'done') {
+      effectiveStatus = 'done';
+    } else if (item.status === 'dismissed') {
+      effectiveStatus = 'dismissed';
+    } else if (item.status === 'in_progress') {
+      effectiveStatus = 'in_progress';
+    } else if (blockingDeps.length === 0 && !cycleDetected) {
+      effectiveStatus = 'ready';
+      unblocked = true;
+    } else {
+      effectiveStatus = 'blocked';
+    }
+    return {
+      ...item,
+      effectiveStatus,
+      unblocked,
+      blockedBy: blockingDeps,
+      cycleDetected,
+      unblocksCount: dependentsCount.get(item.id) || 0,
+    };
+  });
+
+  const statusOrder = { ready: 0, in_progress: 1, blocked: 2, done: 3, dismissed: 4 };
+  evaluated.sort((a, b) => {
+    const sDiff = (statusOrder[a.effectiveStatus] ?? 9) - (statusOrder[b.effectiveStatus] ?? 9);
+    if (sDiff !== 0) return sDiff;
+    const pDiff = (a.priority ?? 2) - (b.priority ?? 2);
+    if (pDiff !== 0) return pDiff;
+    const uDiff = (b.unblocksCount || 0) - (a.unblocksCount || 0);
+    if (uDiff !== 0) return uDiff;
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+  });
+
+  const readyItems = evaluated.filter((i) => i.effectiveStatus === 'ready');
+  const blockedItems = evaluated.filter((i) => i.effectiveStatus === 'blocked');
+  const inProgressItems = evaluated.filter((i) => i.effectiveStatus === 'in_progress');
+  const doneItems = evaluated.filter((i) => i.effectiveStatus === 'done');
+  const dismissedItems = evaluated.filter((i) => i.effectiveStatus === 'dismissed');
+
+  return {
+    items: evaluated,
+    readyItems,
+    blockedItems,
+    inProgressItems,
+    doneItems,
+    counts: {
+      total: evaluated.filter((i) => i.effectiveStatus !== 'dismissed').length,
+      ready: readyItems.length,
+      blocked: blockedItems.length,
+      inProgress: inProgressItems.length,
+      done: doneItems.length,
+      dismissed: dismissedItems.length,
+    },
+  };
+}
+
 export function todayKey(now = new Date()) {
   return now.toISOString().slice(0, 10);
 }
@@ -254,6 +565,7 @@ export function loadConfig(options = {}) {
     harvester: { ...(defaults.harvester || {}), ...(user.harvester || {}) },
     preferences: normalizePreferences({ ...(defaults.preferences || {}), ...(user.preferences || {}) }),
     memory: { ...(defaults.memory || {}), ...(user.memory || {}) },
+    backlog: normalizeBacklogConfig({ ...(defaults.backlog || {}), ...(user.backlog || {}) }),
   };
 }
 
@@ -269,6 +581,7 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     harvester: { ...(current.harvester || {}), ...(patch.harvester || {}) },
     preferences: { ...(current.preferences || {}), ...(patch.preferences || {}) },
     memory: { ...(current.memory || {}), ...(patch.memory || {}) },
+    backlog: { ...(current.backlog || {}), ...(patch.backlog || {}) },
   };
   writeJsonAtomic(userConfigPath, next);
   return next;
@@ -361,6 +674,7 @@ export function emptyState(now = new Date()) {
     },
     ratings: [],
     tasteMemory: normalizeTasteMemory({}, 0),
+    backlog: normalizeBacklogState({}),
     history: [],
   };
 }
@@ -393,6 +707,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     stats: { ...base.stats, ...(parsed.stats || {}) },
     ratings,
     tasteMemory: normalizeTasteMemory(parsed.tasteMemory, fallbackSignals),
+    backlog: normalizeBacklogState(parsed.backlog),
     history,
   };
 }
@@ -542,6 +857,12 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           ? { linkedSessionIds: item.linkedSessionIds }
           : {}),
         ...(item.branchContext ? { branchContext: item.branchContext } : {}),
+        ...(item.backlogItemId ? { backlogItemId: item.backlogItemId } : {}),
+        ...(item.backlogKey ? { backlogKey: item.backlogKey } : {}),
+        ...(item.sourceDoc ? { sourceDoc: item.sourceDoc } : {}),
+        ...(Number.isFinite(Number(item.unblocksCount)) && Number(item.unblocksCount) > 0
+          ? { unblocksCount: Math.round(Number(item.unblocksCount)) }
+          : {}),
         decision: preserveScored ? existing.decision : item.decision || existing.decision,
         decisionStatus: preserveScored
           ? existing.decisionStatus
@@ -941,6 +1262,298 @@ export function applyDistilledTasteRules(state, rawAutoRules = [], options = {})
   };
 }
 
+function getRepoBacklogEntry(state, repoPath, repoName = '') {
+  const norm = normalizeBacklogState(state.backlog);
+  const abs = path.resolve(String(repoPath || '').trim());
+  const existing = norm.repos[abs];
+  if (existing) return { backlog: norm, repoPath: abs, entry: existing };
+  const fresh = {
+    repoPath: abs,
+    repoName: repoName || path.basename(abs),
+    lastSyncedAt: null,
+    lastAttemptAt: null,
+    sourceHash: '',
+    lastStatus: 'idle',
+    lastError: '',
+    items: [],
+  };
+  return { backlog: norm, repoPath: abs, entry: fresh };
+}
+
+/**
+ * Adds a manual (pinned by default) item to a repository's dependency register.
+ */
+export function addBacklogItemInState(state, repoPath, repoName, input = {}, options = {}) {
+  if (!input || typeof input !== 'object' || typeof input.title !== 'string') {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'Backlog item title must be a string.' };
+  }
+  const title = input.title.replace(/\s+/g, ' ').trim().slice(0, 140);
+  if (title.length < 4) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'Backlog item title must be at least 4 characters.' };
+  }
+  if (input.summary !== undefined && typeof input.summary !== 'string') {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'summary must be a string.' };
+  }
+  if (input.technicalNotes !== undefined && typeof input.technicalNotes !== 'string') {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'technicalNotes must be a string.' };
+  }
+  if (
+    input.dependsOn !== undefined &&
+    (!Array.isArray(input.dependsOn) || !input.dependsOn.every((d) => typeof d === 'string'))
+  ) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'dependsOn must be an array of item keys or IDs.' };
+  }
+  if (input.priority !== undefined && ![1, 2, 3].includes(Number(input.priority))) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'priority must be 1, 2, or 3.' };
+  }
+  if (input.status !== undefined && !VALID_BACKLOG_STATUSES.has(input.status)) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'status must be todo, in_progress, done, or dismissed.' };
+  }
+
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const maxItems = Math.max(4, Math.min(32, Number(options.maxItemsPerRepo ?? 18)));
+  const { backlog, repoPath: abs, entry } = getRepoBacklogEntry(state, repoPath, repoName);
+
+  const item = normalizeBacklogItem(
+    {
+      ...input,
+      title,
+      pinned: input.pinned !== false,
+      source: input.source === 'doc' ? 'doc' : 'manual',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    abs,
+    nowIso,
+  );
+  const existingIdx = entry.items.findIndex(
+    (i) => i.id === item.id || i.key === item.key || i.title.toLowerCase() === item.title.toLowerCase(),
+  );
+  if (existingIdx === -1) {
+    const pinnedCount = entry.items.filter((i) => i.pinned).length;
+    if (pinnedCount >= maxItems) {
+      return {
+        state,
+        item: null,
+        code: 'SLOTS_FULL',
+        error: `All ${maxItems} backlog slots for ${entry.repoName} are pinned. Remove or unpin an item first.`,
+      };
+    }
+  }
+  let nextItems;
+  if (existingIdx >= 0) {
+    nextItems = [...entry.items];
+    nextItems[existingIdx] = {
+      ...nextItems[existingIdx],
+      ...item,
+      id: nextItems[existingIdx].id,
+      createdAt: nextItems[existingIdx].createdAt,
+      updatedAt: nowIso,
+    };
+  } else {
+    nextItems = [item, ...entry.items];
+    if (nextItems.length > maxItems) {
+      const pinnedList = nextItems.filter((i) => i.pinned);
+      const unpinnedList = nextItems.filter((i) => !i.pinned);
+      nextItems = [...pinnedList, ...unpinnedList].slice(0, maxItems);
+    }
+  }
+
+  const nextEntry = { ...entry, items: nextItems };
+  return {
+    state: {
+      ...state,
+      backlog: { repos: { ...backlog.repos, [abs]: nextEntry } },
+      lastIdeatorContextHash: '',
+    },
+    item: existingIdx >= 0 ? nextItems[existingIdx] : item,
+    code: 'OK',
+  };
+}
+
+/**
+ * Updates an existing backlog item (status, priority, dependencies, title, summary, or pinned).
+ */
+export function updateBacklogItemInState(state, repoPath, itemId, patch = {}, options = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'Update payload must be a JSON object.' };
+  }
+  const { backlog, repoPath: abs, entry } = getRepoBacklogEntry(state, repoPath);
+  const idx = entry.items.findIndex((i) => i.id === itemId || i.key === itemId);
+  if (idx === -1) return { state, item: null, code: 'NOT_FOUND', error: `Backlog item "${itemId}" not found.` };
+
+  const prev = entry.items[idx];
+  if (patch.status !== undefined && !VALID_BACKLOG_STATUSES.has(patch.status)) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'status must be todo, in_progress, done, or dismissed.' };
+  }
+  if (patch.priority !== undefined && ![1, 2, 3].includes(Number(patch.priority))) {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'priority must be 1, 2, or 3.' };
+  }
+  if (patch.title !== undefined) {
+    if (typeof patch.title !== 'string' || patch.title.trim().length < 4) {
+      return { state, item: null, code: 'INVALID_ITEM', error: 'title must be a string of at least 4 characters.' };
+    }
+  }
+  if (patch.summary !== undefined && typeof patch.summary !== 'string') {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'summary must be a string.' };
+  }
+  if (patch.technicalNotes !== undefined && typeof patch.technicalNotes !== 'string') {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'technicalNotes must be a string.' };
+  }
+  if (patch.pinned !== undefined && typeof patch.pinned !== 'boolean') {
+    return { state, item: null, code: 'INVALID_ITEM', error: 'pinned must be a boolean.' };
+  }
+  if (patch.dependsOn !== undefined) {
+    if (!Array.isArray(patch.dependsOn) || !patch.dependsOn.every((d) => typeof d === 'string')) {
+      return { state, item: null, code: 'INVALID_ITEM', error: 'dependsOn must be an array of item keys or IDs.' };
+    }
+    const selfRefs = new Set([prev.id.toLowerCase(), prev.key.toLowerCase()]);
+    if (patch.dependsOn.some((d) => selfRefs.has(d.trim().toLowerCase()))) {
+      return { state, item: null, code: 'INVALID_ITEM', error: 'A backlog item cannot depend on itself.' };
+    }
+  }
+
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const userEditedContent =
+    patch.title !== undefined ||
+    patch.summary !== undefined ||
+    patch.technicalNotes !== undefined ||
+    patch.dependsOn !== undefined;
+  const updated = normalizeBacklogItem(
+    {
+      ...prev,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+      ...(patch.technicalNotes !== undefined ? { technicalNotes: patch.technicalNotes } : {}),
+      ...(patch.dependsOn !== undefined ? { dependsOn: patch.dependsOn } : {}),
+      ...(patch.priority !== undefined ? { priority: Number(patch.priority) } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      pinned: patch.pinned !== undefined ? patch.pinned : userEditedContent ? true : prev.pinned,
+      id: prev.id,
+      key: prev.key,
+      createdAt: prev.createdAt,
+      updatedAt: nowIso,
+    },
+    abs,
+    nowIso,
+  );
+  const nextItems = [...entry.items];
+  nextItems[idx] = updated;
+  return {
+    state: {
+      ...state,
+      backlog: { repos: { ...backlog.repos, [abs]: { ...entry, items: nextItems } } },
+      lastIdeatorContextHash: '',
+    },
+    item: updated,
+    code: 'OK',
+  };
+}
+
+/**
+ * Removes a backlog item and strips references to it from sibling items' dependsOn arrays.
+ */
+export function removeBacklogItemInState(state, repoPath, itemId) {
+  const { backlog, repoPath: abs, entry } = getRepoBacklogEntry(state, repoPath);
+  const target = entry.items.find((i) => i.id === itemId || i.key === itemId);
+  if (!target) return { state, removed: null, code: 'NOT_FOUND', error: `Backlog item "${itemId}" not found.` };
+  const removedRefs = new Set([target.id.toLowerCase(), target.key.toLowerCase()]);
+  const nextItems = entry.items
+    .filter((i) => i.id !== target.id)
+    .map((i) => ({
+      ...i,
+      dependsOn: (i.dependsOn || []).filter((d) => !removedRefs.has(String(d).toLowerCase())),
+    }));
+  return {
+    state: {
+      ...state,
+      backlog: { repos: { ...backlog.repos, [abs]: { ...entry, items: nextItems } } },
+      lastIdeatorContextHash: '',
+    },
+    removed: target,
+    code: 'OK',
+  };
+}
+
+/**
+ * Merges doc-extracted backlog items into a repo's dependency register.
+ * Always preserves user-pinned / manual items verbatim AND keeps any user-set
+ * `done`, `dismissed`, or `in_progress` statuses on previously synced doc items.
+ */
+export function applySyncedBacklogItems(state, repoPath, repoName, rawItems = [], options = {}) {
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const maxItems = Math.max(4, Math.min(32, Number(options.maxItemsPerRepo ?? 18)));
+  const { backlog, repoPath: abs, entry } = getRepoBacklogEntry(state, repoPath, repoName);
+
+  const pinnedItems = entry.items.filter((i) => i.pinned || i.source === 'manual');
+  const prevByKey = new Map();
+  const prevByTitle = new Map();
+  for (const prev of entry.items) {
+    if (prev.key) prevByKey.set(prev.key.toLowerCase(), prev);
+    prevByTitle.set(prev.title.toLowerCase(), prev);
+  }
+
+  const seenKeys = new Set(pinnedItems.map((i) => i.key.toLowerCase()));
+  const seenTitles = new Set(pinnedItems.map((i) => i.title.toLowerCase()));
+  const slotsLeft = Math.max(0, maxItems - pinnedItems.length);
+  const syncedDocItems = [];
+
+  for (const raw of Array.isArray(rawItems) ? rawItems : []) {
+    if (syncedDocItems.length >= slotsLeft) break;
+    const candidate = normalizeBacklogItem({ ...raw, source: 'doc', pinned: false }, abs, nowIso);
+    if (!candidate) continue;
+    const kLower = candidate.key.toLowerCase();
+    const tLower = candidate.title.toLowerCase();
+    if (seenKeys.has(kLower) || seenTitles.has(tLower)) continue;
+    seenKeys.add(kLower);
+    seenTitles.add(tLower);
+
+    const prev = prevByKey.get(kLower) || prevByTitle.get(tLower);
+    const preservedStatus =
+      prev && (prev.status === 'done' || prev.status === 'dismissed' || prev.status === 'in_progress')
+        ? prev.status
+        : candidate.status;
+    syncedDocItems.push({
+      ...candidate,
+      id: prev?.id || candidate.id,
+      status: preservedStatus,
+      createdAt: prev?.createdAt || nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  // Also retain any user-marked done/dismissed doc items not in the fresh extraction so downstream deps stay satisfied
+  const retainedDone = [];
+  for (const prev of entry.items) {
+    if (prev.pinned || prev.source === 'manual') continue;
+    if (prev.status !== 'done' && prev.status !== 'dismissed') continue;
+    const kLower = prev.key.toLowerCase();
+    if (seenKeys.has(kLower) || seenTitles.has(prev.title.toLowerCase())) continue;
+    if (pinnedItems.length + syncedDocItems.length + retainedDone.length >= maxItems) break;
+    seenKeys.add(kLower);
+    retainedDone.push(prev);
+  }
+
+  const nextEntry = {
+    ...entry,
+    repoName: repoName || entry.repoName,
+    lastSyncedAt: options.status === 'ok' || !options.status ? nowIso : entry.lastSyncedAt,
+    lastAttemptAt: nowIso,
+    sourceHash: typeof options.sourceHash === 'string' ? options.sourceHash : entry.sourceHash,
+    lastStatus: options.status || 'ok',
+    lastError: options.error || '',
+    items: [...pinnedItems, ...syncedDocItems, ...retainedDone].slice(0, maxItems),
+  };
+
+  return {
+    state: {
+      ...state,
+      backlog: { repos: { ...backlog.repos, [abs]: nextEntry } },
+    },
+    entry: nextEntry,
+  };
+}
+
 export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) {
   const idx = state.proposals.findIndex((p) => p.id === proposalId);
   if (idx === -1) return { state, proposal: null, alreadyResolved: false };
@@ -1129,12 +1742,51 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const maxRules = Math.max(2, Math.min(16, Number(config.memory?.maxRules ?? 8)));
   const signalsSinceDistill = Math.max(0, mem.signalCounter - mem.lastDistilledSignalCount);
   const pinnedCount = mem.rules.filter((r) => r.pinned).length;
+  const backlogCfg = normalizeBacklogConfig(config.backlog || {});
+  const backlogState = normalizeBacklogState(state.backlog);
+  const registeredBacklogRepos = backlogCfg.registeredRepos.map((reg) => {
+    const stored = backlogState.repos[reg.path] || {
+      repoPath: reg.path,
+      repoName: reg.name,
+      lastSyncedAt: null,
+      lastAttemptAt: null,
+      sourceHash: '',
+      lastStatus: 'idle',
+      lastError: '',
+      items: [],
+    };
+    const evaluated = evaluateBacklogGraph(stored.items);
+    return {
+      repoPath: reg.path,
+      repoName: reg.name || stored.repoName,
+      addedAt: reg.addedAt,
+      ignored: isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, preferences.ignoreRepos),
+      lastSyncedAt: stored.lastSyncedAt,
+      lastAttemptAt: stored.lastAttemptAt,
+      sourceHash: stored.sourceHash,
+      lastStatus: stored.lastStatus,
+      lastError: stored.lastError,
+      counts: evaluated.counts,
+      items: evaluated.items,
+    };
+  });
+  let backlogReadyTotal = 0;
+  let backlogBlockedTotal = 0;
+  for (const r of registeredBacklogRepos) {
+    if (!r.ignored) {
+      backlogReadyTotal += r.counts.ready;
+      backlogBlockedTotal += r.counts.blocked;
+    }
+  }
   const repoNamesSet = new Set();
   for (const p of state.proposals) {
     if (p.repoName) repoNamesSet.add(p.repoName);
   }
   for (const r of preferences.focusRepos) repoNamesSet.add(r);
   for (const r of preferences.ignoreRepos) repoNamesSet.add(r);
+  for (const r of registeredBacklogRepos) {
+    if (r.repoName) repoNamesSet.add(r.repoName);
+  }
   const knownRepos = Array.from(repoNamesSet).sort((a, b) => a.localeCompare(b));
   return {
     mode: state.mode,
@@ -1165,6 +1817,17 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       lastDistillAttemptAt: mem.lastDistillAttemptAt,
       lastStatus: mem.lastStatus,
       lastError: mem.lastError,
+    },
+    backlog: {
+      enabled: backlogCfg.enabled,
+      scanRoots: backlogCfg.scanRoots,
+      idleBackfillThreshold: backlogCfg.idleBackfillThreshold,
+      maxUnblockedPerRepo: backlogCfg.maxUnblockedPerRepo,
+      maxItemsPerRepo: backlogCfg.maxItemsPerRepo,
+      watchedCount: registeredBacklogRepos.length,
+      readyTotal: backlogReadyTotal,
+      blockedTotal: backlogBlockedTotal,
+      registeredRepos: registeredBacklogRepos,
     },
     knownRepos,
     calibration: prior,

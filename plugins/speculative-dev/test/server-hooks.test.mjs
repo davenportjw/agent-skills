@@ -2406,6 +2406,181 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       }),
       0,
     );
+
+    // 9. Projects & Backlog HTTP endpoints (CSRF, validation, register, sync, item CRUD, unregister) + CLI parity
+    const projRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-proj-http-'));
+    const projRepo = path.join(projRoot, 'sample-game');
+    try {
+      fs.mkdirSync(projRepo, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: projRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: projRepo, stdio: 'ignore' });
+      fs.mkdirSync(path.join(projRepo, '.speculative'), { recursive: true });
+      fs.writeFileSync(
+        path.join(projRepo, '.speculative', 'backlog.json'),
+        JSON.stringify({
+          items: [
+            { key: 'core-engine', title: 'Core physics engine', priority: 1, dependsOn: [] },
+            { key: 'coop-mode', title: 'Co-op arena mode', priority: 2, dependsOn: ['core-engine'] },
+          ],
+        }),
+      );
+      execFileSync('git', ['add', '.'], { cwd: projRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'Initial'], { cwd: projRepo, stdio: 'ignore' });
+
+      const noCsrfReg = await fetch(`${baseUrl}/api/projects/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repoPath: projRepo }),
+      });
+      assert.equal(noCsrfReg.status, 403);
+
+      const nonGitReg = await fetch(`${baseUrl}/api/projects/register`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRoot }),
+      });
+      assert.equal(nonGitReg.status, 400);
+
+      const unwatchedItem = await fetch(`${baseUrl}/api/projects/items`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo, title: 'Ghost item before register' }),
+      });
+      assert.equal(unwatchedItem.status, 404);
+
+      const regOk = await fetch(`${baseUrl}/api/projects/register`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo }),
+      }).then((r) => r.json());
+      assert.equal(regOk.ok, true);
+      assert.equal(regOk.repo.name, 'sample-game');
+      assert.equal(regOk.view.backlog.watchedCount, 1);
+
+      const discoverRes = await fetch(`${baseUrl}/api/projects/discover`).then((r) => r.json());
+      assert.equal(discoverRes.ok, true);
+      assert.ok(Array.isArray(discoverRes.repos));
+
+      // Deterministic manifest sync works with zero LLM calls
+      const syncOk = await fetch(`${baseUrl}/api/projects/sync`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo }),
+      }).then((r) => r.json());
+      assert.equal(syncOk.ok, true);
+      assert.equal(syncOk.items.length, 2);
+      assert.equal(syncOk.items.find((i) => i.key === 'core-engine').effectiveStatus, 'ready');
+      assert.equal(syncOk.items.find((i) => i.key === 'coop-mode').effectiveStatus, 'blocked');
+
+      // Bad non-string title rejected with 400
+      const badItem = await fetch(`${baseUrl}/api/projects/items`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo, title: { obj: true } }),
+      });
+      assert.equal(badItem.status, 400);
+
+      // Add manual item depending on coop-mode
+      const addItem = await fetch(`${baseUrl}/api/projects/items`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          repoPath: projRepo,
+          title: 'Add replay highlights',
+          dependsOn: ['coop-mode'],
+          priority: 2,
+        }),
+      }).then((r) => r.json());
+      assert.equal(addItem.ok, true);
+      assert.equal(addItem.item.pinned, true);
+
+      // Self-dependency update rejected 400; bad URI 400; missing ID 404
+      const selfDep = await fetch(`${baseUrl}/api/projects/items/${addItem.item.id}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo, dependsOn: [addItem.item.key] }),
+      });
+      assert.equal(selfDep.status, 400);
+
+      const badItemUri = await fetch(`${baseUrl}/api/projects/items/%E0%A4%A`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo, status: 'done' }),
+      });
+      assert.equal(badItemUri.status, 400);
+
+      const missingItem = await fetch(`${baseUrl}/api/projects/items/blk_nope`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo, status: 'done' }),
+      });
+      assert.equal(missingItem.status, 404);
+
+      // Mark core-engine done -> coop-mode becomes ready!
+      const coreItem = syncOk.items.find((i) => i.key === 'core-engine');
+      const doneOk = await fetch(`${baseUrl}/api/projects/items/${coreItem.id}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo, status: 'done' }),
+      }).then((r) => r.json());
+      assert.equal(doneOk.ok, true);
+      const updatedRepoView = doneOk.view.backlog.registeredRepos.find((r) => r.repoName === 'sample-game');
+      assert.equal(updatedRepoView.items.find((i) => i.key === 'coop-mode').effectiveStatus, 'ready');
+
+      // Remove manual item & unregister repo via HTTP
+      const rmOk = await fetch(`${baseUrl}/api/projects/items/${addItem.item.id}/remove`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo }),
+      }).then((r) => r.json());
+      assert.equal(rmOk.ok, true);
+
+      const unregOk = await fetch(`${baseUrl}/api/projects/unregister`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ repoPath: projRepo }),
+      }).then((r) => r.json());
+      assert.equal(unregOk.ok, true);
+      assert.equal(unregOk.view.backlog.watchedCount, 0);
+
+      // CLI projects & backlog parity
+      let cliProjOut = '';
+      assert.equal(
+        await runCli(
+          ['projects', 'add', projRepo, '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+          { stdout: (s) => { cliProjOut += s; }, stderr: () => {}, env: {}, notify: false },
+        ),
+        0,
+      );
+      assert.equal(JSON.parse(cliProjOut).repo.name, 'sample-game');
+
+      let cliBlAdd = '';
+      assert.equal(
+        await runCli(
+          ['backlog', 'add', 'sample-game', 'Ship leaderboard sync', '--priority', '1', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+          { stdout: (s) => { cliBlAdd += s; }, stderr: () => {}, env: {}, notify: false },
+        ),
+        0,
+      );
+      const cliItemId = JSON.parse(cliBlAdd).item.id;
+      assert.equal(
+        await runCli(
+          ['backlog', 'done', 'sample-game', cliItemId, '--state', paths.statePath, '--config', paths.userConfigPath],
+          { stdout: () => {}, stderr: () => {}, env: {}, notify: false },
+        ),
+        0,
+      );
+      assert.equal(
+        await runCli(
+          ['projects', 'remove', 'sample-game', '--state', paths.statePath, '--config', paths.userConfigPath],
+          { stdout: () => {}, stderr: () => {}, env: {}, notify: false },
+        ),
+        0,
+      );
+    } finally {
+      fs.rmSync(projRoot, { recursive: true, force: true });
+    }
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });

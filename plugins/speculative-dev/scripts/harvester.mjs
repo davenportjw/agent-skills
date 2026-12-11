@@ -1111,6 +1111,305 @@ export function makeCandidate(input) {
     ...(Array.isArray(input.activeBranches) && input.activeBranches.length > 0
       ? { activeBranches: input.activeBranches.slice(0, 6) }
       : {}),
+    ...(input.backlogItemId ? { backlogItemId: input.backlogItemId } : {}),
+    ...(input.backlogKey ? { backlogKey: input.backlogKey } : {}),
+    ...(input.sourceDoc ? { sourceDoc: input.sourceDoc } : {}),
+    ...(Number.isFinite(Number(input.unblocksCount)) && Number(input.unblocksCount) > 0
+      ? { unblocksCount: Math.round(Number(input.unblocksCount)) }
+      : {}),
+  };
+}
+
+export function expandTildePath(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s) return '';
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+/**
+ * Discovers local git repositories directly under the configured scanRoots
+ * (default `~/Github`) so users can quick-add projects to the watched register.
+ * Never recurses deeply; returns repos sorted by most recent commit timestamp.
+ */
+export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
+  const roots = Array.isArray(scanRoots) && scanRoots.length > 0 ? scanRoots : ['~/Github'];
+  const maxRepos = Math.max(1, Math.min(50, Number(options.maxRepos ?? 24)));
+  const registeredSet = new Set(
+    (Array.isArray(options.registeredRepos) ? options.registeredRepos : [])
+      .map((r) => (typeof r === 'string' ? r : r?.path || ''))
+      .filter(Boolean)
+      .map((p) => {
+        const abs = path.resolve(expandTildePath(p));
+        try {
+          return resolvePrimaryRepoRoot(fs.realpathSync(abs));
+        } catch {
+          return resolvePrimaryRepoRoot(abs);
+        }
+      }),
+  );
+  const ignoreSet = new Set(
+    (Array.isArray(options.ignoreRepos) ? options.ignoreRepos : [])
+      .map((r) => String(r || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const seen = new Set();
+  const discovered = [];
+
+  for (const rawRoot of roots) {
+    const absRoot = path.resolve(expandTildePath(rawRoot));
+    if (!absRoot || !fs.existsSync(absRoot)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(absRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const candidate = path.join(absRoot, entry.name);
+      if (!fs.existsSync(path.join(candidate, '.git'))) continue;
+      const primary = resolvePrimaryRepoRoot(candidate);
+      if (!primary || seen.has(primary)) continue;
+      seen.add(primary);
+      const repoName = path.basename(primary);
+      let lastCommitTs = 0;
+      let currentBranch = '';
+      try {
+        const tsRaw = execFileSync('git', ['-C', primary, 'log', '-1', '--format=%ct'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+        }).trim();
+        const parsedTs = Number.parseInt(tsRaw, 10);
+        if (Number.isFinite(parsedTs)) lastCommitTs = parsedTs * 1000;
+      } catch {
+        // empty repo without commits
+      }
+      try {
+        currentBranch = execFileSync('git', ['-C', primary, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+        }).trim();
+      } catch {
+        currentBranch = '';
+      }
+      let hasPlanningDocs = false;
+      for (const rel of [
+        '.speculative/backlog.json',
+        'docs/STATUS.md',
+        'ROADMAP.md',
+        'docs/ROADMAP.md',
+        'docs/SWARM_PLAN.md',
+        'TODO.md',
+        'TASKS.md',
+        'BACKLOG.md',
+        'docs/planning',
+        'docs/cards',
+      ]) {
+        if (fs.existsSync(path.join(primary, rel))) {
+          hasPlanningDocs = true;
+          break;
+        }
+      }
+      discovered.push({
+        repoPath: primary,
+        repoName,
+        currentBranch,
+        lastCommitAt: lastCommitTs > 0 ? new Date(lastCommitTs).toISOString() : null,
+        lastCommitMs: lastCommitTs,
+        hasPlanningDocs,
+        registered: registeredSet.has(primary),
+        ignored: ignoreSet.has(repoName.toLowerCase()),
+      });
+    }
+  }
+
+  return discovered
+    .sort((a, b) => b.lastCommitMs - a.lastCommitMs || a.repoName.localeCompare(b.repoName))
+    .slice(0, maxRepos);
+}
+
+const PRIORITY_ROADMAP_FILES = [
+  'docs/STATUS.md',
+  'STATUS.md',
+  'ROADMAP.md',
+  'docs/ROADMAP.md',
+  'BACKLOG.md',
+  'docs/BACKLOG.md',
+  'TASKS.md',
+  'TODO.md',
+  'PLAN.md',
+  'NEXT.md',
+  'docs/SWARM_PLAN.md',
+  'docs/PLAN.md',
+  'docs/TODO.md',
+];
+
+const SECONDARY_ROADMAP_DIRS = ['docs/planning', 'docs/cards', 'docs/swarms'];
+
+/**
+ * Collects high-signal roadmap, status, and planning docs (plus optional
+ * `.speculative/backlog.json` manifest) from a repository within a strict
+ * byte budget so LLM dependency extraction stays grounded and low-cost.
+ */
+export function collectRepoRoadmapDocs(repoPath, options = {}) {
+  const primary = repoPath ? resolvePrimaryRepoRoot(findGitRootFast(repoPath) || repoPath) : '';
+  const repoName = primary ? path.basename(primary) : '';
+  const maxFiles = Math.max(1, Math.min(12, Number(options.maxFiles ?? 8)));
+  const maxTotalChars = Math.max(2000, Math.min(28000, Number(options.maxTotalChars ?? 14000)));
+  const maxCharsPerFile = Math.max(1000, Math.min(8000, Number(options.maxCharsPerFile ?? 4200)));
+
+  if (!primary || !fs.existsSync(primary)) {
+    return { repoPath: primary, repoName, files: [], manifestItems: [], docHash: '', totalChars: 0 };
+  }
+
+  let repoRealPath = primary;
+  try {
+    repoRealPath = fs.realpathSync(primary);
+  } catch {
+    repoRealPath = primary;
+  }
+  const isInsideRepoSafe = (absPath) => {
+    try {
+      const lst = fs.lstatSync(absPath);
+      if (lst.isSymbolicLink()) {
+        const real = fs.realpathSync(absPath);
+        return real.startsWith(repoRealPath + path.sep);
+      }
+      const real = fs.realpathSync(absPath);
+      return real.startsWith(repoRealPath + path.sep);
+    } catch {
+      return false;
+    }
+  };
+
+  // 1. Optional explicit repo-local backlog manifest `.speculative/backlog.json`
+  const manifestItems = [];
+  let manifestHashPart = '';
+  const manifestPath = path.join(primary, '.speculative', 'backlog.json');
+  if (fs.existsSync(manifestPath) && isInsideRepoSafe(manifestPath)) {
+    try {
+      const rawText = fs.readFileSync(manifestPath, 'utf8');
+      manifestHashPart = `manifest:${crypto.createHash('sha1').update(rawText).digest('hex').slice(0, 12)}`;
+      const parsed = JSON.parse(rawText);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+      for (const item of list.slice(0, 24)) {
+        if (!item || typeof item !== 'object' || typeof item.title !== 'string' || !item.title.trim()) continue;
+        manifestItems.push({
+          key: typeof item.key === 'string' ? item.key.trim() : '',
+          title: item.title.trim().slice(0, 140),
+          summary: typeof item.summary === 'string' ? item.summary.trim().slice(0, 360) : '',
+          technicalNotes: typeof item.technicalNotes === 'string' ? item.technicalNotes.trim().slice(0, 420) : '',
+          sourceDoc: '.speculative/backlog.json',
+          files: Array.isArray(item.files) ? item.files.filter((f) => typeof f === 'string').slice(0, 6) : [],
+          dependsOn: Array.isArray(item.dependsOn) ? item.dependsOn.filter((d) => typeof d === 'string').slice(0, 8) : [],
+          priority: [1, 2, 3].includes(Number(item.priority)) ? Number(item.priority) : 2,
+          status: ['todo', 'in_progress', 'done', 'dismissed'].includes(item.status) ? item.status : 'todo',
+        });
+      }
+    } catch {
+      // Ignore malformed manifest; do not crash scan
+    }
+  }
+
+  // 2. Collect prioritized planning/roadmap markdown files (blocking symlinks outside repo root)
+  const candidateFiles = [];
+  const seenRel = new Set();
+
+  for (const rel of PRIORITY_ROADMAP_FILES) {
+    const abs = path.join(primary, rel);
+    if (!fs.existsSync(abs) || !isInsideRepoSafe(abs)) continue;
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size === 0) continue;
+      seenRel.add(rel);
+      candidateFiles.push({ relPath: rel, absPath: abs, mtimeMs: st.mtimeMs, tier: 1 });
+    } catch {
+      // ignore
+    }
+  }
+
+  const secondary = [];
+  for (const relDir of SECONDARY_ROADMAP_DIRS) {
+    const absDir = path.join(primary, relDir);
+    if (!fs.existsSync(absDir) || !isInsideRepoSafe(absDir)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.name.toLowerCase().endsWith('.md')) continue;
+      const rel = `${relDir}/${entry.name}`;
+      if (seenRel.has(rel)) continue;
+      const abs = path.join(absDir, entry.name);
+      if (!isInsideRepoSafe(abs)) continue;
+      try {
+        const st = fs.statSync(abs);
+        if (!st.isFile() || st.size === 0) continue;
+        seenRel.add(rel);
+        const isReadme = entry.name.toLowerCase() === 'readme.md';
+        secondary.push({ relPath: rel, absPath: abs, mtimeMs: st.mtimeMs, tier: isReadme ? 3 : 2 });
+      } catch {
+        // ignore
+      }
+    }
+  }
+  secondary.sort((a, b) => a.tier - b.tier || b.mtimeMs - a.mtimeMs);
+
+  const ordered = [...candidateFiles, ...secondary].slice(0, maxFiles);
+  const files = [];
+  const hashParts = manifestHashPart ? [manifestHashPart] : [];
+  let totalChars = 0;
+
+  for (const entry of ordered) {
+    if (totalChars >= maxTotalChars) break;
+    let raw = '';
+    try {
+      raw = fs.readFileSync(entry.absPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const trimmed = raw.replace(/\r\n/g, '\n').trim();
+    if (!trimmed) continue;
+    const budgetLeft = maxTotalChars - totalChars;
+    const limit = Math.min(maxCharsPerFile, budgetLeft);
+    let excerpt = trimmed;
+    if (excerpt.length > limit) {
+      // Keep top 75% (status tables / active sections) + bottom 25% (queued/next items)
+      const headLen = Math.floor(limit * 0.72);
+      const tailLen = Math.max(200, limit - headLen - 28);
+      excerpt = `${trimmed.slice(0, headLen).trimEnd()}\n\n... [middle omitted] ...\n\n${trimmed.slice(-tailLen).trimStart()}`;
+    }
+    totalChars += excerpt.length;
+    const contentDigest = crypto.createHash('sha1').update(trimmed).digest('hex').slice(0, 12);
+    hashParts.push(`${entry.relPath}:${contentDigest}`);
+    files.push({
+      relPath: entry.relPath,
+      mtimeMs: entry.mtimeMs,
+      excerpt,
+    });
+  }
+
+  const docHash =
+    hashParts.length > 0
+      ? crypto.createHash('sha1').update(hashParts.sort().join('\n')).digest('hex').slice(0, 16)
+      : '';
+
+  return {
+    repoPath: primary,
+    repoName,
+    files,
+    manifestItems,
+    docHash,
+    totalChars,
   };
 }
 

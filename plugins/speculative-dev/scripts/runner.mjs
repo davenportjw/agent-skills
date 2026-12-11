@@ -19,33 +19,52 @@ import {
 } from './decisions-client.mjs';
 import {
   buildCrossSessionSnapshot,
+  collectRepoRoadmapDocs,
   detectTestCommand,
+  discoverLocalRepos,
   discoverRecentTranscripts,
+  expandTildePath,
+  findGitRootFast,
   harvestCandidates,
+  inspectRepoContext,
+  makeCandidate,
+  resolvePrimaryRepoRoot,
   slugify,
 } from './harvester.mjs';
-import { distillTasteMemory, estimateTokensFromText, generateCreativeCandidates } from './ideator.mjs';
+import {
+  distillTasteMemory,
+  estimateTokensFromText,
+  extractRepoBacklog,
+  generateCreativeCandidates,
+} from './ideator.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
+  addBacklogItemInState,
   addTasteMemoryRule,
   applyDistilledTasteRules,
+  applySyncedBacklogItems,
   buildFeedbackSummary,
   buildViewPayload,
+  evaluateBacklogGraph,
   forgetTasteMemoryRule,
   getBudgetSnapshot,
   isRepoIgnored,
   loadConfig,
   markProposalsStale,
+  normalizeBacklogConfig,
+  normalizeBacklogState,
   normalizePreferences,
   normalizeTasteMemory,
   rateProposalInState,
   readJsonSafe,
   readState,
+  removeBacklogItemInState,
   resolveProposalOutcome,
   restoreStaleProposal,
   saveUserConfig,
   setTasteMemoryRulePinned,
+  updateBacklogItemInState,
   upsertProposals,
   validatePreferencesPatch,
   writeState,
@@ -988,6 +1007,375 @@ export async function refreshTasteMemory(options = {}) {
   };
 }
 
+function resolveRegisteredRepoTarget(rawRepoOrName, config) {
+  if (typeof rawRepoOrName !== 'string' || !rawRepoOrName.trim() || rawRepoOrName.includes('\0')) {
+    return null;
+  }
+  const trimmed = rawRepoOrName.trim();
+  const regList = config.backlog?.registeredRepos || [];
+  // Match by registered repo name (case-insensitive) first
+  const byName = regList.find((r) => r.name.toLowerCase() === trimmed.toLowerCase());
+  if (byName) return byName;
+  const abs = path.resolve(expandTildePath(trimmed));
+  const byPath = regList.find((r) => path.resolve(r.path) === abs);
+  if (byPath) return byPath;
+  // Also match symlink/worktree paths resolving to the same registered primary git root
+  if (fs.existsSync(abs)) {
+    const gitRoot = findGitRootFast(abs);
+    if (gitRoot) {
+      const primary = resolvePrimaryRepoRoot(gitRoot);
+      const byPrimary = regList.find((r) => path.resolve(r.path) === primary);
+      if (byPrimary) return byPrimary;
+    }
+  }
+  return null;
+}
+
+/**
+ * Discovers local git repos under configured scanRoots (default ~/Github) for quick-add.
+ */
+export function discoverBacklogRepos(options = {}) {
+  const { userConfigPath, defaultsPath } = resolvePaths(options);
+  const config = loadConfig({ userConfigPath, defaultsPath });
+  const scanRoots = Array.isArray(options.scanRoots) && options.scanRoots.length > 0
+    ? options.scanRoots
+    : config.backlog?.scanRoots || ['~/Github'];
+  return discoverLocalRepos(scanRoots, {
+    registeredRepos: config.backlog?.registeredRepos || [],
+    ignoreRepos: config.preferences?.ignoreRepos || [],
+    maxRepos: options.maxRepos ?? 24,
+  });
+}
+
+/**
+ * Registers a local git repository in the watched Projects & Backlog register.
+ */
+export function registerBacklogRepo(rawRepoPath, options = {}) {
+  if (typeof rawRepoPath !== 'string' || !rawRepoPath.trim() || rawRepoPath.includes('\0')) {
+    return { ok: false, code: 'INVALID_REPO', error: 'repoPath must be a valid local directory path.' };
+  }
+  const abs = path.resolve(expandTildePath(rawRepoPath));
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+    return { ok: false, code: 'NOT_FOUND', error: `Repository directory does not exist: ${abs}` };
+  }
+  const gitRoot = findGitRootFast(abs);
+  if (!gitRoot) {
+    return { ok: false, code: 'NOT_A_GIT_REPO', error: `Directory is not a git repository: ${abs}` };
+  }
+  const primary = resolvePrimaryRepoRoot(gitRoot);
+  const repoName = path.basename(primary);
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const currentConfig = loadConfig({ userConfigPath, defaultsPath });
+  const existingList = currentConfig.backlog?.registeredRepos || [];
+  const already = existingList.find((r) => path.resolve(r.path) === primary);
+  if (!already && existingList.length >= 20) {
+    return { ok: false, code: 'LIMIT_REACHED', error: 'Maximum of 20 watched repositories reached.' };
+  }
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const nextList = already
+    ? existingList
+    : [...existingList, { path: primary, name: repoName, addedAt: nowIso }];
+  saveUserConfig({ backlog: { ...currentConfig.backlog, registeredRepos: nextList } }, userConfigPath);
+  const { state, config } = loadSyncedStateAndConfig({
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    now: options.now,
+  });
+  const saved = writeState({ ...state, lastIdeatorContextHash: '' }, statePath);
+  return {
+    ok: true,
+    repo: already || { path: primary, name: repoName, addedAt: nowIso },
+    alreadyRegistered: Boolean(already),
+    state: saved,
+    config,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Removes a repository from the watched Projects & Backlog register.
+ */
+export function unregisterBacklogRepo(rawRepoOrName, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const currentConfig = loadConfig({ userConfigPath, defaultsPath });
+  const existingList = currentConfig.backlog?.registeredRepos || [];
+  const target = resolveRegisteredRepoTarget(rawRepoOrName, currentConfig);
+  if (!target) {
+    return { ok: false, code: 'NOT_FOUND', error: `Watched repository "${rawRepoOrName}" not found.` };
+  }
+  const nextList = existingList.filter((r) => path.resolve(r.path) !== path.resolve(target.path));
+  if (nextList.length === existingList.length) {
+    return { ok: false, code: 'NOT_FOUND', error: `Watched repository "${rawRepoOrName}" is not registered.` };
+  }
+  saveUserConfig({ backlog: { ...currentConfig.backlog, registeredRepos: nextList } }, userConfigPath);
+  const { state, config } = loadSyncedStateAndConfig({
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    now: options.now,
+  });
+  const saved = writeState({ ...state, lastIdeatorContextHash: '' }, statePath);
+  return {
+    ok: true,
+    removed: target,
+    state: saved,
+    config,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Syncs a repository's dependency register from its roadmap/status planning docs
+ * and optional `.speculative/backlog.json`. Uses git HEAD + docHash caching unless
+ * `options.force === true`.
+ */
+export async function syncRepoBacklog(rawRepoOrName, options = {}) {
+  const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
+  const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
+  if (!target || !fs.existsSync(target.path)) {
+    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+  }
+  const now = options.now || new Date();
+  const repoCtx = inspectRepoContext(target.path);
+  const roadmapDocs = collectRepoRoadmapDocs(target.path);
+  const sourceHash = crypto
+    .createHash('sha1')
+    .update(`${repoCtx.headSha || ''}|${roadmapDocs.docHash || ''}`)
+    .digest('hex')
+    .slice(0, 16);
+
+  const backlogState = normalizeBacklogState(initialState.backlog);
+  const existingEntry = backlogState.repos[target.path];
+  if (
+    !options.force &&
+    existingEntry &&
+    existingEntry.sourceHash === sourceHash &&
+    existingEntry.lastStatus === 'ok'
+  ) {
+    return {
+      ok: true,
+      cached: true,
+      repo: target,
+      items: evaluateBacklogGraph(existingEntry.items).items,
+      usage: { inputTokens: 0, outputTokens: 0 },
+      state: initialState,
+      view: buildViewPayload(initialState, config, options.env, authOpts(options)),
+    };
+  }
+
+  const needsLlm = roadmapDocs.files.length > 0;
+  const budget = getBudgetSnapshot(initialState, config);
+  if (needsLlm && budget.ideatorCallsRemaining <= 0) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      error: 'Daily ideation call cap reached; raise Ideation calls under Budget & calibration to sync docs.',
+    };
+  }
+  if (needsLlm && budget.tokensRemaining <= 0) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      error: 'Daily token cap reached; raise Token cap under Budget & calibration to sync docs.',
+    };
+  }
+
+  const feedbackSummary = buildFeedbackSummary(initialState, config);
+  const extractRes = await extractRepoBacklog(
+    {
+      repoContext: repoCtx,
+      roadmapDocs,
+      existingItems: existingEntry?.items || [],
+      preferences: feedbackSummary.preferences,
+      tasteRules: feedbackSummary.tasteRules,
+    },
+    {
+      ideatorConfig: config.ideator,
+      decisionsConfig: config.decisions,
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      ideatorFetchImpl: options.ideatorFetchImpl,
+      readKeychainImpl: options.readKeychainImpl,
+      execFileSyncImpl: options.execFileSyncImpl,
+      platform: options.platform,
+      maxItems: Math.min(12, Number(config.backlog?.maxItemsPerRepo ?? 18)),
+      onProgress: options.onProgress,
+    },
+  );
+
+  // Re-read fresh state before merging to preserve concurrent edits
+  const latest = loadSyncedStateAndConfig({ ...options, now });
+  if (!extractRes.ok) {
+    const latestBacklog = normalizeBacklogState(latest.state.backlog);
+    const prevEntry = latestBacklog.repos[target.path] || {
+      repoPath: target.path,
+      repoName: target.name,
+      lastSyncedAt: null,
+      lastAttemptAt: null,
+      sourceHash: '',
+      lastStatus: 'idle',
+      lastError: '',
+      items: [],
+    };
+    const saved = writeState(
+      {
+        ...latest.state,
+        backlog: {
+          repos: {
+            ...latestBacklog.repos,
+            [target.path]: {
+              ...prevEntry,
+              lastAttemptAt: now.toISOString(),
+              lastStatus: extractRes.status || 'error',
+              lastError: extractRes.error || 'Backlog sync failed.',
+            },
+          },
+        },
+      },
+      statePath,
+    );
+    return {
+      ok: false,
+      code:
+        extractRes.status === 'no_docs'
+          ? 'NO_DOCS'
+          : extractRes.status === 'unconfigured'
+            ? 'UNCONFIGURED'
+            : 'SYNC_ERROR',
+      status: extractRes.status,
+      error: extractRes.error,
+      state: saved,
+      view: buildViewPayload(saved, latest.config, options.env, authOpts(options)),
+    };
+  }
+
+  const applied = applySyncedBacklogItems(latest.state, target.path, target.name, extractRes.items, {
+    now,
+    maxItemsPerRepo: latest.config.backlog?.maxItemsPerRepo ?? 18,
+    sourceHash,
+    status: 'ok',
+    error: '',
+  });
+  const usedLlm = extractRes.model !== 'manifest' && extractRes.model !== 'manifest_fallback';
+  const tokens = Number(extractRes.usage?.inputTokens || 0) + Number(extractRes.usage?.outputTokens || 0);
+  const merged = usedLlm
+    ? {
+        ...applied.state,
+        dailyUsage: {
+          ...applied.state.dailyUsage,
+          ideatorCalls: Number(applied.state.dailyUsage.ideatorCalls || 0) + 1,
+          ideatorTokensUsed: Number(applied.state.dailyUsage.ideatorTokensUsed || 0) + tokens,
+          tokensUsed: Number(applied.state.dailyUsage.tokensUsed || 0) + tokens,
+        },
+        stats: {
+          ...applied.state.stats,
+          ideatorCallsTotal: Number(applied.state.stats.ideatorCallsTotal || 0) + 1,
+          lifetimeTokensUsed: Number(applied.state.stats.lifetimeTokensUsed || 0) + tokens,
+        },
+      }
+    : applied.state;
+  const saved = writeState(merged, statePath);
+  return {
+    ok: true,
+    cached: false,
+    repo: target,
+    items: evaluateBacklogGraph(applied.entry.items).items,
+    usage: extractRes.usage,
+    state: saved,
+    view: buildViewPayload(saved, latest.config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Adds a manual (pinned by default) item to a watched repo's dependency register.
+ */
+export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
+  if (!target) {
+    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+  }
+  const res = addBacklogItemInState(state, target.path, target.name, input, {
+    now: options.now,
+    maxItemsPerRepo: config.backlog?.maxItemsPerRepo ?? 18,
+  });
+  if (res.code !== 'OK' || !res.item) {
+    return { ok: false, code: res.code, error: res.error || 'Invalid backlog item.' };
+  }
+  const saved = writeState(res.state, statePath);
+  return {
+    ok: true,
+    repo: target,
+    item: res.item,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Updates a backlog item (e.g. marking `done` to unblock downstream dependents).
+ */
+export function updateBacklogItem(rawRepoOrName, itemId, patch = {}, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
+  if (!target) {
+    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+  }
+  const res = updateBacklogItemInState(state, target.path, itemId, patch, { now: options.now });
+  if (res.code !== 'OK' || !res.item) {
+    return { ok: false, code: res.code, error: res.error || 'Failed to update backlog item.' };
+  }
+  let nextState = res.state;
+  // If marked done or dismissed, mark any matching proposed inbox card stale cleanly
+  if (res.item.status === 'done' || res.item.status === 'dismissed') {
+    const linked = nextState.proposals.filter(
+      (p) => p.status === 'proposed' && p.backlogItemId === res.item.id,
+    );
+    if (linked.length > 0) {
+      nextState = markProposalsStale(
+        nextState,
+        linked.map((p) => ({
+          proposalId: p.id,
+          reason: `Backlog item was marked ${res.item.status} in Projects & backlog.`,
+        })),
+        { now: options.now },
+      ).state;
+    }
+  }
+  const saved = writeState(nextState, statePath);
+  return {
+    ok: true,
+    repo: target,
+    item: res.item,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Removes a backlog item from a watched repository's dependency register.
+ */
+export function removeBacklogItem(rawRepoOrName, itemId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
+  if (!target) {
+    return { ok: false, code: 'NOT_FOUND', error: `Repository "${rawRepoOrName}" not found.` };
+  }
+  const res = removeBacklogItemInState(state, target.path, itemId);
+  if (res.code !== 'OK' || !res.removed) {
+    return { ok: false, code: res.code, error: res.error || 'Backlog item not found.' };
+  }
+  const saved = writeState(res.state, statePath);
+  return {
+    ok: true,
+    repo: target,
+    removed: res.removed,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
 /**
  * Launches an isolated speculative worktree build for one proposal.
  * Enforces daily build budget unless `options.force === true` (explicit user click).
@@ -1339,10 +1727,16 @@ export function adoptProposal(proposalId, options = {}) {
       error: `Proposal "${proposalId}" must be built and verified as a ready branch before adopting.`,
     };
   }
-  const { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'adopted', {
+  let { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'adopted', {
     reason: options.reason || '',
     tokensUsed: options.tokensUsed,
   });
+  if (proposal?.backlogItemId && proposal?.repoPath) {
+    const upd = updateBacklogItemInState(nextState, proposal.repoPath, proposal.backlogItemId, {
+      status: 'in_progress',
+    });
+    if (upd.code === 'OK') nextState = upd.state;
+  }
   const saved = writeState(nextState, statePath);
   const branch = proposal.build?.branch || '';
   const worktreePath = proposal.build?.worktreePath || '';
@@ -1559,6 +1953,8 @@ export async function runSpeculativeScan(options = {}) {
   let autoDistilledRules = null;
   let autoDistillStatus = '';
   let autoDistillError = '';
+  const pendingBacklogSyncs = [];
+  let backlogCandidatesCount = 0;
   let nextIdeatorAt = state.lastIdeatorAt || null;
   let nextIdeatorContextHash = state.lastIdeatorContextHash || '';
   let nextIdeatorStatus = state.lastIdeatorStatus || 'idle';
@@ -1689,6 +2085,7 @@ export async function runSpeculativeScan(options = {}) {
     }
 
     let snapshotBuilt = false;
+    const snapshotSessionRepos = new Set();
     let creativeCandidates = [];
 
     if (ideatorEnabled && ideatorCallsRemaining > 0 && tokensRemaining > 0) {
@@ -1707,6 +2104,7 @@ export async function runSpeculativeScan(options = {}) {
       snapshotBuilt = true;
       for (const s of snapshot.sessions || []) {
         if (s?.conversationId) scannedSessionIds.add(s.conversationId);
+        if (s?.repoPath) snapshotSessionRepos.add(path.resolve(s.repoPath));
       }
       const ratingsSig = (state.ratings || [])
         .slice(-20)
@@ -1830,6 +2228,191 @@ export async function runSpeculativeScan(options = {}) {
         if (merged.length >= maxCandidates) break;
       }
     }
+    // Idle backfill from watched Projects & Backlog dependency graphs:
+    // When a registered non-ignored repo has no recent chat, OR active inbox proposals
+    // are below `idleBackfillThreshold`, sync changed planning docs (hash-cached) and
+    // surface the top unblocked items so quiet repos keep moving without a prompt.
+    const backlogCfg = normalizeBacklogConfig(config.backlog || {});
+    if (backlogCfg.enabled && backlogCfg.registeredRepos.length > 0 && options.backlog !== false) {
+      const activeChatRepos = new Set(snapshotSessionRepos);
+      for (const c of [...literalCandidates, ...creativeCandidates]) {
+        if (c?.repoPath) activeChatRepos.add(path.resolve(c.repoPath));
+      }
+      const cutoffMs = now.getTime() - Number(config.harvester?.lookbackHours ?? 72) * 3600 * 1000;
+      for (const s of state.sessions || []) {
+        if (!s?.workspaceRoot) continue;
+        const ts = Date.parse(s.lastSeenAt || s.startedAt || '');
+        if (!Number.isFinite(ts) || ts >= cutoffMs) {
+          activeChatRepos.add(path.resolve(s.workspaceRoot));
+        }
+      }
+      const activeVisibleCount =
+        state.proposals.filter(
+          (p) => p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+        ).length + merged.length;
+      const scopedWs = options.workspaceRoot
+        ? resolvePrimaryRepoRoot(findGitRootFast(options.workspaceRoot) || options.workspaceRoot)
+        : '';
+      const backoffMs = Math.max(0, Number(backlogCfg.docRefreshCooldownMinutes ?? 60)) * 60 * 1000;
+      const maxBacklogTotal = Math.max(2, Math.min(6, backlogCfg.maxUnblockedPerRepo * 2));
+      let addedFromBacklog = 0;
+
+      for (const reg of backlogCfg.registeredRepos) {
+        if (addedFromBacklog >= maxBacklogTotal) break;
+        if (isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) continue;
+        if (scopedWs && path.resolve(reg.path) !== path.resolve(scopedWs)) continue;
+        if (!fs.existsSync(reg.path) || !fs.existsSync(path.join(reg.path, '.git'))) continue;
+
+        const isQuietRepo = !activeChatRepos.has(path.resolve(reg.path));
+        const needsBackfill =
+          isQuietRepo || activeVisibleCount + addedFromBacklog < backlogCfg.idleBackfillThreshold;
+        if (!needsBackfill) continue;
+
+        const repoCtx = inspectRepoContext(reg.path);
+        const roadmapDocs = collectRepoRoadmapDocs(reg.path);
+        const sourceHash = crypto
+          .createHash('sha1')
+          .update(`${repoCtx.headSha || ''}|${roadmapDocs.docHash || ''}`)
+          .digest('hex')
+          .slice(0, 16);
+
+        let curBacklogState = normalizeBacklogState(state.backlog);
+        let entry = curBacklogState.repos[reg.path];
+        const lastAttemptMs = entry?.lastAttemptAt ? Date.parse(entry.lastAttemptAt) : 0;
+        const inBacklogBackoff =
+          entry &&
+          entry.lastStatus &&
+          entry.lastStatus !== 'ok' &&
+          entry.lastStatus !== 'idle' &&
+          Number.isFinite(lastAttemptMs) &&
+          lastAttemptMs > 0 &&
+          now.getTime() - lastAttemptMs < backoffMs;
+
+        const hasPlanningSource = roadmapDocs.files.length > 0 || roadmapDocs.manifestItems.length > 0;
+        const hashChanged = !entry || !entry.sourceHash || entry.sourceHash !== sourceHash;
+        const needsLlmExtract = roadmapDocs.files.length > 0;
+
+        if (
+          hasPlanningSource &&
+          hashChanged &&
+          !inBacklogBackoff &&
+          (!needsLlmExtract || (ideatorEnabled && ideatorCallsRemaining > 0 && tokensRemaining > 0))
+        ) {
+          const extractRes = await extractRepoBacklog(
+            {
+              repoContext: repoCtx,
+              roadmapDocs,
+              existingItems: entry?.items || [],
+              preferences: historySummary.preferences,
+              tasteRules: historySummary.tasteRules,
+            },
+            {
+              ideatorConfig: config.ideator,
+              decisionsConfig: config.decisions,
+              env: options.env,
+              fetchImpl: options.fetchImpl,
+              ideatorFetchImpl: options.ideatorFetchImpl,
+              readKeychainImpl: options.readKeychainImpl,
+              execFileSyncImpl: options.execFileSyncImpl,
+              platform: options.platform,
+              maxItems: Math.min(12, backlogCfg.maxItemsPerRepo),
+              onProgress: (evt) =>
+                reportProgress({
+                  ...evt,
+                  approxTokens: deltaTokensUsed + Number(evt?.approxTokens || 0),
+                }),
+            },
+          );
+          if (
+            extractRes.model !== 'manifest' &&
+            extractRes.model !== 'manifest_fallback' &&
+            extractRes.status !== 'unconfigured' &&
+            extractRes.status !== 'disabled' &&
+            extractRes.status !== 'no_docs'
+          ) {
+            deltaIdeatorCalls += 1;
+            ideatorCallsRemaining = Math.max(0, ideatorCallsRemaining - 1);
+            const bTok =
+              Number(extractRes.usage?.inputTokens || 0) + Number(extractRes.usage?.outputTokens || 0);
+            deltaIdeatorTokens += bTok;
+            deltaTokensUsed += bTok;
+            tokensRemaining = Math.max(0, tokensRemaining - bTok);
+            reportProgress({ phase: 'synced_backlog', approxTokens: deltaTokensUsed });
+          }
+          if (extractRes.ok) {
+            pendingBacklogSyncs.push({
+              repoPath: reg.path,
+              repoName: reg.name,
+              items: extractRes.items,
+              sourceHash,
+              status: 'ok',
+              error: '',
+            });
+            const preview = applySyncedBacklogItems(state, reg.path, reg.name, extractRes.items, {
+              now,
+              maxItemsPerRepo: backlogCfg.maxItemsPerRepo,
+              sourceHash,
+              status: 'ok',
+              error: '',
+            });
+            state = preview.state;
+            entry = preview.entry;
+          } else if (extractRes.status && extractRes.status !== 'no_docs') {
+            pendingBacklogSyncs.push({
+              repoPath: reg.path,
+              repoName: reg.name,
+              items: null,
+              sourceHash: entry?.sourceHash || '',
+              status: extractRes.status,
+              error: extractRes.error || '',
+            });
+          }
+        }
+
+        if (!entry || !Array.isArray(entry.items) || entry.items.length === 0) continue;
+        const graph = evaluateBacklogGraph(entry.items);
+        let pickedForRepo = 0;
+        for (const item of graph.readyItems) {
+          if (pickedForRepo >= backlogCfg.maxUnblockedPerRepo) break;
+          if (addedFromBacklog >= maxBacklogTotal) break;
+          const cand = makeCandidate({
+            title: item.title,
+            category: 'roadmap',
+            sourceKind: 'backlog',
+            angle: 'roadmap_unblocked',
+            repoPath: reg.path,
+            repoName: reg.name,
+            files: item.files,
+            evidence: item.sourceDoc
+              ? `Unblocked roadmap item from ${item.sourceDoc} (${item.key})`
+              : `Unblocked backlog item in ${reg.name} (${item.key})`,
+            impactSummary:
+              item.summary ||
+              `Next unblocked deliverable in ${reg.name}${item.unblocksCount > 0 ? `, unblocking ${item.unblocksCount} downstream item${item.unblocksCount === 1 ? '' : 's'}` : ''}.`,
+            technicalNotes:
+              item.technicalNotes ||
+              (item.sourceDoc ? `Grounded in ${item.sourceDoc} (${item.key}).` : `Backlog key: ${item.key}.`),
+            testHint: repoCtx.testHint || '',
+            recentCommits: repoCtx.recentCommits || [],
+            branchContext: repoCtx.currentBranch || repoCtx.defaultBranch || 'main',
+            backlogItemId: item.id,
+            backlogKey: item.key,
+            sourceDoc: item.sourceDoc || '',
+            unblocksCount: item.unblocksCount || 0,
+          });
+          if (seen.has(cand.fingerprint)) continue;
+          if (excludeFingerprints.has(cand.fingerprint)) continue;
+          const existingProp = existingByFingerprint.get(cand.fingerprint);
+          if (existingProp && TERMINAL_STATUSES.has(existingProp.status)) continue;
+          seen.add(cand.fingerprint);
+          merged.push(cand);
+          pickedForRepo += 1;
+          addedFromBacklog += 1;
+          backlogCandidatesCount += 1;
+        }
+      }
+    }
+
     // Backfill existing unscored `proposed` items once budget is available so proposals
     // previously held due to a daily cap or auth error self-heal automatically.
     // Never backfill items that already have a valid decision or permanent api_error.
@@ -2007,6 +2590,49 @@ export async function runSpeculativeScan(options = {}) {
       lastError: autoDistillError,
     };
   }
+  for (const syncOp of pendingBacklogSyncs) {
+    if (Array.isArray(syncOp.items)) {
+      mergedState = applySyncedBacklogItems(
+        mergedState,
+        syncOp.repoPath,
+        syncOp.repoName,
+        syncOp.items,
+        {
+          now,
+          maxItemsPerRepo: latest.config.backlog?.maxItemsPerRepo ?? 18,
+          sourceHash: syncOp.sourceHash,
+          status: syncOp.status || 'ok',
+          error: syncOp.error || '',
+        },
+      ).state;
+    } else if (syncOp.status) {
+      const latestBacklog = normalizeBacklogState(mergedState.backlog);
+      const prevEntry = latestBacklog.repos[syncOp.repoPath] || {
+        repoPath: syncOp.repoPath,
+        repoName: syncOp.repoName,
+        lastSyncedAt: null,
+        lastAttemptAt: null,
+        sourceHash: '',
+        lastStatus: 'idle',
+        lastError: '',
+        items: [],
+      };
+      mergedState = {
+        ...mergedState,
+        backlog: {
+          repos: {
+            ...latestBacklog.repos,
+            [syncOp.repoPath]: {
+              ...prevEntry,
+              lastAttemptAt: now.toISOString(),
+              lastStatus: syncOp.status,
+              lastError: syncOp.error || '',
+            },
+          },
+        },
+      };
+    }
+  }
 
   const prevProposedIds = new Set(
     mergedState.proposals.filter((p) => p.status === 'proposed').map((p) => p.id),
@@ -2108,6 +2734,7 @@ export async function runSpeculativeScan(options = {}) {
     ok: true,
     harvestedCount: candidates.length,
     ideatorCount,
+    backlogCount: backlogCandidatesCount,
     staleMarkedCount,
     scoredCount,
     reusedScoreCount,

@@ -3,13 +3,16 @@ import test from 'node:test';
 import {
   DEFAULT_API_REVISION,
   DEFAULT_IDEATOR_MODEL,
+  buildBacklogExtractRequest,
   buildIdeatorRequest,
   buildTasteDistillRequest,
   distillTasteMemory,
   estimateTokensFromText,
+  extractRepoBacklog,
   generateCreativeCandidates,
   groundIdeatorCandidates,
   groundStaleReviews,
+  parseBacklogExtractResponse,
   parseIdeatorResponse,
   parseTasteDistillResponse,
   scrubSecrets,
@@ -567,4 +570,127 @@ test('Preferences and Taste Memory rules inject into ideator prompt and distillT
   assert.equal(liveRes.rules.length, 1);
   assert.equal(liveRes.usage.inputTokens, 310);
   assert.equal(liveRes.usage.outputTokens, 55);
+});
+
+test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast path, parses deps, and fails closed', async () => {
+  // 1. Fails cleanly with no docs or manifest
+  const noDocs = await extractRepoBacklog(
+    { repoContext: { repoName: 'empty-repo' }, roadmapDocs: { files: [], manifestItems: [] } },
+    { env: { GEMINI_API_KEY: 'k' } },
+  );
+  assert.equal(noDocs.ok, false);
+  assert.equal(noDocs.status, 'no_docs');
+
+  // 2. Manifest-only deterministic fast path spends 0 LLM tokens and needs no API key
+  const manifestRes = await extractRepoBacklog(
+    {
+      repoContext: { repoName: 'manifest-repo' },
+      roadmapDocs: {
+        files: [],
+        manifestItems: [{ key: 'step-1', title: 'Build core API', dependsOn: [], priority: 1, status: 'todo' }],
+      },
+    },
+    { env: { GEMINI_NO_KEYRING: '1' } },
+  );
+  assert.equal(manifestRes.ok, true);
+  assert.equal(manifestRes.model, 'manifest');
+  assert.equal(manifestRes.items.length, 1);
+  assert.equal(manifestRes.usage.inputTokens, 0);
+
+  // 3. Fails closed without API key when markdown docs require LLM extraction
+  const unconf = await extractRepoBacklog(
+    {
+      repoContext: { repoName: 'turflight' },
+      roadmapDocs: { files: [{ relPath: 'docs/STATUS.md', excerpt: 'Wave 3 pending' }], manifestItems: [] },
+    },
+    { env: { GEMINI_NO_KEYRING: '1' } },
+  );
+  assert.equal(unconf.ok, false);
+  assert.equal(unconf.status, 'unconfigured');
+
+  // 4. Scrubs secrets in doc excerpts and parses structured dependency graph cleanly
+  const req = buildBacklogExtractRequest({
+    repoContext: { repoName: 'turflight', currentBranch: 'main', recentCommits: ['abc123 Ship Wave 2'] },
+    roadmapDocs: {
+      files: [{ relPath: 'docs/STATUS.md', excerpt: 'Next: Wave 3 sign-off. Secret AIzaSyBacklogSecret1234567890' }],
+      manifestItems: [],
+    },
+    preferences: { impactFocus: ['edge_case_tests'], avoidWork: ['docs_copy'] },
+    tasteRules: [{ kind: 'prefer', text: 'Keep gameplay PRs focused and verifiable.' }],
+  });
+  assert.equal(req.store, false);
+  assert.equal(req.response_format.type, 'text');
+  assert.equal(req.response_format.mime_type, 'application/json');
+  assert.ok(req.response_format.schema?.properties?.items);
+  assert.equal(req.input.includes('AIzaSyBacklogSecret1234567890'), false);
+  assert.match(req.input, /\[REDACTED\]/);
+
+  // 4b. When both markdown docs AND manifest exist and LLM fails, falls back to manifest_fallback cleanly
+  const fallbackRes = await extractRepoBacklog(
+    {
+      repoContext: { repoName: 'hybrid-repo' },
+      roadmapDocs: {
+        files: [{ relPath: 'docs/STATUS.md', excerpt: 'Wave 3 pending' }],
+        manifestItems: [{ key: 'manifest-1', title: 'Manifest task', dependsOn: [], priority: 1, status: 'todo' }],
+      },
+    },
+    {
+      env: { GEMINI_API_KEY: 'test-key' },
+      ideatorFetchImpl: async () => ({
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({ error: { message: 'boom' } }),
+      }),
+    },
+  );
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.model, 'manifest_fallback');
+  assert.equal(fallbackRes.items.length, 1);
+  assert.equal(fallbackRes.items[0].key, 'manifest-1');
+
+  const parsed = parseBacklogExtractResponse({
+    outputs: [
+      {
+        type: 'text',
+        text: JSON.stringify({
+          items: [
+            {
+              key: 'wave3-throwing-opus',
+              title: 'Run Wave 3 Dual Opus sign-off for practice_throwing',
+              summary: 'Promotes the 3-stage throwing bay prototype to kiosk-ready.',
+              technicalNotes: 'Run rater checks on apps/bay-godot/games/practice_throwing/.',
+              sourceDoc: 'docs/STATUS.md',
+              files: ['apps/bay-godot/games/practice_throwing/', '../escape.txt'],
+              dependsOn: ['wave3-throwing-opus', 'already-shipped-wave1'], // self-dep & unknown dep stripped
+              priority: 1,
+              status: 'todo',
+            },
+            {
+              key: 'wave5b-nerf',
+              title: 'Build Wave 5B Nerf co-op games',
+              summary: 'Unlocks 6 asymmetric co-op modes after Wave 3 completes.',
+              sourceDoc: 'docs/STATUS.md',
+              dependsOn: ['wave3-throwing-opus'],
+              priority: 2,
+              status: 'todo',
+            },
+            {
+              key: 'bad-git-op',
+              title: 'Push main to origin',
+              summary: 'Git op should be dropped.',
+              dependsOn: [],
+              priority: 3,
+              status: 'todo',
+            },
+          ],
+        }),
+      },
+    ],
+    usage: { total_input_tokens: 450, total_output_tokens: 110 },
+  });
+  assert.equal(parsed.items.length, 2, 'Git push op should be filtered out');
+  assert.deepEqual(parsed.items[0].dependsOn, [], 'Self-dependency must be stripped');
+  assert.deepEqual(parsed.items[0].files, ['apps/bay-godot/games/practice_throwing/'], 'Path traversal must be stripped');
+  assert.deepEqual(parsed.items[1].dependsOn, ['wave3-throwing-opus']);
+  assert.equal(parsed.usage.inputTokens, 450);
 });

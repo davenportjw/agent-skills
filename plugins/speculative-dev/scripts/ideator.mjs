@@ -1134,3 +1134,457 @@ export async function distillTasteMemory(context = {}, options = {}) {
     clearTimeout(timer);
   }
 }
+
+export const BACKLOG_EXTRACT_SCHEMA = {
+  type: 'object',
+  properties: {
+    items: {
+      type: 'array',
+      maxItems: 12,
+      items: {
+        type: 'object',
+        properties: {
+          key: {
+            type: 'string',
+            description: 'Short stable kebab-case identifier (e.g. wave3-throwing-opus, stage1-greybox) used by dependsOn links.',
+          },
+          title: {
+            type: 'string',
+            description: 'Concrete deliverable title for remaining unshipped work.',
+          },
+          summary: {
+            type: 'string',
+            description: 'Plain-English ~30-50 word impact and value statement explaining why this work matters.',
+          },
+          technicalNotes: {
+            type: 'string',
+            description: 'Concrete implementation scope, files/crates/modules, and verification gates.',
+          },
+          sourceDoc: {
+            type: 'string',
+            description: 'Exact relative planning doc path this item came from (e.g. docs/STATUS.md).',
+          },
+          files: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 6,
+          },
+          dependsOn: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 6,
+            description: 'Keys of prerequisite items in this list that must be completed first; empty array if immediately unblocked.',
+          },
+          priority: {
+            type: 'integer',
+            enum: [1, 2, 3],
+            description: '1 = highest/next up, 2 = normal, 3 = later wave.',
+          },
+          status: {
+            type: 'string',
+            enum: ['todo', 'in_progress'],
+            description: 'Use in_progress if an active branch or worktree already started it; otherwise todo.',
+          },
+        },
+        required: ['key', 'title', 'summary', 'dependsOn', 'priority', 'status'],
+      },
+    },
+  },
+  required: ['items'],
+};
+
+const BACKLOG_EXTRACT_SYSTEM_INSTRUCTION = `You are a Principal Technical Program Manager building a dependency-ordered work register for a software repository from its planning docs and git state.
+
+Rules:
+1. Extract ONLY remaining, unshipped, prototype, queued, or follow-up work grounded directly in the provided repository docs and git context. Never extract work already marked shipped or complete.
+2. Model real dependencies accurately with short kebab-case \`key\` IDs and \`dependsOn\` arrays (e.g. if Wave 5B is queued after Wave 3 / Showcase upgrades, or lookdev requires Stage 1 Greybox first, encode that exact dependency edge!).
+3. Leave \`dependsOn: []\` for items that are immediately unblocked and ready to start now.
+4. Write \`summary\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; put files, commands, and verification gates in \`technicalNotes\`.
+5. Respect the developer's Setup Preferences and Taste Memory rules; omit work types they explicitly avoid.
+6. Keep deliverables concrete and bounded (no generic "improve codebase", no git commit/push chores).
+7. Return strictly valid JSON matching the schema.`;
+
+/**
+ * Formats the Interactions API request to synthesize a dependency-ordered backlog
+ * register from a repository's roadmap/status docs and git context.
+ */
+export function buildBacklogExtractRequest(context = {}, options = {}) {
+  const model = options.model || DEFAULT_IDEATOR_MODEL;
+  const thinkingLevel = options.thinkingLevel ?? 'low';
+  const maxItems = Math.max(2, Math.min(12, Number(options.maxItems ?? 10)));
+  const repo = context.repoContext || {};
+  const docs = context.roadmapDocs || {};
+  const sections = [];
+
+  sections.push(
+    [
+      `## Repository: ${repo.repoName || docs.repoName || 'unknown'}`,
+      `- Current branch: ${repo.currentBranch || 'unknown'} (default: ${repo.defaultBranch || 'main'}, tests: ${repo.testHint || 'none detected'})`,
+      Array.isArray(repo.recentCommits) && repo.recentCommits.length > 0
+        ? `- Recent commits:\n${repo.recentCommits.slice(0, 8).map((c) => `  - ${scrubSecrets(c)}`).join('\n')}`
+        : '',
+      Array.isArray(repo.activeBranches) && repo.activeBranches.length > 0
+        ? `- Active branches: ${repo.activeBranches.slice(0, 6).map((b) => `${b.name} (${scrubSecrets(b.subject || '')})`).join('; ')}`
+        : '',
+      Array.isArray(repo.worktrees) && repo.worktrees.filter((w) => !w.isPrimary).length > 0
+        ? `- Active worktrees: ${repo.worktrees.filter((w) => !w.isPrimary).map((w) => `${w.name} [${w.branch || 'detached'}]`).join(', ')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  );
+
+  if (Array.isArray(context.existingItems) && context.existingItems.length > 0) {
+    const existingLines = context.existingItems.slice(0, 18).map(
+      (i) => `- [${i.status}${i.pinned ? ', pinned' : ''}] ${i.key}: ${scrubSecrets(i.title)}`,
+    );
+    sections.push(
+      `## Existing Register Items (keep matching keys stable; do NOT duplicate pinned or already-done work)\n${existingLines.join('\n')}`,
+    );
+  }
+
+  const prefLines = [];
+  const prefs = context.preferences || {};
+  if (Array.isArray(prefs.impactFocus) && prefs.impactFocus.length > 0) {
+    prefLines.push(`- Impact focus: ${prefs.impactFocus.join(', ')}`);
+  }
+  if (Array.isArray(prefs.avoidWork) && prefs.avoidWork.length > 0) {
+    prefLines.push(`- Avoid proposing: ${prefs.avoidWork.join(', ')}`);
+  }
+  if (prefs.customGuidance) {
+    prefLines.push(`- Guidance: "${scrubSecrets(prefs.customGuidance).slice(0, 200)}"`);
+  }
+  if (Array.isArray(context.tasteRules) && context.tasteRules.length > 0) {
+    for (const r of context.tasteRules.slice(0, 6)) {
+      prefLines.push(`- [${r.kind === 'avoid' ? 'Avoid' : 'Prefer'}] ${scrubSecrets(r.text)}`);
+    }
+  }
+  if (prefLines.length > 0) {
+    sections.push(`## Developer Preferences & Taste Memory\n${prefLines.join('\n')}`);
+  }
+
+  if (Array.isArray(docs.manifestItems) && docs.manifestItems.length > 0) {
+    const manifestLines = docs.manifestItems.slice(0, 16).map(
+      (m) => `- ${m.key || m.title} [${m.status}, P${m.priority}] deps=[${(m.dependsOn || []).join(',')}]: ${scrubSecrets(m.title)} ${m.summary ? `(${scrubSecrets(m.summary)})` : ''}`,
+    );
+    sections.push(`## Repo Manifest (.speculative/backlog.json)\n${manifestLines.join('\n')}`);
+  }
+
+  if (Array.isArray(docs.files) && docs.files.length > 0) {
+    const docBlocks = docs.files.map(
+      (f) => `### File: ${f.relPath}\n${scrubSecrets(f.excerpt)}`,
+    );
+    sections.push(`## Planning & Status Documents\n${docBlocks.join('\n\n')}`);
+  }
+
+  sections.push(
+    `## Task\nExtract up to ${maxItems} concrete remaining work items with explicit \`dependsOn\` dependency keys so the unblocked next steps stand out clearly.`,
+  );
+
+  return {
+    model,
+    system_instruction: BACKLOG_EXTRACT_SYSTEM_INSTRUCTION,
+    input: sections.join('\n\n'),
+    generation_config: {
+      thinking_level: thinkingLevel,
+    },
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: BACKLOG_EXTRACT_SCHEMA,
+    },
+    store: false,
+  };
+}
+
+export function parseBacklogExtractResponse(body, options = {}) {
+  if (!body || typeof body !== 'object') {
+    throw new Error('Malformed Backlog response: body is not an object');
+  }
+  let rawText = '';
+  if (Array.isArray(body.steps)) {
+    for (let i = body.steps.length - 1; i >= 0; i -= 1) {
+      const step = body.steps[i];
+      if (step && step.type === 'model_output' && Array.isArray(step.content)) {
+        const joined = step.content
+          .filter((c) => c && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('');
+        if (joined.trim()) {
+          rawText = joined.trim();
+          break;
+        }
+      }
+    }
+  }
+  if (!rawText && Array.isArray(body.outputs)) {
+    rawText = body.outputs
+      .filter((o) => o && typeof o.text === 'string')
+      .map((o) => o.text)
+      .join('')
+      .trim();
+  }
+  if (!rawText) {
+    throw new Error('Backlog extraction response contained no text output');
+  }
+  const cleanJson = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const parsed = JSON.parse(cleanJson);
+  const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+  const items = [];
+  const seenKeys = new Set();
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const title = scrubSecrets(String(item.title || '').replace(/\s*[—–]\s*/g, ', '))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    if (title.length < 4) continue;
+    if (isNonBuildableGitAction(title)) continue;
+    const key =
+      String(item.key || title)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || `item-${items.length + 1}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const deps = Array.isArray(item.dependsOn)
+      ? Array.from(
+          new Set(
+            item.dependsOn
+              .filter((d) => typeof d === 'string' && d.trim())
+              .map((d) => d.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48))
+              .filter((d) => d && d !== key),
+          ),
+        ).slice(0, 6)
+      : [];
+    items.push({
+      key,
+      title,
+      summary: scrubSecrets(String(item.summary || '').replace(/\s*[—–]\s*/g, ', '))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 360),
+      technicalNotes: scrubSecrets(String(item.technicalNotes || '').replace(/\s*[—–]\s*/g, ', '))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 420),
+      sourceDoc: String(item.sourceDoc || '').trim().slice(0, 120),
+      files: Array.isArray(item.files)
+        ? item.files
+            .filter((f) => typeof f === 'string' && f.trim() && !f.startsWith('/') && !f.includes('..'))
+            .map((f) => f.trim().slice(0, 160))
+            .slice(0, 6)
+        : [],
+      dependsOn: deps,
+      priority: [1, 2, 3].includes(Number(item.priority)) ? Number(item.priority) : 2,
+      status: item.status === 'in_progress' ? 'in_progress' : 'todo',
+    });
+  }
+  const validDepKeys = new Set(seenKeys);
+  for (const k of Array.isArray(options.knownKeys) ? options.knownKeys : []) {
+    if (typeof k === 'string' && k.trim()) validDepKeys.add(k.trim().toLowerCase());
+  }
+  for (const it of items) {
+    it.dependsOn = it.dependsOn.filter((d) => validDepKeys.has(d));
+  }
+  const usageObj = body.usage || {};
+  const usage = {
+    inputTokens: Number(usageObj.total_input_tokens ?? usageObj.input_tokens ?? usageObj.totalInputTokens ?? 0),
+    outputTokens: Number(usageObj.total_output_tokens ?? usageObj.output_tokens ?? usageObj.totalOutputTokens ?? 0),
+  };
+  return {
+    items,
+    rawText,
+    model: body?.model || DEFAULT_IDEATOR_MODEL,
+    usage,
+  };
+}
+
+/**
+ * Extracts a structured dependency-ordered backlog from a repository's roadmap/status
+ * docs and git context via `gemini-4-hydrogen` (`store: false`).
+ * If `.speculative/backlog.json` is the ONLY planning artifact and no LLM docs exist,
+ * returns manifest items deterministically with zero API tokens spent!
+ */
+export async function extractRepoBacklog(context = {}, options = {}) {
+  const docs = context.roadmapDocs || {};
+  const hasDocFiles = Array.isArray(docs.files) && docs.files.length > 0;
+  const hasManifest = Array.isArray(docs.manifestItems) && docs.manifestItems.length > 0;
+
+  if (!hasDocFiles && !hasManifest) {
+    return {
+      ok: false,
+      status: 'no_docs',
+      error: 'No roadmap, STATUS.md, planning docs, or .speculative/backlog.json found in this repository.',
+      items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  // Fast deterministic path when repo provides an explicit .speculative/backlog.json and no markdown docs
+  if (!hasDocFiles && hasManifest) {
+    return {
+      ok: true,
+      status: 'ok',
+      model: 'manifest',
+      latencyMs: 0,
+      items: docs.manifestItems,
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const manifestFallback = (warning) => ({
+    ok: true,
+    status: 'ok',
+    model: 'manifest_fallback',
+    warning,
+    latencyMs: 0,
+    items: docs.manifestItems,
+    usage: { inputTokens: 0, outputTokens: 0 },
+  });
+
+  const ideatorConfig = options.ideatorConfig || {};
+  const decisionsConfig = options.decisionsConfig || {};
+  const env = options.env || process.env;
+
+  if (ideatorConfig.enabled === false) {
+    if (hasManifest) return manifestFallback('Ideation engine is disabled; loaded items from .speculative/backlog.json.');
+    return {
+      ok: false,
+      status: 'disabled',
+      error: 'Ideation engine is disabled in config.',
+      items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
+  if (!auth.apiKey) {
+    if (hasManifest) return manifestFallback('Gemini API key not configured; loaded items from .speculative/backlog.json.');
+    return {
+      ok: false,
+      status: 'unconfigured',
+      error: formatUnconfiguredDecisionsError(auth.keychainService),
+      items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    if (hasManifest) return manifestFallback('Global fetch unavailable; loaded items from .speculative/backlog.json.');
+    return {
+      ok: false,
+      status: 'error',
+      error: 'Global fetch is unavailable in this Node runtime.',
+      items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const baseUrl = String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
+  const model = String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
+  const timeoutMs = Number(ideatorConfig.timeoutMs) || 35000;
+  const thinkingLevel = options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'low';
+  const payload = buildBacklogExtractRequest(context, {
+    model,
+    thinkingLevel,
+    maxItems: options.maxItems ?? 10,
+  });
+  const estimatedInputTokens = estimateTokensFromText(`${payload.system_instruction}\n${payload.input}`);
+  if (typeof options.onProgress === 'function') {
+    try {
+      options.onProgress({ phase: 'syncing_backlog', approxTokens: estimatedInputTokens });
+    } catch {
+      // ignore
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+  try {
+    const res = await fetchFn(baseUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': auth.apiKey,
+        'Api-Revision': DEFAULT_API_REVISION,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try {
+      parsedBody = text ? JSON.parse(text) : null;
+    } catch {
+      parsedBody = null;
+    }
+    if (!res.ok) {
+      const msg = redactSecret(
+        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
+        auth.apiKey,
+      );
+      if (hasManifest) return manifestFallback(`Doc scan failed (${res.status}); loaded items from .speculative/backlog.json.`);
+      return {
+        ok: false,
+        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
+        error: `Backlog extraction failed (${res.status}): ${msg}`,
+        items: [],
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    }
+    const knownKeys = [
+      ...(Array.isArray(context.existingItems) ? context.existingItems.map((i) => i.key) : []),
+      ...(hasManifest ? docs.manifestItems.map((i) => i.key) : []),
+    ].filter(Boolean);
+    const decoded = parseBacklogExtractResponse(parsedBody, { knownKeys });
+    const mergedItems = [...decoded.items];
+    if (hasManifest) {
+      const seenK = new Set(mergedItems.map((i) => i.key.toLowerCase()));
+      for (const m of docs.manifestItems) {
+        const mk = String(m.key || m.title).toLowerCase();
+        if (!seenK.has(mk)) {
+          seenK.add(mk);
+          mergedItems.push(m);
+        }
+      }
+    }
+    const usage =
+      decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
+        ? decoded.usage
+        : {
+            inputTokens: estimatedInputTokens,
+            outputTokens: estimateTokensFromText(decoded.rawText),
+            estimated: true,
+          };
+    return {
+      ok: true,
+      status: 'ok',
+      model: decoded.model,
+      latencyMs: Math.round(Date.now() - started),
+      items: mergedItems,
+      usage,
+    };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    const errMsg = isAbort
+      ? `Backlog extraction timed out after ${timeoutMs}ms`
+      : `Backlog extraction failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`;
+    if (hasManifest) return manifestFallback(`${errMsg}; loaded items from .speculative/backlog.json.`);
+    return {
+      ok: false,
+      status: isAbort ? 'timeout' : 'network_error',
+      error: errMsg,
+      items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}

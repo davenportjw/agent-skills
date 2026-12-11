@@ -57,5 +57,14 @@
     "enabled": true,
     "autoDistillEvery": 5,
     "maxRules": 8
+  },
+  "backlog": {
+    "enabled": true,
+    "scanRoots": ["~/Github"],
+    "registeredRepos": [],
+    "idleBackfillThreshold": 3,
+    "maxUnblockedPerRepo": 2,
+    "maxItemsPerRepo": 18,
+    "docRefreshCooldownMinutes": 60
   }
 }

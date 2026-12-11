@@ -18,6 +18,8 @@
  *   rate <id> <up|down|clear> [--note "..."]       Rate proposal to train ideation & decision scoring
  *   prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (impact focus, avoids, repos)
  *   memory [list|distill|add|pin|unpin|forget]     Inspect, refresh, pin, or forget learned taste memory rules
+ *   projects [list|discover|add|remove|sync]       Manage watched repos and sync planning docs into dependency register
+ *   backlog [list|add|done|todo|remove]            Inspect or edit dependency-ordered backlog items per repo
  *   restore <id>                                   Restore a stale proposal back to active inbox
  *   dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review
  *   stats                                          Show empirical calibration & token ROI
@@ -46,9 +48,11 @@ import {
   readState,
 } from './ledger.mjs';
 import {
+  addBacklogItem,
   addMemoryRule,
   adoptProposal,
   discardProposal,
+  discoverBacklogRepos,
   dismissAllStaleProposals,
   flushWorktreeForProposal,
   forgetMemoryRule,
@@ -56,9 +60,14 @@ import {
   pinMemoryRule,
   rateProposal,
   refreshTasteMemory,
+  registerBacklogRepo,
+  removeBacklogItem,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
+  syncRepoBacklog,
+  unregisterBacklogRepo,
+  updateBacklogItem,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
 } from './runner.mjs';
@@ -305,6 +314,11 @@ function usageText() {
     '  prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (repos, focus, avoids)',
     '        [--focus-repos r1,r2] [--ignore-repos r3] [--guidance "..."] [--skip]',
     '  memory [list|distill|add|pin|unpin|forget]     Manage auto-distilled & pinned taste memory rules',
+    '  projects [list|discover|add <dir>|remove <r>|sync [r] [--force]]',
+    '                                                 Manage watched repos & sync planning docs into backlog',
+    '  backlog [list [repo]|add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3]]',
+    '          [done <repo> <id>|todo <repo> <id>|remove <repo> <id>]',
+    '                                                 Inspect or update dependency-ordered backlog items',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  stats                                          Show empirical hit rate and token ROI',
@@ -1065,6 +1079,268 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       return 0;
     }
     errOut(`Unknown memory subcommand "${sub}". Expected: list, distill, add, pin, unpin, or forget.`);
+    return 1;
+  }
+
+  if (command === 'projects') {
+    const sub = args[0] || 'list';
+    if (sub === 'list') {
+      const { view } = getView();
+      const b = view.backlog || {};
+      const repos = b.registeredRepos || [];
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(JSON.stringify(b, null, 2));
+        } else {
+          const lines = [
+            `Watched Projects (${repos.length}, ${b.readyTotal ?? 0} ready, ${b.blockedTotal ?? 0} blocked)`,
+          ];
+          if (repos.length === 0) {
+            lines.push('  (none yet — run "projects discover" or "projects add ~/Github/<repo>")');
+          } else {
+            for (const r of repos) {
+              const c = r.counts || {};
+              const statusTag = r.ignored ? ' [ignored]' : '';
+              lines.push(
+                `  ${r.repoName}${statusTag}  (${c.ready ?? 0} ready, ${c.blocked ?? 0} blocked, ${c.done ?? 0} done)  ${r.repoPath}`,
+              );
+            }
+          }
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+    if (sub === 'discover') {
+      const repos = discoverBacklogRepos({
+        ...runnerOpts,
+        ...(flags.root ? { scanRoots: [String(flags.root)] } : {}),
+      });
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(JSON.stringify({ repos }, null, 2));
+        } else {
+          const lines = [`Discovered Local Git Repos (${repos.length})`];
+          for (const r of repos) {
+            const tags = [
+              r.registered ? 'watched' : '',
+              r.ignored ? 'ignored' : '',
+              r.hasPlanningDocs ? 'has-docs' : '',
+            ].filter(Boolean);
+            lines.push(`  ${r.repoName}${tags.length ? ` [${tags.join(', ')}]` : ''}  ${r.repoPath}`);
+          }
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+    if (sub === 'add' || sub === 'register') {
+      const repoPath = args[1];
+      if (!repoPath) {
+        errOut('Usage: speculative-cli.mjs projects add <repoPath>');
+        return 1;
+      }
+      const res = registerBacklogRepo(repoPath, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, repo: res.repo, alreadyRegistered: res.alreadyRegistered }, null, 2)
+            : `Watching project ${res.repo.name} (${res.repo.path}).`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'remove' || sub === 'unregister') {
+      const target = args[1];
+      if (!target) {
+        errOut('Usage: speculative-cli.mjs projects remove <repoPath|repoName>');
+        return 1;
+      }
+      const res = unregisterBacklogRepo(target, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, removed: res.removed }, null, 2)
+            : `Removed watched project ${res.removed.name}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'sync') {
+      const target = args[1];
+      const force = Boolean(flags.force);
+      if (target) {
+        const res = await syncRepoBacklog(target, { ...runnerOpts, force });
+        if (!res.ok) {
+          errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+          return 1;
+        }
+        if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+        if (!flags.quiet) {
+          out(
+            flags.json
+              ? JSON.stringify({ ok: true, cached: res.cached, repo: res.repo, items: res.items, usage: res.usage }, null, 2)
+              : `Synced ${res.repo.name} (${res.items.length} items${res.cached ? ', cached' : ''}).`,
+          );
+        }
+        return 0;
+      }
+      const config = loadConfig({ userConfigPath });
+      const repos = config.backlog?.registeredRepos || [];
+      if (repos.length === 0) {
+        errOut('No watched projects registered. Run "projects add <repoPath>" first.');
+        return 1;
+      }
+      const results = [];
+      for (const r of repos) {
+        const res = await syncRepoBacklog(r.path, { ...runnerOpts, force });
+        results.push({ repo: r.name, ok: res.ok, cached: Boolean(res.cached), count: res.items?.length ?? 0, error: res.error || '' });
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: results.every((r) => r.ok), results }, null, 2)
+            : results
+                .map((r) => (r.ok ? `Synced ${r.repo} (${r.count} items${r.cached ? ', cached' : ''})` : `Failed ${r.repo}: ${r.error}`))
+                .join('\n'),
+        );
+      }
+      return results.every((r) => r.ok) ? 0 : 1;
+    }
+    errOut(`Unknown projects subcommand "${sub}". Expected: list, discover, add, remove, or sync.`);
+    return 1;
+  }
+
+  if (command === 'backlog') {
+    const sub = args[0] || 'list';
+    if (sub === 'list') {
+      const filterRepo = (args[1] || '').trim().toLowerCase();
+      const { view } = getView();
+      const repos = (view.backlog?.registeredRepos || []).filter(
+        (r) => !filterRepo || r.repoName.toLowerCase() === filterRepo || r.repoPath.toLowerCase() === filterRepo,
+      );
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(JSON.stringify({ repos }, null, 2));
+        } else if (repos.length === 0) {
+          out('No matching watched projects. Run "projects add <repoPath>" first.');
+        } else {
+          const lines = [];
+          for (const r of repos) {
+            lines.push(`${r.repoName} (${r.counts.ready} ready, ${r.counts.blocked} blocked, ${r.counts.done} done)`);
+            if (r.items.length === 0) {
+              lines.push('  (no items yet — run "projects sync" or "backlog add")');
+            }
+            for (const item of r.items) {
+              if (item.effectiveStatus === 'dismissed') continue;
+              const depStr =
+                item.blockedBy?.length > 0
+                  ? `  [waiting on: ${item.blockedBy.map((d) => d.key).join(', ')}]`
+                  : item.unblocksCount > 0
+                    ? `  [unblocks ${item.unblocksCount}]`
+                    : '';
+              lines.push(
+                `  ${item.id}  [${item.effectiveStatus.toUpperCase()} P${item.priority}${item.pinned ? ' pinned' : ''}]  ${item.key}: ${item.title}${depStr}`,
+              );
+            }
+          }
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+    if (sub === 'add') {
+      const repo = args[1];
+      const title = args.slice(2).join(' ').trim();
+      if (!repo || !title) {
+        errOut('Usage: speculative-cli.mjs backlog add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--summary "..."]');
+        return 1;
+      }
+      const deps =
+        typeof flags.depends === 'string' && flags.depends.trim()
+          ? flags.depends.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      const res = addBacklogItem(
+        repo,
+        {
+          title,
+          summary: typeof flags.summary === 'string' ? flags.summary : '',
+          dependsOn: deps,
+          priority: flags.priority !== undefined ? Number(flags.priority) : 2,
+          pinned: true,
+        },
+        runnerOpts,
+      );
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, repo: res.repo, item: res.item }, null, 2)
+            : `Added backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'done' || sub === 'todo' || sub === 'in_progress') {
+      const repo = args[1];
+      const id = args[2];
+      if (!repo || !id) {
+        errOut(`Usage: speculative-cli.mjs backlog ${sub} <repo> <itemId|key>`);
+        return 1;
+      }
+      const res = updateBacklogItem(repo, id, { status: sub }, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, item: res.item }, null, 2)
+            : `Marked ${res.item.key} (${res.item.id}) as ${res.item.status} in ${res.repo.name}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'remove') {
+      const repo = args[1];
+      const id = args[2];
+      if (!repo || !id) {
+        errOut('Usage: speculative-cli.mjs backlog remove <repo> <itemId|key>');
+        return 1;
+      }
+      const res = removeBacklogItem(repo, id, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, removed: res.removed }, null, 2)
+            : `Removed backlog item ${res.removed.key} from ${res.repo.name}.`,
+        );
+      }
+      return 0;
+    }
+    errOut(`Unknown backlog subcommand "${sub}". Expected: list, add, done, todo, in_progress, or remove.`);
     return 1;
   }
 

@@ -839,4 +839,16 @@ test('Setup preferences and learned Taste Memory rules feed Decisions prompt and
   assert.equal(fbText.includes('ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234'), false);
   assert.equal(fbText.includes('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'), false);
   assert.match(fbText, /\[REDACTED\]/);
+
+  const backlogReq = buildDecisionRequest({
+    title: 'Complete Wave 3 Dual Opus sign-off for practice_throwing',
+    repoName: 'turflight',
+    sourceKind: 'backlog',
+    angle: 'roadmap_unblocked',
+    sourceDoc: 'docs/STATUS.md',
+    unblocksCount: 3,
+    impactSummary: 'Promotes the 3-stage throwing bay prototype to shipped kiosk status.',
+  });
+  assert.match(backlogReq.input[0].text, /Source roadmap doc: docs\/STATUS\.md/);
+  assert.match(backlogReq.input[0].text, /Dependency impact: Unblocks 3 downstream project items/);
 });

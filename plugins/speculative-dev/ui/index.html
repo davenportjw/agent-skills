@@ -1367,6 +1367,168 @@
       color: var(--ui-muted);
       padding: 6px 2px;
     }
+
+    .project-discover-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .project-register-form {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .project-register-form input,
+    .backlog-add-form input,
+    .backlog-add-form select {
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      min-width: 0;
+    }
+
+    .project-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .project-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
+    .project-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 8px;
+    }
+
+    .project-card-title-wrap {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .project-card-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .project-card-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .project-card-actions button {
+      padding: 3px 8px;
+      min-block-size: 24px;
+      font-size: 11px;
+    }
+
+    .backlog-item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .backlog-done-list {
+      padding-top: 6px;
+    }
+
+    .backlog-item {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .backlog-item[data-status="done"] {
+      opacity: 0.72;
+    }
+
+    .backlog-item-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px 8px;
+    }
+
+    .backlog-item-tags {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .backlog-item-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      overflow-wrap: anywhere;
+    }
+
+    .backlog-item-summary {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .backlog-item-deps {
+      font-size: 11px;
+      color: var(--ui-warn);
+      overflow-wrap: anywhere;
+    }
+
+    .backlog-add-form {
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 6px;
+      align-items: center;
+      padding-top: 8px;
+      border-top: 1px solid var(--ui-border);
+    }
+
+    .backlog-add-form input[name="itemTitle"] {
+      grid-column: 1 / -1;
+    }
+
+    @media (max-width: 520px) {
+      .backlog-add-form {
+        grid-template-columns: 1fr 1fr;
+      }
+      .backlog-add-form button[type="submit"] {
+        grid-column: 1 / -1;
+        justify-self: start;
+      }
+    }
   </style>
 </head>
 <body>
@@ -1503,6 +1665,43 @@
         </div>
       </details>
 
+      <details id="projects-panel" class="panel" data-detail-key="projects-backlog">
+        <summary id="projects-summary">Projects &amp; backlog</summary>
+        <div class="detail-body">
+          <div class="taste-section">
+            <div class="taste-heading-row">
+              <span class="taste-heading">Watched repos (idle backfill)</span>
+              <span id="projects-status" class="mono hiw-muted">0 watched</span>
+            </div>
+            <div class="memory-empty">
+              Register projects so Speculative Dev can read planning docs (STATUS.md, ROADMAP, docs/planning, docs/cards) and propose the next unblocked work when a repo has no recent chat.
+            </div>
+            <div id="projects-discover-row" class="project-discover-row" aria-label="Quick-add local repositories"></div>
+            <form id="project-register-form" class="project-register-form">
+              <input id="project-path-input" name="repoPath" type="text" placeholder="Add local repo path (e.g. ~/Github/turflight)" maxlength="260" required>
+              <button id="btn-register-project" type="submit">Watch repo</button>
+            </form>
+          </div>
+
+          <div class="taste-section">
+            <div id="projects-list" class="project-cards"></div>
+            <form id="backlog-add-form" class="backlog-add-form" hidden>
+              <input id="backlog-item-title" name="itemTitle" type="text" placeholder="Add manual backlog deliverable..." maxlength="140" required>
+              <select id="backlog-add-repo" name="repoPath" aria-label="Target repository"></select>
+              <select id="backlog-add-depends" name="dependsOn" aria-label="Depends on item">
+                <option value="">No prerequisite (ready now)</option>
+              </select>
+              <select id="backlog-add-priority" name="priority" aria-label="Priority">
+                <option value="1">P1 High</option>
+                <option value="2" selected>P2 Normal</option>
+                <option value="3">P3 Later</option>
+              </select>
+              <button id="btn-add-backlog-item" type="submit">Add item</button>
+            </form>
+          </div>
+        </div>
+      </details>
+
       <details class="panel" data-detail-key="budget-settings">
         <summary>Budget &amp; calibration</summary>
         <div class="detail-body">
@@ -1604,6 +1803,7 @@
           <ul class="hiw-bullets">
             <li><strong>Session transcripts:</strong> Reads recent IDE and CLI chats from local brain folders, automatically ignoring subagents and internal self-sessions.</li>
             <li><strong>Live git topology:</strong> Inspects active branches, linked worktrees, unmerged feature diffs, uncommitted WIP files, recently changed code without matching tests, and in-repo TODO/FIXME markers.</li>
+            <li><strong>Watched project backlogs:</strong> For opt-in repos under <strong>Projects &amp; backlog</strong> with no recent chat (or when the inbox is low), reads planning docs (STATUS.md, ROADMAP, docs/planning, docs/cards) into a hash-cached dependency register and backfills top unblocked deliverables.</li>
             <li><strong>Triggers &amp; timer:</strong> Stop hooks record chats immediately while ambient scans batch settled transcripts on a calm <span id="hiw-cooldown-min">15</span>-minute timer (polling every <span id="hiw-poll-sec">20</span>s, configurable under Budget &amp; calibration). <strong>Scan now</strong> runs immediately and reuses existing scores.</li>
             <li><strong>Local privacy scrub:</strong> Common API keys and auth tokens are redacted before any digest is sent for ideation or scoring.</li>
           </ul>
@@ -1803,6 +2003,18 @@
     const memoryRuleText = document.getElementById('memory-rule-text');
     const memoryRuleKind = document.getElementById('memory-rule-kind');
     const memoryRuleRepo = document.getElementById('memory-rule-repo');
+    const projectsPanel = document.getElementById('projects-panel');
+    const projectsSummary = document.getElementById('projects-summary');
+    const projectsStatus = document.getElementById('projects-status');
+    const projectsDiscoverRow = document.getElementById('projects-discover-row');
+    const projectRegisterForm = document.getElementById('project-register-form');
+    const projectPathInput = document.getElementById('project-path-input');
+    const projectsList = document.getElementById('projects-list');
+    const backlogAddForm = document.getElementById('backlog-add-form');
+    const backlogItemTitle = document.getElementById('backlog-item-title');
+    const backlogAddRepo = document.getElementById('backlog-add-repo');
+    const backlogAddDepends = document.getElementById('backlog-add-depends');
+    const backlogAddPriority = document.getElementById('backlog-add-priority');
     const proposalsList = document.getElementById('proposals-list');
     const staleSection = document.getElementById('stale-section');
     const staleSummary = document.getElementById('stale-summary');
@@ -1836,9 +2048,27 @@
     let budgetDirty = false;
     let prefsDirty = false;
     let memoryDistilling = false;
+    let discoveredRepos = [];
+    let discoverLoaded = false;
+    const syncingProjectPaths = new Set();
     const selectedImpactFocus = new Set();
     const selectedAvoidWork = new Set();
     const openDetailsKeys = new Set();
+    try {
+      const savedKeys = JSON.parse(window.sessionStorage?.getItem('speculative_open_details') || '[]');
+      if (Array.isArray(savedKeys)) {
+        for (const k of savedKeys) if (typeof k === 'string') openDetailsKeys.add(k);
+      }
+    } catch {
+      // ignore sandboxed sessionStorage restrictions
+    }
+    function persistOpenDetailsKeys() {
+      try {
+        window.sessionStorage?.setItem('speculative_open_details', JSON.stringify(Array.from(openDetailsKeys)));
+      } catch {
+        // ignore
+      }
+    }
 
     const DEFAULT_PREF_CATALOG = {
       impactFocus: [
@@ -1928,7 +2158,18 @@
       if (!key) return;
       if (el.open) openDetailsKeys.add(key);
       else openDetailsKeys.delete(key);
+      persistOpenDetailsKeys();
     }, { capture: true });
+
+    for (const det of document.querySelectorAll('details[data-detail-key]')) {
+      const k = det.getAttribute('data-detail-key');
+      if (k && openDetailsKeys.has(k)) {
+        det.open = true;
+      }
+    }
+    if (projectsPanel.open) {
+      loadDiscoveredRepos(false);
+    }
 
     for (const input of budgetForm.querySelectorAll('input')) {
       input.addEventListener('input', () => { budgetDirty = true; });
@@ -2070,6 +2311,10 @@
 
     function formatOriginLabel(proposal) {
       const count = Array.isArray(proposal.linkedSessionIds) ? proposal.linkedSessionIds.length : 0;
+      if (proposal.angle === 'roadmap_unblocked' || proposal.sourceKind === 'backlog') {
+        const unblocks = Number(proposal.unblocksCount || 0);
+        return unblocks > 0 ? `roadmap · unblocks ${unblocks}` : 'roadmap · unblocked';
+      }
       if (proposal.angle === 'cross_session_pattern' || proposal.sourceKind === 'cross_session_synthesis') {
         return count >= 2 ? `cross-session (${count} chats)` : 'cross-session';
       }
@@ -2093,9 +2338,18 @@
           ]),
         );
       }
-      if (proposal.branchContext || (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0)) {
+      if (
+        proposal.branchContext ||
+        proposal.sourceDoc ||
+        Number(proposal.unblocksCount || 0) > 0 ||
+        (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0)
+      ) {
         const ctxParts = [];
         if (proposal.branchContext) ctxParts.push(`Branch: ${proposal.branchContext}`);
+        if (proposal.sourceDoc) ctxParts.push(`Roadmap: ${proposal.sourceDoc}`);
+        if (Number(proposal.unblocksCount || 0) > 0) {
+          ctxParts.push(`Unblocks ${proposal.unblocksCount} downstream`);
+        }
         if (Array.isArray(proposal.linkedSessionIds) && proposal.linkedSessionIds.length > 0) {
           ctxParts.push(`Sessions: ${proposal.linkedSessionIds.join(', ')}`);
         }
@@ -2502,6 +2756,350 @@
       }
     }
 
+    async function loadDiscoveredRepos(force = false) {
+      if (discoverLoaded && !force) return;
+      try {
+        const res = await sidecarFetch('/api/projects/discover', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data.repos)) {
+          discoveredRepos = data.repos;
+          discoverLoaded = true;
+          if (currentView) renderProjectsAndBacklog(currentView);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    function updateBacklogDependsOptions(view) {
+      const repos = Array.isArray(view?.backlog?.registeredRepos) ? view.backlog.registeredRepos : [];
+      const selectedPath = backlogAddRepo.value;
+      const target = repos.find((r) => r.repoPath === selectedPath) || repos[0];
+      const prevDep = backlogAddDepends.value;
+      backlogAddDepends.replaceChildren(el('option', { value: '', textContent: 'No prerequisite (ready now)' }));
+      if (target && Array.isArray(target.items)) {
+        for (const item of target.items) {
+          if (item.effectiveStatus === 'dismissed' || item.effectiveStatus === 'done') continue;
+          backlogAddDepends.append(
+            el('option', {
+              value: item.key,
+              textContent: `After: ${item.title.slice(0, 48)}`,
+            }),
+          );
+        }
+      }
+      if (prevDep && Array.from(backlogAddDepends.options).some((o) => o.value === prevDep)) {
+        backlogAddDepends.value = prevDep;
+      }
+    }
+
+    function renderBacklogItemRow(repo, item) {
+      const statusLabel =
+        item.effectiveStatus === 'ready'
+          ? { text: 'Ready', cls: 'pill ready' }
+          : item.effectiveStatus === 'in_progress'
+            ? { text: 'In progress', cls: 'pill building' }
+            : item.effectiveStatus === 'blocked'
+              ? { text: 'Blocked', cls: 'pill stale' }
+              : { text: 'Done', cls: 'pill unscored' };
+      const tags = [el('span', { className: statusLabel.cls, textContent: statusLabel.text })];
+      if (item.priority === 1) {
+        tags.push(el('span', { className: 'pill mono', textContent: 'P1' }));
+      }
+      if (Number(item.unblocksCount || 0) > 0 && item.effectiveStatus !== 'done') {
+        tags.push(
+          el('span', {
+            className: 'pill mono',
+            textContent: `unblocks ${item.unblocksCount}`,
+          }),
+        );
+      }
+      if (item.source === 'manual') {
+        tags.push(el('span', { className: 'pill unscored', textContent: 'manual' }));
+      }
+
+      const isDone = item.status === 'done';
+      const btnToggleDone = el('button', {
+        type: 'button',
+        textContent: isDone ? 'Reopen' : 'Mark done',
+      });
+      btnToggleDone.addEventListener('click', async () => {
+        btnToggleDone.disabled = true;
+        try {
+          const res = await postJson(`/api/projects/items/${encodeURIComponent(item.id)}`, {
+            repoPath: repo.repoPath,
+            status: isDone ? 'todo' : 'done',
+          });
+          if (res.view) renderView(res.view);
+          showFeedback(isDone ? `Reopened ${item.title}` : `Marked done: ${item.title}`);
+        } catch (err) {
+          showFeedback(err.message || 'Failed to update backlog item', true);
+        } finally {
+          btnToggleDone.disabled = false;
+        }
+      });
+
+      const btnPin = el('button', {
+        type: 'button',
+        'aria-pressed': String(Boolean(item.pinned)),
+        textContent: item.pinned ? 'Pinned' : 'Pin',
+        title: item.pinned ? 'Unpin item so doc sync can update it' : 'Pin item so doc sync keeps it verbatim',
+      });
+      btnPin.addEventListener('click', async () => {
+        btnPin.disabled = true;
+        try {
+          const res = await postJson(`/api/projects/items/${encodeURIComponent(item.id)}`, {
+            repoPath: repo.repoPath,
+            pinned: !item.pinned,
+          });
+          if (res.view) renderView(res.view);
+          showFeedback(res.item?.pinned ? 'Pinned backlog item' : 'Unpinned backlog item');
+        } catch (err) {
+          showFeedback(err.message || 'Failed to update backlog item', true);
+        } finally {
+          btnPin.disabled = false;
+        }
+      });
+
+      const btnRemove = el('button', {
+        type: 'button',
+        className: 'danger',
+        textContent: 'Remove',
+      });
+      btnRemove.addEventListener('click', async () => {
+        btnRemove.disabled = true;
+        try {
+          const res = await postJson(`/api/projects/items/${encodeURIComponent(item.id)}/remove`, {
+            repoPath: repo.repoPath,
+          });
+          if (res.view) renderView(res.view);
+          showFeedback(`Removed ${item.title}`);
+        } catch (err) {
+          showFeedback(err.message || 'Failed to remove item', true);
+        } finally {
+          btnRemove.disabled = false;
+        }
+      });
+
+      const children = [
+        el('div', { className: 'backlog-item-head' }, [
+          el('div', { className: 'backlog-item-tags' }, tags),
+          el('div', { className: 'memory-rule-actions' }, [btnToggleDone, btnPin, btnRemove]),
+        ]),
+        el('p', { className: 'backlog-item-title', textContent: item.title }),
+      ];
+      if (item.summary) {
+        children.push(el('p', { className: 'backlog-item-summary', textContent: item.summary }));
+      }
+      if (item.cycleDetected && !isDone) {
+        children.push(
+          el('div', {
+            className: 'backlog-item-deps mono',
+            textContent: 'Dependency cycle detected (mark one prerequisite done to unblock)',
+          }),
+        );
+      } else if (Array.isArray(item.blockedBy) && item.blockedBy.length > 0 && !isDone) {
+        children.push(
+          el('div', {
+            className: 'backlog-item-deps mono',
+            textContent: `Waiting on: ${item.blockedBy.map((d) => d.title).join(', ')}`,
+          }),
+        );
+      }
+      if (item.sourceDoc) {
+        children.push(el('div', { className: 'meta-row mono', textContent: item.sourceDoc }));
+      }
+      return el('div', { className: 'backlog-item', 'data-status': item.effectiveStatus }, children);
+    }
+
+    function renderProjectsAndBacklog(view) {
+      const backlog = view.backlog || {};
+      const repos = Array.isArray(backlog.registeredRepos) ? backlog.registeredRepos : [];
+      const readyTotal = Number(backlog.readyTotal ?? 0);
+      const blockedTotal = Number(backlog.blockedTotal ?? 0);
+
+      projectsSummary.textContent =
+        repos.length > 0
+          ? `Projects & backlog (${repos.length} watched · ${readyTotal} ready)`
+          : 'Projects & backlog';
+      projectsStatus.textContent =
+        repos.length > 0
+          ? `${repos.length} watched · ${readyTotal} ready · ${blockedTotal} blocked`
+          : '0 watched';
+
+      const registeredPaths = new Set(repos.map((r) => r.repoPath));
+      const quickCandidates = discoveredRepos
+        .filter((d) => !registeredPaths.has(d.repoPath) && !d.ignored)
+        .slice(0, 8);
+      projectsDiscoverRow.replaceChildren();
+      if (quickCandidates.length > 0) {
+        projectsDiscoverRow.append(el('span', { className: 'mono hiw-muted', textContent: 'Quick add:' }));
+        for (const cand of quickCandidates) {
+          const btn = el('button', {
+            type: 'button',
+            className: 'pref-chip',
+            textContent: `+ ${cand.repoName}${cand.hasPlanningDocs ? ' (docs)' : ''}`,
+            title: `Watch ${cand.repoPath}`,
+          });
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+              const res = await postJson('/api/projects/register', { repoPath: cand.repoPath });
+              if (res.view) renderView(res.view);
+              showFeedback(`Watching ${cand.repoName}. Click Sync docs or Scan now to harvest its backlog.`);
+              loadDiscoveredRepos(true);
+            } catch (err) {
+              showFeedback(err.message || 'Failed to register project', true);
+              btn.disabled = false;
+            }
+          });
+          projectsDiscoverRow.append(btn);
+        }
+      }
+
+      projectsList.replaceChildren();
+      if (repos.length === 0) {
+        projectsList.append(
+          el('div', {
+            className: 'memory-empty',
+            textContent:
+              'No watched repos yet. Quick-add a local repo above or paste a path to enable proactive idle backfill.',
+          }),
+        );
+        backlogAddForm.hidden = true;
+        return;
+      }
+
+      backlogAddForm.hidden = false;
+      const prevRepoSel = backlogAddRepo.value;
+      backlogAddRepo.replaceChildren();
+      for (const repo of repos) {
+        backlogAddRepo.append(el('option', { value: repo.repoPath, textContent: repo.repoName }));
+      }
+      if (prevRepoSel && repos.some((r) => r.repoPath === prevRepoSel)) {
+        backlogAddRepo.value = prevRepoSel;
+      }
+      updateBacklogDependsOptions(view);
+
+      for (const repo of repos) {
+        const counts = repo.counts || {};
+        const items = Array.isArray(repo.items) ? repo.items : [];
+        const activeItems = items.filter((i) => i.effectiveStatus !== 'done' && i.effectiveStatus !== 'dismissed');
+        const doneItems = items.filter((i) => i.effectiveStatus === 'done');
+        const isSyncing = syncingProjectPaths.has(repo.repoPath);
+
+        const btnSync = el('button', {
+          type: 'button',
+          textContent: isSyncing ? 'Syncing...' : 'Sync docs',
+          disabled: isSyncing,
+          title: 'Scan STATUS.md, ROADMAP, docs/planning, docs/cards, or .speculative/backlog.json',
+        });
+        btnSync.addEventListener('click', async () => {
+          syncingProjectPaths.add(repo.repoPath);
+          btnSync.disabled = true;
+          btnSync.textContent = 'Syncing...';
+          scheduleNextPoll(750);
+          try {
+            const res = await postJson('/api/projects/sync', { repoPath: repo.repoPath, force: true });
+            if (res.view) renderView(res.view);
+            showFeedback(`Synced ${repo.repoName} (${res.items?.length ?? 0} backlog items)`);
+          } catch (err) {
+            showFeedback(err.message || `Failed to sync ${repo.repoName}`, true);
+          } finally {
+            syncingProjectPaths.delete(repo.repoPath);
+            if (currentView) renderProjectsAndBacklog(currentView);
+          }
+        });
+
+        const btnUnwatch = el('button', {
+          type: 'button',
+          className: 'danger',
+          textContent: 'Unwatch',
+        });
+        btnUnwatch.addEventListener('click', async () => {
+          btnUnwatch.disabled = true;
+          try {
+            const res = await postJson('/api/projects/unregister', { repoPath: repo.repoPath });
+            if (res.view) renderView(res.view);
+            showFeedback(`Stopped watching ${repo.repoName}`);
+            loadDiscoveredRepos(true);
+          } catch (err) {
+            showFeedback(err.message || 'Failed to unwatch project', true);
+            btnUnwatch.disabled = false;
+          }
+        });
+
+        const titleWrap = [
+          el('span', { className: 'project-card-name', textContent: repo.repoName }),
+          el('span', {
+            className: 'mono hiw-muted',
+            textContent: `${counts.ready ?? 0} ready · ${counts.blocked ?? 0} blocked · ${counts.done ?? 0} done`,
+          }),
+        ];
+        if (repo.ignored) {
+          titleWrap.push(el('span', { className: 'pill stale', textContent: 'ignored in prefs' }));
+        }
+
+        const cardNodes = [
+          el('div', { className: 'project-card-head' }, [
+            el('div', { className: 'project-card-title-wrap' }, titleWrap),
+            el('div', { className: 'project-card-actions' }, [btnSync, btnUnwatch]),
+          ]),
+        ];
+
+        if (repo.lastError && repo.lastStatus !== 'ok') {
+          const friendlyErr =
+            repo.lastStatus === 'unconfigured'
+              ? 'Connect a Gemini API key to scan markdown planning docs.'
+              : repo.lastStatus === 'no_docs'
+                ? 'No planning docs found yet. Add manual items below or create docs/STATUS.md.'
+                : 'Could not read planning docs. Click Sync docs to retry.';
+          cardNodes.push(
+            el('div', {
+              className: 'backlog-item-deps',
+              textContent: friendlyErr,
+              title: repo.lastError,
+            }),
+          );
+        }
+
+        const itemListEl = el('div', { className: 'backlog-item-list' });
+        if (activeItems.length === 0) {
+          itemListEl.append(
+            el('div', {
+              className: 'memory-empty',
+              textContent:
+                doneItems.length > 0
+                  ? 'All tracked items are done. Click Sync docs to refresh from repo docs or add a new item below.'
+                  : 'No backlog items synced yet. Click Sync docs to extract from planning docs or add a manual item below.',
+            }),
+          );
+        } else {
+          for (const item of activeItems) {
+            itemListEl.append(renderBacklogItemRow(repo, item));
+          }
+        }
+        cardNodes.push(itemListEl);
+
+        if (doneItems.length > 0) {
+          const doneKey = `backlog-done:${repo.repoPath}`;
+          const doneDetails = el('details', { 'data-detail-key': doneKey }, [
+            el('summary', { textContent: `Completed (${doneItems.length})` }),
+            el(
+              'div',
+              { className: 'backlog-item-list backlog-done-list' },
+              doneItems.map((i) => renderBacklogItemRow(repo, i)),
+            ),
+          ]);
+          if (openDetailsKeys.has(doneKey)) doneDetails.open = true;
+          cardNodes.push(doneDetails);
+        }
+
+        projectsList.append(el('div', { className: 'project-card' }, cardNodes));
+      }
+    }
+
     function renderView(view) {
       if (!view) return;
       currentView = view;
@@ -2648,6 +3246,7 @@
       }
 
       renderTasteAndMemory(view);
+      renderProjectsAndBacklog(view);
 
       // Sync live pipeline telemetry inside the How it works pane
       updateHowItWorksLive(view);
@@ -2677,8 +3276,13 @@
             ? `${cooldownMin}m timer`
             : 'Listening'
           : 'Manual';
+      const watchedCount = Number(view.backlog?.watchedCount ?? 0);
+      const readyBacklog = Number(view.backlog?.readyTotal ?? 0);
       hiwModePill.textContent = isAuto ? 'Auto-budget' : 'Propose only';
-      hiwIngestPill.textContent = `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${listenLabel}`;
+      hiwIngestPill.textContent =
+        watchedCount > 0
+          ? `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${watchedCount} project${watchedCount === 1 ? '' : 's'} (${readyBacklog} ready) · ${listenLabel}`
+          : `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${listenLabel}`;
       hiwFanoutPill.textContent =
         `${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideation · ${formatTokensApprox(b.ideatorTokensUsed)} tok`;
       hiwJudgePill.textContent =
@@ -3075,6 +3679,60 @@
         showFeedback('Added pinned taste rule');
       } catch (err) {
         showFeedback(err.message || 'Failed to add rule', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    projectsPanel.addEventListener('toggle', () => {
+      if (projectsPanel.open) loadDiscoveredRepos(false);
+    });
+
+    backlogAddRepo.addEventListener('change', () => {
+      if (currentView) updateBacklogDependsOptions(currentView);
+    });
+
+    projectRegisterForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('btn-register-project');
+      const repoPath = projectPathInput.value.trim();
+      if (!repoPath) return;
+      btn.disabled = true;
+      try {
+        const res = await postJson('/api/projects/register', { repoPath });
+        projectPathInput.value = '';
+        if (res.view) renderView(res.view);
+        showFeedback(`Watching ${res.repo?.name || repoPath}`);
+        loadDiscoveredRepos(true);
+      } catch (err) {
+        showFeedback(err.message || 'Failed to watch repository', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    backlogAddForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('btn-add-backlog-item');
+      const title = backlogItemTitle.value.trim();
+      const repoPath = backlogAddRepo.value;
+      if (!title || !repoPath) return;
+      btn.disabled = true;
+      try {
+        const dep = backlogAddDepends.value.trim();
+        const res = await postJson('/api/projects/items', {
+          repoPath,
+          title,
+          dependsOn: dep ? [dep] : [],
+          priority: Number(backlogAddPriority.value || 2),
+          pinned: true,
+        });
+        backlogItemTitle.value = '';
+        backlogAddDepends.value = '';
+        if (res.view) renderView(res.view);
+        showFeedback(`Added backlog item to ${res.repo?.name || 'project'}`);
+      } catch (err) {
+        showFeedback(err.message || 'Failed to add backlog item', true);
       } finally {
         btn.disabled = false;
       }

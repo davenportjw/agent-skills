@@ -38,9 +38,11 @@ import {
   readState,
 } from './ledger.mjs';
 import {
+  addBacklogItem,
   addMemoryRule,
   adoptProposal,
   discardProposal,
+  discoverBacklogRepos,
   dismissAllStaleProposals,
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
@@ -48,9 +50,14 @@ import {
   pinMemoryRule,
   rateProposal,
   refreshTasteMemory,
+  registerBacklogRepo,
+  removeBacklogItem,
   restoreProposal,
   runSpeculativeScan,
   setSpeculativeMode,
+  syncRepoBacklog,
+  unregisterBacklogRepo,
+  updateBacklogItem,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
 } from './runner.mjs';
@@ -768,6 +775,24 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/projects/discover') {
+        const repos = discoverBacklogRepos({
+          ...runnerOpts,
+          scanRoots: options.scanRoots,
+        });
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, { ok: true, repos });
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/events') {
         while (sseClients.size >= MAX_SSE_CLIENTS) {
           const oldest = sseClients.values().next().value;
@@ -991,6 +1016,177 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 200, { ok: true, removed: result.removed, view });
           return;
         }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects/register') {
+        const body = await readJsonBody(req);
+        const result = registerBacklogRepo(body.repoPath, runnerOpts);
+        if (!result.ok) {
+          const status =
+            result.code === 'NOT_FOUND' ? 404 : result.code === 'LIMIT_REACHED' ? 409 : 400;
+          sendJson(res, status, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          repo: result.repo,
+          alreadyRegistered: result.alreadyRegistered,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects/unregister') {
+        const body = await readJsonBody(req);
+        const result = unregisterBacklogRepo(body.repoPath || body.repoName, runnerOpts);
+        if (!result.ok) {
+          sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, removed: result.removed, view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects/sync') {
+        const body = await readJsonBody(req);
+        const targetRepo = body.repoPath || body.repoName;
+        if (typeof targetRepo !== 'string' || !targetRepo.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath or repoName is required.' });
+          return;
+        }
+        const scanKey = `backlog-sync-${++nextScanSeq}`;
+        activeOpKeys.add(scanKey);
+        ambientState.scanning = true;
+        if (sseClients.size > 0) broadcast(getFreshView());
+        let result;
+        try {
+          result = await syncRepoBacklog(targetRepo, {
+            ...runnerOpts,
+            force: Boolean(body.force),
+            onProgress: ({ approxTokens } = {}) => {
+              setScanInFlightTokens(scanKey, approxTokens);
+              if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+            },
+          });
+        } finally {
+          activeOpKeys.delete(scanKey);
+          setScanInFlightTokens(scanKey, 0);
+          ambientState.scanning = ambientInFlight || activeOpKeys.size > 0 || activeScanTokens.size > 0;
+        }
+        if (!result.ok) {
+          const status =
+            result.code === 'NOT_FOUND'
+              ? 404
+              : result.code === 'BUDGET_EXHAUSTED'
+                ? 429
+                : result.code === 'NO_DOCS' || result.code === 'UNCONFIGURED'
+                  ? 400
+                  : 502;
+          const view = result.view ? broadcast(result.view) : getFreshView();
+          sendJson(res, status, { ok: false, code: result.code, error: result.error, view });
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          cached: Boolean(result.cached),
+          repo: result.repo,
+          items: result.items,
+          usage: result.usage,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects/items') {
+        const body = await readJsonBody(req);
+        const targetRepo = body.repoPath || body.repoName;
+        if (typeof targetRepo !== 'string' || !targetRepo.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath or repoName is required.' });
+          return;
+        }
+        const result = addBacklogItem(
+          targetRepo,
+          {
+            title: body.title,
+            summary: body.summary,
+            technicalNotes: body.technicalNotes,
+            dependsOn: body.dependsOn,
+            priority: body.priority,
+            status: body.status,
+            pinned: body.pinned,
+          },
+          runnerOpts,
+        );
+        if (!result.ok) {
+          const status =
+            result.code === 'NOT_FOUND' ? 404 : result.code === 'SLOTS_FULL' ? 409 : 400;
+          sendJson(res, status, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, repo: result.repo, item: result.item, view });
+        return;
+      }
+
+      const projectItemRemoveMatch = pathname.match(/^\/api\/projects\/items\/([^/]+)\/remove$/);
+      if (req.method === 'POST' && projectItemRemoveMatch) {
+        let itemId;
+        try {
+          itemId = decodeURIComponent(projectItemRemoveMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Malformed backlog item ID encoding.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetRepo = body.repoPath || body.repoName;
+        if (typeof targetRepo !== 'string' || !targetRepo.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath or repoName is required.' });
+          return;
+        }
+        const result = removeBacklogItem(targetRepo, itemId, runnerOpts);
+        if (!result.ok) {
+          sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, removed: result.removed, view });
+        return;
+      }
+
+      const projectItemUpdateMatch = pathname.match(/^\/api\/projects\/items\/([^/]+)$/);
+      if (req.method === 'POST' && projectItemUpdateMatch) {
+        let itemId;
+        try {
+          itemId = decodeURIComponent(projectItemUpdateMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Malformed backlog item ID encoding.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetRepo = body.repoPath || body.repoName;
+        if (typeof targetRepo !== 'string' || !targetRepo.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath or repoName is required.' });
+          return;
+        }
+        const patch = {};
+        if (body.status !== undefined) patch.status = body.status;
+        if (body.priority !== undefined) patch.priority = body.priority;
+        if (body.title !== undefined) patch.title = body.title;
+        if (body.summary !== undefined) patch.summary = body.summary;
+        if (body.technicalNotes !== undefined) patch.technicalNotes = body.technicalNotes;
+        if (body.dependsOn !== undefined) patch.dependsOn = body.dependsOn;
+        if (body.pinned !== undefined) patch.pinned = body.pinned;
+        const result = updateBacklogItem(targetRepo, itemId, patch, runnerOpts);
+        if (!result.ok) {
+          sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
+          return;
+        }
+        const view = broadcast(result.view);
+        sendJson(res, 200, { ok: true, item: result.item, view });
+        return;
       }
 
       if (req.method === 'POST' && pathname === '/api/scan') {

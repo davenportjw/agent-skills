@@ -6,7 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   buildCrossSessionSnapshot,
+  collectRepoRoadmapDocs,
   detectTestCommand,
+  discoverLocalRepos,
   discoverRecentTranscripts,
   extractCandidatesFromTranscript,
   harvestCandidates,
@@ -390,5 +392,87 @@ test('inspectRepoContext captures branch topology, worktrees, and untested chang
     fs.rmSync(repoB, { recursive: true, force: true });
     fs.rmSync(ideBrain, { recursive: true, force: true });
     fs.rmSync(cliBrain, { recursive: true, force: true });
+  }
+});
+
+test('discoverLocalRepos finds local git repos sorted by activity and collectRepoRoadmapDocs harvests docs + manifest', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-discover-root-'));
+  const repoA = path.join(root, 'alpha-game');
+  const repoB = path.join(root, 'beta-tool');
+  const nonGit = path.join(root, 'not-a-repo');
+  try {
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.mkdirSync(nonGit, { recursive: true });
+
+    for (const [dir, msg] of [
+      [repoA, 'Initial alpha'],
+      [repoB, 'Initial beta'],
+    ]) {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(dir, 'README.md'), `# ${path.basename(dir)}\n`);
+      execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', msg], { cwd: dir, stdio: 'ignore' });
+    }
+
+    fs.mkdirSync(path.join(repoA, 'docs', 'cards'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoA, 'docs', 'STATUS.md'),
+      '# Status\n- Wave 1: Shipped\n- Wave 2: Prototype target bay awaiting sign-off\n- Wave 3: Queued after Wave 2\n',
+    );
+    fs.writeFileSync(
+      path.join(repoA, 'docs', 'cards', 'target_bay.md'),
+      '# Target Bay Card\nNext: finalize 3-stage radar scoring.\n',
+    );
+    fs.mkdirSync(path.join(repoA, '.speculative'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoA, '.speculative', 'backlog.json'),
+      JSON.stringify({
+        items: [
+          { key: 'wave2-signoff', title: 'Wave 2 sign-off', priority: 1, dependsOn: [] },
+          { key: 'wave3-coop', title: 'Wave 3 co-op mode', priority: 2, dependsOn: ['wave2-signoff'] },
+        ],
+      }),
+    );
+
+    const found = discoverLocalRepos([root], {
+      registeredRepos: [{ path: repoA, name: 'alpha-game' }],
+      ignoreRepos: ['beta-tool'],
+    });
+    assert.equal(found.length, 2, 'Non-git directory should be skipped');
+    const aInfo = found.find((r) => r.repoName === 'alpha-game');
+    const bInfo = found.find((r) => r.repoName === 'beta-tool');
+    assert.equal(aInfo.registered, true);
+    assert.equal(aInfo.hasPlanningDocs, true);
+    assert.equal(aInfo.ignored, false);
+    assert.equal(bInfo.registered, false);
+    assert.equal(bInfo.ignored, true);
+
+    // Symlink escaping outside the repo root must be skipped by collectRepoRoadmapDocs
+    const outsideSecret = path.join(root, 'outside-secret.md');
+    fs.writeFileSync(outsideSecret, '# Secret outside repo\nDO NOT EXFILTRATE\n');
+    fs.mkdirSync(path.join(repoA, 'docs', 'planning'), { recursive: true });
+    fs.symlinkSync(outsideSecret, path.join(repoA, 'docs', 'planning', 'escape.md'));
+
+    const docs1 = collectRepoRoadmapDocs(repoA);
+    assert.equal(docs1.repoName, 'alpha-game');
+    assert.ok(docs1.files.some((f) => f.relPath === 'docs/STATUS.md'));
+    assert.ok(docs1.files.some((f) => f.relPath === 'docs/cards/target_bay.md'));
+    assert.equal(
+      docs1.files.some((f) => f.relPath === 'docs/planning/escape.md'),
+      false,
+      'Symlink escaping outside the repo must never be harvested',
+    );
+    assert.equal(docs1.manifestItems.length, 2);
+    assert.ok(docs1.docHash.length === 16);
+
+    // Modifying a planning doc deterministically changes docHash
+    fs.appendFileSync(path.join(repoA, 'docs', 'STATUS.md'), '- Wave 4: Added new milestone\n');
+    const docs2 = collectRepoRoadmapDocs(repoA);
+    assert.notEqual(docs2.docHash, docs1.docHash);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
