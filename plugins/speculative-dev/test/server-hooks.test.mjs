@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -969,6 +970,301 @@ exit 1
     assert.equal(fs.existsSync(storeFile), false);
   } finally {
     clearKeychainCache();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity sidecar proxy Host/Origin/iframe headers are allowed while DNS rebinding, clickjacking, and cross-origin attacks stay blocked', async () => {
+  const paths = makeTempPaths();
+  const sidecarToken = crypto.randomBytes(16).toString('hex');
+
+  function sendRaw(port, { method = 'GET', path: reqPath = '/', headers = {}, body = '' }) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port, path: reqPath, method, headers },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c.toString('utf8'); });
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+        },
+      );
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  // Listen on two ports: standalone (main) and managed Antigravity aux-pane webServer
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: { GEMINI_NO_KEYRING: '1' },
+    sidecarUiToken: sidecarToken,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const standalonePort = srv.server.address().port;
+
+  // Bind a second dedicated managed sidecar port with sidecarWebPort configured
+  const probeServer = http.createServer();
+  await new Promise((r) => probeServer.listen(0, '127.0.0.1', r));
+  const reservedSidecarPort = probeServer.address().port;
+  await new Promise((r) => probeServer.close(r));
+
+  const managedSrv = createSpeculativeServer({
+    ...paths,
+    port: standalonePort,
+    sidecarWebPort: reservedSidecarPort,
+    sidecarUiToken: sidecarToken,
+    env: { GEMINI_NO_KEYRING: '1' },
+  });
+  const managedWeb = http.createServer(managedSrv.requestHandler);
+  await new Promise((r) => managedWeb.listen(reservedSidecarPort, '127.0.0.1', r));
+
+  // Managed sidecar with NO token configured must fail closed on cross-site iframe loads
+  const probeNoToken = http.createServer();
+  await new Promise((r) => probeNoToken.listen(0, '127.0.0.1', r));
+  const noTokenSidecarPort = probeNoToken.address().port;
+  await new Promise((r) => probeNoToken.close(r));
+
+  const noTokenSrv = createSpeculativeServer({
+    ...paths,
+    port: standalonePort,
+    sidecarWebPort: noTokenSidecarPort,
+    sidecarUiToken: '',
+    env: { GEMINI_NO_KEYRING: '1' },
+  });
+  const noTokenWeb = http.createServer(noTokenSrv.requestHandler);
+  await new Promise((r) => noTokenWeb.listen(noTokenSidecarPort, '127.0.0.1', r));
+
+  try {
+    // 1. Proxied loopback Host on Antigravity gateway port + cross-site iframe WITH valid token -> 200
+    const gwGet = await sendRaw(reservedSidecarPort, {
+      method: 'GET',
+      path: `/?token=${sidecarToken}`,
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'iframe',
+      },
+    });
+    assert.equal(gwGet.status, 200);
+    assert.match(gwGet.body, /<title>Speculative Dev<\/title>/);
+
+    // 1b. Clickjacking defense: cross-site iframe on managed port WITHOUT token or WITH wrong token -> 403
+    const clickjackNoToken = await sendRaw(reservedSidecarPort, {
+      method: 'GET',
+      path: '/',
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'iframe',
+      },
+    });
+    assert.equal(clickjackNoToken.status, 403);
+
+    const clickjackWrongToken = await sendRaw(reservedSidecarPort, {
+      method: 'GET',
+      path: `/?token=${crypto.randomBytes(16).toString('hex')}`,
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'iframe',
+      },
+    });
+    assert.equal(clickjackWrongToken.status, 403);
+
+    // 1c. Fail closed when ANTIGRAVITY_SIDECAR_UI_TOKEN is unset
+    const clickjackUnsetToken = await sendRaw(noTokenSidecarPort, {
+      method: 'GET',
+      path: '/',
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'iframe',
+      },
+    });
+    assert.equal(clickjackUnsetToken.status, 403);
+
+    // 1d. Cross-site <script src="/"> rejected, while /preload.js script load allowed on managed port
+    const crossSiteScriptRoot = await sendRaw(reservedSidecarPort, {
+      method: 'GET',
+      path: `/?token=${sidecarToken}`,
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'no-cors',
+        'Sec-Fetch-Dest': 'script',
+      },
+    });
+    assert.equal(crossSiteScriptRoot.status, 403);
+
+    const crossSitePreload = await sendRaw(reservedSidecarPort, {
+      method: 'GET',
+      path: '/preload.js',
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'no-cors',
+        'Sec-Fetch-Dest': 'script',
+      },
+    });
+    assert.equal(crossSitePreload.status, 200);
+
+    // 2. Proxied *.localhost subdomain Host + same-origin POST with CSRF -> 200
+    const subPost = await sendRaw(reservedSidecarPort, {
+      method: 'POST',
+      path: '/api/mode',
+      headers: {
+        Host: 'speculative-dev.localhost:51032',
+        Origin: 'http://speculative-dev.localhost:51032',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': managedSrv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(subPost.status, 200);
+    assert.equal(JSON.parse(subPost.body).mode, 'auto-budget');
+
+    // 3. Proxied HTTPS localhost Origin matching Host allowed on managed port, rejected on standalone HTTP port
+    const httpsOriginManaged = await sendRaw(reservedSidecarPort, {
+      method: 'POST',
+      path: '/api/mode',
+      headers: {
+        Host: 'localhost:51032',
+        Origin: 'https://localhost:51032',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': managedSrv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'propose' }),
+    });
+    assert.equal(httpsOriginManaged.status, 200);
+
+    const httpsOriginStandalone = await sendRaw(standalonePort, {
+      method: 'POST',
+      path: '/api/mode',
+      headers: {
+        Host: `127.0.0.1:${standalonePort}`,
+        Origin: `https://127.0.0.1:${standalonePort}`,
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(httpsOriginStandalone.status, 403);
+
+    // 4. Standalone port allows top-level document link navigation + sends anti-framing headers,
+    //    blocks cross-site iframe & API fetch
+    const topNav = await sendRaw(standalonePort, {
+      method: 'GET',
+      path: '/',
+      headers: {
+        Host: `127.0.0.1:${standalonePort}`,
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'document',
+      },
+    });
+    assert.equal(topNav.status, 200);
+    assert.equal(topNav.headers['x-frame-options'], 'DENY');
+    assert.equal(topNav.headers['content-security-policy'], "frame-ancestors 'none'");
+
+    const evilIframeStandalone = await sendRaw(standalonePort, {
+      method: 'GET',
+      path: '/',
+      headers: {
+        Host: `127.0.0.1:${standalonePort}`,
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'iframe',
+      },
+    });
+    assert.equal(evilIframeStandalone.status, 403);
+
+    const crossSiteApi = await sendRaw(reservedSidecarPort, {
+      method: 'GET',
+      path: '/api/state',
+      headers: {
+        Host: 'localhost:51032',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+      },
+    });
+    assert.equal(crossSiteApi.status, 403);
+
+    // 5. DNS rebinding and malformed Host headers remain 403 even with a valid sidecar token
+    for (const badHost of [
+      'evil.example.com',
+      'evil.example.com:4778',
+      'localhost.evil.com:4778',
+      '127.0.0.1.evil.com:4778',
+      'localhost:abc',
+      'localhost:0',
+      'localhost:99999',
+      '.localhost:51032',
+      'gateway.antigravity.internal:443',
+    ]) {
+      const res = await sendRaw(reservedSidecarPort, {
+        method: 'GET',
+        path: `/?token=${sidecarToken}`,
+        headers: { Host: badHost },
+      });
+      assert.equal(res.status, 403, `Expected 403 for bad Host "${badHost}"`);
+    }
+
+    // 6. Cross-port localhost Origin mismatch remains 403
+    const crossPortOrigin = await sendRaw(reservedSidecarPort, {
+      method: 'POST',
+      path: '/api/mode',
+      headers: {
+        Host: `127.0.0.1:${reservedSidecarPort}`,
+        Origin: 'http://127.0.0.1:4799',
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': managedSrv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(crossPortOrigin.status, 403);
+
+    // 7. Origin: null rejected on standalone port, allowed on managed port only with valid CSRF
+    const nullOriginStandalone = await sendRaw(standalonePort, {
+      method: 'POST',
+      path: '/api/mode',
+      headers: {
+        Host: `127.0.0.1:${standalonePort}`,
+        Origin: 'null',
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(nullOriginStandalone.status, 403);
+
+    const nullOriginManagedWithCsrf = await sendRaw(reservedSidecarPort, {
+      method: 'POST',
+      path: '/api/mode',
+      headers: {
+        Host: 'localhost:51032',
+        Origin: 'null',
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': managedSrv.csrfToken,
+      },
+      body: JSON.stringify({ mode: 'auto-budget' }),
+    });
+    assert.equal(nullOriginManagedWithCsrf.status, 200);
+  } finally {
+    await new Promise((r) => noTokenWeb.close(r));
+    await noTokenSrv.close();
+    await new Promise((r) => managedWeb.close(r));
+    await managedSrv.close();
+    await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });

@@ -49,6 +49,19 @@ const __filename = fileURLToPath(import.meta.url);
 export const UI_INDEX_PATH = path.join(PLUGIN_ROOT, 'ui', 'index.html');
 const MAX_BODY_BYTES = 256 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const IPV4_LOOPBACK_RE =
+  /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const LOCALHOST_SUBDOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.localhost$/;
+
+function isLoopbackHost(host) {
+  if (!host) return false;
+  if (LOOPBACK_HOSTS.has(host)) return true;
+  if (IPV4_LOOPBACK_RE.test(host)) return true;
+  // RFC 6761 reserves *.localhost exclusively for loopback (cannot be DNS-rebound).
+  if (LOCALHOST_SUBDOMAIN_RE.test(host)) return true;
+  return false;
+}
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -108,20 +121,32 @@ function safeTokenEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function parseHostHeader(hostHeader) {
+function parseHostHeader(hostHeader, defaultPort = 80) {
   const raw = String(hostHeader || '').trim().toLowerCase();
-  if (!raw) return null;
+  if (!raw || /[\s/\\@]/.test(raw)) return null;
   if (raw.startsWith('[')) {
     const idx = raw.indexOf(']');
     if (idx === -1) return null;
     const host = raw.slice(0, idx + 1);
     const rest = raw.slice(idx + 1);
-    const port = rest.startsWith(':') ? Number(rest.slice(1)) : 80;
-    return { host, port };
+    if (!rest) return { host, port: defaultPort, hasPort: false };
+    if (!rest.startsWith(':')) return null;
+    const portStr = rest.slice(1);
+    if (!/^\d+$/.test(portStr)) return null;
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host, port, hasPort: true };
   }
-  const colon = raw.lastIndexOf(':');
-  if (colon === -1) return { host: raw, port: 80 };
-  return { host: raw.slice(0, colon), port: Number(raw.slice(colon + 1)) };
+  const firstColon = raw.indexOf(':');
+  const lastColon = raw.lastIndexOf(':');
+  if (firstColon !== lastColon) return null;
+  if (firstColon === -1) return { host: raw, port: defaultPort, hasPort: false };
+  const host = raw.slice(0, firstColon);
+  const portStr = raw.slice(firstColon + 1);
+  if (!host || !/^\d+$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port, hasPort: true };
 }
 
 export function createSpeculativeServer(options = {}) {
@@ -130,6 +155,13 @@ export function createSpeculativeServer(options = {}) {
   const defaultsPath = options.defaultsPath;
   const env = options.env || process.env;
   const csrfToken = options.csrfToken || crypto.randomBytes(24).toString('hex');
+  const sidecarWebPort = Number(options.sidecarWebPort || 0);
+  const sidecarUiToken = String(
+    options.sidecarUiToken !== undefined
+      ? options.sidecarUiToken
+      : env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
+  ).trim();
+  const logRejections = Boolean(options.logRejections);
   const allowedExtraPorts = new Set(
     (Array.isArray(options.allowedPorts) ? options.allowedPorts : [])
       .map((p) => Number(p))
@@ -235,30 +267,87 @@ export function createSpeculativeServer(options = {}) {
     const socketPort = req.socket?.localPort;
     if (socketPort) ports.add(Number(socketPort));
     if (Number(options.port) > 0) ports.add(Number(options.port));
+    if (sidecarWebPort > 0) ports.add(sidecarWebPort);
     return ports;
+  }
+
+  function isManagedSidecarPort(req) {
+    if (!(sidecarWebPort > 0)) return false;
+    return Number(req.socket?.localPort) === sidecarWebPort;
+  }
+
+  function hasValidSidecarToken(req, url) {
+    if (!sidecarUiToken) return false;
+    const headerToken = req.headers['x-sidecar-token'];
+    if (headerToken && safeTokenEqual(headerToken, sidecarUiToken)) return true;
+    const queryToken = url?.searchParams?.get('token');
+    if (queryToken && safeTokenEqual(queryToken, sidecarUiToken)) return true;
+    return false;
   }
 
   function isHostAllowed(req) {
     const parsed = parseHostHeader(req.headers.host);
-    if (!parsed || !LOOPBACK_HOSTS.has(parsed.host)) return false;
-    const allowedPorts = getAllowedPorts(req);
-    if (allowedPorts.size > 0 && !allowedPorts.has(parsed.port)) return false;
-    return true;
+    if (!parsed) return false;
+    // Any loopback host (127.0.0.0/8, localhost, *.localhost, [::1]) on any valid port
+    // is immune to DNS rebinding and allows Antigravity's local sidecar gateway proxy.
+    return isLoopbackHost(parsed.host);
   }
 
-  function isOriginAllowed(req) {
+  function isOriginAllowed(req, url, managedSidecar) {
     const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (fetchSite === 'cross-site') return false;
+    const fetchMode = String(req.headers['sec-fetch-mode'] || '').toLowerCase();
+    const fetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+    const isUiPageGet =
+      req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html');
+    const isPreloadGet = req.method === 'GET' && url.pathname === '/preload.js';
+    const isTopLevelDocNav =
+      isUiPageGet && fetchMode === 'navigate' && fetchDest === 'document';
+    // Cross-site iframe embedding on the managed Aux Pane port requires the per-launch
+    // ANTIGRAVITY_SIDECAR_UI_TOKEN (fails closed when unset) to prevent clickjacking.
+    const isManagedSidecarEmbed =
+      isUiPageGet &&
+      managedSidecar &&
+      (fetchDest === 'iframe' || fetchDest === 'document' || fetchMode === 'navigate') &&
+      hasValidSidecarToken(req, url);
+    const isManagedSidecarPreload = isPreloadGet && managedSidecar && fetchDest === 'script';
+
+    if (
+      fetchSite === 'cross-site' &&
+      !isTopLevelDocNav &&
+      !isManagedSidecarEmbed &&
+      !isManagedSidecarPreload
+    ) {
+      return false;
+    }
+
     const origin = req.headers.origin;
     if (!origin) return true;
+    if (origin === 'null') {
+      return managedSidecar && (hasValidCsrf(req) || hasValidSidecarToken(req, url));
+    }
     try {
       const u = new URL(origin);
-      if (u.protocol !== 'http:') return false;
-      const host = u.hostname === '::1' ? '[::1]' : u.hostname.toLowerCase();
-      if (!LOOPBACK_HOSTS.has(host)) return false;
-      const port = Number(u.port || 80);
-      const allowedPorts = getAllowedPorts(req);
-      return allowedPorts.size === 0 || allowedPorts.has(port);
+      const protocolAllowed =
+        u.protocol === 'http:' || (managedSidecar && u.protocol === 'https:');
+      if (!protocolAllowed) return false;
+      const originHost = u.hostname === '::1' ? '[::1]' : u.hostname.toLowerCase();
+      if (!isLoopbackHost(originHost)) return false;
+      const defaultPort = u.protocol === 'https:' ? 443 : 80;
+      const originPort = Number(u.port || defaultPort);
+      const parsedHost = parseHostHeader(req.headers.host, defaultPort);
+
+      // Same-origin with the validated loopback Host header (supports both direct access
+      // and reverse-proxied Antigravity Aux Pane sidecar origins on any gateway port).
+      if (parsedHost && parsedHost.host === originHost && parsedHost.port === originPort) {
+        return true;
+      }
+
+      // Allow loopback host aliases (e.g. localhost <-> 127.0.0.1) only on our own bound ports.
+      if (u.protocol === 'http:') {
+        const allowedPorts = getAllowedPorts(req);
+        return allowedPorts.size > 0 && allowedPorts.has(originPort);
+      }
+      return false;
     } catch {
       return false;
     }
@@ -273,18 +362,35 @@ export function createSpeculativeServer(options = {}) {
   }
 
   const requestHandler = async (req, res) => {
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Malformed request URL' });
+      return;
+    }
+    const pathname = url.pathname;
+    const managedSidecar = isManagedSidecarPort(req);
+
     if (!isHostAllowed(req)) {
+      if (logRejections) {
+        console.warn(
+          `[speculative-dev] Rejected host header: host=${JSON.stringify(req.headers.host || '')} localPort=${req.socket?.localPort || ''}`,
+        );
+      }
       sendJson(res, 403, { ok: false, error: 'Forbidden host header' });
       return;
     }
 
-    if (!isOriginAllowed(req)) {
+    if (!isOriginAllowed(req, url, managedSidecar)) {
+      if (logRejections) {
+        console.warn(
+          `[speculative-dev] Rejected origin: origin=${JSON.stringify(req.headers.origin || '')} host=${JSON.stringify(req.headers.host || '')} secFetchSite=${JSON.stringify(req.headers['sec-fetch-site'] || '')}`,
+        );
+      }
       sendJson(res, 403, { ok: false, error: 'Forbidden cross-origin request' });
       return;
     }
-
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = url.pathname;
 
     if (req.method === 'OPTIONS') {
       res.writeHead(405, { Allow: 'GET, POST' });
@@ -604,11 +710,16 @@ export function createSpeculativeServer(options = {}) {
           '__SPECULATIVE_CSRF_TOKEN__',
           csrfToken,
         );
-        res.writeHead(200, {
+        const htmlHeaders = {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
-        });
+        };
+        if (!managedSidecar) {
+          htmlHeaders['X-Frame-Options'] = 'DENY';
+          htmlHeaders['Content-Security-Policy'] = "frame-ancestors 'none'";
+        }
+        res.writeHead(200, htmlHeaders);
         res.end(html);
         return;
       }
@@ -677,6 +788,9 @@ if (isMain) {
   if (sidecarWebPort && sidecarWebPort !== port) allowedPorts.push(sidecarWebPort);
   const { server, requestHandler } = createSpeculativeServer({
     port,
+    sidecarWebPort,
+    sidecarUiToken: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
+    logRejections: true,
     statePath,
     userConfigPath,
     allowedPorts,

@@ -104,6 +104,8 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/proposals/:id/adopt` — Mark adopted and record calibration win
 - `POST /api/proposals/:id/discard` — Discard with optional `{ "reason": "..." }` and remove isolated worktree
 
+> **Localhost & Aux Pane security:** All routes require a loopback `Host` header (`127.0.0.0/8`, `localhost`, `*.localhost`, or `[::1]`, compatible with Antigravity's local sidecar proxy), same-origin `Origin` validation, `Content-Type: application/json`, and the per-launch `x-speculative-csrf` token on mutating POSTs. Standalone port `4778` sends `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`; cross-site iframe embedding on `ANTIGRAVITY_SIDECAR_WEB_PORT` requires a valid `ANTIGRAVITY_SIDECAR_UI_TOKEN`.
+
 ## Development & Tests
 
 Zero external runtime dependencies (Node.js built-ins only):
