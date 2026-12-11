@@ -3104,6 +3104,9 @@
       if (proposal.status === 'queued' && proposal.queue?.priority === 'auto') {
         metaItems.push('auto-queued');
       }
+      if (proposal.status === 'proposed' && proposal.gate?.heldByActiveThread) {
+        metaItems.push(proposal.gate.threadContinued ? 'thread continued' : 'waiting for thread');
+      }
       if (pVal !== null) metaItems.push(`P(adopt) ${formatPct(pVal)}`);
       if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
       if (proposal.decision) {

@@ -1167,9 +1167,29 @@ export function evaluateBranchPrediction(decision, context = {}) {
         reason: `Auto-build throttled: hit rate ${Math.round((prior.observedHitRate || 0) * 100)}% < ${Math.round(minHitRate * 100)}% floor.`,
       };
     }
+    if (autoEligible && context.activeThreadHold?.blocked) {
+      return {
+        action: 'propose',
+        autoEligible: true,
+        heldByActiveThread: true,
+        threadContinued: Boolean(context.activeThreadHold.threadContinued),
+        heldThreadIds: Array.isArray(context.activeThreadHold.threadIds)
+          ? context.activeThreadHold.threadIds
+          : [],
+        heldMatchType: context.activeThreadHold.matchType || 'session',
+        effectivePAdopt,
+        expectedValue,
+        throttled: false,
+        prior,
+        reason:
+          context.activeThreadHold.reason ||
+          'Held: related conversation thread is currently active or settling.',
+      };
+    }
     if (autoEligible && Number(budgetRemaining.builds) > 0 && Number(budgetRemaining.tokens) > 0) {
       return {
         action: 'auto_build',
+        autoEligible: true,
         effectivePAdopt,
         expectedValue,
         throttled: false,

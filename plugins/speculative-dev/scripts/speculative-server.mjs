@@ -227,7 +227,7 @@ export function createSpeculativeServer(options = {}) {
       : options.buildPoll === true || (!ambientEnabled && options.ambientDefault === true)
         ? Math.max(1000, Number(initialCfg.harvester?.buildPollIntervalMs ?? initialCfg.harvester?.ambientPollIntervalMs ?? 20_000))
         : 0;
-  const ambientSettleMs = Math.max(0, Number(options.ambientSettleMs ?? 15_000));
+  const ambientSettleMs = Math.max(0, Number(options.ambientSettleMs ?? 0));
   const ambientStartupDelayMs = Math.max(0, Number(options.ambientStartupDelayMs ?? 3_000));
 
   const ambientState = {
@@ -379,6 +379,7 @@ export function createSpeculativeServer(options = {}) {
     fetchImpl: options.fetchImpl,
     ideatorFetchImpl: options.ideatorFetchImpl,
     ideator: options.ideator,
+    brainDir: options.brainDir,
     brainDirs: options.brainDirs,
     readKeychainImpl: options.readKeychainImpl,
     execFileSyncImpl: options.execFileSyncImpl,
@@ -471,7 +472,20 @@ export function createSpeculativeServer(options = {}) {
   } = {}) {
     if (!ambientEnabled || closed) return false;
     const config = loadConfig({ userConfigPath, defaultsPath });
-    if (!force && config.harvester?.autoScanOnStop === false) return false;
+    if (!force) {
+      if (reason === 'active_conversation') {
+        if (config.harvester?.autoScanWhileActive === false) return false;
+      } else if (reason === 'brain_watcher' || reason === 'startup_catchup') {
+        if (
+          config.harvester?.autoScanWhileActive === false &&
+          config.harvester?.autoScanOnStop === false
+        ) {
+          return false;
+        }
+      } else if (config.harvester?.autoScanOnStop === false) {
+        return false;
+      }
+    }
     const auth = resolveDecisionsAuth(
       config.decisions || {},
       env,
@@ -484,7 +498,12 @@ export function createSpeculativeServer(options = {}) {
 
     if (ambientInFlight) {
       const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
-      if (force || (reason === 'stop_hook' && conversationId && convPrevMs === 0)) {
+      if (
+        force ||
+        ((reason === 'stop_hook' || reason === 'active_conversation') &&
+          conversationId &&
+          convPrevMs === 0)
+      ) {
         pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force: true };
         return true;
       }
@@ -502,7 +521,7 @@ export function createSpeculativeServer(options = {}) {
         lastGlobalAmbientMs || 0,
         Number.isFinite(lastScanMs) ? lastScanMs : 0,
       );
-      if (reason === 'stop_hook') {
+      if (reason === 'stop_hook' || reason === 'active_conversation') {
         const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
         const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
         const wsIso = safeWs ? state.lastScanByWorkspace?.[safeWs] : null;
@@ -550,12 +569,22 @@ export function createSpeculativeServer(options = {}) {
       nowMs,
     });
 
+    const findFreshActiveSession = () => {
+      const staleMs =
+        Math.max(1, Number(config.harvester?.activeThreadStaleMinutes ?? 10)) * 60_000;
+      return (Array.isArray(state.sessions) ? state.sessions : []).find((s) => {
+        if (!s || s.status !== 'active') return false;
+        const ts = Date.parse(s.lastActivityAt || s.observedAt || '');
+        return Number.isFinite(ts) && nowMs - ts <= staleMs && nowMs - ts >= -60_000;
+      });
+    };
+
     if (!brainBaselineInitialized) {
       brainBaselineInitialized = true;
       const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
       let hasUnscannedSettled = false;
       for (const item of activity) {
-        const settled = nowMs - item.mtimeMs >= ambientSettleMs;
+        const settled = ambientSettleMs <= 0 || nowMs - item.mtimeMs >= ambientSettleMs;
         if (!settled) continue;
         if (!hasUserTurnFast(item.transcriptPath)) {
           seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
@@ -569,6 +598,15 @@ export function createSpeculativeServer(options = {}) {
       }
       if (hasUnscannedSettled) {
         triggerAmbientScan({ reason: 'startup_catchup' });
+      } else {
+        const activeSession = findFreshActiveSession();
+        if (activeSession) {
+          triggerAmbientScan({
+            reason: 'active_conversation',
+            workspaceRoot: activeSession.workspaceRoot || '',
+            conversationId: activeSession.conversationId || '',
+          });
+        }
       }
       void pollBuildsOnce();
       return;
@@ -578,7 +616,7 @@ export function createSpeculativeServer(options = {}) {
     for (const item of activity) {
       const prevMtime = seenTranscriptMtimes.get(item.conversationId) || 0;
       if (item.mtimeMs <= prevMtime) continue;
-      if (nowMs - item.mtimeMs < ambientSettleMs) continue;
+      if (ambientSettleMs > 0 && nowMs - item.mtimeMs < ambientSettleMs) continue;
       if (!hasUserTurnFast(item.transcriptPath)) {
         seenTranscriptMtimes.set(item.conversationId, item.mtimeMs);
         continue;
@@ -588,6 +626,15 @@ export function createSpeculativeServer(options = {}) {
     }
     if (hasSettledChange) {
       triggerAmbientScan({ reason: 'brain_watcher' });
+    } else {
+      const activeSession = findFreshActiveSession();
+      if (activeSession) {
+        triggerAmbientScan({
+          reason: 'active_conversation',
+          workspaceRoot: activeSession.workspaceRoot || '',
+          conversationId: activeSession.conversationId || '',
+        });
+      }
     }
     void pollBuildsOnce();
   }
@@ -595,10 +642,19 @@ export function createSpeculativeServer(options = {}) {
   async function pollBuildsOnce() {
     if (closed || buildPollInFlight) return null;
     const state = readState(statePath);
+    const userRaw = readJsonSafe(userConfigPath);
+    const effectiveMode =
+      userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')
+        ? userRaw.mode
+        : state.mode;
     const hasRelevant = state.proposals.some(
       (p) =>
         p.status === 'queued' ||
-        (p.status === 'building' && p.build?.dispatchStatus === 'dispatched' && p.build?.conversationId),
+        (p.status === 'building' && p.build?.dispatchStatus === 'dispatched' && p.build?.conversationId) ||
+        (effectiveMode === 'auto-budget' &&
+          p.status === 'proposed' &&
+          p.gate?.heldByActiveThread === true &&
+          !p.gate?.threadContinued),
     );
     if (!hasRelevant) return null;
     buildPollInFlight = true;
@@ -611,7 +667,7 @@ export function createSpeculativeServer(options = {}) {
       });
       if (res.changed && !closed) {
         log(
-          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length}`,
+          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length} promoted=${res.promoted?.length || 0}`,
         );
         broadcast(res.view);
       }
@@ -902,8 +958,14 @@ export function createSpeculativeServer(options = {}) {
           clearKeychainCache();
           let scanScheduled = false;
           if (body && body.triggerScan === true && ambientEnabled) {
+            const notifyReason =
+              body.event === 'stop'
+                ? 'stop_hook'
+                : body.event === 'pre-invocation' || body.event === 'active-conversation'
+                  ? 'active_conversation'
+                  : 'notify';
             scanScheduled = triggerAmbientScan({
-              reason: body.event === 'stop' ? 'stop_hook' : 'notify',
+              reason: notifyReason,
               workspaceRoot: typeof body.workspaceRoot === 'string' ? body.workspaceRoot : '',
               conversationId: typeof body.conversationId === 'string' ? body.conversationId : '',
             });

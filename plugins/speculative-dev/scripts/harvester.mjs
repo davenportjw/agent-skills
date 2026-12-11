@@ -194,6 +194,7 @@ export function parseTranscriptFile(transcriptPath) {
   let inputTokens = 0;
   let outputTokens = 0;
   let latestAt = '';
+  let stepSeq = 0;
 
   const bumpRepoHint = (dirPath) => {
     const primary = resolvePrimaryRepoRoot(dirPath);
@@ -208,6 +209,7 @@ export function parseTranscriptFile(transcriptPath) {
     } catch {
       continue;
     }
+    stepSeq += 1;
     if (step.created_at && step.created_at > latestAt) latestAt = step.created_at;
     if (typeof step.input_tokens === 'number') inputTokens += step.input_tokens;
     if (typeof step.output_tokens === 'number') outputTokens += step.output_tokens;
@@ -215,12 +217,12 @@ export function parseTranscriptFile(transcriptPath) {
     if (step.type === 'USER_INPUT' || step.source === 'USER_EXPLICIT') {
       const cleaned = stripWrapperTags(step.content);
       if (cleaned) {
-        userTurns.push({ text: cleaned, at: step.created_at || '' });
+        userTurns.push({ text: cleaned, at: step.created_at || '', seq: stepSeq });
         collectPaths(cleaned, referencedFiles);
       }
     } else if (step.type === 'PLANNER_RESPONSE') {
       if (typeof step.content === 'string' && step.content.trim()) {
-        assistantTurns.push({ text: step.content.trim(), at: step.created_at || '' });
+        assistantTurns.push({ text: step.content.trim(), at: step.created_at || '', seq: stepSeq });
       }
       if (Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
@@ -369,6 +371,42 @@ export function findGitRootFast(targetPath) {
   }
   gitRootCache.set(key, null);
   return null;
+}
+
+const DEFAULT_GIT_BRANCHES = new Set(['main', 'master', 'head']);
+
+/**
+ * Fast zero-subprocess lookup of the current non-default git branch for a workspace or worktree.
+ * Returns '' if not a git repo, detached HEAD, or on main/master.
+ */
+export function readNonDefaultGitBranchFast(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return '';
+  try {
+    const gitRoot = findGitRootFast(targetPath);
+    if (!gitRoot) return '';
+    const dotGit = path.join(gitRoot, '.git');
+    if (!fs.existsSync(dotGit)) return '';
+    let headPath = '';
+    const stat = fs.statSync(dotGit);
+    if (stat.isDirectory()) {
+      headPath = path.join(dotGit, 'HEAD');
+    } else if (stat.isFile()) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const m = content.match(/^gitdir:\s*(.+)$/m);
+      if (!m) return '';
+      const gitDir = path.resolve(gitRoot, m[1].trim());
+      headPath = path.join(gitDir, 'HEAD');
+    }
+    if (!headPath || !fs.existsSync(headPath)) return '';
+    const headRaw = fs.readFileSync(headPath, 'utf8').trim();
+    const refMatch = headRaw.match(/^ref:\s*refs\/heads\/(.+)$/);
+    if (!refMatch) return '';
+    const branch = refMatch[1].trim();
+    if (!branch || DEFAULT_GIT_BRANCHES.has(branch.toLowerCase())) return '';
+    return branch;
+  } catch {
+    return '';
+  }
 }
 
 export function preferCompactTranscriptPath(transcriptPath) {
@@ -867,7 +905,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
   const repoPath = repoContext.repoPath || parsed.workspaceHints[0] || '';
   const repoName = repoContext.repoName || (repoPath ? path.basename(repoPath) : 'workspace');
 
-  const pushCandidate = (rawTitle, category, sourceKind, evidence, rawDetail = '') => {
+  const pushCandidate = (rawTitle, category, sourceKind, evidence, rawDetail = '', turnMeta = {}) => {
     if (isNonBuildableRawItem(rawTitle) || (rawDetail && isNonBuildableRawItem(rawDetail))) return false;
     const title = cleanTitle(rawTitle);
     if (!isActionableTitle(title)) return false;
@@ -905,6 +943,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
         evidence,
         testHint: repoContext.testHint || '',
         recentCommits: repoContext.recentCommits || [],
+        ...turnMeta,
       }),
     );
     return true;
@@ -912,6 +951,8 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
 
   // Check the final assistant response (and preceding one only if the final reply was brief)
   // for explicit follow-up lists or closing offers left unexecuted at the end of a session.
+  const totalUserTurns = parsed.userTurns.length;
+  const lastUserSeq = Number(parsed.userTurns[totalUserTurns - 1]?.seq || 0);
   const lastAssistant = parsed.assistantTurns[parsed.assistantTurns.length - 1];
   const prevAssistant = parsed.assistantTurns[parsed.assistantTurns.length - 2];
   const recentAssistant = [];
@@ -922,6 +963,15 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
   for (const turn of recentAssistant) {
     if (results.length >= 3) break;
     const text = String(turn.text || '');
+    const turnSeq = Number(turn.seq || 0);
+    // Only mark an assistant next-step/offer superseded when a newer USER_INPUT
+    // actually occurred AFTER that assistant reply (multiple PLANNER_RESPONSE steps
+    // within a single user turn are part of the same turn, not a continuation).
+    const assistantSuperseded = turnSeq > 0 && lastUserSeq > turnSeq;
+    const assistantTurnMeta = {
+      sourceTranscriptUserTurns: totalUserTurns,
+      ...(assistantSuperseded ? { sourceTurnSuperseded: true } : {}),
+    };
 
     const nextSection = text.match(
       /(?:^|\n)\s*(?:#{1,4}\s*|\*\*)?(?:next steps?|follow[- ]?ups?|remaining(?:\s+work|\s+items)?|(?:optional|recommended|suggested)\s+next(?:\s+steps?)?|what'?s\s+next)[^\n]*\n\s*\n?((?:(?:[-*•]|\d+[.)])\s+.+\n?){1,6})/i,
@@ -941,6 +991,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
           'assistant_next_step',
           `Open next step from session ${parsed.conversationId.slice(0, 8)}: "${cleanSnippet(b)}"`,
           b,
+          assistantTurnMeta,
         );
         if (added) addedFromList += 1;
       }
@@ -960,6 +1011,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
           'assistant_offer',
           `Assistant closing offer (${parsed.conversationId.slice(0, 8)}): "${cleanSnippet(offerMatch[0])}"`,
           offerMatch[1],
+          assistantTurnMeta,
         );
         if (results.length >= 3) break;
       }
@@ -967,10 +1019,17 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
   }
 
   // Inspect user turns (newest first) for explicit deferred work / follow-up requests
-  for (const turn of [...parsed.userTurns].reverse().slice(0, 6)) {
+  const minUserIdx = Math.max(0, totalUserTurns - 6);
+  for (let idx = totalUserTurns - 1; idx >= minUserIdx; idx -= 1) {
     if (results.length >= 4) break;
+    const turn = parsed.userTurns[idx];
     const text = String(turn.text || '').trim();
     if (!text || text.length < 18 || SLASH_ONLY_RE.test(text)) continue;
+    const userTurnMeta = {
+      sourceTurnNumber: idx + 1,
+      sourceTranscriptUserTurns: totalUserTurns,
+      ...(idx < totalUserTurns - 1 ? { sourceTurnSuperseded: true } : {}),
+    };
     const segments = text.split(/(?:\r?\n|(?<=[.!?])\s+)/);
     for (const seg of segments) {
       const cleanedSeg = seg.trim();
@@ -992,6 +1051,7 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
             'conversation',
             `User turn (${parsed.conversationId.slice(0, 8)}): "${snippet}"`,
             cleanedSeg,
+            userTurnMeta,
           );
           if (results.length >= 4) break;
         }
@@ -1255,6 +1315,7 @@ export function makeCandidate(input) {
     category: input.category || 'follow_up',
     sourceKind: input.sourceKind || 'conversation',
     conversationId: input.conversationId || '',
+    ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
     repoPath: input.repoPath || '',
     repoName: input.repoName || (input.repoPath ? path.basename(input.repoPath) : ''),
     files: Array.isArray(input.files)
@@ -1279,6 +1340,26 @@ export function makeCandidate(input) {
     ...(Array.isArray(input.linkedSessionIds) && input.linkedSessionIds.length > 0
       ? { linkedSessionIds: input.linkedSessionIds.slice(0, 6) }
       : {}),
+    ...(Array.isArray(input.linkedConversationIds) && input.linkedConversationIds.length > 0
+      ? { linkedConversationIds: input.linkedConversationIds.slice(0, 6) }
+      : {}),
+    ...(Number.isFinite(Number(input.sourceThreadTurnSeq)) && Number(input.sourceThreadTurnSeq) > 0
+      ? { sourceThreadTurnSeq: Math.round(Number(input.sourceThreadTurnSeq)) }
+      : {}),
+    ...(input.sourceThreadEvaluatedAt ? { sourceThreadEvaluatedAt: input.sourceThreadEvaluatedAt } : {}),
+    ...(Number.isFinite(Number(input.sourceThreadMtimeMs)) && Number(input.sourceThreadMtimeMs) > 0
+      ? { sourceThreadMtimeMs: Number(input.sourceThreadMtimeMs) }
+      : {}),
+    ...(input.sourceThreadCursors && typeof input.sourceThreadCursors === 'object'
+      ? { sourceThreadCursors: input.sourceThreadCursors }
+      : {}),
+    ...(Number.isFinite(Number(input.sourceTurnNumber)) && Number(input.sourceTurnNumber) > 0
+      ? { sourceTurnNumber: Math.round(Number(input.sourceTurnNumber)) }
+      : {}),
+    ...(Number.isFinite(Number(input.sourceTranscriptUserTurns)) && Number(input.sourceTranscriptUserTurns) > 0
+      ? { sourceTranscriptUserTurns: Math.round(Number(input.sourceTranscriptUserTurns)) }
+      : {}),
+    ...(input.sourceTurnSuperseded === true ? { sourceTurnSuperseded: true } : {}),
     ...(input.branchContext ? { branchContext: input.branchContext } : {}),
     ...(Array.isArray(input.activeBranches) && input.activeBranches.length > 0
       ? { activeBranches: input.activeBranches.slice(0, 6) }

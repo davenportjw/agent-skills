@@ -30,10 +30,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDecisionsAuth } from './decisions-client.mjs';
-import { findGitRootFast, preferCompactTranscriptPath } from './harvester.mjs';
+import {
+  findGitRootFast,
+  preferCompactTranscriptPath,
+  readNonDefaultGitBranchFast,
+} from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
+  holdAutoQueuedBuildsForThread,
+  isSafeConversationId,
   loadConfig,
   readJsonSafe,
   readState,
@@ -44,6 +50,24 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_SCRIPT = path.join(__dirname, 'speculative-cli.mjs');
+
+const ACTIVE_HOOK_EVENTS = new Set([
+  'pre-invocation',
+  'preinvocation',
+  'user-prompt-submit',
+  'userpromptsubmit',
+  'turn-started',
+]);
+
+const ABNORMAL_STOP_REASONS = new Set([
+  'USER_CANCELED',
+  'ERROR',
+  'MAX_INVOCATIONS',
+  'MAX_FORCED_INVOCATIONS',
+  'MAX_TOKEN_BUDGET_EXCEEDED',
+  'TERMINAL_STEP_TYPE',
+  'TERMINAL_CUSTOM_HOOK',
+]);
 
 export function parseHookStdin(rawStdin = '', eventArg = '') {
   const trimmed = String(rawStdin || '').trim();
@@ -67,17 +91,20 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
   const artifactDirectoryPath =
     typeof payload.artifactDirectoryPath === 'string' ? payload.artifactDirectoryPath.trim() : '';
 
-  const conversationId =
+  const rawConversationId =
     (typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '') ||
     (typeof payload.session_id === 'string' ? payload.session_id.trim() : '') ||
     (typeof payload.threadId === 'string' ? payload.threadId.trim() : '') ||
     (artifactDirectoryPath ? path.basename(artifactDirectoryPath) : '');
+  const hadInvalidConversationId = Boolean(rawConversationId && !isSafeConversationId(rawConversationId));
+  const conversationId = hadInvalidConversationId ? '' : rawConversationId;
 
-  const workspaceRoot =
+  const rawWorkspaceRoot =
     (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string'
       ? payload.workspacePaths[0].trim()
       : '') ||
     (typeof payload.cwd === 'string' ? payload.cwd.trim() : '');
+  const workspaceRoot = rawWorkspaceRoot.includes('\0') ? '' : rawWorkspaceRoot;
 
   let transcriptPath =
     typeof payload.transcript_path === 'string'
@@ -108,7 +135,23 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
   }
 
   const lastUserInput =
-    typeof payload.lastUserInput === 'string' ? payload.lastUserInput : undefined;
+    typeof payload.lastUserInput === 'string'
+      ? payload.lastUserInput
+      : typeof payload.prompt === 'string'
+        ? payload.prompt
+        : undefined;
+
+  const fullyIdle = payload.fullyIdle === false ? false : true;
+  const terminationReason =
+    typeof payload.terminationReason === 'string' ? payload.terminationReason.trim() : '';
+  const invocationNum =
+    payload.invocationNum !== undefined && Number.isFinite(Number(payload.invocationNum))
+      ? Number(payload.invocationNum)
+      : undefined;
+  const initialNumSteps =
+    payload.initialNumSteps !== undefined && Number.isFinite(Number(payload.initialNumSteps))
+      ? Number(payload.initialNumSteps)
+      : undefined;
 
   const isSubagent =
     payload.isSubagent === true ||
@@ -122,10 +165,15 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
   return {
     event: ev,
     conversationId,
+    hadInvalidConversationId,
     workspaceRoot,
     artifactDirectoryPath,
     transcriptPath,
     lastUserInput,
+    fullyIdle,
+    terminationReason,
+    invocationNum,
+    initialNumSteps,
     isSubagent,
     payload,
   };
@@ -220,7 +268,12 @@ function resolveWorkspaceKey(rawWorkspace) {
 }
 
 function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
-  if (!config.harvester?.autoScanOnStop) return false;
+  const trigger = options.trigger || 'stop';
+  if (trigger === 'active') {
+    if (config.harvester?.autoScanWhileActive === false) return false;
+  } else {
+    if (!config.harvester?.autoScanOnStop) return false;
+  }
   const auth = resolveDecisionsAuth(config.decisions, env, options);
   if (!auth.apiKey) return false;
   const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
@@ -347,19 +400,150 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     };
   }
 
+  if (ACTIVE_HOOK_EVENTS.has(ev)) {
+    if (headless || info.isSubagent) {
+      return { stdout: {}, spawnedScan: false };
+    }
+
+    const hasRealWorkspaceOrTranscript = Boolean(
+      info.transcriptPath || (info.workspaceRoot && findGitRootFast(info.workspaceRoot)),
+    );
+    const convId = info.hadInvalidConversationId
+      ? ''
+      : info.conversationId || (hasRealWorkspaceOrTranscript ? `session_${now.getTime()}` : '');
+    let nextState = state;
+    let heldQueuedIds = [];
+
+    if (convId) {
+      const prevSession = (state.sessions || []).find((s) => s && s.conversationId === convId);
+      const prevActivityMs = prevSession
+        ? Date.parse(prevSession.lastActivityAt || prevSession.observedAt || '')
+        : 0;
+      const incomingInput =
+        info.lastUserInput !== undefined
+          ? String(info.lastUserInput || '').slice(0, 240)
+          : String(prevSession?.lastUserInput || '').slice(0, 240);
+      const isRedundantActive =
+        Boolean(prevSession) &&
+        prevSession.status === 'active' &&
+        incomingInput === String(prevSession.lastUserInput || '') &&
+        Number.isFinite(prevActivityMs) &&
+        now.getTime() - prevActivityMs >= 0 &&
+        now.getTime() - prevActivityMs < 5000;
+
+      const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
+      const observed = recordSessionObservation(
+        state,
+        {
+          conversationId: convId,
+          workspaceRoot: info.workspaceRoot,
+          transcriptPath: info.transcriptPath,
+          lastUserInput: info.lastUserInput,
+          status: 'active',
+          branch,
+        },
+        now,
+      );
+      const holdRes = holdAutoQueuedBuildsForThread(
+        observed,
+        convId,
+        `Held: thread ${convId.slice(0, 8)} continued after this idea was generated; requires manual approval.`,
+        now,
+      );
+      nextState = holdRes.state;
+      heldQueuedIds = holdRes.heldIds;
+
+      if (!isRedundantActive || heldQueuedIds.length > 0) {
+        writeState(nextState, statePath);
+      }
+    }
+
+    let notifyRes = { notified: false, scanScheduled: false, ambientListening: false };
+    if (options.notify !== false) {
+      const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
+      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
+        event: 'pre-invocation',
+        conversationId: info.conversationId,
+        workspaceRoot: info.workspaceRoot,
+        transcriptPath: info.transcriptPath,
+        active: true,
+        triggerScan: config.harvester?.autoScanWhileActive !== false,
+      });
+    }
+
+    const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
+    let spawnedScan = false;
+    if (
+      !daemonOwnsAmbient &&
+      !notifyRes.scanScheduled &&
+      options.allowSpawn !== false &&
+      shouldSpawnBackgroundScan(nextState, config, env, now.getTime(), {
+        trigger: 'active',
+        readKeychainImpl: options.readKeychainImpl,
+        workspaceRoot: info.workspaceRoot,
+      })
+    ) {
+      const spawnFn = options.spawnFn || spawn;
+      const args = [CLI_SCRIPT, 'scan', '--quiet'];
+      if (info.workspaceRoot) args.push('--workspace', info.workspaceRoot);
+      if (options.statePath) args.push('--state', options.statePath);
+      if (options.userConfigPath) args.push('--config', options.userConfigPath);
+      try {
+        const child = spawnFn(process.execPath, args, {
+          detached: true,
+          stdio: 'ignore',
+          env,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+        spawnedScan = true;
+      } catch {
+        spawnedScan = false;
+      }
+    }
+
+    return {
+      stdout: {},
+      spawnedScan,
+      daemonScanScheduled: notifyRes.scanScheduled,
+      heldQueuedIds,
+    };
+  }
+
   if (ev === 'stop' || ev === 'subagent-stop' || ev === 'subagentstop') {
     if (headless || info.isSubagent) {
       return { stdout: { decision: 'allow' }, spawnedScan: false };
     }
 
+    const stillActive =
+      info.fullyIdle === false && !ABNORMAL_STOP_REASONS.has(info.terminationReason);
     let nextState = state;
-    if (info.conversationId || info.workspaceRoot || info.transcriptPath) {
-      nextState = recordSessionObservation(state, {
-        conversationId: info.conversationId || `session_${now.getTime()}`,
-        workspaceRoot: info.workspaceRoot,
-        transcriptPath: info.transcriptPath,
-        lastUserInput: info.lastUserInput || '',
-      });
+    const hasRealStopContext = Boolean(
+      info.transcriptPath || (info.workspaceRoot && findGitRootFast(info.workspaceRoot)),
+    );
+    if (!info.hadInvalidConversationId && (info.conversationId || hasRealStopContext)) {
+      const convId = info.conversationId || `session_${now.getTime()}`;
+      const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
+      nextState = recordSessionObservation(
+        state,
+        {
+          conversationId: convId,
+          workspaceRoot: info.workspaceRoot,
+          transcriptPath: info.transcriptPath,
+          lastUserInput: info.lastUserInput || '',
+          status: stillActive ? 'active' : 'idle',
+          branch,
+        },
+        now,
+      );
+      if (stillActive) {
+        nextState = holdAutoQueuedBuildsForThread(
+          nextState,
+          convId,
+          `Held: conversation thread ${convId.slice(0, 8)} is still active.`,
+          now,
+        ).state;
+      }
       writeState(nextState, statePath);
     }
 
@@ -371,6 +555,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         conversationId: info.conversationId,
         workspaceRoot: info.workspaceRoot,
         transcriptPath: info.transcriptPath,
+        active: stillActive,
         triggerScan: Boolean(config.harvester?.autoScanOnStop),
       });
     }

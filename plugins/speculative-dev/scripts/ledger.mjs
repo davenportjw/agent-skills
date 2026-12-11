@@ -771,6 +771,7 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const concurrentSlotsRemaining = Math.max(0, maxConcurrentBuilds - runningBuilds);
   const tokenCap = Number(cap.dailyTokenEstimateCap ?? 400000);
   const scanCooldownMinutes = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15));
+  const threadQuietMinutes = Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5));
   const tokensUsed = Number(usage.tokensUsed || 0);
   const ideatorTokensUsed = Number(usage.ideatorTokensUsed || 0);
   const decisionTokensUsed = Number(usage.decisionTokensUsed || 0);
@@ -809,20 +810,173 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     tokensWasted: Number(usage.tokensWasted || 0),
     maxDiffLines: Number(cap.maxDiffLines ?? 250),
     scanCooldownMinutes,
+    threadQuietMinutes,
     builderModel: cap.builderModel || 'flash',
   };
 }
 
-export function recordSessionObservation(state, session) {
-  const existing = state.sessions.filter((s) => s.conversationId !== session.conversationId);
+export function isSafeConversationId(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 160) return false;
+  if (s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0') || /\s/.test(s)) {
+    return false;
+  }
+  return true;
+}
+
+export function sessionIdsMatch(a, b) {
+  const sa = String(a || '').trim();
+  const sb = String(b || '').trim();
+  if (!sa || !sb) return false;
+  if (sa === sb) return true;
+  if (sa.length >= 8 && sb.length >= 8) {
+    return sa.startsWith(sb) || sb.startsWith(sa);
+  }
+  return false;
+}
+
+export function proposalLinksToConversation(proposal, conversationId) {
+  if (!proposal || !conversationId) return false;
+  if (sessionIdsMatch(proposal.conversationId, conversationId)) return true;
+  if (sessionIdsMatch(proposal.sourceSessionId, conversationId)) return true;
+  if (Array.isArray(proposal.linkedConversationIds)) {
+    for (const cid of proposal.linkedConversationIds) {
+      if (sessionIdsMatch(cid, conversationId)) return true;
+    }
+  }
+  if (Array.isArray(proposal.linkedSessionIds)) {
+    for (const sid of proposal.linkedSessionIds) {
+      if (sessionIdsMatch(sid, conversationId)) return true;
+    }
+  }
+  return false;
+}
+
+export function recordSessionObservation(state, session, now = new Date()) {
+  if (!session || !isSafeConversationId(session.conversationId)) {
+    return state;
+  }
+  const convId = String(session.conversationId).trim();
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowIso = Number.isFinite(nowDate.getTime()) ? nowDate.toISOString() : new Date().toISOString();
+  const prevList = Array.isArray(state.sessions) ? state.sessions : [];
+  const prev = prevList.find((s) => s && s.conversationId === convId);
+  const existing = prevList.filter((s) => s && s.conversationId !== convId);
+
+  const status =
+    session.status === 'active' || session.status === 'idle' ? session.status : 'idle';
+  const prevStatus = prev?.status === 'active' ? 'active' : 'idle';
+  const prevUserInput = String(prev?.lastUserInput || '').trim();
+  const nextUserInputRaw =
+    session.lastUserInput !== undefined
+      ? String(session.lastUserInput || '').slice(0, 240)
+      : String(prev?.lastUserInput || '').slice(0, 240);
+  const nextUserInputTrimmed = nextUserInputRaw.trim();
+
+  const prevTurnSeq =
+    Number.isInteger(prev?.turnSeq) && prev.turnSeq >= 1 ? prev.turnSeq : prev ? 1 : 0;
+  let turnSeq = prevTurnSeq;
+  if (!prev) {
+    turnSeq = 1;
+  } else {
+    const idleToActive = prevStatus !== 'active' && status === 'active';
+    const inputChanged =
+      Boolean(nextUserInputTrimmed) &&
+      nextUserInputTrimmed !== prevUserInput &&
+      (Boolean(prevUserInput) || status === 'active');
+    if (idleToActive || inputChanged) {
+      turnSeq = prevTurnSeq + 1;
+    }
+  }
+
+  const transcriptPath = session.transcriptPath || prev?.transcriptPath || '';
+  let transcriptMtimeMs = Number(prev?.transcriptMtimeMs || 0);
+  if (Number.isFinite(Number(session.transcriptMtimeMs)) && Number(session.transcriptMtimeMs) > 0) {
+    transcriptMtimeMs = Math.max(transcriptMtimeMs, Number(session.transcriptMtimeMs));
+  } else if (transcriptPath) {
+    try {
+      const st = fs.statSync(transcriptPath);
+      if (st.isFile() && Number.isFinite(st.mtimeMs)) {
+        transcriptMtimeMs = Math.max(transcriptMtimeMs, st.mtimeMs);
+      }
+    } catch {
+      // ignore missing/unreadable transcript
+    }
+  }
+
+  const branch =
+    typeof session.branch === 'string'
+      ? session.branch.trim()
+      : String(prev?.branch || '').trim();
+
+  const rawWorkspace =
+    typeof session.workspaceRoot === 'string' && !session.workspaceRoot.includes('\0')
+      ? session.workspaceRoot.trim()
+      : '';
+
   existing.push({
-    conversationId: session.conversationId,
-    workspaceRoot: session.workspaceRoot || '',
-    transcriptPath: session.transcriptPath || '',
-    lastUserInput: String(session.lastUserInput || '').slice(0, 240),
-    observedAt: new Date().toISOString(),
+    conversationId: convId,
+    workspaceRoot: rawWorkspace || prev?.workspaceRoot || '',
+    transcriptPath,
+    lastUserInput: nextUserInputRaw,
+    status,
+    startedAt: prev?.startedAt || nowIso,
+    lastActivityAt: nowIso,
+    stoppedAt: status === 'active' ? null : nowIso,
+    observedAt: nowIso,
+    turnSeq,
+    transcriptMtimeMs,
+    branch,
   });
   return { ...state, sessions: existing.slice(-50) };
+}
+
+/**
+ * Immediately moves any `status === 'queued' && queue?.priority === 'auto'` proposals
+ * linked to `conversationId` back to `proposed` with `heldByActiveThread` + `threadContinued`.
+ * Never touches `queue.priority === 'manual'` items.
+ */
+export function holdAutoQueuedBuildsForThread(state, conversationId, reason = '', now = new Date()) {
+  if (!state || !Array.isArray(state.proposals) || !conversationId) {
+    return { state, heldIds: [] };
+  }
+  const nowIso = (now instanceof Date ? now : new Date(now)).toISOString();
+  const shortId = String(conversationId).trim().slice(0, 8);
+  const holdReason =
+    reason || `Held: thread ${shortId} continued after this idea was generated; requires manual approval.`;
+  const heldIds = [];
+  let changed = false;
+  const nextProposals = state.proposals.map((p) => {
+    if (
+      !p ||
+      p.status !== 'queued' ||
+      p.queue?.priority !== 'auto' ||
+      !proposalLinksToConversation(p, conversationId)
+    ) {
+      return p;
+    }
+    changed = true;
+    heldIds.push(p.id);
+    const updated = {
+      ...p,
+      status: 'proposed',
+      updatedAt: nowIso,
+      gate: {
+        ...(p.gate || {}),
+        action: 'propose',
+        autoEligible: true,
+        heldByActiveThread: true,
+        threadContinued: true,
+        heldThreadIds: [String(conversationId).trim()],
+        heldMatchType: 'session',
+        reason: holdReason,
+      },
+    };
+    delete updated.queue;
+    return updated;
+  });
+  if (!changed) return { state, heldIds };
+  return { state: { ...state, proposals: nextProposals }, heldIds };
 }
 
 const TERMINAL_PROPOSAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
@@ -928,6 +1082,57 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
     if (existing) {
       const preserveScored =
         !item.decision && existing.decision && existing.decisionStatus === 'scored';
+      // Preserve earliest thread cursors so re-harvesting an older turn's idea never
+      // erases proof that the source thread kept going after the idea was created.
+      const mergedTurnSeq =
+        Number.isFinite(Number(existing.sourceThreadTurnSeq)) && Number(existing.sourceThreadTurnSeq) > 0
+          ? Math.round(Number(existing.sourceThreadTurnSeq))
+          : Number.isFinite(Number(item.sourceThreadTurnSeq)) && Number(item.sourceThreadTurnSeq) > 0
+            ? Math.round(Number(item.sourceThreadTurnSeq))
+            : 0;
+      const mergedEvaluatedAt = existing.sourceThreadEvaluatedAt || item.sourceThreadEvaluatedAt || '';
+      const mergedMtimeMs =
+        Number.isFinite(Number(existing.sourceThreadMtimeMs)) && Number(existing.sourceThreadMtimeMs) > 0
+          ? Number(existing.sourceThreadMtimeMs)
+          : Number.isFinite(Number(item.sourceThreadMtimeMs)) && Number(item.sourceThreadMtimeMs) > 0
+            ? Number(item.sourceThreadMtimeMs)
+            : 0;
+      let mergedCursors = null;
+      if (
+        (existing.sourceThreadCursors && typeof existing.sourceThreadCursors === 'object') ||
+        (item.sourceThreadCursors && typeof item.sourceThreadCursors === 'object')
+      ) {
+        mergedCursors = {
+          ...(item.sourceThreadCursors && typeof item.sourceThreadCursors === 'object'
+            ? item.sourceThreadCursors
+            : {}),
+          ...(existing.sourceThreadCursors && typeof existing.sourceThreadCursors === 'object'
+            ? existing.sourceThreadCursors
+            : {}),
+        };
+      }
+      let nextGate = preserveScored ? existing.gate : item.gate || existing.gate;
+      if (existing.gate?.threadContinued === true && nextGate?.action !== 'drop') {
+        nextGate = {
+          ...(nextGate || {}),
+          action: 'propose',
+          autoEligible: Boolean(nextGate?.autoEligible ?? existing.gate?.autoEligible ?? true),
+          heldByActiveThread: true,
+          threadContinued: true,
+          heldThreadIds:
+            Array.isArray(nextGate?.heldThreadIds) && nextGate.heldThreadIds.length > 0
+              ? nextGate.heldThreadIds
+              : Array.isArray(existing.gate?.heldThreadIds)
+                ? existing.gate.heldThreadIds
+                : [],
+          heldMatchType: nextGate?.heldMatchType || existing.gate?.heldMatchType || 'session',
+          reason:
+            nextGate?.threadContinued && nextGate?.reason
+              ? nextGate.reason
+              : existing.gate?.reason ||
+                'Held: source conversation thread continued after this idea was generated; requires manual approval.',
+        };
+      }
       merged = {
         ...existing,
         title: item.title,
@@ -939,8 +1144,30 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         ...(item.technicalNotes ? { technicalNotes: item.technicalNotes } : {}),
         ...(item.rationale ? { rationale: item.rationale } : {}),
         ...(item.implementationSketch ? { implementationSketch: item.implementationSketch } : {}),
+        ...(item.conversationId ? { conversationId: item.conversationId } : {}),
+        ...(item.sourceSessionId ? { sourceSessionId: item.sourceSessionId } : {}),
         ...(Array.isArray(item.linkedSessionIds) && item.linkedSessionIds.length > 0
           ? { linkedSessionIds: item.linkedSessionIds }
+          : {}),
+        ...(Array.isArray(item.linkedConversationIds) && item.linkedConversationIds.length > 0
+          ? { linkedConversationIds: item.linkedConversationIds }
+          : {}),
+        ...(mergedTurnSeq > 0 ? { sourceThreadTurnSeq: mergedTurnSeq } : {}),
+        ...(mergedEvaluatedAt ? { sourceThreadEvaluatedAt: mergedEvaluatedAt } : {}),
+        ...(mergedMtimeMs > 0 ? { sourceThreadMtimeMs: mergedMtimeMs } : {}),
+        ...(mergedCursors ? { sourceThreadCursors: mergedCursors } : {}),
+        ...(Number.isFinite(Number(existing.sourceTurnNumber)) && Number(existing.sourceTurnNumber) > 0
+          ? { sourceTurnNumber: Math.round(Number(existing.sourceTurnNumber)) }
+          : Number.isFinite(Number(item.sourceTurnNumber)) && Number(item.sourceTurnNumber) > 0
+            ? { sourceTurnNumber: Math.round(Number(item.sourceTurnNumber)) }
+            : {}),
+        ...(Number.isFinite(Number(item.sourceTranscriptUserTurns)) && Number(item.sourceTranscriptUserTurns) > 0
+          ? { sourceTranscriptUserTurns: Math.round(Number(item.sourceTranscriptUserTurns)) }
+          : Number.isFinite(Number(existing.sourceTranscriptUserTurns)) && Number(existing.sourceTranscriptUserTurns) > 0
+            ? { sourceTranscriptUserTurns: Math.round(Number(existing.sourceTranscriptUserTurns)) }
+            : {}),
+        ...(existing.sourceTurnSuperseded === true || item.sourceTurnSuperseded === true
+          ? { sourceTurnSuperseded: true }
           : {}),
         ...(item.branchContext ? { branchContext: item.branchContext } : {}),
         ...(item.backlogItemId ? { backlogItemId: item.backlogItemId } : {}),
@@ -963,7 +1190,7 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           ? existing.decisionStatus
           : item.decisionStatus || existing.decisionStatus,
         decisionError: preserveScored ? '' : item.decisionError || '',
-        gate: preserveScored ? existing.gate : item.gate || existing.gate,
+        gate: nextGate,
         updatedAt: nowIso,
       };
       if (item.angle && !item.branchContext) {
@@ -1976,6 +2203,17 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     Number(state.lastScanSessionsCount || 0),
     linkedSessionIds.size,
   );
+  const nowMsForView = (options.now instanceof Date ? options.now : new Date()).getTime();
+  const activeThreadStaleMinutes = Math.max(
+    1,
+    Number(config.harvester?.activeThreadStaleMinutes ?? 10),
+  );
+  const activeThreadStaleMs = activeThreadStaleMinutes * 60_000;
+  const activeThreadsCount = (Array.isArray(state.sessions) ? state.sessions : []).filter((s) => {
+    if (!s || s.status !== 'active' || !isSafeConversationId(s.conversationId)) return false;
+    const ts = Date.parse(s.lastActivityAt || s.observedAt || '');
+    return Number.isFinite(ts) && nowMsForView - ts <= activeThreadStaleMs && nowMsForView - ts >= -60_000;
+  }).length;
   const policy = {
     minProposeConfidence: Number(config.decisions?.minProposeConfidence ?? 0.45),
     minAutoConfidence: Number(config.decisions?.minAutoConfidence ?? 0.78),
@@ -1985,6 +2223,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
     maxConcurrentBuilds: budget.maxConcurrentBuilds,
     scanCooldownMinutes: Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15)),
+    threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),
+    activeThreadStaleMinutes,
+    autoScanWhileActive: config.harvester?.autoScanWhileActive !== false,
     ambientPollIntervalSec: Math.max(
       1,
       Math.round(Number(options.ambient?.pollIntervalMs ?? config.harvester?.ambientPollIntervalMs ?? 20_000) / 1000),
@@ -2125,6 +2366,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     staleProposals,
     resolvedProposals,
     sessionsTracked,
+    activeThreadsCount,
     droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,
     ideator: {
       enabled: config.ideator?.enabled !== false,

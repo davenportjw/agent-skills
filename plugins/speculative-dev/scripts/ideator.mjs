@@ -676,7 +676,16 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
   }
   if (repoByLower.size === 0) return [];
 
-  const validSessionIds = new Set((snapshot?.sessions || []).map((s) => s.shortId));
+  const validSessionIds = new Set();
+  const fullConversationIdByShort = new Map();
+  for (const s of snapshot?.sessions || []) {
+    if (s?.shortId) {
+      validSessionIds.add(s.shortId);
+      if (s.conversationId) {
+        fullConversationIdByShort.set(s.shortId, String(s.conversationId).trim());
+      }
+    }
+  }
   const excludeFingerprints = new Set(
     options.excludeFingerprints instanceof Set
       ? options.excludeFingerprints
@@ -725,6 +734,17 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
           ),
         ).slice(0, 4)
       : [];
+    const linkedConversationIds = Array.from(
+      new Set(
+        linkedSessionIds
+          .map((sid) => fullConversationIdByShort.get(sid) || '')
+          .filter(Boolean),
+      ),
+    );
+    const primaryConversationId =
+      (linkedSessionIds[0] ? fullConversationIdByShort.get(linkedSessionIds[0]) : '') ||
+      linkedSessionIds[0] ||
+      '';
 
     const validBranches = new Set();
     if (repoCtx.currentBranch && repoCtx.currentBranch !== 'HEAD') {
@@ -764,7 +784,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       title,
       category: angleToCategory(angle),
       sourceKind: angleToSourceKind(angle),
-      conversationId: linkedSessionIds[0] || '',
+      conversationId: primaryConversationId,
       repoPath: repoCtx.repoPath,
       repoName: repoCtx.repoName,
       files,
@@ -779,6 +799,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       rationale,
       implementationSketch,
       linkedSessionIds,
+      linkedConversationIds,
       branchContext,
       activeBranches: (repoCtx.activeBranches || []).map((b) => b.name),
     });

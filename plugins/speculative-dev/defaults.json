@@ -42,6 +42,9 @@
     "lookbackHours": 72,
     "scanCooldownMinutes": 15,
     "autoScanOnStop": true,
+    "autoScanWhileActive": true,
+    "threadQuietMinutes": 5,
+    "activeThreadStaleMinutes": 10,
     "ambientEnabled": true,
     "ambientPollIntervalMs": 20000
   },

@@ -8,7 +8,7 @@ description: Scans recent coding sessions and repo TODOs for grounded next steps
 **Speculative Dev** applies CPU branch prediction to coding agents: it harvests recent IDE (`~/.gemini/antigravity/brain`) and CLI (`~/.gemini/antigravity-cli/brain`) sessions, active git branch/worktree diffs, and optional watched-project ambient knowledge (smart planning docs + open `- [ ]` checklists, `AGENTS.md`/`DESIGN.md`/`RATERS.md` project laws, `.cross-reviews` non-blocking debt, cross-repo shipped milestones, and read-only `.ast-graph/ast.db` blast radius, targeted tests, untested hubs & intent drift), synthesizes grounded ideas via **`gemini-4-hydrogen`** (`POST /v1beta/interactions`, `store: false`, secret-scrubbed), scores every candidate with **`gemini-decision-1`**, and enforces strict worktree isolation plus a Silent Flush verification gate.
 
 - **Default mode (`propose`)**: Ranks proposals and waits for human input before creating any branch.
-- **Opt-in mode (`auto-budget`)**: Automatically builds high-confidence, low-review-tax branches inside isolated `<repo>/.worktrees/spec-<slug>` worktrees up to daily caps, and auto-throttles if empirical hit rate drops below the floor.
+- **Opt-in mode (`auto-budget`)**: Automatically builds high-confidence, low-review-tax branches inside isolated `<repo>/.worktrees/spec-<slug>` worktrees up to daily caps, and auto-throttles if empirical hit rate drops below the floor. Speculation always runs while conversations are active (`PreInvocation` + live brain polling), while automatic pre-building holds ideas directly tied to an active, settling (`threadQuietMinutes`, default `5`m), or continuing thread (if the thread keeps going, earlier-turn ideas stay held for manual approval even across later scans, while unrelated ideas and manual `build` approvals proceed normally).
 
 ## 1. Quick Side-Pane Shortcut
 
@@ -94,8 +94,8 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth c
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Tune concurrency, daily safety caps & ambient scan timer (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --builds 8 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --max-diff 250
+# Tune concurrency, daily safety caps, ambient scan timer & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --builds 8 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --thread-quiet 5 --max-diff 250
 
 # Manage setup preferences and auto-distilled Taste Memory rules
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs prefs show

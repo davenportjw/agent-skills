@@ -207,13 +207,19 @@ function printStatus(view) {
       const tax = p.decision ? ` tax=${p.decision.reviewTax.toFixed(2)}` : '';
       const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
       const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
+      const heldTag =
+        p.status === 'proposed' && p.gate?.heldByActiveThread
+          ? p.gate.threadContinued
+            ? ' [held: thread continued]'
+            : ' [held: active thread]'
+          : '';
       const sizeTag = `[${inferIdeaSize(p)}]`;
       const statusLabel =
         p.status === 'queued'
           ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}`
           : p.status;
       lines.push(
-        `  ${p.id}  [${statusLabel}] ${sizeTag}${rateTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
+        `  ${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
       );
       if (p.challengeNote) {
         lines.push(`    Challenge: ${p.challengeNote}`);
@@ -351,7 +357,7 @@ function usageText() {
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
     '  budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timer',
-    '         [--decisions N] [--ideator N] [--tokens N] [--max-diff N] [--interval M] [--no-drain]',
+    '         [--decisions N] [--ideator N] [--tokens N] [--max-diff N] [--interval M] [--thread-quiet M] [--no-drain]',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
@@ -728,6 +734,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
     if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
+    if (flags['thread-quiet'] !== undefined) patch.threadQuietMinutes = flags['thread-quiet'];
     if (flags.model !== undefined) patch.builderModel = flags.model;
 
     if (Object.keys(patch).length === 0) {

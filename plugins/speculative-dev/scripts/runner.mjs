@@ -42,10 +42,14 @@ import {
   expandTildePath,
   findGitRootFast,
   harvestCandidates,
+  hasUserTurnFast,
   inspectRepoContext,
   isNonBuildableUiShortcut,
   makeCandidate,
+  parseTranscriptFile,
+  readNonDefaultGitBranchFast,
   resolvePrimaryRepoRoot,
+  scanBrainActivity,
   slugify,
 } from './harvester.mjs';
 import {
@@ -83,6 +87,7 @@ import {
   resolveProposalOutcome,
   restoreStaleProposal,
   saveUserConfig,
+  sessionIdsMatch,
   setTasteMemoryRulePinned,
   updateBacklogItemInState,
   upsertProposals,
@@ -1232,6 +1237,19 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     }
     harvesterPatch.scanCooldownMinutes = Math.round(mins);
   }
+  if (
+    patch.threadQuietMinutes !== undefined &&
+    patch.threadQuietMinutes !== null &&
+    patch.threadQuietMinutes !== ''
+  ) {
+    const mins = Number(patch.threadQuietMinutes);
+    if (!Number.isFinite(mins) || mins < 0 || mins > 120) {
+      throw new Error(
+        `Invalid quiet window for threadQuietMinutes: ${patch.threadQuietMinutes} (expected 0..120 minutes)`,
+      );
+    }
+    harvesterPatch.threadQuietMinutes = Math.round(mins);
+  }
 
   saveUserConfig(
     {
@@ -2350,6 +2368,591 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
   });
 }
 
+const DEFAULT_BRANCH_NAMES = new Set(['main', 'master', 'head']);
+const GENERIC_REPO_META_FILES = new Set([
+  'readme.md',
+  'agents.md',
+  'claude.md',
+  'package.json',
+  'status.md',
+  'roadmap.md',
+  'changelog.md',
+  'license',
+  'license.md',
+  '.gitignore',
+]);
+
+function parseTimeMsSafe(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function safeRealpathStr(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return '';
+  const resolved = path.resolve(targetPath.trim());
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function normalizeRepoPathForThread(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  const resolved = path.resolve(rawPath.trim());
+  const gitRoot = findGitRootFast(resolved) || resolved;
+  const primary = resolvePrimaryRepoRoot(gitRoot) || gitRoot;
+  return safeRealpathStr(primary);
+}
+
+function isDefaultBranchName(branch) {
+  const b = String(branch || '').trim().toLowerCase();
+  return !b || DEFAULT_BRANCH_NAMES.has(b);
+}
+
+function normalizeConcreteFilesForThread(files, repoPath = '') {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  const normRepo = repoPath ? safeRealpathStr(repoPath) : '';
+  const out = [];
+  const seen = new Set();
+  for (const raw of files) {
+    let s = String(raw || '').trim().replace(/\\/g, '/');
+    if (!s) continue;
+    if (path.isAbsolute(s)) {
+      if (!normRepo) continue;
+      const rel = path.relative(normRepo, safeRealpathStr(s)).replace(/\\/g, '/');
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      s = rel;
+    }
+    s = s.replace(/^\.\//, '').replace(/\/+/g, '/');
+    if (!s || s.startsWith('../') || s === '..') continue;
+    if (!s.includes('/') && GENERIC_REPO_META_FILES.has(s.toLowerCase())) continue;
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+/**
+ * Collects known conversation threads (active, settling within quiet window, and
+ * settled with turn/mtime cursors) from ledger sessions, snapshot sessions, and
+ * optional brain activity.
+ */
+export function collectActiveThreads(state = {}, config = {}, options = {}) {
+  const nowDate = options.now instanceof Date ? options.now : new Date();
+  const nowMs = nowDate.getTime();
+  const threadQuietMinutes = Math.max(0, Number(config?.harvester?.threadQuietMinutes ?? 5));
+  const quietWindowMs = threadQuietMinutes * 60_000;
+  const activeThreadStaleMinutes = Math.max(
+    1,
+    Number(config?.harvester?.activeThreadStaleMinutes ?? 10),
+  );
+  const activeStaleMs = activeThreadStaleMinutes * 60_000;
+
+  const ownBuilderConvIds = new Set();
+  for (const p of Array.isArray(state?.proposals) ? state.proposals : []) {
+    if (p?.build?.conversationId) ownBuilderConvIds.add(String(p.build.conversationId).trim());
+  }
+
+  const byId = new Map();
+  const upsert = (convIdRaw, patch = {}) => {
+    const convId = String(convIdRaw || '').trim();
+    if (!convId || ownBuilderConvIds.has(convId)) return;
+    const prev = byId.get(convId) || {
+      conversationId: convId,
+      shortId: convId.slice(0, 8),
+      status: 'idle',
+      isActive: false,
+      inQuietWindow: false,
+      hasHookTracking: false,
+      turnSeq: 0,
+      lastActivityMs: 0,
+      stoppedAtMs: 0,
+      transcriptPath: '',
+      transcriptMtimeMs: 0,
+      repoPath: '',
+      branch: '',
+      files: [],
+    };
+    const nextFiles = new Set([...(prev.files || []), ...(Array.isArray(patch.files) ? patch.files : [])]);
+    const nextBranch =
+      patch.branch && !isDefaultBranchName(patch.branch)
+        ? String(patch.branch).trim()
+        : prev.branch;
+    byId.set(convId, {
+      ...prev,
+      status: patch.status || prev.status,
+      hasHookTracking: Boolean(prev.hasHookTracking || patch.hasHookTracking),
+      turnSeq: Math.max(prev.turnSeq || 0, Number(patch.turnSeq || 0)),
+      lastActivityMs: Math.max(prev.lastActivityMs || 0, Number(patch.lastActivityMs || 0)),
+      stoppedAtMs:
+        patch.status === 'active'
+          ? 0
+          : Math.max(prev.stoppedAtMs || 0, Number(patch.stoppedAtMs || 0)),
+      transcriptPath: patch.transcriptPath || prev.transcriptPath,
+      transcriptMtimeMs: Math.max(prev.transcriptMtimeMs || 0, Number(patch.transcriptMtimeMs || 0)),
+      repoPath: prev.repoPath || patch.repoPath || '',
+      branch: nextBranch,
+      files: Array.from(nextFiles),
+    });
+  };
+
+  // 1. Persisted session observations from PreInvocation / Stop hooks
+  for (const s of Array.isArray(state?.sessions) ? state.sessions : []) {
+    if (!s || !s.conversationId) continue;
+    let liveMtimeMs = Number(s.transcriptMtimeMs || 0);
+    if (s.transcriptPath) {
+      try {
+        const st = fs.statSync(s.transcriptPath);
+        if (st.isFile() && Number.isFinite(st.mtimeMs)) {
+          liveMtimeMs = Math.max(liveMtimeMs, st.mtimeMs);
+        }
+      } catch {
+        // ignore missing transcript
+      }
+    }
+    const status = s.status === 'active' ? 'active' : 'idle';
+    const lastActivityMs = parseTimeMsSafe(
+      s.lastActivityAt || s.observedAt || s.stoppedAt || s.startedAt,
+    );
+    const stoppedAtMs =
+      status === 'active'
+        ? 0
+        : parseTimeMsSafe(s.stoppedAt || s.observedAt || s.lastActivityAt);
+    const rawBranch =
+      typeof s.branch === 'string' && !isDefaultBranchName(s.branch)
+        ? s.branch.trim()
+        : s.workspaceRoot
+          ? readNonDefaultGitBranchFast(s.workspaceRoot)
+          : '';
+    upsert(s.conversationId, {
+      status,
+      hasHookTracking: true,
+      turnSeq: Number.isInteger(s.turnSeq) && s.turnSeq > 0 ? s.turnSeq : 1,
+      lastActivityMs,
+      stoppedAtMs,
+      transcriptPath: s.transcriptPath || '',
+      transcriptMtimeMs: liveMtimeMs,
+      repoPath: normalizeRepoPathForThread(s.workspaceRoot),
+      branch: rawBranch,
+      files: Array.isArray(s.files) ? s.files : [],
+    });
+  }
+
+  // 2. Snapshot sessions (provides parsed files, repoPath, mtimeMs)
+  for (const ss of Array.isArray(options.snapshot?.sessions) ? options.snapshot.sessions : []) {
+    if (!ss || !ss.conversationId) continue;
+    const mtimeMs = Number(ss.mtimeMs || 0);
+    upsert(ss.conversationId, {
+      repoPath: normalizeRepoPathForThread(ss.repoPath),
+      transcriptMtimeMs: mtimeMs,
+      lastActivityMs: parseTimeMsSafe(ss.latestAt) || mtimeMs,
+      files: Array.isArray(ss.files) ? ss.files : [],
+    });
+  }
+
+  // 3. Optional brainActivity / transcripts scan (only scan disk when caller provided brainDir/dirs or scanBrain: true)
+  const shouldScanBrain =
+    options.scanBrain !== false &&
+    (options.scanBrain === true ||
+      options.brainDir !== undefined ||
+      options.brainDirs !== undefined);
+  const rawActivity = Array.isArray(options.brainActivity)
+    ? options.brainActivity
+    : Array.isArray(options.transcripts)
+      ? options.transcripts
+      : shouldScanBrain
+        ? scanBrainActivity({
+            brainDir: options.brainDir,
+            brainDirs: options.brainDirs,
+            trackedSessions: state?.sessions,
+            lookbackHours: config?.harvester?.lookbackHours,
+            nowMs,
+          })
+        : [];
+
+  for (const item of rawActivity) {
+    if (!item || !item.conversationId) continue;
+    if (ownBuilderConvIds.has(String(item.conversationId).trim())) continue;
+    const alreadyKnown = byId.has(String(item.conversationId).trim());
+    if (!alreadyKnown && item.transcriptPath && !hasUserTurnFast(item.transcriptPath)) {
+      continue;
+    }
+    let mtimeMs = Number(item.mtimeMs || 0);
+    if (!mtimeMs && item.transcriptPath) {
+      try {
+        const st = fs.statSync(item.transcriptPath);
+        if (st.isFile() && Number.isFinite(st.mtimeMs)) mtimeMs = st.mtimeMs;
+      } catch {
+        // ignore
+      }
+    }
+    upsert(item.conversationId, {
+      transcriptPath: item.transcriptPath || '',
+      transcriptMtimeMs: mtimeMs,
+      repoPath: normalizeRepoPathForThread(item.workspaceRoot),
+      branch: item.workspaceRoot ? readNonDefaultGitBranchFast(item.workspaceRoot) : '',
+    });
+  }
+
+  // 4. Finalize liveness flags and lazy-parse files for active/settling threads missing files
+  const threads = [];
+  for (const t of byId.values()) {
+    const isActive =
+      t.status === 'active' &&
+      t.lastActivityMs > 0 &&
+      nowMs - t.lastActivityMs <= activeStaleMs &&
+      nowMs - t.lastActivityMs >= -60_000;
+    const usableMtimeMs =
+      t.transcriptMtimeMs > 0 && t.transcriptMtimeMs <= nowMs + 5000 ? t.transcriptMtimeMs : 0;
+    const effectiveActivityMs = Math.max(t.lastActivityMs || 0, t.stoppedAtMs || 0, usableMtimeMs);
+    const inQuietWindow =
+      !isActive &&
+      quietWindowMs > 0 &&
+      effectiveActivityMs > 0 &&
+      nowMs - effectiveActivityMs >= -5000 &&
+      nowMs - effectiveActivityMs < quietWindowMs;
+
+    let repoPath = t.repoPath;
+    let files = t.files;
+    if ((isActive || inQuietWindow) && files.length === 0 && t.transcriptPath && fs.existsSync(t.transcriptPath)) {
+      try {
+        const parsed = parseTranscriptFile(t.transcriptPath);
+        if (parsed) {
+          if (!repoPath && Array.isArray(parsed.workspaceHints) && parsed.workspaceHints[0]) {
+            repoPath = normalizeRepoPathForThread(parsed.workspaceHints[0]);
+          }
+          if (Array.isArray(parsed.referencedFiles) && parsed.referencedFiles.length > 0) {
+            files = parsed.referencedFiles;
+          }
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+
+    threads.push({
+      ...t,
+      repoPath,
+      files: normalizeConcreteFilesForThread(files, repoPath),
+      isActive,
+      inQuietWindow,
+      effectiveActivityMs,
+      threadQuietMinutes,
+    });
+  }
+
+  return threads;
+}
+
+/**
+ * Matches a proposal against known threads by:
+ *   1. Session ID link (`conversationId`, `sourceSessionId`, `linkedSessionIds`, `linkedConversationIds`)
+ *   2. Same resolved repo + non-default `branchContext`
+ *   3. Same resolved repo + concrete non-meta file overlap
+ *
+ * Blocks automatic pre-building when any matched thread is active, within the quiet
+ * window, or continued after the proposal was evaluated.
+ */
+export function matchProposalToActiveThread(proposal, threads = [], options = {}) {
+  const empty = {
+    blocked: false,
+    matched: false,
+    threadContinued: false,
+    matchType: '',
+    threadIds: [],
+    matchedThreads: [],
+    reason: '',
+  };
+  if (!proposal) return empty;
+
+  // If the idea was harvested from an earlier transcript turn that already had subsequent
+  // user turns after it (e.g. scan cooldown suppressed scanning during Turn 1 and the thread
+  // moved on to Turn 2 before first harvest), immediately mark it as threadContinued so it
+  // stays held for manual approval instead of pre-building after Turn 2 settles.
+  const turnAlreadySuperseded =
+    proposal.sourceTurnSuperseded === true ||
+    (Number(proposal.sourceTurnNumber) > 0 &&
+      Number(proposal.sourceTranscriptUserTurns) > 0 &&
+      Number(proposal.sourceTurnNumber) < Number(proposal.sourceTranscriptUserTurns));
+  if (turnAlreadySuperseded) {
+    const cid = String(
+      proposal.conversationId ||
+        proposal.sourceSessionId ||
+        (Array.isArray(proposal.linkedConversationIds) ? proposal.linkedConversationIds[0] : '') ||
+        (Array.isArray(proposal.linkedSessionIds) ? proposal.linkedSessionIds[0] : '') ||
+        '',
+    ).trim();
+    const shortId = cid ? cid.slice(0, 8) : 'source';
+    return {
+      blocked: true,
+      matched: true,
+      threadContinued: true,
+      matchType: 'session',
+      threadIds: cid ? [cid] : [],
+      matchedThreads: [],
+      reason: `Held: thread ${shortId} continued in a later turn after this idea was raised; requires manual approval.`,
+    };
+  }
+
+  if (!Array.isArray(threads) || threads.length === 0) return empty;
+
+  const propIds = [];
+  if (proposal.conversationId) propIds.push(proposal.conversationId);
+  if (proposal.sourceSessionId) propIds.push(proposal.sourceSessionId);
+  if (Array.isArray(proposal.linkedConversationIds)) {
+    for (const id of proposal.linkedConversationIds) if (id) propIds.push(id);
+  }
+  if (Array.isArray(proposal.linkedSessionIds)) {
+    for (const id of proposal.linkedSessionIds) if (id) propIds.push(id);
+  }
+
+  const propRepo = normalizeRepoPathForThread(proposal.repoPath);
+  const propBranch = String(proposal.branchContext || '').trim();
+  const propHasFeatureBranch = !isDefaultBranchName(propBranch);
+  const propFiles = new Set(normalizeConcreteFilesForThread(proposal.files || [], propRepo));
+
+  const matchedThreads = [];
+  for (const t of threads) {
+    if (!t || !t.conversationId) continue;
+    let matchType = '';
+    for (const pid of propIds) {
+      if (sessionIdsMatch(pid, t.conversationId)) {
+        matchType = 'session';
+        break;
+      }
+    }
+    if (
+      !matchType &&
+      propRepo &&
+      t.repoPath &&
+      propRepo === t.repoPath &&
+      propHasFeatureBranch &&
+      t.branch &&
+      !isDefaultBranchName(t.branch) &&
+      propBranch === t.branch
+    ) {
+      matchType = 'branch';
+    }
+    if (!matchType && propRepo && t.repoPath && propRepo === t.repoPath && propFiles.size > 0) {
+      for (const tf of t.files || []) {
+        if (propFiles.has(tf)) {
+          matchType = 'files';
+          break;
+        }
+      }
+    }
+    if (matchType) {
+      matchedThreads.push({ thread: t, matchType });
+    }
+  }
+
+  if (matchedThreads.length === 0) return empty;
+
+  const cursors =
+    proposal.sourceThreadCursors && typeof proposal.sourceThreadCursors === 'object'
+      ? proposal.sourceThreadCursors
+      : null;
+  const evaluatedAtMs = parseTimeMsSafe(proposal.sourceThreadEvaluatedAt);
+  const quietMin = Math.max(
+    0,
+    Number(
+      options.config?.harvester?.threadQuietMinutes ??
+        matchedThreads[0].thread.threadQuietMinutes ??
+        5,
+    ),
+  );
+
+  const blocking = [];
+  for (const entry of matchedThreads) {
+    const { thread: t, matchType } = entry;
+    const cursor = cursors?.[t.conversationId] || null;
+    const canCompareScalar =
+      !cursor && (matchType === 'session' || propIds.length === 0);
+    const refTurnSeq = cursor
+      ? Number(cursor.turnSeq || 0)
+      : canCompareScalar
+        ? Number(proposal.sourceThreadTurnSeq || 0)
+        : 0;
+    const refMtimeMs = cursor
+      ? Number(cursor.transcriptMtimeMs || 0)
+      : canCompareScalar
+        ? Number(proposal.sourceThreadMtimeMs || 0)
+        : 0;
+
+    const seqContinued = refTurnSeq > 0 && t.turnSeq > 0 && t.turnSeq > refTurnSeq;
+    let mtimeContinued = false;
+    if (refMtimeMs > 0 && t.transcriptMtimeMs > refMtimeMs + 1000) {
+      if (refTurnSeq > 0 && t.turnSeq > 0 && t.turnSeq === refTurnSeq && t.hasHookTracking) {
+        // Same turn finishing its final assistant write before Stop is NOT a continuation;
+        // transcript growth AFTER Stop (without a hook bumping turnSeq) IS a continuation.
+        if (t.status === 'idle' && t.stoppedAtMs > 0 && t.transcriptMtimeMs > t.stoppedAtMs + 2000) {
+          mtimeContinued = true;
+        }
+      } else {
+        mtimeContinued = true;
+      }
+    }
+    const branchOrFileContinued =
+      !cursor &&
+      matchType !== 'session' &&
+      evaluatedAtMs > 0 &&
+      t.effectiveActivityMs > evaluatedAtMs + 1000 &&
+      (t.isActive || t.inQuietWindow);
+    const isContinued = Boolean(seqContinued || mtimeContinued || branchOrFileContinued);
+
+    if (isContinued || t.isActive || t.inQuietWindow) {
+      blocking.push({
+        thread: t,
+        matchType,
+        isContinued,
+        isActive: t.isActive,
+        inQuietWindow: t.inQuietWindow,
+      });
+    }
+  }
+
+  if (blocking.length === 0) {
+    const primaryMatch =
+      matchedThreads.find((m) => m.matchType === 'session') || matchedThreads[0];
+    return {
+      blocked: false,
+      matched: true,
+      threadContinued: false,
+      matchType: primaryMatch.matchType,
+      threadIds: [],
+      matchedThreads,
+      reason: '',
+    };
+  }
+
+  const matchRank = (mt) => (mt === 'session' ? 3 : mt === 'branch' ? 2 : 1);
+  const blockRank = (b) => (b.isContinued ? 3 : b.isActive ? 2 : 1);
+  blocking.sort((a, b) => {
+    const bd = blockRank(b) - blockRank(a);
+    if (bd !== 0) return bd;
+    return matchRank(b.matchType) - matchRank(a.matchType);
+  });
+
+  const top = blocking[0];
+  const shortId = top.thread.shortId || top.thread.conversationId.slice(0, 8);
+  const threadContinued = blocking.some((b) => b.isContinued);
+  let reason;
+  if (top.isContinued) {
+    reason = `Held: thread ${shortId} continued after this idea was generated; requires manual approval.`;
+  } else if (top.isActive) {
+    reason = `Held: conversation thread ${shortId} is currently active.`;
+  } else {
+    reason = `Held: waiting for thread ${shortId} to settle (${quietMin}m quiet window) in case it keeps going.`;
+  }
+
+  return {
+    blocked: true,
+    matched: true,
+    threadContinued,
+    matchType: top.matchType,
+    threadIds: Array.from(new Set(blocking.map((b) => b.thread.conversationId))),
+    matchedThreads,
+    reason,
+  };
+}
+
+/**
+ * Live Antigravity RPC backup: if `ANTIGRAVITY_LS_ADDRESS` & `ANTIGRAVITY_CSRF_TOKEN`
+ * are present, checks `ConversationService/GetConversation` for linked conversation IDs
+ * and blocks auto-build if any linked thread is not `RUN_STATE_IDLE`.
+ */
+export async function checkProposalThreadsLiveRunState(proposal, threads = [], options = {}) {
+  const empty = {
+    blocked: false,
+    threadContinued: false,
+    matchType: '',
+    threadIds: [],
+    reason: '',
+  };
+  if (!proposal) return empty;
+  const env = options.env || process.env;
+  if (!String(env.ANTIGRAVITY_LS_ADDRESS || '').trim() || !String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim()) {
+    return empty;
+  }
+
+  const candidateIds = new Set();
+  const addIfResolved = (rawId) => {
+    const id = String(rawId || '').trim();
+    if (!id) return;
+    if (id.length === 8 && Array.isArray(threads)) {
+      const full = threads.find((t) => sessionIdsMatch(id, t.conversationId));
+      if (full?.conversationId) {
+        candidateIds.add(full.conversationId);
+        return;
+      }
+    }
+    candidateIds.add(id);
+  };
+  if (proposal.conversationId) addIfResolved(proposal.conversationId);
+  if (proposal.sourceSessionId) addIfResolved(proposal.sourceSessionId);
+  if (Array.isArray(proposal.linkedConversationIds)) {
+    for (const id of proposal.linkedConversationIds) addIfResolved(id);
+  }
+  if (candidateIds.size === 0 && Array.isArray(proposal.linkedSessionIds)) {
+    for (const id of proposal.linkedSessionIds) addIfResolved(id);
+  }
+
+  let checked = 0;
+  for (const cid of candidateIds) {
+    if (checked >= 3) break;
+    checked += 1;
+    const res = await checkConversationRunState(cid, options);
+    if (res.ok && res.runState && res.runState !== 'RUN_STATE_IDLE') {
+      return {
+        blocked: true,
+        threadContinued: false,
+        matchType: 'session',
+        threadIds: [cid],
+        reason: `Held: conversation thread ${cid.slice(0, 8)} is currently running (${res.runState}).`,
+      };
+    }
+  }
+  return empty;
+}
+
+function stampProposalThreadCursors(candidate, threads = [], now = new Date()) {
+  if (!candidate || !Array.isArray(threads) || threads.length === 0) return candidate;
+  if (Number(candidate.sourceThreadTurnSeq) > 0 || Number(candidate.sourceThreadMtimeMs) > 0) {
+    return candidate.sourceThreadEvaluatedAt
+      ? candidate
+      : { ...candidate, sourceThreadEvaluatedAt: now.toISOString() };
+  }
+  const match = matchProposalToActiveThread(candidate, threads, { now });
+  if (!match.matchedThreads || match.matchedThreads.length === 0) return candidate;
+
+  const primary =
+    match.matchedThreads.find((m) => m.matchType === 'session')?.thread ||
+    match.matchedThreads[0].thread;
+  const sourceThreadCursors = {};
+  for (const { thread: t } of match.matchedThreads) {
+    sourceThreadCursors[t.conversationId] = {
+      turnSeq: t.turnSeq || 0,
+      transcriptMtimeMs: t.transcriptMtimeMs || 0,
+    };
+  }
+  const hasExplicitSeq = Number(candidate.sourceThreadTurnSeq) > 0;
+  const hasExplicitMtime = Number(candidate.sourceThreadMtimeMs) > 0;
+  return {
+    ...candidate,
+    ...(!hasExplicitSeq && primary.turnSeq > 0 ? { sourceThreadTurnSeq: primary.turnSeq } : {}),
+    sourceThreadEvaluatedAt: candidate.sourceThreadEvaluatedAt || now.toISOString(),
+    ...(!hasExplicitMtime && primary.transcriptMtimeMs > 0
+      ? { sourceThreadMtimeMs: primary.transcriptMtimeMs }
+      : {}),
+    ...(!hasExplicitSeq && !hasExplicitMtime ? { sourceThreadCursors } : {}),
+  };
+}
+
 /**
  * Launches queued proposals in priority order (manual FIFO first, then auto-budget overflow)
  * while both concurrent build slots and daily build/token caps allow.
@@ -2390,6 +2993,61 @@ export async function drainBuildQueue(options = {}) {
         unqueueSpeculativeBuild(next.id, { statePath, userConfigPath, defaultsPath, now: options.now, env: options.env });
         skipped.push({ id: next.id, reason: 'Unqueued auto-build candidate (rating or ignored repo).' });
         continue;
+      }
+
+      // Hold auto-queued items linked to an active, settling, or continuing conversation thread.
+      // Manual queue approvals (`priority !== 'auto'`) are NEVER blocked.
+      if (next.queue?.priority === 'auto') {
+        const threads = collectActiveThreads(state, config, {
+          now: options.now,
+          snapshot: options.snapshot,
+          transcripts: options.transcripts,
+          brainActivity: options.brainActivity,
+          brainDir: options.brainDir,
+          brainDirs: options.brainDirs,
+          scanBrain: options.scanBrain,
+        });
+        const match = matchProposalToActiveThread(next, threads, { config, now: options.now });
+        const hold = match.blocked
+          ? match
+          : await checkProposalThreadsLiveRunState(next, threads, options);
+        if (hold.blocked) {
+          await withStateMutationLock(statePath, () => {
+            const latest = loadSyncedStateAndConfig({
+              statePath,
+              userConfigPath,
+              defaultsPath,
+              now: options.now,
+            });
+            const idx = latest.state.proposals.findIndex(
+              (p) => p.id === next.id && p.status === 'queued',
+            );
+            if (idx !== -1) {
+              const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+              const nextProposals = [...latest.state.proposals];
+              const updated = {
+                ...nextProposals[idx],
+                status: 'proposed',
+                updatedAt: nowIso,
+                gate: {
+                  ...(nextProposals[idx].gate || {}),
+                  action: 'propose',
+                  autoEligible: true,
+                  heldByActiveThread: true,
+                  threadContinued: Boolean(hold.threadContinued),
+                  heldThreadIds: hold.threadIds || [],
+                  heldMatchType: hold.matchType || 'session',
+                  reason: hold.reason,
+                },
+              };
+              delete updated.queue;
+              nextProposals[idx] = updated;
+              writeState({ ...latest.state, proposals: nextProposals }, statePath);
+            }
+          });
+          skipped.push({ id: next.id, reason: hold.reason, heldByActiveThread: true });
+          continue;
+        }
       }
 
       const res = await launchSpeculativeBuild(next.id, {
@@ -2566,7 +3224,180 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       now,
     });
     drained = drainRes.launched;
-    if (drained.length > 0) changed = true;
+    if (drained.length > 0 || (drainRes.skipped || []).some((s) => s.heldByActiveThread)) {
+      changed = true;
+    }
+  }
+
+  // Promote deferred `auto-budget` proposals once their conversation thread settles quietly
+  // (without continuing). If the thread continued instead, mark `threadContinued = true`.
+  const promoted = [];
+  if (options.promoteDeferred !== false) {
+    const afterDrain = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    if (afterDrain.state.mode === 'auto-budget') {
+      const ignoreRepos = afterDrain.config.preferences?.ignoreRepos || [];
+      const deferred = afterDrain.state.proposals.filter(
+        (p) =>
+          p.status === 'proposed' &&
+          p.gate?.heldByActiveThread === true &&
+          !p.gate?.threadContinued &&
+          p.rating !== 'down' &&
+          !isRepoIgnored(p, ignoreRepos) &&
+          p.repoPath,
+      );
+      if (deferred.length > 0) {
+        const threads = collectActiveThreads(afterDrain.state, afterDrain.config, {
+          now,
+          snapshot: options.snapshot,
+          transcripts: options.transcripts,
+          brainActivity: options.brainActivity,
+          brainDir: options.brainDir,
+          brainDirs: options.brainDirs,
+          scanBrain: options.scanBrain,
+        });
+        for (const prop of deferred) {
+          const match = matchProposalToActiveThread(prop, threads, {
+            config: afterDrain.config,
+            now,
+          });
+          const hold = match.blocked
+            ? match
+            : await checkProposalThreadsLiveRunState(prop, threads, options);
+          if (hold.blocked) {
+            if (hold.threadContinued) {
+              await withStateMutationLock(statePath, () => {
+                const latest = loadSyncedStateAndConfig({
+                  statePath,
+                  userConfigPath,
+                  defaultsPath,
+                  now,
+                });
+                const idx = latest.state.proposals.findIndex(
+                  (p) => p.id === prop.id && p.status === 'proposed',
+                );
+                if (idx !== -1 && !latest.state.proposals[idx].gate?.threadContinued) {
+                  const nextProposals = [...latest.state.proposals];
+                  nextProposals[idx] = {
+                    ...nextProposals[idx],
+                    updatedAt: now.toISOString(),
+                    gate: {
+                      ...(nextProposals[idx].gate || {}),
+                      action: 'propose',
+                      autoEligible: true,
+                      heldByActiveThread: true,
+                      threadContinued: true,
+                      heldThreadIds: hold.threadIds || nextProposals[idx].gate?.heldThreadIds || [],
+                      heldMatchType:
+                        hold.matchType || nextProposals[idx].gate?.heldMatchType || 'session',
+                      reason: hold.reason,
+                    },
+                  };
+                  writeState({ ...latest.state, proposals: nextProposals }, statePath);
+                  changed = true;
+                }
+              });
+            }
+            continue;
+          }
+
+          const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+          const liveProp = latest.state.proposals.find(
+            (p) => p.id === prop.id && p.status === 'proposed',
+          );
+          if (
+            !liveProp ||
+            liveProp.rating === 'down' ||
+            isRepoIgnored(liveProp, latest.config.preferences?.ignoreRepos || [])
+          ) {
+            continue;
+          }
+          const curBudget = getBudgetSnapshot(latest.state, latest.config);
+          const reEval = liveProp.decision
+            ? evaluateBranchPrediction(liveProp.decision, {
+                mode: 'auto-budget',
+                decisionsConfig: latest.config.decisions,
+                calibrationConfig: latest.config.calibration,
+                stats: latest.state.stats,
+                userRating: liveProp.rating || null,
+                ideaSize: normalizeIdeaSize(liveProp.ideaSize) || '',
+                budgetRemaining: {
+                  builds: curBudget.buildsRemaining,
+                  tokens: curBudget.tokensRemaining,
+                },
+              })
+            : liveProp.gate?.autoEligible === true &&
+                curBudget.buildsRemaining > 0 &&
+                curBudget.tokensRemaining > 0
+              ? {
+                  ...(liveProp.gate || {}),
+                  action: 'auto_build',
+                  reason: 'Thread settled quietly; promoted to auto-build.',
+                }
+              : null;
+          if (!reEval || reEval.action !== 'auto_build') {
+            continue;
+          }
+
+          await withStateMutationLock(statePath, () => {
+            const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+            const idx = fresh.state.proposals.findIndex(
+              (p) => p.id === prop.id && p.status === 'proposed',
+            );
+            if (idx !== -1) {
+              const cleanedGate = { ...reEval };
+              delete cleanedGate.heldByActiveThread;
+              delete cleanedGate.threadContinued;
+              delete cleanedGate.heldThreadIds;
+              delete cleanedGate.heldMatchType;
+              const nextProposals = [...fresh.state.proposals];
+              nextProposals[idx] = {
+                ...nextProposals[idx],
+                updatedAt: now.toISOString(),
+                gate: cleanedGate,
+              };
+              writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+            }
+          });
+
+          if (curBudget.concurrentSlotsRemaining > 0) {
+            const launch = await launchSpeculativeBuild(prop.id, {
+              ...options,
+              statePath,
+              userConfigPath,
+              defaultsPath,
+              force: false,
+              enqueueIfBusy: true,
+              queuePriority: 'auto',
+              now,
+            });
+            if (launch.ok) {
+              promoted.push(launch);
+              if (!launch.queued) drained.push(launch);
+              changed = true;
+            }
+          } else {
+            const existingAutoQueued = latest.state.proposals.filter(
+              (p) => p.status === 'queued' && p.queue?.priority === 'auto',
+            ).length;
+            if (existingAutoQueued < MAX_AUTO_QUEUED_BUILDS) {
+              const enq = enqueueSpeculativeBuild(prop.id, {
+                statePath,
+                userConfigPath,
+                defaultsPath,
+                priority: 'auto',
+                reason: `Thread settled quietly; all ${curBudget.maxConcurrentBuilds} concurrent build slots in use.`,
+                env: options.env,
+                now,
+              });
+              if (enq.ok) {
+                promoted.push(enq);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   const final = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
@@ -2575,6 +3406,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     checkedCount,
     verified,
     drained,
+    promoted,
     changed,
     state: final.state,
     config: final.config,
@@ -3199,6 +4031,8 @@ export async function runSpeculativeScan(options = {}) {
   }
 
   let candidates;
+  let builtSnapshot = null;
+  let discoveredTranscripts = null;
   const scannedSessionIds = new Set(state.sessions.map((s) => s.conversationId).filter(Boolean));
   if (Array.isArray(options.candidates)) {
     candidates = options.candidates;
@@ -3244,6 +4078,7 @@ export async function runSpeculativeScan(options = {}) {
         focusRepos: prefs.focusRepos,
         ignoreRepos: prefs.ignoreRepos,
       });
+      builtSnapshot = snapshot;
       snapshotBuilt = true;
       for (const s of snapshot.sessions || []) {
         if (s?.conversationId) scannedSessionIds.add(s.conversationId);
@@ -3372,6 +4207,7 @@ export async function runSpeculativeScan(options = {}) {
 
       if (!snapshotBuilt) {
         if (Array.isArray(options.transcripts)) {
+          discoveredTranscripts = options.transcripts;
           for (const t of options.transcripts) {
             if (t?.conversationId) scannedSessionIds.add(t.conversationId);
           }
@@ -3383,6 +4219,7 @@ export async function runSpeculativeScan(options = {}) {
             lookbackHours: config.harvester?.lookbackHours,
             maxSessions: config.harvester?.maxSessionsPerScan,
           });
+          discoveredTranscripts = discovered;
           for (const d of discovered) {
             if (d?.conversationId) scannedSessionIds.add(d.conversationId);
           }
@@ -3653,6 +4490,14 @@ export async function runSpeculativeScan(options = {}) {
   const lawsCacheByRepo = new Map();
   const astEnabled = config.ambientContext?.astGraph !== false;
   const lawsEnabled = config.ambientContext?.projectLaws !== false;
+  const scanThreads = collectActiveThreads(state, config, {
+    now,
+    snapshot: builtSnapshot,
+    transcripts: discoveredTranscripts,
+    brainDir: options.brainDir,
+    brainDirs: options.brainDirs,
+    scanBrain: builtSnapshot ? false : undefined,
+  });
 
   for (const rawCandidate of candidates) {
     const existing = existingByFingerprint.get(rawCandidate.fingerprint);
@@ -3764,6 +4609,44 @@ export async function runSpeculativeScan(options = {}) {
       }
     }
 
+    if (existing) {
+      candidate = {
+        ...candidate,
+        ...(Number(existing.sourceThreadTurnSeq) > 0
+          ? { sourceThreadTurnSeq: existing.sourceThreadTurnSeq }
+          : {}),
+        ...(existing.sourceThreadEvaluatedAt
+          ? { sourceThreadEvaluatedAt: existing.sourceThreadEvaluatedAt }
+          : {}),
+        ...(Number(existing.sourceThreadMtimeMs) > 0
+          ? { sourceThreadMtimeMs: existing.sourceThreadMtimeMs }
+          : {}),
+        ...(existing.sourceThreadCursors && typeof existing.sourceThreadCursors === 'object'
+          ? { sourceThreadCursors: existing.sourceThreadCursors }
+          : {}),
+      };
+    }
+    candidate = stampProposalThreadCursors(candidate, scanThreads, now);
+    let activeThreadHold;
+    if (existing?.gate?.threadContinued === true) {
+      activeThreadHold = {
+        blocked: true,
+        matched: true,
+        threadContinued: true,
+        matchType: existing.gate.heldMatchType || 'session',
+        threadIds: Array.isArray(existing.gate.heldThreadIds) ? existing.gate.heldThreadIds : [],
+        reason:
+          existing.gate.reason ||
+          'Held: source conversation thread continued after this idea was generated; requires manual approval.',
+      };
+    } else {
+      const threadMatch = matchProposalToActiveThread(candidate, scanThreads, { config, now });
+      activeThreadHold =
+        threadMatch.blocked || mode !== 'auto-budget'
+          ? threadMatch
+          : await checkProposalThreadsLiveRunState(candidate, scanThreads, options);
+    }
+
     const gate = evaluateBranchPrediction(decision, {
       mode,
       decisionsConfig: config.decisions,
@@ -3772,6 +4655,7 @@ export async function runSpeculativeScan(options = {}) {
       userRating: existing?.rating || null,
       ideaSize: normalizeIdeaSize(candidate.ideaSize) || normalizeIdeaSize(existing?.ideaSize) || '',
       budgetRemaining: { builds: buildsRemaining, tokens: tokensRemaining },
+      activeThreadHold,
     });
 
     scoredCandidates.push({
@@ -3978,6 +4862,15 @@ export async function runSpeculativeScan(options = {}) {
   const autoQueued = [];
   let drainedCount = 0;
 
+  const freshThreads = collectActiveThreads(state, latest.config, {
+    now,
+    snapshot: builtSnapshot,
+    transcripts: discoveredTranscripts,
+    brainDir: options.brainDir,
+    brainDirs: options.brainDirs,
+    scanBrain: builtSnapshot ? false : undefined,
+  });
+
   // Always drain previously queued builds first (manual approvals ahead of auto-budget overflow)
   // whenever slots and daily budget allow, unless autoBuild is explicitly disabled.
   if (options.autoBuild !== false && options.drainQueue !== false) {
@@ -3988,10 +4881,15 @@ export async function runSpeculativeScan(options = {}) {
       dispatchConversation: options.dispatchConversation,
       fetchImpl: options.fetchImpl,
       readKeychainImpl: options.readKeychainImpl,
+      snapshot: builtSnapshot,
+      transcripts: discoveredTranscripts,
+      brainDir: options.brainDir,
+      brainDirs: options.brainDirs,
+      scanBrain: builtSnapshot ? false : undefined,
       env: options.env,
       now,
     });
-    if (drainRes.launchedCount > 0) {
+    if (drainRes.launchedCount > 0 || (drainRes.skipped || []).some((s) => s.heldByActiveThread)) {
       drainedCount = drainRes.launchedCount;
       for (const item of drainRes.launched) autoBuilt.push(item);
       state = drainRes.state;
@@ -4013,10 +4911,54 @@ export async function runSpeculativeScan(options = {}) {
         p.rating !== 'down' &&
         !isRepoIgnored(p, latestIgnoreRepos) &&
         p.gate?.action === 'auto_build' &&
+        !p.gate?.threadContinued &&
         p.repoPath,
     );
+    let heldAnyInLoop = false;
     for (const proposal of eligible) {
       if (remainingDaily <= 0 || remainingTokens <= 0) break;
+
+      const threadMatch = matchProposalToActiveThread(proposal, freshThreads, {
+        config: latest.config,
+        now,
+      });
+      const hold = threadMatch.blocked
+        ? threadMatch
+        : await checkProposalThreadsLiveRunState(proposal, freshThreads, options);
+      if (hold.blocked) {
+        await withStateMutationLock(statePath, () => {
+          const curLoaded = loadSyncedStateAndConfig({
+            statePath,
+            userConfigPath,
+            defaultsPath: options.defaultsPath,
+            now,
+          });
+          const idx = curLoaded.state.proposals.findIndex(
+            (p) => p.id === proposal.id && p.status === 'proposed',
+          );
+          if (idx !== -1) {
+            const nextProposals = [...curLoaded.state.proposals];
+            nextProposals[idx] = {
+              ...nextProposals[idx],
+              updatedAt: now.toISOString(),
+              gate: {
+                ...(nextProposals[idx].gate || {}),
+                action: 'propose',
+                autoEligible: true,
+                heldByActiveThread: true,
+                threadContinued: Boolean(hold.threadContinued),
+                heldThreadIds: hold.threadIds || [],
+                heldMatchType: hold.matchType || 'session',
+                reason: hold.reason,
+              },
+            };
+            writeState({ ...curLoaded.state, proposals: nextProposals }, statePath);
+          }
+        });
+        heldAnyInLoop = true;
+        continue;
+      }
+
       if (remainingSlots > 0) {
         const launch = await launchSpeculativeBuild(proposal.id, {
           statePath,
@@ -4051,7 +4993,7 @@ export async function runSpeculativeScan(options = {}) {
         }
       }
     }
-    if (autoBuilt.length > 0 || autoQueued.length > 0) {
+    if (autoBuilt.length > 0 || autoQueued.length > 0 || heldAnyInLoop) {
       state = readState(statePath, now);
     }
   }
