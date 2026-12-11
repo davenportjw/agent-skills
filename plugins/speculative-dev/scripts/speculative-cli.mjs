@@ -36,6 +36,7 @@ import {
   DEFAULT_GET_KEY_URL,
   DEFAULT_KEYCHAIN_SERVICE,
   deleteKeychainSecret,
+  inferIdeaSize,
   resolveDecisionsAuth,
   verifyDecisionsConnection,
   writeKeychainSecret,
@@ -180,9 +181,13 @@ function printStatus(view) {
       const tax = p.decision ? ` tax=${p.decision.reviewTax.toFixed(2)}` : '';
       const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
       const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
+      const sizeTag = `[${inferIdeaSize(p)}]`;
       lines.push(
-        `  ${p.id}  [${p.status}]${rateTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
+        `  ${p.id}  [${p.status}] ${sizeTag}${rateTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
       );
+      if (p.challengeNote) {
+        lines.push(`    Challenge: ${p.challengeNote}`);
+      }
       if (p.impactSummary) {
         lines.push(`    Impact: ${p.impactSummary}`);
       }
@@ -192,7 +197,8 @@ function printStatus(view) {
     lines.push('');
     lines.push('Stale ideas to review:');
     for (const p of view.staleProposals) {
-      lines.push(`  ${p.id}  [stale]  ${p.title}`);
+      const sizeTag = `[${inferIdeaSize(p)}]`;
+      lines.push(`  ${p.id}  [stale] ${sizeTag}  ${p.title}`);
       if (p.staleReason) {
         lines.push(`    Why stale: ${p.staleReason}`);
       }

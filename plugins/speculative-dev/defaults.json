@@ -16,9 +16,9 @@
     "enabled": true,
     "model": "gemini-4-hydrogen",
     "baseUrl": "https://generativelanguage.googleapis.com/v1beta/interactions",
-    "thinkingLevel": "low",
-    "timeoutMs": 35000,
-    "maxIdeasPerScan": 3,
+    "thinkingLevel": "medium",
+    "timeoutMs": 45000,
+    "maxIdeasPerScan": 4,
     "maxSessionsContext": 8
   },
   "budget": {

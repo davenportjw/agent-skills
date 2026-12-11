@@ -16,6 +16,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeIdeaSize } from './decisions-client.mjs';
 
 export const DEFAULT_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
 export const DEFAULT_CLI_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
@@ -1085,6 +1086,11 @@ export function makeCandidate(input) {
     .update(`${input.repoPath || ''}|${normalizeKey(input.title)}`)
     .digest('hex')
     .slice(0, 14);
+  const ideaSize = normalizeIdeaSize(input.ideaSize);
+  const challengeNote =
+    typeof input.challengeNote === 'string'
+      ? input.challengeNote.replace(/\s+/g, ' ').trim().slice(0, 260)
+      : '';
   return {
     id: `spec_${fingerprint.slice(0, 8)}`,
     slug,
@@ -1100,6 +1106,8 @@ export function makeCandidate(input) {
     testHint: input.testHint || '',
     recentCommits: Array.isArray(input.recentCommits) ? input.recentCommits.slice(0, 5) : [],
     ...(input.angle ? { angle: input.angle } : {}),
+    ...(ideaSize ? { ideaSize } : {}),
+    ...(challengeNote ? { challengeNote } : {}),
     ...(input.impactSummary ? { impactSummary: input.impactSummary } : {}),
     ...(input.technicalNotes ? { technicalNotes: input.technicalNotes } : {}),
     ...(input.rationale ? { rationale: input.rationale } : {}),

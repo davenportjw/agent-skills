@@ -11,7 +11,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
-import { computeEmpiricalPrior, resolveDecisionsAuth } from './decisions-client.mjs';
+import {
+  IDEA_SIZE_CATALOG,
+  VALID_IDEA_SIZES,
+  computeEmpiricalPrior,
+  inferIdeaSize,
+  normalizeIdeaSize,
+  resolveDecisionsAuth,
+} from './decisions-client.mjs';
+
+export { IDEA_SIZE_CATALOG, VALID_IDEA_SIZES, inferIdeaSize, normalizeIdeaSize };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,6 +31,8 @@ export const DEFAULT_STATE_PATH = path.join(DEFAULT_CONFIG_DIR, 'speculative-dev
 export const DEFAULT_USER_CONFIG_PATH = path.join(DEFAULT_CONFIG_DIR, 'speculative-dev.json');
 
 export const IMPACT_FOCUS_OPTIONS = [
+  { id: 'new_features', label: 'Net-new features & capabilities' },
+  { id: 'bold_bets', label: 'Bold bets & adversarial challenges' },
   { id: 'edge_case_tests', label: 'Regression & edge-case tests' },
   { id: 'reliability_guards', label: 'Bug & reliability guards' },
   { id: 'perf_checks', label: 'Performance & frame-budget checks' },
@@ -314,6 +325,7 @@ export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new 
   const priorityNum = Number(raw.priority);
   const priority = priorityNum === 1 || priorityNum === 3 ? priorityNum : 2;
   const status = VALID_BACKLOG_STATUSES.has(raw.status) ? raw.status : 'todo';
+  const ideaSize = normalizeIdeaSize(raw.ideaSize || raw.size);
   return {
     id,
     key,
@@ -327,6 +339,7 @@ export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new 
       : [],
     dependsOn: deps,
     priority,
+    ...(ideaSize ? { ideaSize } : {}),
     status,
     pinned: Boolean(raw.pinned),
     source: VALID_BACKLOG_SOURCES.has(raw.source) ? raw.source : 'doc',
@@ -862,6 +875,8 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         title: item.title,
         evidence: item.evidence,
         ...(item.angle ? { angle: item.angle } : {}),
+        ...(normalizeIdeaSize(item.ideaSize) ? { ideaSize: normalizeIdeaSize(item.ideaSize) } : {}),
+        ...(item.challengeNote ? { challengeNote: item.challengeNote } : {}),
         ...(item.impactSummary ? { impactSummary: item.impactSummary } : {}),
         ...(item.technicalNotes ? { technicalNotes: item.technicalNotes } : {}),
         ...(item.rationale ? { rationale: item.rationale } : {}),
@@ -1124,6 +1139,7 @@ export function rateProposalInState(state, proposalId, rating, options = {}) {
           title: prev.title,
           repoName: prev.repoName || '',
           angle: prev.angle || prev.sourceKind || '',
+          ideaSize: normalizeIdeaSize(prev.ideaSize) || inferIdeaSize(prev),
           impactSummary: String(prev.impactSummary || prev.rationale || '').slice(0, 140),
           rating: normalizedRating,
           note,
@@ -1728,6 +1744,7 @@ export function buildFeedbackSummary(state, config = {}) {
       title: r.title,
       repoName: r.repoName || '',
       angle: r.angle || '',
+      ideaSize: normalizeIdeaSize(r.ideaSize) || '',
       note: r.note || '',
     }));
   const recentDownvoted = ratings
@@ -1738,14 +1755,22 @@ export function buildFeedbackSummary(state, config = {}) {
       title: r.title,
       repoName: r.repoName || '',
       angle: r.angle || '',
+      ideaSize: normalizeIdeaSize(r.ideaSize) || '',
       note: r.note || '',
     }));
   const anglePreferences = {};
+  const sizePreferences = {};
   for (const r of ratings) {
     const key = r.angle || 'other';
     if (!anglePreferences[key]) anglePreferences[key] = { up: 0, down: 0 };
     if (r.rating === 'up') anglePreferences[key].up += 1;
     else if (r.rating === 'down') anglePreferences[key].down += 1;
+    const sizeKey = normalizeIdeaSize(r.ideaSize);
+    if (sizeKey) {
+      if (!sizePreferences[sizeKey]) sizePreferences[sizeKey] = { up: 0, down: 0 };
+      if (r.rating === 'up') sizePreferences[sizeKey].up += 1;
+      else if (r.rating === 'down') sizePreferences[sizeKey].down += 1;
+    }
   }
   const preferences = normalizePreferences(config?.preferences || {});
   const mem = normalizeTasteMemory(state.tasteMemory, 0);
@@ -1765,6 +1790,7 @@ export function buildFeedbackSummary(state, config = {}) {
     recentUpvoted,
     recentDownvoted,
     anglePreferences,
+    sizePreferences,
     preferences,
     tasteRules,
     signalCounter: mem.signalCounter,
@@ -1893,6 +1919,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       impactFocus: IMPACT_FOCUS_OPTIONS,
       avoidWork: AVOID_WORK_OPTIONS,
     },
+    ideaSizeCatalog: IDEA_SIZE_CATALOG,
     tasteMemory: {
       enabled: config.memory?.enabled !== false,
       rules: mem.rules,

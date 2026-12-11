@@ -406,6 +406,11 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /id="tab-how-it-works"/);
     assert.match(html, /id="how-it-works-pane"/);
     assert.match(html, /id="score-guide-panel"/);
+    assert.match(html, /Idea size \(rough scope\)/);
+    assert.match(html, /id="size-filter-bar"/);
+    assert.match(html, /data-size-filter="XL"/);
+    assert.match(html, /card-challenge/);
+    assert.match(html, /bold feature/);
     assert.match(html, /Review tax \(0–3\)/);
     assert.match(html, /id="btn-clear-proposals"/);
     assert.match(html, /id="btn-clear-proposals-settings"/);

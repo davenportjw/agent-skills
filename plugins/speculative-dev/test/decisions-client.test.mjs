@@ -7,6 +7,7 @@ import {
   computeEmpiricalPrior,
   deleteKeychainSecret,
   evaluateBranchPrediction,
+  inferIdeaSize,
   parseDecisionResponse,
   readKeychainSecret,
   readKeychainSecretCached,
@@ -864,4 +865,65 @@ test('Setup preferences and learned Taste Memory rules feed Decisions prompt and
   assert.match(backlogReq.input[0].text, /AST targeted test command: npx --no -- vitest run tests\/throwing\.test\.ts/);
   assert.match(backlogReq.input[0].text, /Project laws reminder:/);
   assert.equal(backlogReq.input[0].text.includes('AIzaSyLawSecretLeak1234567890'), false);
+});
+
+test('ideaSize and challengeNote flow into Decisions prompt and L/XL ideas never auto-build', () => {
+  const bigCand = {
+    ...SAMPLE_CANDIDATE,
+    title: 'Build interactive scenario simulator for speculative branches',
+    angle: 'bold_feature',
+    ideaSize: 'XL',
+    challengeNote: 'Static text proposals hide UX tradeoffs until after code is written.',
+  };
+  const req = buildDecisionRequest(bigCand, {
+    preferences: { impactFocus: ['new_features', 'bold_bets'] },
+    sizePreferences: { XL: { up: 2, down: 0 }, S: { up: 0, down: 3 } },
+  });
+  assert.match(req.input[0].text, /Estimated idea size: XL \(Big bet \/ epic/);
+  assert.match(req.input[0].text, /Adversarial challenge: Static text proposals hide UX tradeoffs/);
+  assert.match(req.input[1].text, /Net-new features & capabilities/);
+  assert.match(req.input[1].text, /Bold bets & adversarial challenges/);
+  assert.match(req.input[1].text, /Idea size preferences: XL \(2 up \/ 0 down\), S \(0 up \/ 3 down\)/);
+
+  const highDecision = { pAdopt: 0.94, lane: 'auto_build', reviewTax: 0.5 };
+  const heldL = evaluateBranchPrediction(highDecision, {
+    mode: 'auto-budget',
+    ideaSize: 'L',
+    budgetRemaining: { builds: 2, tokens: 100000 },
+  });
+  assert.equal(heldL.action, 'propose');
+  assert.match(heldL.reason, /Size L idea held for human review/);
+
+  const heldXL = evaluateBranchPrediction(highDecision, {
+    mode: 'auto-budget',
+    ideaSize: 'XL',
+    budgetRemaining: { builds: 2, tokens: 100000 },
+  });
+  assert.equal(heldXL.action, 'propose');
+  assert.match(heldXL.reason, /Size XL idea held for human review/);
+
+  const allowedS = evaluateBranchPrediction(highDecision, {
+    mode: 'auto-budget',
+    ideaSize: 'S',
+    budgetRemaining: { builds: 2, tokens: 100000 },
+  });
+  assert.equal(allowedS.action, 'auto_build');
+
+  // Roadmap priority (unblocksCount) must not inflate implementation size to L
+  const smallUnblocker = {
+    sourceKind: 'backlog',
+    angle: 'roadmap_unblocked',
+    unblocksCount: 3,
+    files: ['scripts/config.mjs'],
+    decision: { reviewTax: 0.3 },
+  };
+  assert.equal(inferIdeaSize(smallUnblocker), 'S');
+  const heavyUnblocker = {
+    sourceKind: 'backlog',
+    angle: 'roadmap_unblocked',
+    unblocksCount: 1,
+    files: ['scripts/a.mjs'],
+    decision: { reviewTax: 2.0 },
+  };
+  assert.equal(inferIdeaSize(heavyUnblocker), 'L');
 });

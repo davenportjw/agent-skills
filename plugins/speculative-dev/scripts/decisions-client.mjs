@@ -29,20 +29,85 @@ export const DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS = 3000;
 const MAX_KEYCHAIN_CACHE_ENTRIES = 64;
 const keychainCache = new Map();
 
+export const IDEA_SIZE_CATALOG = [
+  {
+    id: 'S',
+    label: 'Quick win',
+    scope: '<150 lines · 1–2 files',
+    detail: 'Isolated guard, targeted test, or crisp ergonomics fix; eligible for Auto-build.',
+  },
+  {
+    id: 'M',
+    label: 'Focused slice',
+    scope: '~150–400 lines · multi-file',
+    detail: 'Scoped feature slice, workflow upgrade, or module refactor; auto-builds only when tax & diff cap permit.',
+  },
+  {
+    id: 'L',
+    label: 'Feature / subsystem',
+    scope: '~400–1k+ lines · new capability',
+    detail: 'Substantial net-new feature, cross-module design, or adversarial rethink; propose-only.',
+  },
+  {
+    id: 'XL',
+    label: 'Big bet / epic',
+    scope: 'Multi-branch · architectural or orthogonal shift',
+    detail: 'Ambitious product bet, paradigm shift, or multi-stage roadmap initiative; propose-only.',
+  },
+];
+
+export const VALID_IDEA_SIZES = new Set(IDEA_SIZE_CATALOG.map((s) => s.id));
+const IDEA_SIZE_BY_ID = new Map(IDEA_SIZE_CATALOG.map((s) => [s.id, s]));
+
+export function normalizeIdeaSize(raw, fallback = '') {
+  const s = String(raw || '')
+    .trim()
+    .toUpperCase();
+  if (VALID_IDEA_SIZES.has(s)) return s;
+  if (s === 'SMALL' || s === 'XS' || s === 'TINY') return 'S';
+  if (s === 'MEDIUM' || s === 'MED') return 'M';
+  if (s === 'LARGE' || s === 'BIG') return 'L';
+  if (s === 'EXTRA_LARGE' || s === 'EXTRA-LARGE' || s === 'EPIC' || s === 'XXL') return 'XL';
+  return VALID_IDEA_SIZES.has(fallback) ? fallback : '';
+}
+
+export function getIdeaSizeMeta(size) {
+  const norm = normalizeIdeaSize(size);
+  return norm ? IDEA_SIZE_BY_ID.get(norm) || null : null;
+}
+
+export function inferIdeaSize(item = {}) {
+  const explicit = normalizeIdeaSize(item?.ideaSize);
+  if (explicit) return explicit;
+  const angle = String(item?.angle || '').trim();
+  if (angle === 'bold_feature' || angle === 'adversarial_challenge') return 'L';
+  const tax = Number(item?.decision?.reviewTax);
+  if (Number.isFinite(tax)) {
+    if (tax >= 2.4) return 'XL';
+    if (tax >= 1.75) return 'L';
+    if (tax >= 1.15) return 'M';
+    return 'S';
+  }
+  const filesCount = Array.isArray(item?.files) ? item.files.length : 0;
+  if (filesCount >= 5) return 'L';
+  if (filesCount >= 3 || angle === 'cross_session_pattern' || angle === 'creative_leverage') return 'M';
+  return 'S';
+}
+
 export const REVIEW_TAX_RUBRIC = [
   'Trivial triage under 1 minute: isolated fix or test with deterministic pass/fail proof.',
   'Light review of 2 to 5 minutes: focused single-module diff under 120 lines.',
   'Moderate review of 5 to 15 minutes: multi-file logic change with meaningful design choices.',
-  'Heavy review over 15 minutes: cross-cutting refactor, risky behavior change, or high merge conflict chance.',
+  'Heavy review over 15 minutes: cross-cutting feature, architectural bet, or high design/merge scope.',
 ];
 
 export const EXECUTION_LANE_CRITERIA = {
   auto_build:
-    'Small, self-contained next step (under 250 lines) with explicit user intent in recent conversation or TODOs and a clear automated test or verification gate.',
+    'Small (S), self-contained next step (under 250 lines) with clear intent and an automated test or verification gate.',
   propose_only:
-    'Plausible next step worth showing to the developer, but involves product/design choices, multi-file tradeoffs, or medium ambiguity where human input should come before writing code.',
+    'Valuable M/L/XL net-new feature, orthogonal product bet, adversarial blind-spot challenge, or multi-file design tradeoff worth surfacing for human review before writing code.',
   skip:
-    'Noise, already completed, speculative guesswork with weak evidence, or high review tax with low expected value.',
+    'Noise, already completed, generic ungrounded fluff, or low-leverage busywork (cosmetic renames, trivial boilerplate).',
 };
 
 function isSafeKeychainIdentifier(value, { allowEmpty = false } = {}) {
@@ -492,12 +557,16 @@ export function resolveDecisionsAuth(config = {}, env = process.env, options = {
  * Builds the exact `/v1beta/decisions` request payload for one candidate branch.
  */
 export function buildDecisionRequest(candidate, historySummary = {}, model = DEFAULT_DECISIONS_MODEL) {
+  const ideaSize = normalizeIdeaSize(candidate.ideaSize);
+  const sizeMeta = ideaSize ? getIdeaSizeMeta(ideaSize) : null;
   const repoContext = [
     `Repository: ${candidate.repoName || candidate.repoPath || 'unknown'}`,
     `Candidate title: ${candidate.title}`,
     `Category: ${candidate.category || 'follow_up'}`,
     `Source signal: ${candidate.sourceKind || 'conversation'}`,
     candidate.angle ? `Synthesis angle: ${candidate.angle}` : '',
+    sizeMeta ? `Estimated idea size: ${sizeMeta.id} (${sizeMeta.label}, ${sizeMeta.scope})` : '',
+    candidate.challengeNote ? `Adversarial challenge: ${candidate.challengeNote}` : '',
     candidate.branchContext ? `Branch context: ${candidate.branchContext}` : '',
     candidate.activeBranches?.length
       ? `Active repo branches: ${candidate.activeBranches.slice(0, 6).join(', ')}`
@@ -550,12 +619,12 @@ export function buildDecisionRequest(candidate, historySummary = {}, model = DEF
       worth_speculating: {
         type: 'noul',
         instructions:
-          'Is this candidate branch a genuine, high-signal next step that the developer is likely to adopt rather than discard?',
+          'Is this candidate idea a genuine, high-signal proposal that the developer is likely to value or pursue rather than dismiss as noise?',
         criteria: {
           true_description:
-            'Directly grounded in an unresolved request, deferred task, active branch momentum/edge-case hardening, an unblocked roadmap/backlog deliverable, an untested high fan-in AST hub, unresolved review debt, or a concrete cross-session/cross-repo pattern backed by real files and tests.',
+            'Directly grounded in the repository and active direction: an unresolved request, active branch momentum, an unblocked roadmap deliverable, an untested high fan-in AST hub, unresolved review debt, a cross-session/cross-repo pattern, OR a substantive M/L/XL net-new feature, orthogonal product capability, or sharp adversarial challenge exposing a real blind spot or architectural ceiling.',
           false_description:
-            'Already done, vague brainstorm, non-code git ops (push/commit), low-priority busywork, or likely to annoy the developer as review noise.',
+            'Already done, generic platitude ungrounded in the repo, non-code git ops (push/commit), low-leverage busywork (cosmetic renames, trivial boilerplate tests), or likely to annoy the developer as review noise.',
         },
       },
       execution_lane: {
@@ -595,6 +664,8 @@ function scrubFeedbackText(text) {
 }
 
 const PREF_LABELS = {
+  new_features: 'Net-new features & capabilities',
+  bold_bets: 'Bold bets & adversarial challenges',
   edge_case_tests: 'Regression & edge-case tests',
   reliability_guards: 'Bug & reliability guards',
   perf_checks: 'Performance & frame-budget checks',
@@ -625,6 +696,12 @@ function buildFeedbackBlock(historySummary = {}) {
       ? Object.entries(historySummary.anglePreferences)
           .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
           .slice(0, 5)
+      : [];
+  const sizePrefs =
+    historySummary.sizePreferences && typeof historySummary.sizePreferences === 'object'
+      ? Object.entries(historySummary.sizePreferences)
+          .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
+          .slice(0, 4)
       : [];
   const prefs = historySummary.preferences || {};
   const tasteRules = Array.isArray(historySummary.tasteRules)
@@ -692,6 +769,11 @@ function buildFeedbackBlock(historySummary = {}) {
   if (anglePrefs.length > 0) {
     lines.push(
       `Angle preferences: ${anglePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}.`,
+    );
+  }
+  if (sizePrefs.length > 0) {
+    lines.push(
+      `Idea size preferences: ${sizePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}.`,
     );
   }
   if (recentUpvoted.length > 0) {
@@ -1055,7 +1137,10 @@ export function evaluateBranchPrediction(decision, context = {}) {
     };
   }
 
+  const ideaSize = normalizeIdeaSize(context.ideaSize);
+  const isLargeIdea = ideaSize === 'L' || ideaSize === 'XL';
   const autoEligible =
+    !isLargeIdea &&
     decision.lane === 'auto_build' &&
     effectivePAdopt >= minAuto &&
     decision.reviewTax <= maxAutoTax &&
@@ -1110,8 +1195,9 @@ export function evaluateBranchPrediction(decision, context = {}) {
     expectedValue,
     throttled,
     prior,
-    reason:
-      mode === 'propose' && autoEligible
+    reason: isLargeIdea
+      ? `Size ${ideaSize} idea held for human review before building (P=${effectivePAdopt}, tax=${decision.reviewTax.toFixed(2)}).`
+      : mode === 'propose' && autoEligible
         ? `Ready for auto-build (P=${effectivePAdopt}), held in propose-only mode.`
         : `Queued for human input (lane=${decision.lane}, P=${effectivePAdopt}, tax=${decision.reviewTax.toFixed(2)}).`,
   };

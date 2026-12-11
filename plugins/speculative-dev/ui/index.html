@@ -503,6 +503,58 @@
       color: var(--ui-muted);
     }
 
+    .card-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .pill.size-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      padding: 1px 6px;
+    }
+
+    .pill.size-s {
+      background: var(--ui-subtle);
+      color: var(--ui-muted);
+    }
+
+    .pill.size-m {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    .pill.size-l {
+      background: var(--ui-accent-soft, rgba(26, 115, 232, 0.12));
+      color: var(--ui-accent, #1a73e8);
+    }
+
+    .pill.size-xl {
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+    }
+
+    .card-challenge {
+      margin: 0;
+      padding: 6px 9px;
+      border-left: 2px solid var(--ui-accent, #1a73e8);
+      border-radius: 0 6px 6px 0;
+      background: var(--ui-subtle);
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--ui-fg);
+      overflow-wrap: anywhere;
+    }
+
+    .card-challenge-label {
+      font-weight: 600;
+      color: var(--ui-accent, #1a73e8);
+      margin-right: 4px;
+    }
+
     .tech-notes-box {
       margin: 0;
       padding: 8px 10px;
@@ -1553,8 +1605,50 @@
 
     .proposals-toolbar-actions {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 6px;
+    }
+
+    .size-filter-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
+    .size-filter-btn {
+      padding: 2px 7px;
+      min-block-size: 24px;
+      min-inline-size: 26px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--ui-muted);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+      cursor: pointer;
+    }
+
+    .size-filter-btn:hover:not(:disabled) {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    .size-filter-btn[aria-pressed="true"] {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      box-shadow: inset 0 0 0 1px var(--ui-border);
+    }
+
+    .size-filter-btn:focus-visible {
+      outline: 2px solid var(--ui-accent, #1a73e8);
+      outline-offset: 1px;
     }
 
     button.compact-btn {
@@ -1720,9 +1814,20 @@
       </section>
 
       <details id="score-guide-panel" class="panel score-guide-panel" data-detail-key="score-guide">
-        <summary>Score &amp; rating guide · P(adopt), Review tax (0–3), and thumbs feedback</summary>
+        <summary>Score, size &amp; rating guide · S/M/L/XL scope, P(adopt), Review tax (0–3), and feedback</summary>
         <div class="detail-body">
           <div class="score-guide-grid">
+            <div class="score-guide-block">
+              <span class="score-guide-title">Idea size (rough scope)</span>
+              <span>Estimated scope so quick wins and big bets stay easy to tell apart:</span>
+              <ul class="score-guide-list">
+                <li><span class="score-scale-tag">S</span><span><strong>Quick win</strong> (&lt;150 lines): isolated fix, guard, or focused test</span></li>
+                <li><span class="score-scale-tag">M</span><span><strong>Focused slice</strong> (~150–400 lines): multi-file workflow or module upgrade</span></li>
+                <li><span class="score-scale-tag">L</span><span><strong>Feature / subsystem</strong> (~400–1k+ lines): new capability or architectural rethink</span></li>
+                <li><span class="score-scale-tag">XL</span><span><strong>Big bet / epic</strong> (multi-branch): orthogonal feature or paradigm shift</span></li>
+              </ul>
+              <span class="score-guide-note"><strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built).</span>
+            </div>
             <div class="score-guide-block">
               <span class="score-guide-title">P(adopt) &amp; lane</span>
               <span>Predicted chance (0–100%) you will keep the change, blended with your past outcomes.</span>
@@ -1752,6 +1857,13 @@
         <div class="proposals-toolbar">
           <span id="proposals-heading" class="proposals-heading">Proposals (0)</span>
           <div class="proposals-toolbar-actions">
+            <div id="size-filter-bar" class="size-filter-bar" role="group" aria-label="Filter proposals by idea size">
+              <button type="button" class="size-filter-btn" data-size-filter="ALL" aria-pressed="true">All</button>
+              <button type="button" class="size-filter-btn" data-size-filter="S" aria-pressed="false" aria-label="Filter S Quick win">S</button>
+              <button type="button" class="size-filter-btn" data-size-filter="M" aria-pressed="false" aria-label="Filter M Focused slice">M</button>
+              <button type="button" class="size-filter-btn" data-size-filter="L" aria-pressed="false" aria-label="Filter L Feature or subsystem">L</button>
+              <button type="button" class="size-filter-btn" data-size-filter="XL" aria-pressed="false" aria-label="Filter XL Big bet or epic">XL</button>
+            </div>
             <button id="btn-clear-proposals" class="danger compact-btn" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
           </div>
         </div>
@@ -1950,7 +2062,7 @@
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">2. Fan-Out</span>
             <span class="hiw-flow-label">Idea Synthesis</span>
-            <span class="hiw-flow-sub">Literal + 3 creative lenses</span>
+            <span class="hiw-flow-sub">Bold, adversarial &amp; sized S–XL</span>
           </div>
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">3. Judge &amp; Reduce</span>
@@ -2008,8 +2120,8 @@
               <span>Harvests explicit closing offers, numbered next-step lists, and concrete git TODO/FIXME items directly from recent turns and code.</span>
             </div>
             <div class="hiw-subcard">
-              <span class="hiw-subcard-title">Creative synthesis (3 lenses)</span>
-              <span>Spans up to <span id="hiw-max-sessions">8</span> recent chats and 5 active repos to propose <strong>branch momentum</strong> slices, <strong>cross-session patterns</strong> across 2+ chats, and <strong>creative leverage</strong> reliability upgrades.</span>
+              <span class="hiw-subcard-title">Adversarial &amp; feature synthesis (5 lenses)</span>
+              <span>Spans up to <span id="hiw-max-sessions">8</span> recent chats and 5 active repos to pitch <strong>bold features</strong> (L/XL), <strong>adversarial challenges</strong> exposing blind spots, <strong>creative leverage</strong> upgrades, <strong>cross-session patterns</strong>, and selective <strong>branch momentum</strong> slices—each rated <strong>S / M / L / XL</strong>.</span>
             </div>
           </div>
           <ul class="hiw-bullets">
@@ -2147,6 +2259,7 @@
     const btnBackInbox = document.getElementById('btn-back-inbox');
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const proposalsHeading = document.getElementById('proposals-heading');
+    const sizeFilterBar = document.getElementById('size-filter-bar');
     const btnClearProposals = document.getElementById('btn-clear-proposals');
     const btnClearProposalsSettings = document.getElementById('btn-clear-proposals-settings');
     const settingsProposalsPill = document.getElementById('settings-proposals-pill');
@@ -2255,6 +2368,23 @@
     const syncingProjectPaths = new Set();
     const selectedImpactFocus = new Set();
     const selectedAvoidWork = new Set();
+    let activeSizeFilter = 'ALL';
+    try {
+      const savedSize = window.sessionStorage?.getItem('speculative_size_filter');
+      if (savedSize && ['ALL', 'S', 'M', 'L', 'XL'].includes(savedSize)) {
+        activeSizeFilter = savedSize;
+      }
+    } catch {
+      // ignore sandboxed sessionStorage restrictions
+    }
+    function setActiveSizeFilter(next) {
+      activeSizeFilter = ['ALL', 'S', 'M', 'L', 'XL'].includes(next) ? next : 'ALL';
+      try {
+        window.sessionStorage?.setItem('speculative_size_filter', activeSizeFilter);
+      } catch {
+        // ignore
+      }
+    }
     const openDetailsKeys = new Set();
     try {
       const savedKeys = JSON.parse(window.sessionStorage?.getItem('speculative_open_details') || '[]');
@@ -2274,6 +2404,8 @@
 
     const DEFAULT_PREF_CATALOG = {
       impactFocus: [
+        { id: 'new_features', label: 'Net-new features & capabilities' },
+        { id: 'bold_bets', label: 'Bold bets & adversarial challenges' },
         { id: 'edge_case_tests', label: 'Regression & edge-case tests' },
         { id: 'reliability_guards', label: 'Bug & reliability guards' },
         { id: 'perf_checks', label: 'Performance & frame-budget checks' },
@@ -2287,6 +2419,65 @@
         { id: 'dirty_wip', label: 'Touching uncommitted WIP files' },
       ],
     };
+
+    const IDEA_SIZE_META = {
+      S: { id: 'S', label: 'Quick win', scope: '<150 lines · 1–2 files', cls: 'pill size-pill size-s' },
+      M: { id: 'M', label: 'Focused slice', scope: '~150–400 lines · multi-file', cls: 'pill size-pill size-m' },
+      L: { id: 'L', label: 'Feature / subsystem', scope: '~400–1k+ lines · new capability', cls: 'pill size-pill size-l' },
+      XL: { id: 'XL', label: 'Big bet / epic', scope: 'Multi-branch · architectural or orthogonal shift', cls: 'pill size-pill size-xl' },
+    };
+
+    function resolveIdeaSize(proposal) {
+      const raw = String(proposal?.ideaSize || '').trim().toUpperCase();
+      if (IDEA_SIZE_META[raw]) return raw;
+      const angle = String(proposal?.angle || '').trim();
+      if (angle === 'bold_feature' || angle === 'adversarial_challenge') return 'L';
+      const tax = Number(proposal?.decision?.reviewTax);
+      if (Number.isFinite(tax)) {
+        if (tax >= 2.4) return 'XL';
+        if (tax >= 1.75) return 'L';
+        if (tax >= 1.15) return 'M';
+        return 'S';
+      }
+      const filesCount = Array.isArray(proposal?.files) ? proposal.files.length : 0;
+      if (filesCount >= 5) return 'L';
+      if (filesCount >= 3 || angle === 'cross_session_pattern' || angle === 'creative_leverage') return 'M';
+      return 'S';
+    }
+
+    function updateSizeFilterButtons(activeList = []) {
+      if (!sizeFilterBar) return;
+      const counts = { ALL: activeList.length, S: 0, M: 0, L: 0, XL: 0 };
+      for (const p of activeList) {
+        const sz = resolveIdeaSize(p);
+        if (counts[sz] !== undefined) counts[sz] += 1;
+      }
+      for (const btn of sizeFilterBar.querySelectorAll('[data-size-filter]')) {
+        const key = btn.getAttribute('data-size-filter') || 'ALL';
+        btn.setAttribute('aria-pressed', String(activeSizeFilter === key));
+        if (key === 'ALL') {
+          btn.textContent = 'All';
+          btn.setAttribute('aria-label', `Show all sizes (${counts.ALL})`);
+        } else {
+          const meta = IDEA_SIZE_META[key];
+          btn.textContent = counts[key] > 0 ? `${key} ${counts[key]}` : key;
+          btn.setAttribute(
+            'aria-label',
+            `Filter ${key} ${meta ? meta.label : ''} (${counts[key]})`.replace(/\s+/g, ' ').trim(),
+          );
+        }
+      }
+    }
+
+    if (sizeFilterBar) {
+      sizeFilterBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-size-filter]');
+        if (!btn) return;
+        const next = btn.getAttribute('data-size-filter') || 'ALL';
+        setActiveSizeFilter(next);
+        if (currentView) renderView(currentView);
+      });
+    }
 
     const PANE_TABS = [
       { id: 'inbox', tab: tabInbox, panel: inboxPane },
@@ -2556,6 +2747,12 @@
 
     function formatOriginLabel(proposal) {
       const count = Array.isArray(proposal.linkedSessionIds) ? proposal.linkedSessionIds.length : 0;
+      if (proposal.angle === 'bold_feature' || proposal.sourceKind === 'bold_feature') {
+        return 'bold feature';
+      }
+      if (proposal.angle === 'adversarial_challenge' || proposal.sourceKind === 'adversarial_challenge') {
+        return 'challenge';
+      }
       if (proposal.angle === 'roadmap_unblocked' || proposal.sourceKind === 'backlog') {
         const unblocks = Number(proposal.unblocksCount || 0);
         return unblocks > 0 ? `roadmap · unblocks ${unblocks}` : 'roadmap · unblocked';
@@ -2623,7 +2820,16 @@
       if (proposal.decision) {
         const d = proposal.decision;
         const g = proposal.gate || {};
+        const sizeId = resolveIdeaSize(proposal);
+        const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
         const kv = el('div', { className: 'kv-grid' }, [
+          el('div', { className: 'kv-item' }, [
+            el('span', { className: 'kv-label', textContent: 'Idea size' }),
+            el('span', {
+              className: 'kv-val',
+              textContent: `${sizeMeta.id} · ${sizeMeta.label} (${sizeMeta.scope})`,
+            }),
+          ]),
           el('div', { className: 'kv-item' }, [
             el('span', { className: 'kv-label', textContent: 'Calibrated P(adopt)' }),
             el('span', {
@@ -2818,18 +3024,35 @@
       if (openDetailsKeys.has(detailKey)) details.open = true;
 
       const impactText = proposal.impactSummary || proposal.rationale || '';
+      const sizeId = resolveIdeaSize(proposal);
+      const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
       const cardChildren = [
         el('div', { className: 'card-head' }, [
           el('h2', { className: 'card-title', textContent: proposal.title }),
-          el('span', { className: badge.cls, textContent: badge.label }),
+          el('div', { className: 'card-badges' }, [
+            el('span', {
+              className: sizeMeta.cls,
+              textContent: sizeMeta.id,
+              title: `Idea size ${sizeMeta.id} · ${sizeMeta.label} (${sizeMeta.scope})`,
+            }),
+            el('span', { className: badge.cls, textContent: badge.label }),
+          ]),
         ]),
         el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
       ];
       if (impactText) {
         cardChildren.push(el('p', { className: 'card-impact card-rationale', textContent: impactText }));
       }
+      if (proposal.challengeNote) {
+        cardChildren.push(
+          el('p', { className: 'card-challenge' }, [
+            el('span', { className: 'card-challenge-label', textContent: 'Challenge:' }),
+            proposal.challengeNote,
+          ]),
+        );
+      }
       cardChildren.push(el('div', { className: 'actions' }, actionButtons), details);
-      return el('article', { className: 'card' }, cardChildren);
+      return el('article', { className: 'card', 'data-idea-size': sizeMeta.id }, cardChildren);
     }
 
     function renderStaleCard(proposal) {
@@ -2845,10 +3068,19 @@
       const btnDismiss = el('button', { className: 'danger', type: 'button', textContent: 'Dismiss' });
       btnDismiss.addEventListener('click', () => runProposalAction(proposal.id, 'discard', btnDismiss));
 
+      const sizeId = resolveIdeaSize(proposal);
+      const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
       const children = [
         el('div', { className: 'card-head' }, [
           el('h3', { className: 'card-title', textContent: proposal.title }),
-          el('span', { className: 'pill stale', textContent: 'Stale' }),
+          el('div', { className: 'card-badges' }, [
+            el('span', {
+              className: sizeMeta.cls,
+              textContent: sizeMeta.id,
+              title: `Idea size ${sizeMeta.id} · ${sizeMeta.label} (${sizeMeta.scope})`,
+            }),
+            el('span', { className: 'pill stale', textContent: 'Stale' }),
+          ]),
         ]),
       ];
       if (metaItems.length > 0) {
@@ -3477,8 +3709,17 @@
       const totalTrackedProposals = active.length + staleTotal + resolved.length;
       const canClear = totalTrackedProposals > 0 || droppedRemembered > 0;
 
+      updateSizeFilterButtons(active);
+      const filteredActive =
+        activeSizeFilter === 'ALL'
+          ? active
+          : active.filter((p) => resolveIdeaSize(p) === activeSizeFilter);
+
       if (proposalsHeading) {
-        proposalsHeading.textContent = `Proposals (${active.length})`;
+        proposalsHeading.textContent =
+          active.length === 0 || activeSizeFilter === 'ALL'
+            ? `Proposals (${active.length})`
+            : `Proposals (${filteredActive.length} of ${active.length} · ${activeSizeFilter})`;
       }
       if (btnClearProposals) {
         btnClearProposals.disabled = !canClear;
@@ -3506,8 +3747,25 @@
                 : 'No active proposals. Click Scan now to inspect recent sessions and active branches.',
           }),
         );
+      } else if (filteredActive.length === 0) {
+        const showAllBtn = el('button', {
+          type: 'button',
+          className: 'compact-btn',
+          textContent: 'Show all sizes',
+          style: 'margin-left: 8px;',
+        });
+        showAllBtn.addEventListener('click', () => {
+          setActiveSizeFilter('ALL');
+          if (currentView) renderView(currentView);
+        });
+        proposalsList.append(
+          el('div', { className: 'empty-state' }, [
+            `No active size ${activeSizeFilter} proposals right now.`,
+            showAllBtn,
+          ]),
+        );
       } else {
-        for (const p of active) {
+        for (const p of filteredActive) {
           proposalsList.append(renderProposalCard(p));
         }
       }

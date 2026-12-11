@@ -99,10 +99,15 @@ test('buildIdeatorRequest formats Interactions API payload with branch topology,
 
   assert.equal(req.model, DEFAULT_IDEATOR_MODEL);
   assert.equal(req.store, false);
-  assert.deepEqual(req.generation_config, { thinking_level: 'low' });
+  assert.deepEqual(req.generation_config, { thinking_level: 'medium' });
   assert.equal(req.response_format.type, 'text');
   assert.equal(req.response_format.mime_type, 'application/json');
   assert.ok(req.response_format.schema.properties.ideas);
+  assert.ok(req.response_format.schema.properties.ideas.items.properties.ideaSize);
+  assert.ok(req.response_format.schema.properties.ideas.items.properties.challengeNote);
+  assert.match(req.system_instruction, /adversarial/i);
+  assert.match(req.input, /bold_feature/);
+  assert.match(req.input, /adversarial_challenge/);
   assert.match(req.input, /feat\/etag-polling/);
   assert.match(req.input, /Active worktrees: etag-polling/);
   assert.match(req.input, /Cross-Session Continuity Signals/);
@@ -802,4 +807,58 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
   assert.deepEqual(parsed.items[0].files, ['apps/bay-godot/games/practice_throwing/'], 'Path traversal must be stripped');
   assert.deepEqual(parsed.items[1].dependsOn, ['wave3-throwing-opus']);
   assert.equal(parsed.usage.inputTokens, 450);
+});
+
+test('ideator grounds bold_feature/adversarial_challenge angles, rough ideaSize ratings, and challengeNote with secret scrubbing', () => {
+  const snap = makeSampleSnapshot();
+  const req = buildIdeatorRequest(snap, {
+    historySummary: {
+      sizePreferences: { L: { up: 3, down: 0 }, S: { up: 0, down: 2 } },
+    },
+  });
+  assert.match(req.input, /Size ratings: L \(3 up \/ 0 down\), S \(0 up \/ 2 down\)/);
+  assert.match(req.input, /THINK BIGGER AND CHALLENGE TUNNEL VISION/);
+  assert.match(req.input, /ADVERSARIAL & CHALLENGING/);
+
+  const grounded = groundIdeatorCandidates(
+    [
+      {
+        title: 'Add interactive replay timeline for multi-session diff playback',
+        repoName: 'repo-alpha',
+        angle: 'bold_feature',
+        ideaSize: 'XL',
+        challengeNote:
+          'You keep polishing static polling logs while missing a live time-travel debugger (key AIzaSyLeakSecret98765432109876543210).',
+        impactSummary:
+          'Turns passive polling diagnostics into an interactive multi-session replay timeline so developers can scrub through state transitions and pinpoint regressions in seconds.',
+        technicalNotes:
+          'Add an append-only event ring buffer in scripts/server.mjs and a timeline scrubber panel in ui/index.html; stage Milestone 1 as a read-only event log export.',
+        files: ['scripts/server.mjs', 'ui/index.html'],
+      },
+      {
+        title: 'Replace polling ETag cache with event-sourced snapshot log',
+        repoName: 'repo-alpha',
+        angle: 'adversarial_challenge',
+        // omit ideaSize to test fallback inference -> L for adversarial_challenge
+        challengeNote: 'Polling whole-state hashes scales poorly once multiple panes subscribe concurrently.',
+        impactSummary:
+          'Challenges the whole-state polling assumption by shifting to lightweight incremental delta streams, cutting redundant serialization and unlocking multi-client sync.',
+        technicalNotes:
+          'Introduce monotonic revision IDs and a compact delta ring in scripts/server.mjs before the polling contract hardens across clients.',
+        files: ['scripts/server.mjs'],
+      },
+    ],
+    snap,
+    { maxIdeas: 4 },
+  );
+
+  assert.equal(grounded.length, 2);
+  assert.equal(grounded[0].angle, 'bold_feature');
+  assert.equal(grounded[0].sourceKind, 'bold_feature');
+  assert.equal(grounded[0].category, 'new_feature');
+  assert.equal(grounded[0].ideaSize, 'XL');
+  assert.match(grounded[0].challengeNote, /\[REDACTED\]/);
+  assert.equal(grounded[0].challengeNote.includes('AIzaSyLeakSecret98765432109876543210'), false);
+  assert.equal(grounded[1].angle, 'adversarial_challenge');
+  assert.equal(grounded[1].ideaSize, 'L');
 });

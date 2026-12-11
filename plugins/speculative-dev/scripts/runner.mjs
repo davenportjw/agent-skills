@@ -24,6 +24,9 @@ import {
 import {
   evaluateBranchPrediction,
   formatUnconfiguredDecisionsError,
+  getIdeaSizeMeta,
+  inferIdeaSize,
+  normalizeIdeaSize,
   resolveDecisionsAuth,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
@@ -45,6 +48,7 @@ import {
   slugify,
 } from './harvester.mjs';
 import {
+  IDEATOR_PROMPT_VERSION,
   distillTasteMemory,
   estimateTokensFromText,
   extractRepoBacklog,
@@ -897,6 +901,9 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
 
 function buildSpeculativePrompt(proposal, worktreeInfo, config) {
   const maxDiff = Number(config.budget?.maxDiffLines ?? 250);
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const sizeMeta = getIdeaSizeMeta(ideaSize);
+  const isLarge = ideaSize === 'L' || ideaSize === 'XL';
   const filesLine = proposal.files?.length ? `Referenced files: ${proposal.files.join(', ')}\n` : '';
   const verifyCmd = resolveSafeTestCommand(
     proposal.repoPath,
@@ -918,11 +925,15 @@ function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     `Speculative task: ${proposal.title}`,
     `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
     `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
-    `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
+    sizeMeta ? `Estimated idea size: ${sizeMeta.id} (${sizeMeta.label} — ${sizeMeta.scope})` : '',
+    isLarge
+      ? `Scope note: this is a larger (${ideaSize}) initiative. Implement a clean, verifiable first milestone within <= ${maxDiff} lines (or ask the developer before expanding maxDiffLines).`
+      : `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
     proposal.branchContext ? `Branch context: ${proposal.branchContext}` : '',
     proposal.linkedSessionIds?.length
       ? `Related sessions: ${proposal.linkedSessionIds.join(', ')}`
       : '',
+    proposal.challengeNote ? `Adversarial challenge: ${proposal.challengeNote}` : '',
     proposal.impactSummary || proposal.rationale
       ? `Impact & value: ${proposal.impactSummary || proposal.rationale}`
       : '',
@@ -949,13 +960,17 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     proposal.targetedTestCommand,
     proposal.files || [],
   );
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const sizeMeta = getIdeaSizeMeta(ideaSize);
   const content = [
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
     `- **Proposal ID:** \`${proposal.id}\``,
     `- **Branch:** \`${worktreeInfo.branch}\`${worktreeInfo.baseBranch ? ` (based on \`${worktreeInfo.baseBranch}\`)` : ''}`,
     `- **Worktree:** \`${worktreeInfo.worktreePath}\``,
+    sizeMeta ? `- **Estimated size:** \`${sizeMeta.id}\` (${sizeMeta.label}, ${sizeMeta.scope})` : '',
     `- **Diff cap:** ${Number(config.budget?.maxDiffLines ?? 250)} lines`,
+    proposal.challengeNote ? `- **Challenge:** ${proposal.challengeNote}` : '',
     verifyCmd ? `- **Verification:** \`${verifyCmd}\`` : '',
     proposal.astBlastRadius?.summary ? `- **AST blast radius:** ${proposal.astBlastRadius.summary}` : '',
     proposal.decision
@@ -2638,14 +2653,12 @@ export async function runSpeculativeScan(options = {}) {
       ]
         .filter(Boolean)
         .join('\n');
-      const combinedSig = [ratingsSig, tasteSig].filter(Boolean).join('\n');
-      const effectiveContextHash = combinedSig
-        ? crypto
-            .createHash('sha1')
-            .update(`${snapshot.contextHash}\n${combinedSig}`)
-            .digest('hex')
-            .slice(0, 16)
-        : snapshot.contextHash;
+      const combinedSig = [IDEATOR_PROMPT_VERSION, ratingsSig, tasteSig].filter(Boolean).join('\n');
+      const effectiveContextHash = crypto
+        .createHash('sha1')
+        .update(`${snapshot.contextHash}\n${combinedSig}`)
+        .digest('hex')
+        .slice(0, 16);
       const contextChanged =
         options.forceIdeate === true ||
         !state.lastIdeatorContextHash ||
@@ -2674,7 +2687,7 @@ export async function runSpeculativeScan(options = {}) {
           readKeychainImpl: options.readKeychainImpl,
           execFileSyncImpl: options.execFileSyncImpl,
           platform: options.platform,
-          maxIdeas: config.ideator?.maxIdeasPerScan ?? 3,
+          maxIdeas: config.ideator?.maxIdeasPerScan ?? 4,
           maxDiffLines: config.budget?.maxDiffLines ?? 250,
           existingTitles,
           activeProposals: activeProposed,
@@ -2923,6 +2936,7 @@ export async function runSpeculativeScan(options = {}) {
             category: 'roadmap',
             sourceKind: 'backlog',
             angle: 'roadmap_unblocked',
+            ...(item.ideaSize ? { ideaSize: item.ideaSize } : {}),
             repoPath: reg.path,
             repoName: reg.name,
             files: item.files,
@@ -3105,6 +3119,7 @@ export async function runSpeculativeScan(options = {}) {
       calibrationConfig: config.calibration,
       stats: state.stats,
       userRating: existing?.rating || null,
+      ideaSize: normalizeIdeaSize(candidate.ideaSize) || normalizeIdeaSize(existing?.ideaSize) || '',
       budgetRemaining: { builds: buildsRemaining, tokens: tokensRemaining },
     });
 

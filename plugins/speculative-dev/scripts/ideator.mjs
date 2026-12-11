@@ -14,7 +14,10 @@
  * calibrated P(adopt) / review-tax gating before entering the inbox.
  */
 import {
+  IDEA_SIZE_CATALOG,
   formatUnconfiguredDecisionsError,
+  inferIdeaSize,
+  normalizeIdeaSize,
   resolveDecisionsAuth,
 } from './decisions-client.mjs';
 import { isNonBuildableGitAction, makeCandidate } from './harvester.mjs';
@@ -26,6 +29,7 @@ const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label])
 export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_IDEATOR_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 export const DEFAULT_API_REVISION = '2026-05-20';
+export const IDEATOR_PROMPT_VERSION = 'v2-sized-adversarial';
 export const VALID_ANGLES = new Set([
   'branch_momentum',
   'cross_session_pattern',
@@ -33,6 +37,8 @@ export const VALID_ANGLES = new Set([
   'structural_health',
   'review_debt',
   'cross_repo_synergy',
+  'bold_feature',
+  'adversarial_challenge',
 ]);
 
 export const IDEATOR_RESPONSE_SCHEMA = {
@@ -40,13 +46,13 @@ export const IDEATOR_RESPONSE_SCHEMA = {
   properties: {
     ideas: {
       type: 'array',
-      maxItems: 5,
+      maxItems: 6,
       items: {
         type: 'object',
         properties: {
           title: {
             type: 'string',
-            description: 'Concrete, plain-English branch title (<= 80 chars, no markdown backticks).',
+            description: 'Concrete, plain-English feature or branch title (<= 80 chars, no markdown backticks).',
           },
           repoName: {
             type: 'string',
@@ -61,22 +67,38 @@ export const IDEATOR_RESPONSE_SCHEMA = {
               'structural_health',
               'review_debt',
               'cross_repo_synergy',
+              'bold_feature',
+              'adversarial_challenge',
             ],
-            description: 'Whether this idea extends active branch work, connects 2+ sessions, adds creative leverage, hardens an untested AST hub / drift, closes cross-review debt, or connects a sibling repo milestone.',
+            description:
+              'bold_feature for ambitious net-new/orthogonal capabilities; adversarial_challenge for contrarian blind-spot or architecture challenges; creative_leverage for non-obvious product/workflow upgrades; cross_session_pattern for recurring multi-session themes; branch_momentum for a sharp next slice; structural_health / review_debt / cross_repo_synergy sparingly when AST hubs, review debt, or sibling repo milestones expose a concrete high-value gap.',
+          },
+          ideaSize: {
+            type: 'string',
+            enum: ['S', 'M', 'L', 'XL'],
+            description:
+              'Rough scope rating: S (<150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature/subsystem), XL (multi-branch architectural shift or orthogonal product bet).',
+          },
+          challengeNote: {
+            type: 'string',
+            description:
+              'Optional sharp 1-sentence provocation (<= 200 chars) naming the unexamined assumption, blind spot, or competing product direction this idea challenges. Strongly recommended for bold_feature and adversarial_challenge ideas.',
           },
           impactSummary: {
             type: 'string',
-            description: 'Clear 45-60 word (2-3 sentence) plain-English impact and value statement: what problem or opportunity this addresses, what improves for the user or developer, and why doing it now prevents rework or risk. Avoid file paths, git SHAs, and code jargon.',
+            description:
+              'Clear 45-65 word (2-3 sentence) plain-English impact and value statement: what problem, blind spot, or new capability this unlocks, what meaningfully changes for the user or product, and why thinking about it now beats incremental patching. Avoid raw file paths, git SHAs, and code jargon.',
           },
           technicalNotes: {
             type: 'string',
-            description: 'Concrete technical notes (2-3 sentences): modules/files to change, branch or session grounding, edge cases, and how to verify in <=250 changed lines.',
+            description:
+              'Concrete technical sketch (2-4 sentences): modules/subsystems to build or change, key architectural tradeoffs or risks, branch/session grounding, and how to validate or stage the first milestone (only S ideas need to fit <=250 lines).',
           },
           files: {
             type: 'array',
             maxItems: 6,
             items: { type: 'string' },
-            description: 'Relative file paths in the target repo that this branch would touch.',
+            description: 'Relative file paths or directories in the target repo that this idea would touch or extend.',
           },
           linkedSessionIds: {
             type: 'array',
@@ -89,7 +111,7 @@ export const IDEATOR_RESPONSE_SCHEMA = {
             description: 'Live active branch or worktree name this builds on, or empty string.',
           },
         },
-        required: ['title', 'repoName', 'angle', 'impactSummary', 'technicalNotes'],
+        required: ['title', 'repoName', 'angle', 'ideaSize', 'impactSummary', 'technicalNotes'],
       },
     },
     staleReviews: {
@@ -182,7 +204,7 @@ function cleanIdeaTitle(raw) {
  * prompt for `gemini-4-hydrogen`.
  */
 export function buildIdeatorPrompt(snapshot, options = {}) {
-  const maxIdeas = Math.max(1, Math.min(5, Number(options.maxIdeas ?? 3)));
+  const maxIdeas = Math.max(1, Math.min(6, Number(options.maxIdeas ?? 4)));
   const maxDiffLines = Number(options.maxDiffLines ?? 250);
   const existingTitles = Array.isArray(options.existingTitles) ? options.existingTitles.slice(0, 25) : [];
   const activeProposals = Array.isArray(options.activeProposals) ? options.activeProposals.slice(0, 25) : [];
@@ -236,7 +258,7 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
         lines.push(`- Dirty/untracked WIP files: ${r.dirtyFiles.slice(0, 10).join(', ')}`);
       }
       if (Array.isArray(r.untestedChangedFiles) && r.untestedChangedFiles.length > 0) {
-        lines.push(`- Recently changed code files without matching test edits: ${r.untestedChangedFiles.join(', ')}`);
+        lines.push(`- Recently changed files (context only, do not default to test-only chores): ${r.untestedChangedFiles.join(', ')}`);
       }
       if (r.recentCommitStats) {
         lines.push(`- Recent commit activity:\n${r.recentCommitStats}`);
@@ -322,8 +344,9 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       const brText = p.branchContext ? ` branch=${p.branchContext}` : '';
       const rateText =
         p.rating === 'up' ? ' [rated: thumbs-up]' : p.rating === 'down' ? ' [rated: thumbs-down]' : '';
+      const sizeTag = p.ideaSize ? ` size=${p.ideaSize}` : '';
       const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 160);
-      return `- [${p.id}] repo=${p.repoName || 'unknown'}${brText}${scoreText}${rateText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}`;
+      return `- [${p.id}] repo=${p.repoName || 'unknown'}${sizeTag}${brText}${scoreText}${rateText}: ${p.title}${summary ? `\n  Current summary: ${summary}` : ''}`;
     });
     sections.push(
       `## Current Active Proposals (Reduce Pass: Flag Stale, Shipped, or Superseded Ideas)\n${activeLines.join('\n')}`,
@@ -382,11 +405,22 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
           .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
           .slice(0, 6)
       : [];
-  if (recentUpvoted.length > 0 || recentDownvoted.length > 0 || anglePrefs.length > 0) {
+  const sizePrefs =
+    options.historySummary?.sizePreferences && typeof options.historySummary.sizePreferences === 'object'
+      ? Object.entries(options.historySummary.sizePreferences)
+          .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
+          .slice(0, 4)
+      : [];
+  if (recentUpvoted.length > 0 || recentDownvoted.length > 0 || anglePrefs.length > 0 || sizePrefs.length > 0) {
     const tasteLines = [];
     if (anglePrefs.length > 0) {
       tasteLines.push(
         `Angle ratings: ${anglePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}`,
+      );
+    }
+    if (sizePrefs.length > 0) {
+      tasteLines.push(
+        `Size ratings: ${sizePrefs.map(([k, v]) => `${k} (${v.up || 0} up / ${v.down || 0} down)`).join(', ')}`,
       );
     }
     if (recentUpvoted.length > 0) {
@@ -432,28 +466,43 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
     sections.push(`## Avoid Repeating\n${avoidLines.join('\n')}`);
   }
 
+  const avoidSpeculativeFeatures = Array.isArray(prefs.avoidWork) && prefs.avoidWork.includes('speculative_features');
+  const sizeGuideLines = IDEA_SIZE_CATALOG.map((s) => `     - \`${s.id}\` (${s.label}, ${s.scope}): ${s.detail}`);
+  const ambitionMandate = avoidSpeculativeFeatures
+    ? '   - Note: the developer opted out of unrequested new features, so focus larger (`M`/`L`) ideas on architectural challenges, blind spots, or cross-session consolidation grounded in their active work.'
+    : `   - THINK BIGGER AND CHALLENGE TUNNEL VISION: Do NOT fill the inbox with tiny "Add unit/parity tests for X" or "Validate manifest Y" chores. At least HALF of the returned ideas (minimum 1–2 per scan) MUST be \`L\` or \`XL\` (\`bold_feature\` or \`adversarial_challenge\`)—genuinely interesting net-new features, orthogonal product capabilities, workflow inversions, or architectural challenges the developer has not considered yet. Only \`S\` ideas need to fit <= ${maxDiffLines} lines for auto-build; \`M\`/\`L\`/\`XL\` ideas are explicitly meant for propose-only review and are NOT capped at ${maxDiffLines} lines!`;
+
   sections.push(
     [
-      '## Task (Fan-Out & Reduce)',
-      `1. FAN-OUT (\`ideas\`): Propose up to ${maxIdeas} concrete, creative, high-leverage speculative code branches (each verifiable in <= ${maxDiffLines} changed lines inside an isolated git worktree).`,
-      '   Go BEYOND echoing literal TODOs — synthesize what the developer is actively building across branches and sessions:',
-      '   - `branch_momentum`: a sharp next slice, edge-case guard, stress test, or missing sibling handler directly implied by what an active branch/worktree or recent commit series is doing right now.',
-      '   - `cross_session_pattern`: an idea that connects dots across 2+ sessions (recurring friction, a fix solved in one repo/module that has the same gap in another, or an unfinished multi-session arc).',
-      '   - `creative_leverage`: a non-obvious, high-payoff small ergonomics or reliability upgrade grounded in the actual files and branch direction.',
-      '   - `structural_health`, `review_debt`, `cross_repo_synergy`: use these sparingly when AST signals, unresolved review notes, or sibling repo milestones expose a concrete high-value gap; never let them crowd out active branch work or roadmap deliverables.',
+      '## Task (Adversarial Fan-Out & Reduce)',
+      `1. FAN-OUT (\`ideas\`): Propose up to ${maxIdeas} grounded, thought-provoking ideas across a deliberate range of sizes—biased toward substantive features and blind-spot challenges rather than tiny incremental chores.`,
+      '   Rough idea size scale (REQUIRED \`ideaSize\` on every idea):',
+      ...sizeGuideLines,
+      ambitionMandate,
+      '   Adopt a constructively ADVERSARIAL & CHALLENGING stance:',
+      '   - Actively interrogate what the developer is building right now: Where are they optimizing locally while missing a 5x product leap? What assumption in their current architecture, UX, or data model will quietly become a ceiling? What orthogonal feature or user workflow is completely absent from their sessions?',
+      '   - Push back directly and concretely (no sycophancy, no generic advice). Name the specific tradeoff, blind spot, or failure mode in `challengeNote` so the developer has to pause and think "Wait—I had not considered that."',
+      '   Angles to draw from (prioritize `bold_feature` and `adversarial_challenge` alongside selective smaller slices):',
+      '   - `bold_feature` (`L` or `XL`): an ambitious net-new user-facing feature, orthogonal capability, or game-changing product extension implied by the repo domain that the developer has not built or asked for yet.',
+      '   - `adversarial_challenge` (`M`, `L`, or `XL`): a sharp contrarian counter-proposal that challenges an assumption in recent commits/sessions, exposes a hidden bottleneck or fragile abstraction, or proposes rethinking an approach before it hardens.',
+      '   - `creative_leverage` (`M` or `L`): a non-obvious, high-payoff product, developer-experience, or system-level upgrade connecting existing pieces in a new way.',
+      '   - `cross_session_pattern` (`M` or `L`): a synthesis across 2+ sessions or repos—fixing a structural friction point or porting a breakthrough from one project to another.',
+      '   - `branch_momentum` (`S` or `M`, use sparingly): only when an active branch has a genuinely sharp, non-trivial missing capability or high-stakes failure mode—never trivial test padding.',
+      '   - `structural_health`, `review_debt`, `cross_repo_synergy`: use these sparingly when AST signals, unresolved review notes, or sibling repo milestones expose a concrete high-value gap; never let them crowd out bold features, adversarial challenges, or active work.',
       '   Writing style for EVERY idea:',
-      '   - `impactSummary`: write a clear, plain-English 45-60 word value statement (2-3 complete sentences) explaining: (1) what concrete problem or gap this addresses, (2) what measurably improves for the user or product, and (3) why acting now prevents rework or silent bugs. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary` — a non-specialist skimming in 5 seconds should immediately understand why it matters.',
-      '   - `technicalNotes`: put all concrete engineering details here (specific files/modules, branch/session grounding, edge cases, and the <=250-line verification plan).',
+      '   - `impactSummary`: write a clear, plain-English 45-65 word value statement (2-3 complete sentences) explaining: (1) what meaningful opportunity, capability, or blind spot this targets, (2) how it materially upgrades the product or architecture, and (3) why exploring it now beats incremental patching. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary`.',
+      '   - `challengeNote`: for `bold_feature`, `adversarial_challenge`, and `L`/`XL` ideas, write 1 crisp, slightly provocative sentence (<= 200 chars) exposing the blind spot or assumption being challenged.',
+      '   - `technicalNotes`: put concrete engineering details here (architecture/subsystems to build or change, tradeoffs/risks, branch/session grounding, and how to stage or verify the first milestone).',
       '2. REDUCE (`staleReviews`): Actively audit the `Current Active Proposals` list above against the latest commits, branches, sessions, AND against each other.',
-      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger new idea in `ideas`, or looks low-leverage in hindsight (especially `[rated: thumbs-down]` items).',
+      '   - Flag any existing proposal that is already shipped/merged, targets a deleted branch, overlaps heavily or duplicates another active proposal on the same feature (keep the stronger/broader one and flag the narrower duplicate with `supersededByTitle`), is superseded by a stronger/larger new idea in `ideas`, or looks like repetitive low-leverage busywork (especially small test-only spam or `[rated: thumbs-down]` items).',
       '   - Be conservative with `[rated: thumbs-up]` proposals: only flag them stale if already shipped/merged or their target branch was deleted.',
       '   - Only reference exact `proposalId` values from `Current Active Proposals`. Return an empty `staleReviews: []` array only if every active proposal is still fresh, distinct, and high value.',
       '',
       'Strict rules:',
       '- Every `repoName` MUST match one of the `### Repo:` names above verbatim.',
       '- If setting `branchContext`, ONLY use an exact live branch name listed under that repo\'s `Current branch`, `Recent branches`, or `Unmerged active feature/worktree branch diffs`. Never cite deleted or merged branch names from old transcripts; leave `branchContext` empty if the idea targets the default branch.',
-      '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"). Every idea must be a real code/test branch.',
-      '- Never propose vague busywork ("improve docs", "clean up code", "add logging"). Name concrete behaviors or failure modes.',
+      '- Never propose git/ops commands (no "git push", "commit", "open PR", "merge branch", "deploy", or "restart service"). Every idea must be a real product/code/architecture initiative.',
+      '- Never propose vague busywork ("improve docs", "clean up code", "add logging") or repetitive "add manifest/parity test" boilerplate unless guarding a severe live outage risk.',
       '- Include real 8-char `linkedSessionIds` from the sessions list whenever an idea draws from specific sessions.',
       '- If there is not enough grounded signal for a genuinely strong idea, return fewer ideas (or an empty array).',
     ].join('\n'),
@@ -467,12 +516,12 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
  */
 export function buildIdeatorRequest(snapshot, options = {}) {
   const model = options.model || DEFAULT_IDEATOR_MODEL;
-  const thinkingLevel = String(options.thinkingLevel || 'low').trim().toLowerCase();
+  const thinkingLevel = String(options.thinkingLevel || 'medium').trim().toLowerCase();
   const input = buildIdeatorPrompt(snapshot, options);
   return {
     model,
     system_instruction:
-      'You are a staff software engineer running ambient speculative branch ideation for an active developer. Return strictly valid JSON matching the schema. Ground every idea in real repositories, branches, and sessions from the prompt.',
+      'You are an opinionated, constructively adversarial Principal Engineer and Product Strategist running ambient ideation for an active developer. Do NOT act like a timid assistant pitching tiny test chores or incremental polish. Challenge unexamined assumptions, expose blind spots and architectural ceilings, and pitch genuinely interesting larger-scope features (L/XL) and orthogonal capabilities the developer has not considered yet—while staying grounded in their real repositories, branches, and sessions. Return strictly valid JSON matching the schema.',
     input,
     store: false,
     ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
@@ -588,12 +637,16 @@ export function groundStaleReviews(rawStaleReviews, activeProposals = [], option
 }
 
 function angleToSourceKind(angle) {
+  if (angle === 'bold_feature') return 'bold_feature';
+  if (angle === 'adversarial_challenge') return 'adversarial_challenge';
   if (angle === 'cross_session_pattern') return 'cross_session_synthesis';
   if (angle === 'branch_momentum') return 'branch_momentum';
   return 'creative_synthesis';
 }
 
 function angleToCategory(angle) {
+  if (angle === 'bold_feature') return 'new_feature';
+  if (angle === 'adversarial_challenge') return 'adversarial_challenge';
   if (angle === 'cross_session_pattern') return 'cross_session';
   if (angle === 'branch_momentum') return 'branch_momentum';
   return 'creative_leverage';
@@ -647,6 +700,10 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
     if (!impactSummary || !technicalNotes) continue;
     const rationale = impactSummary;
     const implementationSketch = technicalNotes;
+    const challengeNote = truncateAtWord(
+      scrubSecrets(String(raw.challengeNote || '').replace(/\s*[—–]\s*/g, ', ')),
+      240,
+    );
 
     const linkedSessionIds = Array.isArray(raw.linkedSessionIds)
       ? Array.from(
@@ -681,7 +738,11 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
           .slice(0, 6)
       : [];
 
-    const evidenceParts = [`Impact: ${impactSummary}`];
+    const ideaSize =
+      normalizeIdeaSize(raw.ideaSize || raw.size) || inferIdeaSize({ angle, files });
+
+    const evidenceParts = [`Impact: ${impactSummary}`, `Size: ${ideaSize}`];
+    if (challengeNote) evidenceParts.push(`Challenge: ${challengeNote}`);
     if (branchContext) evidenceParts.push(`Branch: ${branchContext}`);
     if (linkedSessionIds.length > 0) {
       evidenceParts.push(`Linked sessions: ${linkedSessionIds.join(', ')}`);
@@ -700,6 +761,8 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       testHint: repoCtx.testHint || '',
       recentCommits: repoCtx.recentCommits || [],
       angle,
+      ideaSize,
+      ...(challengeNote ? { challengeNote } : {}),
       impactSummary,
       technicalNotes,
       rationale,
@@ -777,10 +840,10 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
     String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
   const model =
     String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
-  const maxIdeas = Number(options.maxIdeas ?? ideatorConfig.maxIdeasPerScan ?? 3);
-  const timeoutMs = Number(ideatorConfig.timeoutMs) || 35000;
+  const maxIdeas = Number(options.maxIdeas ?? ideatorConfig.maxIdeasPerScan ?? 4);
+  const timeoutMs = Number(ideatorConfig.timeoutMs) || 45000;
   const thinkingLevel =
-    options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'low';
+    options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'medium';
 
   const payload = buildIdeatorRequest(snapshot, {
     model,
@@ -1239,6 +1302,12 @@ export const BACKLOG_EXTRACT_SCHEMA = {
             enum: [1, 2, 3],
             description: '1 = highest/next up, 2 = normal, 3 = later wave.',
           },
+          ideaSize: {
+            type: 'string',
+            enum: ['S', 'M', 'L', 'XL'],
+            description:
+              'Rough scope rating: S (<150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature), XL (multi-branch epic/architectural shift).',
+          },
           status: {
             type: 'string',
             enum: ['todo', 'in_progress'],
@@ -1501,6 +1570,9 @@ export function parseBacklogExtractResponse(body, options = {}) {
         : [],
       dependsOn: deps,
       priority: [1, 2, 3].includes(Number(item.priority)) ? Number(item.priority) : 2,
+      ...(normalizeIdeaSize(item.ideaSize || item.size)
+        ? { ideaSize: normalizeIdeaSize(item.ideaSize || item.size) }
+        : {}),
       status: item.status === 'in_progress' ? 'in_progress' : 'todo',
     });
   }
