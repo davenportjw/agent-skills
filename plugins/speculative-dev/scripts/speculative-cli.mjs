@@ -8,13 +8,17 @@
  *   auth [status|set|clear]                        Inspect, save, verify, or remove Keychain key
  *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-1
  *   mode [propose|auto-budget]                     Show or change operating mode
- *   budget [--builds N] [--decisions N]            Show or update daily safety caps & scan timer
- *          [--ideator N] [--tokens N]
- *          [--max-diff N] [--interval M]
- *   build <id> [--force] [--no-dispatch]           Create isolated worktree + build handoff
- *   verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush gate (diff cap + tests)
- *   adopt <id> [--reason "..."]                    Adopt proposal and update calibration
- *   discard <id> [--reason "..."]                  Discard proposal + remove isolated worktree
+ *   budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timer
+ *          [--decisions N] [--ideator N] [--tokens N]
+ *          [--max-diff N] [--interval M] [--no-drain]
+ *   build <id> [--force] [--no-queue]              Create isolated worktree or enqueue when busy
+ *              [--no-dispatch]
+ *   queue [list|add <id>|promote <id>|remove <id>|drain]
+ *                                                  Inspect, reorder, or drain the speculative build queue
+ *   unqueue <id>                                   Remove a queued proposal back to proposed
+ *   verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush gate (diff cap + tests) & drain queue
+ *   adopt <id> [--reason "..."] [--no-drain]       Adopt proposal, update calibration & drain queue
+ *   discard <id> [--reason "..."] [--no-drain]     Discard proposal, remove worktree & drain queue
  *   rate <id> <up|down|clear> [--note "..."]       Rate proposal to train ideation & decision scoring
  *   prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (impact focus, avoids, repos)
  *   memory [list|distill|add|pin|unpin|forget]     Inspect, refresh, pin, or forget learned taste memory rules
@@ -57,10 +61,13 @@ import {
   discardProposal,
   discoverBacklogRepos,
   dismissAllStaleProposals,
+  drainBuildQueue,
+  enqueueSpeculativeBuild,
   flushWorktreeForProposal,
   forgetMemoryRule,
   launchSpeculativeBuild,
   pinMemoryRule,
+  promoteQueuedBuild,
   rateProposal,
   refreshTasteMemory,
   registerBacklogRepo,
@@ -69,6 +76,7 @@ import {
   runSpeculativeScan,
   setSpeculativeMode,
   syncRepoBacklog,
+  unqueueSpeculativeBuild,
   unregisterBacklogRepo,
   updateBacklogItem,
   updateSpeculativeBudget,
@@ -87,7 +95,19 @@ export function parseArgs(argv = []) {
     }
     const key = arg.slice(2);
     if (
-      ['json', 'quiet', 'force', 'no-dispatch', 'no-auto-build', 'rescore', 'skip', 'verify', 'help'].includes(key)
+      [
+        'json',
+        'quiet',
+        'force',
+        'no-dispatch',
+        'no-auto-build',
+        'no-queue',
+        'no-drain',
+        'rescore',
+        'skip',
+        'verify',
+        'help',
+      ].includes(key)
     ) {
       flags[key] = true;
       continue;
@@ -154,12 +174,18 @@ function printStatus(view) {
   const b = view.budget || {};
   const tokTotal = b.tokensApproxTotal ?? b.tokensUsed ?? 0;
   const tokBreakdown = `ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}`;
+  const runningCount = b.runningBuilds ?? view.counts?.building ?? 0;
+  const maxConcurrent = b.maxConcurrentBuilds ?? view.policy?.maxConcurrentBuilds ?? 2;
+  const queuedCount = b.queuedBuilds ?? view.counts?.queued ?? 0;
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap}, decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
-    `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
+    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
+    `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
   ];
+  if (queuedCount > 0 && view.buildQueue?.waitingReason) {
+    lines.push(`Build queue: ${view.buildQueue.waitingReason}`);
+  }
   const mem = view.tasteMemory || {};
   const rulesCount = Array.isArray(mem.rules) ? mem.rules.length : 0;
   const pinnedCount = Array.isArray(mem.rules) ? mem.rules.filter((r) => r.pinned).length : 0;
@@ -182,8 +208,12 @@ function printStatus(view) {
       const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
       const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
       const sizeTag = `[${inferIdeaSize(p)}]`;
+      const statusLabel =
+        p.status === 'queued'
+          ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}`
+          : p.status;
       lines.push(
-        `  ${p.id}  [${p.status}] ${sizeTag}${rateTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
+        `  ${p.id}  [${statusLabel}] ${sizeTag}${rateTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
       );
       if (p.challengeNote) {
         lines.push(`    Challenge: ${p.challengeNote}`);
@@ -312,12 +342,17 @@ function usageText() {
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
-    '  budget [--builds N] [--decisions N]            Show or update daily caps & scan timer',
-    '         [--ideator N] [--tokens N] [--max-diff N] [--interval M]',
-    '  build <id> [--force] [--no-dispatch]           Create isolated worktree and build handoff',
-    '  verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush verification gate',
-    '  adopt <id> [--reason "..."]                    Adopt proposal and log calibration win',
-    '  discard <id> [--reason "..."]                  Discard proposal and clean up worktree',
+    '  budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timer',
+    '         [--decisions N] [--ideator N] [--tokens N] [--max-diff N] [--interval M] [--no-drain]',
+    '  build <id> [--force] [--no-queue] [--no-dispatch]',
+    '                                                 Create isolated worktree or enqueue when slots/cap full',
+    '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
+    '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
+    '  unqueue <id>                                   Remove a queued proposal back to proposed',
+    '  verify <id> [--test-cmd "..."] [--max-diff N] [--no-drain]',
+    '                                                 Run Silent Flush verification gate & drain queue',
+    '  adopt <id> [--reason "..."] [--no-drain]       Adopt proposal, log calibration win & drain queue',
+    '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
     '  rate <id> <up|down|clear> [--note "..."]       Rate proposal to tune ideation & decision scoring',
     '  prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (repos, focus, avoids)',
     '        [--focus-repos r1,r2] [--ignore-repos r3] [--guidance "..."] [--skip]',
@@ -679,6 +714,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   if (command === 'budget') {
     const patch = {};
     if (flags.builds !== undefined) patch.dailySpeculativeBuilds = flags.builds;
+    if (flags.concurrent !== undefined) patch.maxConcurrentBuilds = flags.concurrent;
     if (flags.decisions !== undefined) patch.dailyDecisionCalls = flags.decisions;
     if (flags.ideator !== undefined) patch.dailyIdeatorCalls = flags.ideator;
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
@@ -693,19 +729,35 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Interval: ${b.scanCooldownMinutes ?? 15}m | Max diff: ${b.maxDiffLines} lines`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Interval: ${b.scanCooldownMinutes ?? 15}m | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
     }
     try {
       const res = updateSpeculativeBudget(patch, runnerOpts);
+      let drainedCount = 0;
+      let latestBudget = res.budget;
+      if (!flags['no-drain']) {
+        const drain = await drainBuildQueue({
+          ...runnerOpts,
+          dispatchConversation: flags['no-dispatch'] ? false : undefined,
+        });
+        drainedCount = drain.launchedCount;
+        if (drainedCount > 0 && drain.view?.budget) {
+          latestBudget = drain.view.budget;
+        }
+      }
       if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
       if (!flags.quiet) {
+        const drainNote =
+          drainedCount > 0
+            ? ` (started ${drainedCount} queued build${drainedCount === 1 ? '' : 's'})`
+            : '';
         out(
           flags.json
-            ? JSON.stringify({ ok: true, budget: res.budget }, null, 2)
-            : `Updated budget: builds=${res.budget.buildsCap}, decisions=${res.budget.decisionCallsCap}, ideation=${res.budget.ideatorCallsCap}, tokens=${res.budget.tokensCap}, interval=${res.budget.scanCooldownMinutes}m, maxDiffLines=${res.budget.maxDiffLines}`,
+            ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount }, null, 2)
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, builds=${latestBudget.buildsCap}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, tokens=${latestBudget.tokensCap}, interval=${latestBudget.scanCooldownMinutes}m, maxDiffLines=${latestBudget.maxDiffLines}${drainNote}`,
         );
       }
       return 0;
@@ -755,6 +807,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const res = await launchSpeculativeBuild(id, {
       ...runnerOpts,
       force: Boolean(flags.force),
+      enqueueIfBusy: !flags['no-queue'],
+      queuePriority: 'manual',
       dispatchConversation: flags['no-dispatch'] ? false : undefined,
     });
     if (!res.ok) {
@@ -763,24 +817,219 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
+      if (res.queued) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  queued: true,
+                  alreadyQueued: Boolean(res.alreadyQueued),
+                  queuePosition: res.queuePosition,
+                  queueReason: res.queueReason,
+                  proposalId: res.proposal.id,
+                },
+                null,
+                2,
+              )
+            : `Queued #${res.queuePosition}: ${res.proposal.id} (${res.proposal.title})${res.queueReason ? `\nReason: ${res.queueReason}` : ''}`,
+        );
+      } else {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  queued: false,
+                  proposalId: res.proposal.id,
+                  branch: res.branch,
+                  worktreePath: res.worktreePath,
+                  dispatchStatus: res.dispatchStatus,
+                  handoffCommand: res.handoffCommand,
+                },
+                null,
+                2,
+              )
+            : `Worktree ready: ${res.worktreePath} (branch: ${res.branch}, dispatch: ${res.dispatchStatus})\nNext: ${res.handoffCommand}`,
+        );
+      }
+    }
+    return 0;
+  }
+
+  if (command === 'unqueue') {
+    const id = args[0];
+    if (!id) {
+      errOut('Missing proposal id. Usage: speculative-cli.mjs unqueue <id>');
+      return 1;
+    }
+    const res = unqueueSpeculativeBuild(id, runnerOpts);
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
       out(
         flags.json
-          ? JSON.stringify(
-              {
-                ok: true,
-                proposalId: res.proposal.id,
-                branch: res.branch,
-                worktreePath: res.worktreePath,
-                dispatchStatus: res.dispatchStatus,
-                handoffCommand: res.handoffCommand,
-              },
-              null,
-              2,
-            )
-          : `Worktree ready: ${res.worktreePath} (branch: ${res.branch}, dispatch: ${res.dispatchStatus})\nNext: ${res.handoffCommand}`,
+          ? JSON.stringify({ ok: true, proposalId: res.proposal.id, status: res.proposal.status }, null, 2)
+          : `Unqueued ${res.proposal.id} (${res.proposal.title}).`,
       );
     }
     return 0;
+  }
+
+  if (command === 'queue') {
+    const sub = args[0] || 'list';
+    if (sub === 'list') {
+      const { view } = getView();
+      const q = view.buildQueue || {
+        maxConcurrent: 2,
+        running: 0,
+        slotsRemaining: 2,
+        queued: 0,
+        manualQueued: 0,
+        autoQueued: 0,
+        dailyRemaining: 0,
+        waitingReason: '',
+        items: [],
+      };
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(JSON.stringify(q, null, 2));
+        } else {
+          const lines = [
+            `Build Queue (${q.queued} waiting · ${q.running}/${q.maxConcurrent} running · ${q.dailyRemaining} daily builds remaining)`,
+          ];
+          if (q.waitingReason) lines.push(`  Status: ${q.waitingReason}`);
+          if (!q.items?.length) {
+            lines.push('  (queue is empty)');
+          } else {
+            for (const item of q.items) {
+              const repoTag = item.repoName ? ` (${item.repoName})` : '';
+              const detail = item.lastError
+                ? ` — last error: ${item.lastError}`
+                : item.reason
+                  ? ` — ${item.reason}`
+                  : '';
+              lines.push(`  #${item.position} [${item.priority}] ${item.id}${repoTag}  ${item.title}${detail}`);
+            }
+          }
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+    if (sub === 'add') {
+      const id = args[1];
+      if (!id) {
+        errOut('Usage: speculative-cli.mjs queue add <id> [--reason "..."]');
+        return 1;
+      }
+      const res = enqueueSpeculativeBuild(id, {
+        ...runnerOpts,
+        priority: 'manual',
+        reason: typeof flags.reason === 'string' ? flags.reason : '',
+      });
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  queued: true,
+                  alreadyQueued: Boolean(res.alreadyQueued),
+                  queuePosition: res.queuePosition,
+                  queueReason: res.queueReason,
+                  proposalId: res.proposal.id,
+                },
+                null,
+                2,
+              )
+            : `Queued #${res.queuePosition}: ${res.proposal.id} (${res.proposal.title}).`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'remove' || sub === 'unqueue') {
+      const id = args[1];
+      if (!id) {
+        errOut('Usage: speculative-cli.mjs queue remove <id>');
+        return 1;
+      }
+      const res = unqueueSpeculativeBuild(id, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, proposalId: res.proposal.id, status: res.proposal.status }, null, 2)
+            : `Unqueued ${res.proposal.id} (${res.proposal.title}).`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'promote') {
+      const id = args[1];
+      if (!id) {
+        errOut('Usage: speculative-cli.mjs queue promote <id>');
+        return 1;
+      }
+      const res = promoteQueuedBuild(id, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, proposalId: res.proposal.id, queuePosition: res.queuePosition }, null, 2)
+            : `Promoted ${res.proposal.id} to #${res.queuePosition} (${res.proposal.title}).`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'drain') {
+      const drain = await drainBuildQueue({
+        ...runnerOpts,
+        dispatchConversation: flags['no-dispatch'] ? false : undefined,
+      });
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  launchedCount: drain.launchedCount,
+                  launched: drain.launched.map((l) => ({
+                    proposalId: l.proposal?.id || '',
+                    branch: l.branch || '',
+                    dispatchStatus: l.dispatchStatus || '',
+                  })),
+                  skipped: drain.skipped,
+                },
+                null,
+                2,
+              )
+            : drain.launchedCount > 0
+              ? `Started ${drain.launchedCount} queued build${drain.launchedCount === 1 ? '' : 's'}: ${drain.launched.map((l) => l.branch || l.proposal?.id).join(', ')}`
+              : 'No queued builds started (slots full, daily cap reached, or queue empty).',
+        );
+      }
+      return 0;
+    }
+    errOut(`Unknown queue subcommand "${sub}". Expected: list, add, remove, promote, or drain.`);
+    return 1;
   }
 
   if (command === 'verify') {
@@ -798,16 +1047,28 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
     }
+    let drainedCount = 0;
+    if (!flags['no-drain'] && (res.outcome === 'ready_branch' || res.outcome === 'flushed_red')) {
+      const drain = await drainBuildQueue({
+        ...runnerOpts,
+        dispatchConversation: flags['no-dispatch'] ? false : undefined,
+      });
+      drainedCount = drain.launchedCount;
+    }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
+      const drainNote =
+        drainedCount > 0
+          ? `\nStarted ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}.`
+          : '';
       out(
         flags.json
           ? JSON.stringify(
-              { ok: res.ok, outcome: res.outcome, verification: res.verification },
+              { ok: res.ok, outcome: res.outcome, verification: res.verification, drainedCount },
               null,
               2,
             )
-          : `${res.outcome}: ${res.verification.reason}`,
+          : `${res.outcome}: ${res.verification.reason}${drainNote}`,
       );
     }
     return res.ok ? 0 : 1;
@@ -828,8 +1089,20 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
     }
+    let drainedCount = 0;
+    if (!flags['no-drain']) {
+      const drain = await drainBuildQueue({
+        ...runnerOpts,
+        dispatchConversation: flags['no-dispatch'] ? false : undefined,
+      });
+      drainedCount = drain.launchedCount;
+    }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
+      const drainNote =
+        drainedCount > 0
+          ? `\nStarted ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}.`
+          : '';
       out(
         flags.json
           ? JSON.stringify(
@@ -839,11 +1112,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 branch: res.branch,
                 worktreePath: res.worktreePath,
                 nextCommand: res.nextCommand,
+                drainedCount,
               },
               null,
               2,
             )
-          : `Adopted ${res.proposal.id}: ${res.proposal.title}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}`,
+          : `Adopted ${res.proposal.id}: ${res.proposal.title}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
       );
     }
     return 0;
@@ -860,16 +1134,33 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
     }
+    let drainedCount = 0;
+    if (!flags['no-drain']) {
+      const drain = await drainBuildQueue({
+        ...runnerOpts,
+        dispatchConversation: flags['no-dispatch'] ? false : undefined,
+      });
+      drainedCount = drain.launchedCount;
+    }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
+      const drainNote =
+        drainedCount > 0
+          ? `\nStarted ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}.`
+          : '';
       out(
         flags.json
           ? JSON.stringify(
-              { ok: true, proposalId: res.proposal.id, cleanedWorktree: res.cleanedWorktree },
+              {
+                ok: true,
+                proposalId: res.proposal.id,
+                cleanedWorktree: res.cleanedWorktree,
+                drainedCount,
+              },
               null,
               2,
             )
-          : `Discarded ${res.proposal.id}${res.cleanedWorktree ? ' (removed isolated worktree)' : ''}.`,
+          : `Discarded ${res.proposal.id}${res.cleanedWorktree ? ' (removed isolated worktree)' : ''}.${drainNote}`,
       );
     }
     return 0;
@@ -1421,7 +1712,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const config = loadConfig({ userConfigPath });
     const port = Number(flags.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
     const host = env.SPECULATIVE_DEV_HOST || '127.0.0.1';
-    const { server } = createSpeculativeServer({ ...runnerOpts, port });
+    const { server } = createSpeculativeServer({ ...runnerOpts, port, buildPoll: true });
     await new Promise((resolve, reject) => {
       server.on('error', reject);
       server.listen(port, host, () => {

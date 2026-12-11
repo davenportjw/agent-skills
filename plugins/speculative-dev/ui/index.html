@@ -493,6 +493,11 @@
       color: var(--ui-warn);
     }
 
+    .pill.queued {
+      background: color-mix(in srgb, var(--ui-accent) 14%, var(--ui-card));
+      color: var(--ui-accent);
+    }
+
     .pill.stale {
       background: var(--ui-warn-bg);
       color: var(--ui-warn);
@@ -1266,6 +1271,52 @@
       color: var(--ui-muted);
     }
 
+    .queue-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .queue-banner[hidden] {
+      display: none;
+    }
+
+    .queue-banner-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .queue-banner-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .queue-banner-sub {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .queue-note {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .queue-note.error {
+      color: var(--ui-err);
+    }
+
     .taste-section {
       display: flex;
       flex-direction: column;
@@ -1780,7 +1831,7 @@
       <div class="summary-bar">
         <span id="mode-summary">Propose only: reviews ideas before touching code</span>
         <span class="mono">
-          <span id="budget-inline">0/2 builds · 0/200 decisions · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">~0/400k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+          <span id="budget-inline">0/2 running · 0/8 builds · 0/200 decisions · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">~0/400k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
         </span>
       </div>
 
@@ -1852,6 +1903,16 @@
           </div>
         </div>
       </details>
+
+      <section id="queue-banner" class="queue-banner" aria-label="Build queue" hidden>
+        <div class="queue-banner-text">
+          <span id="queue-banner-title" class="queue-banner-title">Build queue</span>
+          <span id="queue-banner-sub" class="queue-banner-sub"></span>
+        </div>
+        <div class="actions">
+          <button id="btn-drain-queue" class="compact-btn" type="button">Start next</button>
+        </div>
+      </section>
 
       <section aria-label="Speculative proposals">
         <div class="proposals-toolbar">
@@ -1997,6 +2058,10 @@
           </div>
           <div class="kv-grid" id="calibration-grid"></div>
           <form id="budget-form" class="budget-form">
+            <label class="field">
+              Max concurrent
+              <input id="cap-concurrent" name="maxConcurrentBuilds" type="number" min="1" max="16" required>
+            </label>
             <label class="field">
               Daily builds
               <input id="cap-builds" name="dailySpeculativeBuilds" type="number" min="0" max="100" required>
@@ -2178,6 +2243,13 @@
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
+                <span class="pill queued">Queued</span>
+                <span id="hiw-count-queued" class="mono hiw-muted">0 right now</span>
+              </div>
+              <p class="hiw-tier-desc">Waiting for one of <span id="hiw-max-concurrent">2</span> concurrent build slots or daily build budget. Manual approvals run first (FIFO) ahead of Auto-budget overflow, and start automatically as running builders finish.</p>
+            </div>
+            <div class="hiw-tier-row">
+              <div class="hiw-tier-head">
                 <span class="pill">Proposed</span>
                 <span id="hiw-count-proposed" class="mono hiw-muted">0 right now</span>
               </div>
@@ -2273,6 +2345,8 @@
     const hiwTiersPill = document.getElementById('hiw-tiers-pill');
     const hiwCountReady = document.getElementById('hiw-count-ready');
     const hiwCountBuilding = document.getElementById('hiw-count-building');
+    const hiwCountQueued = document.getElementById('hiw-count-queued');
+    const hiwMaxConcurrent = document.getElementById('hiw-max-concurrent');
     const hiwCountProposed = document.getElementById('hiw-count-proposed');
     const hiwCountStale = document.getElementById('hiw-count-stale');
     const hiwCountDropped = document.getElementById('hiw-count-dropped');
@@ -2331,6 +2405,10 @@
     const backlogAddDepends = document.getElementById('backlog-add-depends');
     const backlogAddPriority = document.getElementById('backlog-add-priority');
     const proposalsList = document.getElementById('proposals-list');
+    const queueBanner = document.getElementById('queue-banner');
+    const queueBannerTitle = document.getElementById('queue-banner-title');
+    const queueBannerSub = document.getElementById('queue-banner-sub');
+    const btnDrainQueue = document.getElementById('btn-drain-queue');
     const staleSection = document.getElementById('stale-section');
     const staleSummary = document.getElementById('stale-summary');
     const staleList = document.getElementById('stale-list');
@@ -2658,6 +2736,12 @@
           cls: 'pill building',
         };
       }
+      if (proposal.status === 'queued') {
+        return {
+          label: `Queued #${proposal.queuePosition ?? 1}`,
+          cls: 'pill queued',
+        };
+      }
       if (!proposal.decision) {
         return { label: 'Unscored', cls: 'pill unscored' };
       }
@@ -2903,6 +2987,9 @@
         if (proposal.build.dispatchError) {
           lines.push(`Dispatch note: ${proposal.build.dispatchError}`);
         }
+        if (proposal.build.autoVerifyStatus === 'empty_diff') {
+          lines.push('Auto-verify: builder finished with no changes yet.');
+        }
         wrap.append(el('pre', { className: 'evidence-box', textContent: lines.join('\n') }));
       }
 
@@ -2981,13 +3068,16 @@
       ]);
     }
 
-    function renderProposalCard(proposal) {
+    function renderProposalCard(proposal, view = currentView) {
       const badge = statusMeta(proposal);
       const pVal = proposal.gate?.effectivePAdopt ?? proposal.decision?.pAdopt ?? null;
       const metaItems = [];
       if (proposal.repoName) metaItems.push(proposal.repoName);
       const originLabel = formatOriginLabel(proposal);
       if (originLabel) metaItems.push(originLabel);
+      if (proposal.status === 'queued' && proposal.queue?.priority === 'auto') {
+        metaItems.push('auto-queued');
+      }
       if (pVal !== null) metaItems.push(`P(adopt) ${formatPct(pVal)}`);
       if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
       if (proposal.decision) {
@@ -2995,12 +3085,43 @@
         metaItems.push(`tax ${Number(proposal.decision.reviewTax).toFixed(1)}/3 (${taxBucket.label})`);
       }
       if (proposal.build?.branch) metaItems.push(proposal.build.branch);
+      if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
+        metaItems.push('builder finished · no changes');
+      }
+
+      const b = view?.budget || {};
+      const slotsRemaining = Number(
+        b.concurrentSlotsRemaining ?? Number(b.maxConcurrentBuilds ?? 2) - Number(b.runningBuilds ?? 0),
+      );
+      const willQueue =
+        slotsRemaining <= 0 ||
+        Number(b.buildsRemaining ?? 1) <= 0 ||
+        Number(b.tokensRemaining ?? 1) <= 0;
 
       const actionButtons = [];
       if (proposal.status === 'proposed') {
-        const btnBuild = el('button', { className: 'primary', type: 'button', textContent: 'Build branch' });
+        const btnBuild = el('button', {
+          className: 'primary',
+          type: 'button',
+          textContent: willQueue ? 'Queue build' : 'Build branch',
+        });
         btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
         actionButtons.push(btnBuild);
+      } else if (proposal.status === 'queued') {
+        if (Number(proposal.queuePosition ?? 1) > 1) {
+          const btnPromote = el('button', {
+            type: 'button',
+            textContent: 'Move to front',
+          });
+          btnPromote.addEventListener('click', () => runProposalAction(proposal.id, 'promote', btnPromote));
+          actionButtons.push(btnPromote);
+        }
+        const btnUnqueue = el('button', {
+          type: 'button',
+          textContent: 'Unqueue',
+        });
+        btnUnqueue.addEventListener('click', () => runProposalAction(proposal.id, 'unqueue', btnUnqueue));
+        actionButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
         const btnVerify = el('button', { className: 'primary', type: 'button', textContent: 'Verify' });
         btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
@@ -3040,6 +3161,14 @@
         ]),
         el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
       ];
+      if (proposal.status === 'queued' && proposal.queue?.lastError) {
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note error',
+            textContent: `Last error: ${proposal.queue.lastError}`,
+          }),
+        );
+      }
       if (impactText) {
         cardChildren.push(el('p', { className: 'card-impact card-rationale', textContent: impactText }));
       }
@@ -3660,8 +3789,12 @@
         : 'Propose only: scores ideas before touching any branch';
 
       const b = view.budget || {};
+      const runningBuilds = Number(b.runningBuilds ?? view.counts?.building ?? 0);
+      const maxConcurrent = Number(b.maxConcurrentBuilds ?? view.policy?.maxConcurrentBuilds ?? 2);
+      const queuedBuilds = Number(b.queuedBuilds ?? view.counts?.queued ?? 0);
+      const queuePart = queuedBuilds > 0 ? ` · ${queuedBuilds} queued` : '';
       budgetInline.textContent =
-        `${b.buildsUsed ?? 0}/${b.buildsCap ?? 2} builds · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
+        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0}/${b.buildsCap ?? 8} builds${queuePart} · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
 
       const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
       const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
@@ -3737,6 +3870,26 @@
         guideMaxTax.textContent = String(view.policy?.maxAutoReviewTax ?? 1.25);
       }
 
+      const q = view.buildQueue || {};
+      const qCount = Number(q.queued ?? view.counts?.queued ?? 0);
+      if (queueBanner) {
+        if (qCount > 0) {
+          queueBanner.hidden = false;
+          queueBannerTitle.textContent = `Build queue: ${qCount} waiting · ${q.running ?? runningBuilds}/${q.maxConcurrent ?? maxConcurrent} running`;
+          queueBannerSub.textContent = q.waitingReason || '';
+          const canDrainNow =
+            Number(q.slotsRemaining ?? 0) > 0 &&
+            Number(q.dailyRemaining ?? 0) > 0 &&
+            Number(b.tokensRemaining ?? 1) > 0;
+          btnDrainQueue.disabled = !canDrainNow;
+          btnDrainQueue.title = canDrainNow
+            ? 'Start the next queued build now'
+            : q.waitingReason || 'Waiting for a build slot or daily cap';
+        } else {
+          queueBanner.hidden = true;
+        }
+      }
+
       if (active.length === 0) {
         proposalsList.append(
           el('div', {
@@ -3766,7 +3919,7 @@
         );
       } else {
         for (const p of filteredActive) {
-          proposalsList.append(renderProposalCard(p));
+          proposalsList.append(renderProposalCard(p, view));
         }
       }
 
@@ -3815,7 +3968,8 @@
       );
 
       if (!budgetDirty) {
-        document.getElementById('cap-builds').value = b.buildsCap ?? 2;
+        document.getElementById('cap-concurrent').value = b.maxConcurrentBuilds ?? 2;
+        document.getElementById('cap-builds').value = b.buildsCap ?? 8;
         document.getElementById('cap-decisions').value = b.decisionCallsCap ?? 200;
         document.getElementById('cap-ideator').value = b.ideatorCallsCap ?? 24;
         document.getElementById('cap-tokens').value = b.tokensCap ?? 400000;
@@ -3882,12 +4036,17 @@
         `${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · Prior ${formatPct(cal.posteriorMean)}`;
       const readyCount = Number(counts.readyBranches ?? 0);
       const buildingCount = Number(counts.building ?? 0);
+      const queuedCount = Number(counts.queued ?? 0);
       const proposedCount = Number(counts.proposed ?? 0);
       const staleCount = Math.max(stale.length, Number(counts.stale ?? 0));
       const droppedRemembered = Number(view.droppedRemembered ?? 0);
-      hiwTiersPill.textContent = `${readyCount + buildingCount + proposedCount} active · ${staleCount} stale`;
+      hiwTiersPill.textContent = `${readyCount + buildingCount + queuedCount + proposedCount} active · ${staleCount} stale`;
       hiwCountReady.textContent = `${readyCount} right now`;
       hiwCountBuilding.textContent = `${buildingCount} right now`;
+      if (hiwCountQueued) hiwCountQueued.textContent = `${queuedCount} right now`;
+      if (hiwMaxConcurrent) {
+        hiwMaxConcurrent.textContent = String(policy.maxConcurrentBuilds ?? b.maxConcurrentBuilds ?? 2);
+      }
       hiwCountProposed.textContent = `${proposedCount} right now`;
       hiwCountStale.textContent = `${staleCount} right now`;
       hiwCountDropped.textContent = `${droppedRemembered} remembered`;
@@ -3942,14 +4101,30 @@
         const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, {});
         if (res.view) renderView(res.view);
         if (action === 'build') {
-          showFeedback(
-            res.dispatchStatus === 'dispatched'
-              ? `Dispatched build on ${res.branch}`
-              : `Worktree ready on ${res.branch} (handoff in Details)`,
-          );
+          if (res.queued) {
+            showFeedback(
+              res.alreadyQueued
+                ? `Already queued #${res.queuePosition ?? 1}`
+                : `Queued #${res.queuePosition ?? 1} (starts when a build slot opens)`,
+            );
+          } else {
+            showFeedback(
+              res.dispatchStatus === 'dispatched'
+                ? `Dispatched build on ${res.branch}`
+                : `Worktree ready on ${res.branch} (handoff in Details)`,
+            );
+          }
+        } else if (action === 'promote') {
+          showFeedback(`Moved to front of build queue (#${res.queuePosition ?? 1})`);
+        } else if (action === 'unqueue') {
+          showFeedback('Removed from build queue');
         } else if (action === 'verify') {
+          const drainSuffix =
+            res.drainedCount > 0
+              ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+              : '';
           if (res.ok) {
-            showFeedback(`Verified green (${res.verification?.diffLines ?? 0} lines)`);
+            showFeedback(`Verified green (${res.verification?.diffLines ?? 0} lines)${drainSuffix}`);
           } else if (res.outcome === 'empty_diff') {
             showFeedback(
               res.verification?.reason || 'No changes in branch yet. Edit files before verifying.',
@@ -3957,18 +4132,28 @@
             );
           } else {
             showFeedback(
-              `Flushed red: ${res.verification?.reason || 'verification failed'}`,
+              `Flushed red: ${res.verification?.reason || 'verification failed'}${drainSuffix}`,
               true,
             );
           }
         } else if (action === 'adopt') {
+          const drainSuffix =
+            res.drainedCount > 0
+              ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+              : '';
           showFeedback(
-            res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted',
+            `${res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted'}${drainSuffix}`,
           );
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');
         } else if (action === 'discard') {
-          showFeedback(res.cleanedWorktree ? 'Discarded and removed worktree' : 'Proposal dismissed');
+          const drainSuffix =
+            res.drainedCount > 0
+              ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+              : '';
+          showFeedback(
+            `${res.cleanedWorktree ? 'Discarded and removed worktree' : 'Proposal dismissed'}${drainSuffix}`,
+          );
         }
       } catch (err) {
         showFeedback(err.message || `Failed to ${action} proposal`, true);
@@ -3996,7 +4181,13 @@
       try {
         const res = await postJson(`/api/proposals/${encodeURIComponent(id)}/discard`, { reason });
         if (res.view) renderView(res.view);
-        showFeedback(res.cleanedWorktree ? 'Discarded and removed worktree' : 'Proposal discarded');
+        const drainSuffix =
+          res.drainedCount > 0
+            ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+            : '';
+        showFeedback(
+          `${res.cleanedWorktree ? 'Discarded and removed worktree' : 'Proposal discarded'}${drainSuffix}`,
+        );
       } catch (err) {
         showFeedback(err.message || 'Failed to discard proposal', true);
       }
@@ -4214,6 +4405,22 @@
       }
     });
 
+    btnDrainQueue.addEventListener('click', async () => {
+      btnDrainQueue.disabled = true;
+      try {
+        const res = await postJson('/api/queue/drain', {});
+        if (res.view) renderView(res.view);
+        showFeedback(
+          res.launchedCount > 0
+            ? `Started ${res.launchedCount} queued build${res.launchedCount === 1 ? '' : 's'}`
+            : 'No queued builds ready to start right now',
+        );
+      } catch (err) {
+        showFeedback(err.message || 'Failed to start queued build', true);
+        if (currentView) renderView(currentView);
+      }
+    });
+
     btnDismissAllStale.addEventListener('click', async () => {
       btnDismissAllStale.disabled = true;
       try {
@@ -4412,6 +4619,7 @@
       btn.disabled = true;
       try {
         const res = await postJson('/api/budget', {
+          maxConcurrentBuilds: Number(document.getElementById('cap-concurrent').value),
           dailySpeculativeBuilds: Number(document.getElementById('cap-builds').value),
           dailyDecisionCalls: Number(document.getElementById('cap-decisions').value),
           dailyIdeatorCalls: Number(document.getElementById('cap-ideator').value),
@@ -4421,7 +4629,11 @@
         });
         budgetDirty = false;
         if (res.view) renderView(res.view);
-        showFeedback('Budget limits saved');
+        const drainSuffix =
+          res.drainedCount > 0
+            ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+            : '';
+        showFeedback(`Budget limits saved${drainSuffix}`);
       } catch (err) {
         showFeedback(err.message || 'Failed to save budget', true);
       } finally {

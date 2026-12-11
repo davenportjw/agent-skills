@@ -272,6 +272,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       return { stdout: {}, spawnedScan: false };
     }
     const readyBranches = state.proposals.filter((p) => p.status === 'ready_branch').length;
+    const queued = state.proposals.filter((p) => p.status === 'queued').length;
     const proposed = state.proposals.filter((p) => p.status === 'proposed').length;
     const authOpts = {};
     if (typeof options.readKeychainImpl === 'function') {
@@ -298,7 +299,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
     }
 
-    if (readyBranches === 0 && proposed === 0) {
+    if (readyBranches === 0 && queued === 0 && proposed === 0) {
       if (!showOnboardingNotice) {
         return { stdout: {}, spawnedScan: false };
       }
@@ -321,6 +322,9 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const parts = [];
     if (readyBranches > 0) {
       parts.push(`${readyBranches} ready ${readyBranches === 1 ? 'branch' : 'branches'}`);
+    }
+    if (queued > 0) {
+      parts.push(`${queued} queued`);
     }
     if (proposed > 0) {
       parts.push(`${proposed} ${proposed === 1 ? 'proposal' : 'proposals'}`);

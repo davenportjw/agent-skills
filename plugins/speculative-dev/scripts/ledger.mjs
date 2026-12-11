@@ -753,7 +753,15 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const usage = state.dailyUsage || {};
   const decisionCap = Number(cap.dailyDecisionCalls ?? 200);
   const ideatorCap = Number(cap.dailyIdeatorCalls ?? 24);
-  const buildCap = Number(cap.dailySpeculativeBuilds ?? 2);
+  const buildCap = Number(cap.dailySpeculativeBuilds ?? 8);
+  const maxConcurrentRaw = Number(cap.maxConcurrentBuilds ?? 2);
+  const maxConcurrentBuilds = Number.isFinite(maxConcurrentRaw)
+    ? Math.max(1, Math.min(16, Math.round(maxConcurrentRaw)))
+    : 2;
+  const proposals = Array.isArray(state.proposals) ? state.proposals : [];
+  const runningBuilds = proposals.filter((p) => p.status === 'building').length;
+  const queuedBuilds = proposals.filter((p) => p.status === 'queued').length;
+  const concurrentSlotsRemaining = Math.max(0, maxConcurrentBuilds - runningBuilds);
   const tokenCap = Number(cap.dailyTokenEstimateCap ?? 400000);
   const scanCooldownMinutes = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15));
   const tokensUsed = Number(usage.tokensUsed || 0);
@@ -777,6 +785,10 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     buildsUsed: Number(usage.speculativeBuilds || 0),
     buildsCap: buildCap,
     buildsRemaining: Math.max(0, buildCap - Number(usage.speculativeBuilds || 0)),
+    maxConcurrentBuilds,
+    runningBuilds,
+    queuedBuilds,
+    concurrentSlotsRemaining,
     tokensUsed,
     ideatorTokensUsed,
     decisionTokensUsed,
@@ -813,6 +825,45 @@ function isWithinRestoreGrace(proposal, nowMs) {
   if (!proposal || !proposal.restoredAt) return false;
   const restoredMs = Date.parse(proposal.restoredAt);
   return Number.isFinite(restoredMs) && nowMs - restoredMs < RESTORE_GRACE_MS;
+}
+
+/**
+ * Deterministic comparator for `queued` proposals:
+ * 1. Manual approvals (`priority !== 'auto'`) always precede `auto-budget` overflow.
+ * 2. Manual items run FIFO by ascending `queue.order` (or `queue.queuedAt`).
+ * 3. Auto-queued items run highest confidence first, tie-breaking FIFO.
+ */
+export function compareQueuedProposals(a, b) {
+  const aIsManual = (a?.queue?.priority || 'manual') !== 'auto';
+  const bIsManual = (b?.queue?.priority || 'manual') !== 'auto';
+  if (aIsManual !== bIsManual) return aIsManual ? -1 : 1;
+
+  const orderOf = (p) => {
+    const n = Number(p?.queue?.order);
+    if (Number.isFinite(n)) return n;
+    const ts = Date.parse(p?.queue?.queuedAt || p?.updatedAt || p?.createdAt || '');
+    return Number.isFinite(ts) ? ts : 0;
+  };
+
+  if (aIsManual) {
+    const oDiff = orderOf(a) - orderOf(b);
+    if (oDiff !== 0) return oDiff;
+    return String(a?.id || '').localeCompare(String(b?.id || ''));
+  }
+
+  const nudge = (p) => (p?.rating === 'up' ? 0.08 : p?.rating === 'down' ? -0.15 : 0);
+  const pA = Number(a?.gate?.effectivePAdopt ?? a?.decision?.pAdopt ?? 0) + nudge(a);
+  const pB = Number(b?.gate?.effectivePAdopt ?? b?.decision?.pAdopt ?? 0) + nudge(b);
+  if (pB !== pA) return pB - pA;
+  const oDiff = orderOf(a) - orderOf(b);
+  if (oDiff !== 0) return oDiff;
+  return String(a?.id || '').localeCompare(String(b?.id || ''));
+}
+
+export function getOrderedBuildQueue(proposals = []) {
+  return (Array.isArray(proposals) ? proposals : [])
+    .filter((p) => p && p.status === 'queued')
+    .sort(compareQueuedProposals);
 }
 
 export function upsertProposals(state, scoredCandidates, options = {}) {
@@ -930,14 +981,18 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
 
   const proposals = Array.from(byFingerprint.values()).sort((a, b) => {
     const rank = (p) => {
-      if (p.status === 'ready_branch') return 5;
-      if (p.status === 'building') return 4;
+      if (p.status === 'ready_branch') return 6;
+      if (p.status === 'building') return 5;
+      if (p.status === 'queued') return 4;
       if (p.status === 'proposed') return 3;
       if (p.status === 'stale') return 2;
       return 1;
     };
     const rDiff = rank(b) - rank(a);
     if (rDiff !== 0) return rDiff;
+    if (a.status === 'queued' && b.status === 'queued') {
+      return compareQueuedProposals(a, b);
+    }
     const ratingNudge = (p) => (p.rating === 'up' ? 0.08 : p.rating === 'down' ? -0.15 : 0);
     const pA = (a.gate?.effectivePAdopt ?? a.decision?.pAdopt ?? 0) + ratingNudge(a);
     const pB = (b.gate?.effectivePAdopt ?? b.decision?.pAdopt ?? 0) + ratingNudge(b);
@@ -1666,6 +1721,7 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
     resolvedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+  delete updated.queue;
   nextProposals[idx] = updated;
 
   const stats = { ...state.stats };
@@ -1808,13 +1864,45 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     p && p.targetedTestCommand && !isSafeTargetedTestCommand(p.targetedTestCommand)
       ? { ...p, targetedTestCommand: '' }
       : p;
-  const activeProposals = state.proposals
-    .filter((p) => {
-      if (!['proposed', 'building', 'ready_branch'].includes(p.status)) return false;
-      if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;
-      return true;
+  const rawActiveProposals = state.proposals.filter((p) => {
+    if (!['proposed', 'queued', 'building', 'ready_branch'].includes(p.status)) return false;
+    if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;
+    return true;
+  });
+  const orderedQueue = getOrderedBuildQueue(rawActiveProposals);
+  const queuePosById = new Map(orderedQueue.map((p, i) => [p.id, i + 1]));
+  const activeRank = (p) => {
+    if (p.status === 'ready_branch') return 4;
+    if (p.status === 'building') return 3;
+    if (p.status === 'queued') return 2;
+    return 1;
+  };
+  const activeProposals = [...rawActiveProposals]
+    .sort((a, b) => {
+      const rDiff = activeRank(b) - activeRank(a);
+      if (rDiff !== 0) return rDiff;
+      if (a.status === 'queued' && b.status === 'queued') {
+        return (queuePosById.get(a.id) || 0) - (queuePosById.get(b.id) || 0);
+      }
+      return 0;
     })
-    .map(sanitizeProposalForView);
+    .map((p) =>
+      sanitizeProposalForView(
+        p.status === 'queued' ? { ...p, queuePosition: queuePosById.get(p.id) || 1 } : p,
+      ),
+    );
+  const manualQueuedCount = orderedQueue.filter((p) => (p.queue?.priority || 'manual') !== 'auto').length;
+  const autoQueuedCount = orderedQueue.length - manualQueuedCount;
+  const queueWaitingReason =
+    orderedQueue.length === 0
+      ? ''
+      : budget.concurrentSlotsRemaining <= 0
+        ? `Waiting for a free build slot (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running)`
+        : budget.buildsRemaining <= 0
+          ? `Daily build cap reached (${budget.buildsUsed}/${budget.buildsCap}); queued for next reset`
+          : budget.tokensRemaining <= 0
+            ? 'Daily token cap reached; queued for next reset'
+            : 'Ready to launch next queued build';
   const allStaleProposals = state.proposals
     .filter((p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos))
     .map(sanitizeProposalForView);
@@ -1844,6 +1932,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     minHitRateForAuto: Number(config.calibration?.minHitRateForAuto ?? 0.35),
     maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
     maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
+    maxConcurrentBuilds: budget.maxConcurrentBuilds,
     scanCooldownMinutes: Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15)),
     ambientPollIntervalSec: Math.max(
       1,
@@ -1957,8 +2046,29 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     counts: {
       readyBranches: activeProposals.filter((p) => p.status === 'ready_branch').length,
       building: activeProposals.filter((p) => p.status === 'building').length,
+      queued: orderedQueue.length,
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
       stale: allStaleProposals.length,
+    },
+    buildQueue: {
+      maxConcurrent: budget.maxConcurrentBuilds,
+      running: budget.runningBuilds,
+      slotsRemaining: budget.concurrentSlotsRemaining,
+      queued: orderedQueue.length,
+      manualQueued: manualQueuedCount,
+      autoQueued: autoQueuedCount,
+      dailyRemaining: budget.buildsRemaining,
+      waitingReason: queueWaitingReason,
+      items: orderedQueue.map((p, i) => ({
+        id: p.id,
+        title: p.title,
+        repoName: p.repoName || '',
+        priority: p.queue?.priority === 'auto' ? 'auto' : 'manual',
+        position: i + 1,
+        queuedAt: p.queue?.queuedAt || p.updatedAt || null,
+        reason: p.queue?.reason || '',
+        lastError: p.queue?.lastError || '',
+      })),
     },
     activeProposals,
     staleProposals,

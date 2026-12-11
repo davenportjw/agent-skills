@@ -2655,3 +2655,491 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     fs.rmSync(brainDir, { recursive: true, force: true });
   }
 });
+
+test('Build queue HTTP routes, budget concurrency auto-drain, pollBuildsOnce, CLI queue commands, and UI HTML contract', async () => {
+  const paths = makeTempPaths();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-srv-qrepo-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, 'index.mjs'), 'export const v = 1;\n');
+  execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+  const convStates = {};
+  let convSeq = 1;
+  const lsServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        const id = `srv-conv-${convSeq++}`;
+        convStates[id] = { runState: 'RUN_STATE_RUNNING', updateTime: '2026-06-01T00:00:05.000Z' };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { id } }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const st = convStates[body.conversationId] || { runState: 'RUN_STATE_RUNNING', updateTime: '' };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { conversationId: body.conversationId, state: st } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${lsServer.address().port}`;
+
+  const st = readState(paths.statePath);
+  for (let i = 1; i <= 5; i += 1) {
+    st.proposals.push({
+      id: `spec_sq00000${i}`,
+      fingerprint: `fp-sq-${i}`,
+      slug: `srv-queue-${i}`,
+      title: `Server queue item ${i}`,
+      repoPath: repo,
+      repoName: path.basename(repo),
+      status: 'proposed',
+      testHint: 'node -e "process.exit(0)"',
+    });
+  }
+  writeState(st, paths.statePath);
+
+  const srvEnv = {
+    GEMINI_NO_KEYRING: '1',
+    ANTIGRAVITY_LS_ADDRESS: lsAddr,
+    ANTIGRAVITY_CSRF_TOKEN: 'srv-csrf',
+  };
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: srvEnv,
+    buildPollMinAgeMs: 0,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'x-speculative-csrf': srv.csrfToken,
+  };
+
+  try {
+    // 1. UI HTML contract checks for build queue controls
+    const html = await fetch(`${baseUrl}/`).then((r) => r.text());
+    assert.ok(html.includes('id="cap-concurrent"'), 'Missing Max concurrent input');
+    assert.ok(html.includes('id="queue-banner"'), 'Missing build queue status banner');
+    assert.ok(html.includes('id="hiw-count-queued"'), 'Missing How it works queued count');
+    assert.ok(html.includes('pill queued'), 'Missing queued pill class');
+    assert.ok(html.includes('Queue build'), 'Missing Queue build CTA');
+    assert.ok(html.includes('Move to front'), 'Missing Move to front action');
+    assert.ok(html.includes('Unqueue'), 'Missing Unqueue action');
+    assert.equal(html.includes('new EventSource'), false, 'UI must not use EventSource');
+
+    // 2. Launch 2 builds (fills default maxConcurrentBuilds=2), 3rd & 4th auto-queue via /build and /queue
+    const b1 = await fetch(`${baseUrl}/api/proposals/spec_sq000001/build`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(b1.ok, true);
+    assert.equal(b1.queued, false);
+    assert.equal(b1.dispatchStatus, 'dispatched');
+
+    const b2 = await fetch(`${baseUrl}/api/proposals/spec_sq000002/build`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(b2.ok, true);
+    assert.equal(b2.queued, false);
+
+    const b3 = await fetch(`${baseUrl}/api/proposals/spec_sq000003/build`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(b3.ok, true);
+    assert.equal(b3.queued, true);
+    assert.equal(b3.queuePosition, 1);
+
+    const b4 = await fetch(`${baseUrl}/api/proposals/spec_sq000004/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ reason: 'Queued explicitly' }),
+    }).then((r) => r.json());
+    assert.equal(b4.ok, true);
+    assert.equal(b4.queued, true);
+    assert.equal(b4.queuePosition, 2);
+
+    // 3. Promote #2 -> #1, then unqueue #2 (spec_sq000003) and re-add via CLI
+    const prom = await fetch(`${baseUrl}/api/proposals/spec_sq000004/promote`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(prom.ok, true);
+    assert.equal(prom.queuePosition, 1);
+    assert.deepEqual(
+      prom.view.buildQueue.items.map((x) => x.id),
+      ['spec_sq000004', 'spec_sq000003'],
+    );
+
+    const unq = await fetch(`${baseUrl}/api/proposals/spec_sq000003/unqueue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(unq.ok, true);
+    assert.equal(unq.proposal.status, 'proposed');
+    assert.equal(unq.view.counts.queued, 1);
+
+    // 4. pollBuildsOnce auto-verifies builder 1 on RUN_STATE_IDLE & auto-drains spec_sq000004
+    fs.writeFileSync(path.join(b1.worktreePath, 'done1.mjs'), 'export const d1 = 1;\n');
+    convStates[b1.proposal.build.conversationId] = {
+      runState: 'RUN_STATE_IDLE',
+      updateTime: '2026-06-01T00:02:00.000Z',
+    };
+    const pollRes = await srv.pollBuildsOnce();
+    assert.ok(pollRes);
+    assert.equal(pollRes.verified.length, 1);
+    assert.equal(pollRes.verified[0].id, 'spec_sq000001');
+    assert.equal(pollRes.drained.length, 1);
+    assert.equal(pollRes.drained[0].proposal.id, 'spec_sq000004');
+    assert.equal(pollRes.view.counts.readyBranches, 1);
+    assert.equal(pollRes.view.counts.building, 2);
+    assert.equal(pollRes.view.counts.queued, 0);
+
+    // 5. Queue spec_sq000003 & spec_sq000005, then discard spec_sq000002 -> auto-drains spec_sq000003
+    await fetch(`${baseUrl}/api/proposals/spec_sq000003/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    await fetch(`${baseUrl}/api/proposals/spec_sq000005/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+
+    const disc = await fetch(`${baseUrl}/api/proposals/spec_sq000002/discard`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ reason: 'Not needed' }),
+    }).then((r) => r.json());
+    assert.equal(disc.ok, true);
+    assert.equal(disc.drainedCount, 1);
+    assert.equal(disc.view.counts.queued, 1);
+    assert.equal(disc.view.buildQueue.items[0].id, 'spec_sq000005');
+
+    // 6. Raising maxConcurrentBuilds via POST /api/budget auto-drains spec_sq000005
+    const budRes = await fetch(`${baseUrl}/api/budget`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ maxConcurrentBuilds: 3 }),
+    }).then((r) => r.json());
+    assert.equal(budRes.ok, true);
+    assert.equal(budRes.budget.maxConcurrentBuilds, 3);
+    assert.equal(budRes.drainedCount, 1);
+    assert.equal(budRes.view.counts.queued, 0);
+    assert.equal(budRes.view.counts.building, 3);
+
+    // 7. POST /api/queue/drain when empty returns 0 launched cleanly
+    const drainEmpty = await fetch(`${baseUrl}/api/queue/drain`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(drainEmpty.ok, true);
+    assert.equal(drainEmpty.launchedCount, 0);
+
+    // 8. CLI parity: budget --concurrent, queue add/list/promote/remove/drain
+    const cliBase = ['--state', paths.statePath, '--config', paths.userConfigPath];
+    let out = '';
+    assert.equal(
+      await runCli(['budget', '--concurrent', '2', '--no-drain', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(out).budget.maxConcurrentBuilds, 2);
+
+    // Add two fresh proposed items for CLI queue commands
+    const st2 = readState(paths.statePath);
+    st2.proposals.push(
+      {
+        id: 'spec_cq000001',
+        fingerprint: 'fp-cq-1',
+        slug: 'cli-queue-1',
+        title: 'CLI queue 1',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+      },
+      {
+        id: 'spec_cq000002',
+        fingerprint: 'fp-cq-2',
+        slug: 'cli-queue-2',
+        title: 'CLI queue 2',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+      },
+    );
+    writeState(st2, paths.statePath);
+
+    out = '';
+    assert.equal(
+      await runCli(['build', 'spec_cq000001', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(out).queued, true);
+    assert.equal(JSON.parse(out).queuePosition, 1);
+
+    out = '';
+    assert.equal(
+      await runCli(['queue', 'add', 'spec_cq000002', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(out).queuePosition, 2);
+
+    out = '';
+    assert.equal(
+      await runCli(['queue', 'promote', 'spec_cq000002', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(out).queuePosition, 1);
+
+    out = '';
+    assert.equal(
+      await runCli(['queue', 'list', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.deepEqual(
+      JSON.parse(out).items.map((x) => x.id),
+      ['spec_cq000002', 'spec_cq000001'],
+    );
+
+    out = '';
+    assert.equal(
+      await runCli(['queue', 'remove', 'spec_cq000001', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(out).status, 'proposed');
+
+    // Raise concurrent cap to 4 with --no-drain, then run `queue drain`
+    assert.equal(
+      await runCli(['budget', '--concurrent', '4', '--no-drain', '--quiet', ...cliBase], {
+        stdout: () => {},
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    out = '';
+    assert.equal(
+      await runCli(['queue', 'drain', '--no-dispatch', '--json', ...cliBase], {
+        stdout: (s) => { out += s; },
+        stderr: () => {},
+        env: srvEnv,
+        notify: false,
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(out).launchedCount, 1);
+    assert.equal(JSON.parse(out).launched[0].proposalId, 'spec_cq000002');
+  } finally {
+    await srv.close();
+    await new Promise((r) => lsServer.close(r));
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Concurrent /build, /queue mid-dispatch, and /api/queue/drain requests enforce maxConcurrentBuilds without orphaned builds or lost queue writes', async () => {
+  const paths = makeTempPaths();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-srv-race-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, 'index.mjs'), 'export const v = 1;\n');
+  execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+  let createCalls = 0;
+  const lsServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        createCalls += 1;
+        const id = `race-conv-${createCalls}`;
+        // Deliberately slow network dispatch to expose stale-snapshot / concurrent-slot races
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ conversation: { id } }));
+        }, 160);
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${lsServer.address().port}`;
+
+  const st = readState(paths.statePath);
+  for (let i = 1; i <= 8; i += 1) {
+    st.proposals.push({
+      id: `spec_rc00000${i}`,
+      fingerprint: `fp-rc-${i}`,
+      slug: `race-item-${i}`,
+      title: `Race item ${i}`,
+      repoPath: repo,
+      repoName: path.basename(repo),
+      status: 'proposed',
+    });
+  }
+  writeState(st, paths.statePath);
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: {
+      GEMINI_NO_KEYRING: '1',
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'race-csrf',
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'x-speculative-csrf': srv.csrfToken,
+  };
+
+  try {
+    // R1 + R2: Fire 3 concurrent /build requests + 1 /queue request while slots=2 are open and dispatch takes 160ms
+    const buildReq = (id) =>
+      fetch(`${baseUrl}/api/proposals/${id}/build`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }).then((r) => r.json());
+    const queueReq = (id) =>
+      fetch(`${baseUrl}/api/proposals/${id}/queue`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }).then((r) => r.json());
+
+    const p1 = buildReq('spec_rc000001');
+    const p2 = buildReq('spec_rc000002');
+    const p3 = buildReq('spec_rc000003');
+    // Fire /queue mid-dispatch to verify Phase 2 never clobbers concurrent queue mutations
+    const p4 = new Promise((r) => setTimeout(r, 40)).then(() => queueReq('spec_rc000004'));
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true);
+    assert.equal(r4.ok, true);
+    const launchedInR1 = [r1, r2, r3].filter((r) => !r.queued).length;
+    const queuedInR1 = [r1, r2, r3].filter((r) => r.queued).length;
+    assert.equal(launchedInR1, 2, 'Exactly 2 of 3 concurrent /build clicks must launch');
+    assert.equal(queuedInR1, 1, 'The 3rd concurrent /build click must enqueue');
+    assert.equal(createCalls, 2, 'Fake LS must receive exactly 2 CreateConversation calls (zero orphans)');
+
+    const afterR1 = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(afterR1.budget.runningBuilds, 2);
+    assert.equal(afterR1.budget.buildsUsed, 2);
+    assert.equal(afterR1.counts.queued, 2, 'Both the 3rd /build and the mid-dispatch /queue item must persist');
+    assert.equal(
+      afterR1.activeProposals.find((p) => p.id === 'spec_rc000004')?.status,
+      'queued',
+      'Mid-dispatch /queue write must not be lost when slow dispatch finishes',
+    );
+
+    // R3: Clear active builds, queue 4 items, then fire two concurrent POST /api/queue/drain
+    await fetch(`${baseUrl}/api/proposals/spec_rc000001/discard`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    // Reset cleanly: write 4 queued items and 0 running directly, then race two /api/queue/drain calls
+    const resetSt = readState(paths.statePath);
+    for (const p of resetSt.proposals) {
+      if (p.status === 'building' || p.status === 'queued') {
+        p.status = 'discarded';
+        delete p.queue;
+      }
+    }
+    for (let i = 5; i <= 8; i += 1) {
+      const target = resetSt.proposals.find((p) => p.id === `spec_rc00000${i}`);
+      target.status = 'queued';
+      target.queue = { priority: 'manual', queuedAt: new Date().toISOString(), order: i, reason: 'Queued' };
+    }
+    resetSt.dailyUsage.speculativeBuilds = 0;
+    writeState(resetSt, paths.statePath);
+    createCalls = 0;
+
+    const [d1, d2] = await Promise.all([
+      fetch(`${baseUrl}/api/queue/drain`, { method: 'POST', headers: authHeaders, body: '{}' }).then((r) => r.json()),
+      fetch(`${baseUrl}/api/queue/drain`, { method: 'POST', headers: authHeaders, body: '{}' }).then((r) => r.json()),
+    ]);
+    assert.equal(d1.ok, true);
+    assert.equal(d2.ok, true);
+    assert.equal(d1.launchedCount + d2.launchedCount, 2, 'Concurrent drains must launch exactly maxConcurrentBuilds (2) total');
+    assert.equal(createCalls, 2, 'Concurrent drains must dispatch exactly 2 conversations (zero duplicates)');
+
+    const afterR3 = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(afterR3.budget.runningBuilds, 2);
+    assert.equal(afterR3.budget.buildsUsed, 2);
+    assert.equal(afterR3.counts.queued, 2);
+
+    // Ensure no duplicate worktree directories were created (e.g. spec-race-item-5-2)
+    const wtDir = path.join(repo, '.worktrees');
+    const wtEntries = fs.existsSync(wtDir) ? fs.readdirSync(wtDir) : [];
+    assert.equal(
+      wtEntries.some((name) => /^spec-race-item-\d+-\d+$/.test(name)),
+      false,
+      `Expected zero duplicate worktrees, found: ${wtEntries.join(', ')}`,
+    );
+  } finally {
+    await srv.close();
+    await new Promise((r) => lsServer.close(r));
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});

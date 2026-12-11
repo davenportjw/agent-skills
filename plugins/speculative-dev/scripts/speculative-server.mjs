@@ -45,10 +45,14 @@ import {
   discardProposal,
   discoverBacklogRepos,
   dismissAllStaleProposals,
+  drainBuildQueue,
+  enqueueSpeculativeBuild,
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
   launchSpeculativeBuild,
   pinMemoryRule,
+  pollActiveBuildsAndDrain,
+  promoteQueuedBuild,
   rateProposal,
   refreshTasteMemory,
   registerBacklogRepo,
@@ -57,6 +61,7 @@ import {
   runSpeculativeScan,
   setSpeculativeMode,
   syncRepoBacklog,
+  unqueueSpeculativeBuild,
   unregisterBacklogRepo,
   updateBacklogItem,
   updateSpeculativeBudget,
@@ -216,6 +221,12 @@ export function createSpeculativeServer(options = {}) {
     100,
     Number(options.ambientPollIntervalMs ?? initialCfg.harvester?.ambientPollIntervalMs ?? 20_000),
   );
+  const buildPollIntervalMs =
+    options.buildPollIntervalMs !== undefined
+      ? Math.max(50, Number(options.buildPollIntervalMs) || 0)
+      : options.buildPoll === true || (!ambientEnabled && options.ambientDefault === true)
+        ? Math.max(1000, Number(initialCfg.harvester?.buildPollIntervalMs ?? initialCfg.harvester?.ambientPollIntervalMs ?? 20_000))
+        : 0;
   const ambientSettleMs = Math.max(0, Number(options.ambientSettleMs ?? 15_000));
   const ambientStartupDelayMs = Math.max(0, Number(options.ambientStartupDelayMs ?? 3_000));
 
@@ -233,6 +244,7 @@ export function createSpeculativeServer(options = {}) {
 
   let closed = false;
   let ambientInFlight = false;
+  let buildPollInFlight = false;
   let pendingAmbientTrigger = null;
   let brainBaselineInitialized = false;
   let lastGlobalAmbientMs = 0;
@@ -558,6 +570,7 @@ export function createSpeculativeServer(options = {}) {
       if (hasUnscannedSettled) {
         triggerAmbientScan({ reason: 'startup_catchup' });
       }
+      void pollBuildsOnce();
       return;
     }
 
@@ -576,11 +589,45 @@ export function createSpeculativeServer(options = {}) {
     if (hasSettledChange) {
       triggerAmbientScan({ reason: 'brain_watcher' });
     }
+    void pollBuildsOnce();
+  }
+
+  async function pollBuildsOnce() {
+    if (closed || buildPollInFlight) return null;
+    const state = readState(statePath);
+    const hasRelevant = state.proposals.some(
+      (p) =>
+        p.status === 'queued' ||
+        (p.status === 'building' && p.build?.dispatchStatus === 'dispatched' && p.build?.conversationId),
+    );
+    if (!hasRelevant) return null;
+    buildPollInFlight = true;
+    try {
+      const res = await pollActiveBuildsAndDrain({
+        ...runnerOpts,
+        activeVerifications,
+        dispatchConversation: options.dispatchConversation,
+        minAgeMs: options.buildPollMinAgeMs,
+      });
+      if (res.changed && !closed) {
+        log(
+          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length}`,
+        );
+        broadcast(res.view);
+      }
+      return res;
+    } catch (err) {
+      log(`[speculative-dev] build poll failed: ${err?.message || err}`);
+      return null;
+    } finally {
+      buildPollInFlight = false;
+    }
   }
 
   let ambientStartupTimer = null;
   let ambientPollTimer = null;
   let ambientLaunchTimer = null;
+  let buildPollTimer = null;
   if (ambientEnabled) {
     log(
       `[speculative-dev] ambient listener enabled (poll=${Math.round(ambientPollIntervalMs / 1000)}s, settle=${Math.round(ambientSettleMs / 1000)}s)`,
@@ -591,6 +638,12 @@ export function createSpeculativeServer(options = {}) {
     ambientStartupTimer.unref?.();
     ambientPollTimer = setInterval(pollBrainActivity, ambientPollIntervalMs);
     ambientPollTimer.unref?.();
+  }
+  if (buildPollIntervalMs > 0) {
+    buildPollTimer = setInterval(() => {
+      void pollBuildsOnce();
+    }, buildPollIntervalMs);
+    buildPollTimer.unref?.();
   }
 
   let server;
@@ -905,8 +958,17 @@ export function createSpeculativeServer(options = {}) {
         const body = await readJsonBody(req);
         try {
           const result = updateSpeculativeBudget(body, runnerOpts);
-          const view = broadcast(result.view);
-          sendJson(res, 200, { ok: true, budget: result.budget, view });
+          const drain = await drainBuildQueue({
+            ...runnerOpts,
+            dispatchConversation: options.dispatchConversation,
+          });
+          const view = broadcast(drain.launchedCount > 0 ? drain.view : result.view);
+          sendJson(res, 200, {
+            ok: true,
+            budget: view.budget || result.budget,
+            drainedCount: drain.launchedCount,
+            view,
+          });
         } catch (err) {
           sendJson(res, 400, { ok: false, error: err?.message || 'Invalid budget payload' });
         }
@@ -1286,8 +1348,29 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/queue/drain') {
+        await readJsonBody(req);
+        const drain = await drainBuildQueue({
+          ...runnerOpts,
+          dispatchConversation: options.dispatchConversation,
+        });
+        const view = broadcast(drain.view);
+        sendJson(res, 200, {
+          ok: true,
+          launchedCount: drain.launchedCount,
+          launched: drain.launched.map((l) => ({
+            proposalId: l.proposal?.id || '',
+            branch: l.branch || '',
+            dispatchStatus: l.dispatchStatus || '',
+          })),
+          skipped: drain.skipped,
+          view,
+        });
+        return;
+      }
+
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|verify|adopt|discard|restore|rate)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|queue|unqueue|promote|verify|adopt|discard|restore|rate)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -1304,11 +1387,74 @@ export function createSpeculativeServer(options = {}) {
           const result = await launchSpeculativeBuild(proposalId, {
             ...runnerOpts,
             force: Boolean(body.force),
-            dispatchConversation: body.dispatchConversation,
+            enqueueIfBusy: body.enqueueIfBusy !== false,
+            queuePriority: 'manual',
+            dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
           });
           if (!result.ok) {
             const status =
-              result.code === 'NOT_FOUND' ? 404 : result.code === 'BUDGET_EXHAUSTED' ? 429 : 400;
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'BUDGET_EXHAUSTED'
+                  ? 429
+                  : result.code === 'CONCURRENCY_LIMIT'
+                    ? 409
+                    : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            queued: Boolean(result.queued),
+            alreadyQueued: Boolean(result.alreadyQueued),
+            queuePosition: result.queuePosition ?? null,
+            queueReason: result.queueReason || '',
+            proposal: result.proposal,
+            branch: result.branch || '',
+            worktreePath: result.worktreePath || '',
+            dispatchStatus: result.dispatchStatus || '',
+            dispatchError: result.dispatchError || '',
+            handoffCommand: result.handoffCommand || '',
+            view,
+          });
+          return;
+        }
+
+        if (action === 'queue') {
+          const result = enqueueSpeculativeBuild(proposalId, {
+            ...runnerOpts,
+            priority: 'manual',
+            reason: typeof body.reason === 'string' ? body.reason : '',
+          });
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED' || result.code === 'ALREADY_BUILDING'
+                  ? 409
+                  : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            queued: true,
+            alreadyQueued: Boolean(result.alreadyQueued),
+            queuePosition: result.queuePosition,
+            queueReason: result.queueReason,
+            proposal: result.proposal,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'unqueue') {
+          const result = unqueueSpeculativeBuild(proposalId, runnerOpts);
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND' ? 404 : result.code === 'NOT_QUEUED' ? 409 : 400;
             sendJson(res, status, result);
             return;
           }
@@ -1316,11 +1462,24 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
-            branch: result.branch,
-            worktreePath: result.worktreePath,
-            dispatchStatus: result.dispatchStatus,
-            dispatchError: result.dispatchError,
-            handoffCommand: result.handoffCommand,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'promote') {
+          const result = promoteQueuedBuild(proposalId, runnerOpts);
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND' ? 404 : result.code === 'NOT_QUEUED' ? 409 : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            queuePosition: result.queuePosition,
+            proposal: result.proposal,
             view,
           });
           return;
@@ -1370,12 +1529,23 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, 400, result);
             return;
           }
-          const view = broadcast(result.view);
+          let drainedCount = 0;
+          let latestView = result.view;
+          if (result.outcome === 'ready_branch' || result.outcome === 'flushed_red') {
+            const drain = await drainBuildQueue({
+              ...runnerOpts,
+              dispatchConversation: options.dispatchConversation,
+            });
+            drainedCount = drain.launchedCount;
+            if (drainedCount > 0) latestView = drain.view;
+          }
+          const view = broadcast(latestView);
           sendJson(res, 200, {
             ok: result.ok,
             outcome: result.outcome,
             verification: result.verification,
             proposal: result.proposal,
+            drainedCount,
             view,
           });
           return;
@@ -1396,13 +1566,18 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, status, result);
             return;
           }
-          const view = broadcast(result.view);
+          const drain = await drainBuildQueue({
+            ...runnerOpts,
+            dispatchConversation: options.dispatchConversation,
+          });
+          const view = broadcast(drain.launchedCount > 0 ? drain.view : result.view);
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
             branch: result.branch,
             worktreePath: result.worktreePath,
             nextCommand: result.nextCommand,
+            drainedCount: drain.launchedCount,
             view,
           });
           return;
@@ -1419,11 +1594,16 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, status, result);
             return;
           }
-          const view = broadcast(result.view);
+          const drain = await drainBuildQueue({
+            ...runnerOpts,
+            dispatchConversation: options.dispatchConversation,
+          });
+          const view = broadcast(drain.launchedCount > 0 ? drain.view : result.view);
           sendJson(res, 200, {
             ok: true,
             proposal: result.proposal,
             cleanedWorktree: result.cleanedWorktree,
+            drainedCount: drain.launchedCount,
             view,
           });
           return;
@@ -1554,6 +1734,7 @@ export function createSpeculativeServer(options = {}) {
     clearTimeout(ambientStartupTimer);
     clearTimeout(ambientLaunchTimer);
     clearInterval(ambientPollTimer);
+    clearInterval(buildPollTimer);
     clearInterval(statTimer);
     clearInterval(keepaliveTimer);
     try {
@@ -1582,6 +1763,7 @@ export function createSpeculativeServer(options = {}) {
     ambientState,
     triggerAmbientScan,
     pollBrainActivity,
+    pollBuildsOnce,
     close: () =>
       new Promise((resolve) => {
         cleanup();

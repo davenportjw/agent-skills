@@ -67,6 +67,7 @@ import {
   evaluateBacklogGraph,
   forgetTasteMemoryRule,
   getBudgetSnapshot,
+  getOrderedBuildQueue,
   isRepoIgnored,
   loadConfig,
   markProposalsStale,
@@ -90,6 +91,36 @@ import {
 
 const BRIEF_FILENAME = '.speculative-brief.md';
 const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
+const STATE_MUTATION_LOCKS = new Map();
+const QUEUE_DRAIN_LOCKS = new Map();
+
+async function withKeyedMutex(lockMap, key, fn) {
+  const normalizedKey = path.resolve(String(key || DEFAULT_STATE_PATH));
+  const prev = lockMap.get(normalizedKey) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  lockMap.set(normalizedKey, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (lockMap.get(normalizedKey) === tail) {
+      lockMap.delete(normalizedKey);
+    }
+  }
+}
+
+function withStateMutationLock(statePath, fn) {
+  return withKeyedMutex(STATE_MUTATION_LOCKS, statePath, fn);
+}
+
+function withQueueDrainLock(statePath, fn) {
+  return withKeyedMutex(QUEUE_DRAIN_LOCKS, statePath, fn);
+}
 const SAFE_HTTP_TEST_COMMANDS = new Set([
   'npm test',
   'uv run pytest -q',
@@ -1069,6 +1100,72 @@ async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, c
 }
 
 /**
+ * Checks a dispatched Antigravity builder conversation's current run state via
+ * `ConversationService/GetConversation`. Fails closed when env/server is unavailable.
+ */
+export async function checkConversationRunState(conversationId, options = {}) {
+  const id = String(conversationId || '').trim();
+  if (!id) return { ok: false, status: 'invalid_id', runState: '', updateTime: '' };
+  const env = options.env || process.env;
+  const lsAddress = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrfToken = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!lsAddress || !csrfToken) {
+    return { ok: false, status: 'unavailable', runState: '', updateTime: '' };
+  }
+
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return { ok: false, status: 'unavailable', runState: '', updateTime: '' };
+  }
+
+  const url = `http://${lsAddress}/product.v1.ConversationService/GetConversation`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Number(options.pollTimeoutMs || 6000));
+  try {
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({ conversationId: id }),
+      signal: controller.signal,
+    });
+    const raw = await res.text();
+    let parsed = null;
+    try {
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok || !parsed || typeof parsed !== 'object') {
+      return {
+        ok: false,
+        status: res.status === 404 ? 'not_found' : 'http_error',
+        httpStatus: res.status,
+        runState: '',
+        updateTime: '',
+      };
+    }
+    const conv = parsed.conversation && typeof parsed.conversation === 'object' ? parsed.conversation : parsed;
+    const convState = conv.state && typeof conv.state === 'object' ? conv.state : {};
+    const runState = String(convState.runState || conv.runState || '').trim();
+    const updateTime = String(convState.updateTime || conv.updateTime || '').trim();
+    return {
+      ok: true,
+      status: 'ok',
+      runState,
+      updateTime,
+    };
+  } catch {
+    return { ok: false, status: 'network_error', runState: '', updateTime: '' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Persists operating mode (`propose` | `auto-budget`) to both user config and state.
  */
 export function setSpeculativeMode(mode, options = {}) {
@@ -1100,6 +1197,7 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     ['dailyDecisionCalls', 0, 5000],
     ['dailyIdeatorCalls', 0, 500],
     ['dailySpeculativeBuilds', 0, 100],
+    ['maxConcurrentBuilds', 1, 16],
     ['dailyTokenEstimateCap', 0, 10_000_000],
     ['maxDiffLines', 10, 5000],
   ];
@@ -1808,48 +1906,59 @@ export function removeBacklogItem(rawRepoOrName, itemId, options = {}) {
   };
 }
 
+const MAX_AUTO_QUEUED_BUILDS = 6;
+
+function nextQueueOrder(proposals = []) {
+  let maxOrder = 0;
+  for (const p of proposals) {
+    if (p?.status !== 'queued') continue;
+    const ord = Number(p.queue?.order);
+    if (Number.isFinite(ord) && ord > maxOrder) maxOrder = ord;
+  }
+  return maxOrder + 1;
+}
+
+function minQueueOrder(proposals = []) {
+  let minOrder = Infinity;
+  for (const p of proposals) {
+    if (p?.status !== 'queued') continue;
+    const ord = Number(p.queue?.order);
+    if (Number.isFinite(ord) && ord < minOrder) minOrder = ord;
+  }
+  return Number.isFinite(minOrder) ? minOrder : 1;
+}
+
 /**
- * Launches an isolated speculative worktree build for one proposal.
- * Enforces daily build budget unless `options.force === true` (explicit user click).
+ * Adds a `proposed` idea to the build queue (or upgrades an auto-queued item to manual priority).
+ * Manual approvals always run ahead of `auto-budget` overflow in FIFO order.
  */
-export async function launchSpeculativeBuild(proposalId, options = {}) {
-  const { state, config, statePath, userConfigPath } = loadSyncedStateAndConfig(options);
+export function enqueueSpeculativeBuild(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
   const idx = state.proposals.findIndex((p) => p.id === proposalId);
   if (idx === -1) {
     return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
   }
 
   const proposal = state.proposals[idx];
-  if (
-    !options.recreate &&
-    (proposal.status === 'building' || proposal.status === 'ready_branch') &&
-    proposal.build?.worktreePath &&
-    fs.existsSync(proposal.build.worktreePath)
-  ) {
-    return {
-      ok: true,
-      alreadyBuilt: true,
-      proposal,
-      repoRoot: proposal.build.repoRoot || proposal.repoPath,
-      worktreePath: proposal.build.worktreePath,
-      branch: proposal.build.branch,
-      baseCommit: proposal.build.baseCommit,
-      briefPath: proposal.build.briefPath,
-      dispatchStatus: proposal.build.dispatchStatus || 'worktree_ready',
-      dispatchError: proposal.build.dispatchError || '',
-      conversationId: proposal.build.conversationId || '',
-      handoffCommand: proposal.build.handoffCommand || '',
-      state,
-      view: buildViewPayload(state, config, options.env, authOpts(options)),
-    };
-  }
-
-  const budget = getBudgetSnapshot(state, config);
-  if (!options.force && (budget.buildsRemaining <= 0 || budget.tokensRemaining <= 0)) {
+  if (TERMINAL_STATUSES.has(proposal.status)) {
     return {
       ok: false,
-      code: 'BUDGET_EXHAUSTED',
-      error: `Daily speculative build budget exhausted (${budget.buildsUsed}/${budget.buildsCap} builds used).`,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  if (proposal.status === 'building' || proposal.status === 'ready_branch') {
+    return {
+      ok: false,
+      code: 'ALREADY_BUILDING',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  if (proposal.status !== 'proposed' && proposal.status !== 'queued') {
+    return {
+      ok: false,
+      code: 'NOT_ELIGIBLE',
+      error: `Proposal "${proposalId}" cannot be queued from status "${proposal.status}".`,
     };
   }
 
@@ -1862,80 +1971,610 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
     };
   }
 
-  let worktreeInfo;
-  try {
-    worktreeInfo = createSpeculativeWorktree(targetRepo, proposal.slug || proposal.title, {
-      baseRef: options.baseRef || proposal.branchContext || '',
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      code: 'WORKTREE_ERROR',
-      error: err?.message || String(err),
-    };
+  const priority = options.priority === 'auto' ? 'auto' : 'manual';
+  const nowIso = (options.now || new Date()).toISOString();
+  const budget = getBudgetSnapshot(state, config);
+  const defaultReason =
+    budget.concurrentSlotsRemaining <= 0
+      ? `All ${budget.maxConcurrentBuilds} concurrent build slots in use; queued to start next.`
+      : budget.buildsRemaining <= 0
+        ? `Daily build cap reached (${budget.buildsUsed}/${budget.buildsCap}); queued for next reset.`
+        : budget.tokensRemaining <= 0
+          ? 'Daily token cap reached; queued for next reset.'
+          : 'Queued for speculative build.';
+  const reason = (
+    typeof options.reason === 'string' && options.reason.trim() ? options.reason.trim() : defaultReason
+  ).slice(0, 200);
+
+  if (proposal.status === 'queued') {
+    const prevPriority = proposal.queue?.priority === 'auto' ? 'auto' : 'manual';
+    if (prevPriority === 'manual' || priority === 'auto') {
+      const ordered = getOrderedBuildQueue(state.proposals);
+      const pos = Math.max(1, ordered.findIndex((p) => p.id === proposal.id) + 1);
+      return {
+        ok: true,
+        queued: true,
+        alreadyQueued: true,
+        queuePosition: pos,
+        queueReason: proposal.queue?.reason || reason,
+        proposal,
+        state,
+        view: buildViewPayload(state, config, options.env, authOpts(options)),
+      };
+    }
   }
 
-  const prompt = buildSpeculativePrompt(proposal, worktreeInfo, config);
-  const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, prompt);
-  const dispatch = await dispatchAntigravityConversation(proposal, prompt, worktreeInfo, config, options);
-  const approxBuildPromptTokens = estimateTokensFromText(prompt);
-
-  const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
-  const nowIso = (options.now || new Date()).toISOString();
   const updatedProposal = {
     ...proposal,
-    status: 'building',
+    status: 'queued',
     updatedAt: nowIso,
-    build: {
+    queue: {
+      priority,
+      queuedAt: nowIso,
+      order: nextQueueOrder(state.proposals),
+      reason,
+    },
+  };
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updatedProposal;
+  const saved = writeState({ ...state, proposals: nextProposals }, statePath);
+  const ordered = getOrderedBuildQueue(saved.proposals);
+  const queuePosition = Math.max(1, ordered.findIndex((p) => p.id === proposal.id) + 1);
+  return {
+    ok: true,
+    queued: true,
+    alreadyQueued: false,
+    queuePosition,
+    queueReason: reason,
+    proposal: updatedProposal,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Removes a `queued` proposal from the build queue and returns it to `proposed`.
+ */
+export function unqueueSpeculativeBuild(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const proposal = state.proposals[idx];
+  if (proposal.status !== 'queued') {
+    return {
+      ok: false,
+      code: 'NOT_QUEUED',
+      error: `Proposal "${proposalId}" is not queued (status: ${proposal.status}).`,
+    };
+  }
+  const nowIso = (options.now || new Date()).toISOString();
+  const updatedProposal = { ...proposal, status: 'proposed', updatedAt: nowIso };
+  delete updatedProposal.queue;
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updatedProposal;
+  const saved = writeState({ ...state, proposals: nextProposals }, statePath);
+  return {
+    ok: true,
+    proposal: updatedProposal,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Moves a `queued` proposal to the front of the build queue (position #1, manual priority).
+ */
+export function promoteQueuedBuild(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const proposal = state.proposals[idx];
+  if (proposal.status !== 'queued') {
+    return {
+      ok: false,
+      code: 'NOT_QUEUED',
+      error: `Proposal "${proposalId}" is not queued (status: ${proposal.status}).`,
+    };
+  }
+  const nowIso = (options.now || new Date()).toISOString();
+  const frontOrder = minQueueOrder(state.proposals) - 1;
+  const updatedProposal = {
+    ...proposal,
+    updatedAt: nowIso,
+    queue: {
+      ...(proposal.queue || {}),
+      priority: 'manual',
+      queuedAt: proposal.queue?.queuedAt || nowIso,
+      order: frontOrder,
+      promotedAt: nowIso,
+    },
+  };
+  delete updatedProposal.queue.lastError;
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updatedProposal;
+  const saved = writeState({ ...state, proposals: nextProposals }, statePath);
+  const ordered = getOrderedBuildQueue(saved.proposals);
+  const queuePosition = Math.max(1, ordered.findIndex((p) => p.id === proposal.id) + 1);
+  return {
+    ok: true,
+    queuePosition,
+    proposal: updatedProposal,
+    state: saved,
+    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Launches an isolated speculative worktree build for one proposal.
+ * Enforces both concurrent build slots (`maxConcurrentBuilds`) and daily build/token caps
+ * unless `options.force === true`. When `options.enqueueIfBusy === true`, proposals that
+ * cannot start right away are cleanly placed in the build queue instead of failing.
+ */
+export async function launchSpeculativeBuild(proposalId, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+
+  // Phase 1: Atomically check capacity, create the isolated worktree, and reserve the slot
+  // on disk BEFORE awaiting any network dispatch so concurrent build/queue/drain callers
+  // observe the reserved slot immediately and never overwrite each other's state.
+  const phase1 = await withStateMutationLock(statePath, () => {
+    const { state, config } = loadSyncedStateAndConfig(options);
+    const idx = state.proposals.findIndex((p) => p.id === proposalId);
+    if (idx === -1) {
+      return { early: { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` } };
+    }
+
+    const proposal = state.proposals[idx];
+    if (
+      !options.recreate &&
+      (proposal.status === 'building' || proposal.status === 'ready_branch') &&
+      proposal.build?.worktreePath &&
+      fs.existsSync(proposal.build.worktreePath)
+    ) {
+      return {
+        early: {
+          ok: true,
+          alreadyBuilt: true,
+          proposal,
+          repoRoot: proposal.build.repoRoot || proposal.repoPath,
+          worktreePath: proposal.build.worktreePath,
+          branch: proposal.build.branch,
+          baseCommit: proposal.build.baseCommit,
+          briefPath: proposal.build.briefPath,
+          dispatchStatus: proposal.build.dispatchStatus || 'worktree_ready',
+          dispatchError: proposal.build.dispatchError || '',
+          conversationId: proposal.build.conversationId || '',
+          handoffCommand: proposal.build.handoffCommand || '',
+          state,
+          view: buildViewPayload(state, config, options.env, authOpts(options)),
+        },
+      };
+    }
+
+    const budget = getBudgetSnapshot(state, config);
+    if (!options.force && budget.concurrentSlotsRemaining <= 0) {
+      const reason = `All ${budget.maxConcurrentBuilds} concurrent build slots in use (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running).`;
+      if (options.enqueueIfBusy === true) {
+        return {
+          early: enqueueSpeculativeBuild(proposalId, {
+            ...options,
+            priority: options.queuePriority || 'manual',
+            reason,
+          }),
+        };
+      }
+      return {
+        early: {
+          ok: false,
+          code: 'CONCURRENCY_LIMIT',
+          error: `${reason} Queue the idea or verify/discard an active build first.`,
+        },
+      };
+    }
+    if (!options.force && (budget.buildsRemaining <= 0 || budget.tokensRemaining <= 0)) {
+      const reason =
+        budget.buildsRemaining <= 0
+          ? `Daily speculative build budget exhausted (${budget.buildsUsed}/${budget.buildsCap} builds used).`
+          : 'Daily speculation token budget exhausted.';
+      if (options.enqueueIfBusy === true) {
+        return {
+          early: enqueueSpeculativeBuild(proposalId, {
+            ...options,
+            priority: options.queuePriority || 'manual',
+            reason,
+          }),
+        };
+      }
+      return {
+        early: {
+          ok: false,
+          code: 'BUDGET_EXHAUSTED',
+          error: reason,
+        },
+      };
+    }
+
+    const targetRepo = options.repoPath || proposal.repoPath;
+    if (!targetRepo || !fs.existsSync(targetRepo)) {
+      return {
+        early: {
+          ok: false,
+          code: 'NO_REPO',
+          error: `Proposal "${proposalId}" has no valid git repository path.`,
+        },
+      };
+    }
+
+    let worktreeInfo;
+    try {
+      worktreeInfo = createSpeculativeWorktree(targetRepo, proposal.slug || proposal.title, {
+        baseRef: options.baseRef || proposal.branchContext || '',
+      });
+    } catch (err) {
+      return {
+        early: {
+          ok: false,
+          code: 'WORKTREE_ERROR',
+          error: err?.message || String(err),
+        },
+      };
+    }
+
+    const prompt = buildSpeculativePrompt(proposal, worktreeInfo, config);
+    const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, prompt);
+    const approxBuildPromptTokens = estimateTokensFromText(prompt);
+    const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
+    const nowIso = (options.now || new Date()).toISOString();
+
+    const reservedProposal = {
+      ...proposal,
+      status: 'building',
+      updatedAt: nowIso,
+      build: {
+        repoRoot: worktreeInfo.repoRoot,
+        worktreePath: worktreeInfo.worktreePath,
+        branch: worktreeInfo.branch,
+        baseBranch: worktreeInfo.baseBranch,
+        baseCommit: worktreeInfo.baseCommit,
+        briefPath,
+        dispatchStatus: 'dispatching',
+        dispatchError: '',
+        conversationId: '',
+        handoffCommand,
+        launchedAt: nowIso,
+        tokensUsed: Number(proposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
+      },
+    };
+    delete reservedProposal.queue;
+
+    const nextProposals = [...state.proposals];
+    nextProposals[idx] = reservedProposal;
+    const nextState = {
+      ...state,
+      proposals: nextProposals,
+      dailyUsage: {
+        ...state.dailyUsage,
+        speculativeBuilds: Number(state.dailyUsage.speculativeBuilds || 0) + 1,
+        buildTokensUsed: Number(state.dailyUsage.buildTokensUsed || 0) + approxBuildPromptTokens,
+        tokensUsed: Number(state.dailyUsage.tokensUsed || 0) + approxBuildPromptTokens,
+      },
+      stats: {
+        ...state.stats,
+        lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + approxBuildPromptTokens,
+      },
+    };
+    writeState(nextState, statePath);
+
+    return {
+      reserved: {
+        proposal: reservedProposal,
+        worktreeInfo,
+        prompt,
+        briefPath,
+        handoffCommand,
+        config,
+      },
+    };
+  });
+
+  if (phase1.early) return phase1.early;
+
+  const { proposal: reservedProposal, worktreeInfo, prompt, briefPath, handoffCommand, config } =
+    phase1.reserved;
+
+  // Network dispatch runs outside the mutation lock so concurrent UI/queue requests are not blocked.
+  const dispatch = await dispatchAntigravityConversation(
+    reservedProposal,
+    prompt,
+    worktreeInfo,
+    config,
+    options,
+  );
+
+  // Phase 2: Re-read fresh state from disk under lock and merge ONLY this proposal's dispatch metadata
+  // so concurrent queue/discard/build writes that happened during dispatch are never clobbered.
+  return withStateMutationLock(statePath, () => {
+    const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+    const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+    let saved = fresh.state;
+    let finalProposal = reservedProposal;
+
+    if (
+      curIdx !== -1 &&
+      fresh.state.proposals[curIdx].status === 'building' &&
+      fresh.state.proposals[curIdx].build?.worktreePath === worktreeInfo.worktreePath
+    ) {
+      const nowIso = (options.now || new Date()).toISOString();
+      finalProposal = {
+        ...fresh.state.proposals[curIdx],
+        updatedAt: nowIso,
+        build: {
+          ...fresh.state.proposals[curIdx].build,
+          dispatchStatus: dispatch.status,
+          dispatchError: dispatch.error,
+          conversationId: dispatch.conversationId,
+        },
+      };
+      const nextProposals = [...fresh.state.proposals];
+      nextProposals[curIdx] = finalProposal;
+      saved = writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+    } else if (curIdx !== -1) {
+      finalProposal = fresh.state.proposals[curIdx];
+    }
+
+    const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
+    return {
+      ok: true,
+      queued: false,
+      proposal: finalProposal,
       repoRoot: worktreeInfo.repoRoot,
       worktreePath: worktreeInfo.worktreePath,
       branch: worktreeInfo.branch,
-      baseBranch: worktreeInfo.baseBranch,
       baseCommit: worktreeInfo.baseCommit,
       briefPath,
       dispatchStatus: dispatch.status,
       dispatchError: dispatch.error,
       conversationId: dispatch.conversationId,
       handoffCommand,
-      launchedAt: nowIso,
-      tokensUsed: Number(proposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
-    },
-  };
+      handoffPrompt: prompt,
+      state: saved,
+      view: buildViewPayload(saved, refreshedConfig, options.env, authOpts(options)),
+    };
+  });
+}
 
-  const nextProposals = [...state.proposals];
-  nextProposals[idx] = updatedProposal;
-  const nextState = {
-    ...state,
-    proposals: nextProposals,
-    dailyUsage: {
-      ...state.dailyUsage,
-      speculativeBuilds: Number(state.dailyUsage.speculativeBuilds || 0) + 1,
-      buildTokensUsed: Number(state.dailyUsage.buildTokensUsed || 0) + approxBuildPromptTokens,
-      tokensUsed: Number(state.dailyUsage.tokensUsed || 0) + approxBuildPromptTokens,
-    },
-    stats: {
-      ...state.stats,
-      lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + approxBuildPromptTokens,
-    },
-  };
-  const saved = writeState(nextState, statePath);
-  const refreshedConfig = loadConfig({ userConfigPath, defaultsPath: options.defaultsPath });
+/**
+ * Launches queued proposals in priority order (manual FIFO first, then auto-budget overflow)
+ * while both concurrent build slots and daily build/token caps allow.
+ * Serialized per `statePath` so concurrent drains (HTTP, auto-verify poll, scan) never double-launch.
+ */
+export async function drainBuildQueue(options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  return withQueueDrainLock(statePath, async () => {
+    const launched = [];
+    const skipped = [];
+    const attempted = new Set();
 
+    while (true) {
+      const { state, config } = loadSyncedStateAndConfig({
+        statePath,
+        userConfigPath,
+        defaultsPath,
+        now: options.now,
+      });
+      const budget = getBudgetSnapshot(state, config);
+      if (
+        budget.concurrentSlotsRemaining <= 0 ||
+        budget.buildsRemaining <= 0 ||
+        budget.tokensRemaining <= 0
+      ) {
+        break;
+      }
+
+      const ignoreRepos = config.preferences?.ignoreRepos || [];
+      const ordered = getOrderedBuildQueue(state.proposals).filter((p) => !attempted.has(p.id));
+      if (ordered.length === 0) break;
+
+      const next = ordered[0];
+      attempted.add(next.id);
+
+      // Drop auto-queued items whose rating turned negative or repo became ignored.
+      if (next.queue?.priority === 'auto' && (next.rating === 'down' || isRepoIgnored(next, ignoreRepos))) {
+        unqueueSpeculativeBuild(next.id, { statePath, userConfigPath, defaultsPath, now: options.now, env: options.env });
+        skipped.push({ id: next.id, reason: 'Unqueued auto-build candidate (rating or ignored repo).' });
+        continue;
+      }
+
+      const res = await launchSpeculativeBuild(next.id, {
+        ...options,
+        statePath,
+        userConfigPath,
+        defaultsPath,
+        force: false,
+        enqueueIfBusy: false,
+      });
+      if (res.ok) {
+        launched.push(res);
+        continue;
+      }
+      if (res.code === 'BUDGET_EXHAUSTED' || res.code === 'CONCURRENCY_LIMIT') {
+        break;
+      }
+
+      // Persist launch error on the stuck queued item so subsequent queued items can proceed.
+      await withStateMutationLock(statePath, () => {
+        const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+        const stuckIdx = latest.state.proposals.findIndex((p) => p.id === next.id && p.status === 'queued');
+        if (stuckIdx !== -1) {
+          const updated = [...latest.state.proposals];
+          updated[stuckIdx] = {
+            ...updated[stuckIdx],
+            queue: {
+              ...(updated[stuckIdx].queue || {}),
+              lastError: res.error || res.code || 'Launch failed',
+            },
+          };
+          writeState({ ...latest.state, proposals: updated }, statePath);
+        }
+      });
+      skipped.push({ id: next.id, code: res.code, error: res.error || 'Launch failed' });
+    }
+
+    const final = loadSyncedStateAndConfig({
+      statePath,
+      userConfigPath,
+      defaultsPath,
+      now: options.now,
+    });
+    return {
+      ok: true,
+      launchedCount: launched.length,
+      launched,
+      skipped,
+      state: final.state,
+      config: final.config,
+      view: buildViewPayload(final.state, final.config, options.env, authOpts(options)),
+    };
+  });
+}
+
+/**
+ * Checks dispatched Antigravity builder conversations for completion (`RUN_STATE_IDLE`),
+ * runs Silent Flush verification automatically when finished, and drains the build queue
+ * as slots or daily caps open up.
+ */
+export async function pollActiveBuildsAndDrain(options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const { state, config } = loadSyncedStateAndConfig({
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    now: options.now,
+  });
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowMs = now.getTime();
+  const minAgeMs = Math.max(0, Number(options.minAgeMs ?? 15_000));
+  const activeVerifications = options.activeVerifications instanceof Set ? options.activeVerifications : null;
+
+  const dispatchedBuilding = state.proposals.filter(
+    (p) =>
+      p.status === 'building' &&
+      p.build?.dispatchStatus === 'dispatched' &&
+      p.build?.conversationId &&
+      p.build?.worktreePath,
+  );
+
+  let checkedCount = 0;
+  let changed = false;
+  const verified = [];
+
+  for (const prop of dispatchedBuilding) {
+    if (activeVerifications?.has(prop.id)) continue;
+
+    const convStatus = await checkConversationRunState(prop.build.conversationId, options);
+    if (!convStatus.ok) continue;
+    checkedCount += 1;
+
+    const launchedMs = prop.build.launchedAt ? Date.parse(prop.build.launchedAt) : 0;
+    const updateMs = convStatus.updateTime ? Date.parse(convStatus.updateTime) : 0;
+    const pastGrace =
+      !Number.isFinite(launchedMs) ||
+      launchedMs <= 0 ||
+      nowMs - launchedMs >= minAgeMs ||
+      (Number.isFinite(updateMs) && updateMs - launchedMs >= 2000);
+
+    if (convStatus.runState === 'RUN_STATE_IDLE' && pastGrace) {
+      if (
+        prop.build.autoVerifyStatus === 'empty_diff' &&
+        convStatus.updateTime &&
+        prop.build.autoVerifyEmptyUpdateTime === convStatus.updateTime
+      ) {
+        continue;
+      }
+
+      activeVerifications?.add(prop.id);
+      let verRes;
+      try {
+        verRes = await flushWorktreeForProposalAsync(prop.id, {
+          ...options,
+          statePath,
+          userConfigPath,
+          defaultsPath,
+        });
+      } finally {
+        activeVerifications?.delete(prop.id);
+      }
+
+      if (verRes.outcome === 'ready_branch' || verRes.outcome === 'flushed_red') {
+        changed = true;
+        verified.push({
+          id: prop.id,
+          outcome: verRes.outcome,
+          diffLines: verRes.verification?.diffLines ?? 0,
+          reason: verRes.verification?.reason || '',
+        });
+      } else if (verRes.outcome === 'empty_diff') {
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+        const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+        if (idx !== -1) {
+          const nextProposals = [...fresh.state.proposals];
+          nextProposals[idx] = {
+            ...nextProposals[idx],
+            build: {
+              ...(nextProposals[idx].build || {}),
+              builderRunState: convStatus.runState,
+              autoVerifyStatus: 'empty_diff',
+              autoVerifyEmptyUpdateTime: convStatus.updateTime || now.toISOString(),
+            },
+          };
+          writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+          changed = true;
+        }
+      }
+    } else if (convStatus.runState && convStatus.runState !== prop.build.builderRunState) {
+      const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+      const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+      if (idx !== -1) {
+        const nextProposals = [...fresh.state.proposals];
+        nextProposals[idx] = {
+          ...nextProposals[idx],
+          build: {
+            ...(nextProposals[idx].build || {}),
+            builderRunState: convStatus.runState,
+          },
+        };
+        writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+        changed = true;
+      }
+    }
+  }
+
+  let drained = [];
+  if (options.drain !== false) {
+    const drainRes = await drainBuildQueue({
+      ...options,
+      statePath,
+      userConfigPath,
+      defaultsPath,
+      now,
+    });
+    drained = drainRes.launched;
+    if (drained.length > 0) changed = true;
+  }
+
+  const final = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
   return {
     ok: true,
-    proposal: updatedProposal,
-    repoRoot: worktreeInfo.repoRoot,
-    worktreePath: worktreeInfo.worktreePath,
-    branch: worktreeInfo.branch,
-    baseCommit: worktreeInfo.baseCommit,
-    briefPath,
-    dispatchStatus: dispatch.status,
-    dispatchError: dispatch.error,
-    conversationId: dispatch.conversationId,
-    handoffCommand,
-    handoffPrompt: prompt,
-    state: saved,
-    view: buildViewPayload(saved, refreshedConfig, options.env, authOpts(options)),
+    checkedCount,
+    verified,
+    drained,
+    changed,
+    state: final.state,
+    config: final.config,
+    view: buildViewPayload(final.state, final.config, options.env, authOpts(options)),
   };
 }
 
@@ -3309,8 +3948,37 @@ export async function runSpeculativeScan(options = {}) {
   state = writeState(state, statePath);
 
   const autoBuilt = [];
+  const autoQueued = [];
+  let drainedCount = 0;
+
+  // Always drain previously queued builds first (manual approvals ahead of auto-budget overflow)
+  // whenever slots and daily budget allow, unless autoBuild is explicitly disabled.
+  if (options.autoBuild !== false && options.drainQueue !== false) {
+    const drainRes = await drainBuildQueue({
+      statePath,
+      userConfigPath,
+      defaultsPath: options.defaultsPath,
+      dispatchConversation: options.dispatchConversation,
+      fetchImpl: options.fetchImpl,
+      readKeychainImpl: options.readKeychainImpl,
+      env: options.env,
+      now,
+    });
+    if (drainRes.launchedCount > 0) {
+      drainedCount = drainRes.launchedCount;
+      for (const item of drainRes.launched) autoBuilt.push(item);
+      state = drainRes.state;
+    }
+  }
+
   if (effectiveMode === 'auto-budget' && options.autoBuild !== false) {
-    let remaining = getBudgetSnapshot(state, latest.config).buildsRemaining;
+    let curBudget = getBudgetSnapshot(state, latest.config);
+    let remainingDaily = curBudget.buildsRemaining;
+    let remainingSlots = curBudget.concurrentSlotsRemaining;
+    let remainingTokens = curBudget.tokensRemaining;
+    let existingAutoQueued = state.proposals.filter(
+      (p) => p.status === 'queued' && p.queue?.priority === 'auto',
+    ).length;
     const latestIgnoreRepos = latest.config.preferences?.ignoreRepos || [];
     const eligible = state.proposals.filter(
       (p) =>
@@ -3321,23 +3989,42 @@ export async function runSpeculativeScan(options = {}) {
         p.repoPath,
     );
     for (const proposal of eligible) {
-      if (remaining <= 0) break;
-      const launch = await launchSpeculativeBuild(proposal.id, {
-        statePath,
-        userConfigPath,
-        defaultsPath: options.defaultsPath,
-        dispatchConversation: options.dispatchConversation,
-        fetchImpl: options.fetchImpl,
-        readKeychainImpl: options.readKeychainImpl,
-        env: options.env,
-        now,
-      });
-      if (launch.ok) {
-        autoBuilt.push(launch);
-        remaining -= 1;
+      if (remainingDaily <= 0 || remainingTokens <= 0) break;
+      if (remainingSlots > 0) {
+        const launch = await launchSpeculativeBuild(proposal.id, {
+          statePath,
+          userConfigPath,
+          defaultsPath: options.defaultsPath,
+          dispatchConversation: options.dispatchConversation,
+          fetchImpl: options.fetchImpl,
+          readKeychainImpl: options.readKeychainImpl,
+          env: options.env,
+          now,
+        });
+        if (launch.ok) {
+          autoBuilt.push(launch);
+          remainingDaily -= 1;
+          remainingSlots -= 1;
+          const nextBudget = getBudgetSnapshot(launch.state, latest.config);
+          remainingTokens = nextBudget.tokensRemaining;
+        }
+      } else if (existingAutoQueued < MAX_AUTO_QUEUED_BUILDS) {
+        const enq = enqueueSpeculativeBuild(proposal.id, {
+          statePath,
+          userConfigPath,
+          defaultsPath: options.defaultsPath,
+          priority: 'auto',
+          reason: `All ${curBudget.maxConcurrentBuilds} concurrent build slots in use; queued behind manual approvals.`,
+          env: options.env,
+          now,
+        });
+        if (enq.ok) {
+          autoQueued.push(enq);
+          existingAutoQueued += 1;
+        }
       }
     }
-    if (autoBuilt.length > 0) {
+    if (autoBuilt.length > 0 || autoQueued.length > 0) {
       state = readState(statePath, now);
     }
   }
@@ -3351,7 +4038,10 @@ export async function runSpeculativeScan(options = {}) {
     scoredCount,
     reusedScoreCount,
     autoBuiltCount: autoBuilt.length,
+    autoQueuedCount: autoQueued.length,
+    drainedCount,
     autoBuilt,
+    autoQueued,
     state,
     config: latest.config,
     view: buildViewPayload(state, latest.config, options.env, authOpts(options)),

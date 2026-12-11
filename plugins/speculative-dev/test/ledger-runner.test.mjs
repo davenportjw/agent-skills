@@ -26,10 +26,14 @@ import {
   createSpeculativeWorktree,
   discardProposal,
   dismissAllStaleProposals,
+  drainBuildQueue,
+  enqueueSpeculativeBuild,
   flushWorktreeForProposal,
   forgetMemoryRule,
   launchSpeculativeBuild,
   pinMemoryRule,
+  pollActiveBuildsAndDrain,
+  promoteQueuedBuild,
   rateProposal,
   refreshTasteMemory,
   registerBacklogRepo,
@@ -38,8 +42,10 @@ import {
   runSpeculativeScan,
   setSpeculativeMode,
   syncRepoBacklog,
+  unqueueSpeculativeBuild,
   unregisterBacklogRepo,
   updateBacklogItem,
+  updateSpeculativeBudget,
   updateSpeculativePreferences,
   verifyAndGateWorktree,
 } from '../scripts/runner.mjs';
@@ -2009,6 +2015,336 @@ test('Silent Flush batches >6 new test files and fails closed on unexecutable te
     assert.match(resSpace.verification.reason, /failed closed/i);
     assert.equal(fs.existsSync(builtSpace.worktreePath), false);
   } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Build queue separates maxConcurrentBuilds (2) from dailySpeculativeBuilds (8), supports promote/unqueue, and protects queued proposals across rescans', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  const emptyBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-queue-brain-'));
+  try {
+    const st = readState(cfg.statePath);
+    for (let i = 1; i <= 4; i += 1) {
+      st.proposals.push({
+        id: `spec_q000000${i}`,
+        fingerprint: `fp-q-${i}`,
+        slug: `queue-item-${i}`,
+        title: `Queue item ${i}`,
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+        decision: {
+          pAdopt: 0.9,
+          lane: 'auto_build',
+          laneProbabilities: { auto_build: 0.88, propose_only: 0.1, skip: 0.02 },
+          reviewTax: 0.4,
+        },
+        gate: { action: 'auto_build', effectivePAdopt: 0.88, expectedValue: 0.8, reason: 'Ready' },
+      });
+    }
+    writeState(st, cfg.statePath);
+
+    const baseOpts = { ...cfg, env: {}, dispatchConversation: false };
+    // Defaults: maxConcurrentBuilds=2, dailySpeculativeBuilds=8
+    const initView = buildViewPayload(readState(cfg.statePath), loadConfig(cfg), {});
+    assert.equal(initView.budget.maxConcurrentBuilds, 2);
+    assert.equal(initView.budget.buildsCap, 8);
+    assert.equal(initView.budget.concurrentSlotsRemaining, 2);
+
+    // 1st and 2nd builds launch immediately
+    const b1 = await launchSpeculativeBuild('spec_q0000001', { ...baseOpts, enqueueIfBusy: true });
+    assert.equal(b1.ok, true);
+    assert.equal(b1.queued, false);
+    assert.equal(b1.view.budget.runningBuilds, 1);
+
+    const b2 = await launchSpeculativeBuild('spec_q0000002', { ...baseOpts, enqueueIfBusy: true });
+    assert.equal(b2.ok, true);
+    assert.equal(b2.queued, false);
+    assert.equal(b2.view.budget.runningBuilds, 2);
+    assert.equal(b2.view.budget.concurrentSlotsRemaining, 0);
+    assert.equal(b2.view.budget.buildsRemaining, 6);
+
+    // 3rd build with enqueueIfBusy:false fails with CONCURRENCY_LIMIT
+    const b3Fail = await launchSpeculativeBuild('spec_q0000003', { ...baseOpts, enqueueIfBusy: false });
+    assert.equal(b3Fail.ok, false);
+    assert.equal(b3Fail.code, 'CONCURRENCY_LIMIT');
+
+    // 3rd and 4th builds with enqueueIfBusy:true queue in FIFO order (#1, #2)
+    const b3 = await launchSpeculativeBuild('spec_q0000003', { ...baseOpts, enqueueIfBusy: true });
+    assert.equal(b3.ok, true);
+    assert.equal(b3.queued, true);
+    assert.equal(b3.queuePosition, 1);
+    assert.equal(b3.proposal.queue.priority, 'manual');
+
+    const b4 = await launchSpeculativeBuild('spec_q0000004', { ...baseOpts, enqueueIfBusy: true });
+    assert.equal(b4.ok, true);
+    assert.equal(b4.queued, true);
+    assert.equal(b4.queuePosition, 2);
+    assert.equal(b4.view.counts.queued, 2);
+    assert.deepEqual(
+      b4.view.buildQueue.items.map((x) => x.id),
+      ['spec_q0000003', 'spec_q0000004'],
+    );
+
+    // Promote #2 (spec_q0000004) to front (#1)
+    const prom = promoteQueuedBuild('spec_q0000004', baseOpts);
+    assert.equal(prom.ok, true);
+    assert.equal(prom.queuePosition, 1);
+    assert.deepEqual(
+      prom.view.buildQueue.items.map((x) => x.id),
+      ['spec_q0000004', 'spec_q0000003'],
+    );
+
+    // Queued proposals survive markProposalsStale (while proposed items in the same call ARE marked stale)
+    const stateWithExtra = readState(cfg.statePath);
+    stateWithExtra.proposals.push({
+      id: 'spec_q0000009',
+      fingerprint: 'fp-q-9',
+      slug: 'proposed-stale-target',
+      title: 'Proposed item that should go stale',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      status: 'proposed',
+    });
+    const staleTry = markProposalsStale(stateWithExtra, [
+      { proposalId: 'spec_q0000004', reason: 'Should not mark queued stale' },
+      { proposalId: 'spec_q0000009', reason: 'Superseded proposed item' },
+    ]);
+    assert.deepEqual(staleTry.markedIds, ['spec_q0000009']);
+    assert.equal(
+      staleTry.state.proposals.find((p) => p.id === 'spec_q0000004').status,
+      'queued',
+    );
+    assert.equal(
+      staleTry.state.proposals.find((p) => p.id === 'spec_q0000009').status,
+      'stale',
+    );
+
+    // Unqueue returns item cleanly to proposed
+    const unq = unqueueSpeculativeBuild('spec_q0000003', baseOpts);
+    assert.equal(unq.ok, true);
+    assert.equal(unq.proposal.status, 'proposed');
+    assert.equal(unq.proposal.queue, undefined);
+    assert.equal(unq.view.counts.queued, 1);
+    assert.deepEqual(
+      unq.view.buildQueue.items.map((x) => x.id),
+      ['spec_q0000004'],
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(emptyBrain, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Auto-budget overflow queues behind manual approvals and drains manual items first', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-overflow-brain-'));
+  const decisionsStub = await startDecisionsStub(0.92, 'auto_build', 0.4);
+  try {
+    // Write 1 TODO in repo so runSpeculativeScan harvests a qualifying auto-build candidate
+    fs.writeFileSync(
+      path.join(repo, 'index.mjs'),
+      'export const add = (a, b) => a + b;\n// TODO: add overflow bounds check unit test\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add todo'], { cwd: repo, stdio: 'ignore' });
+
+    setSpeculativeMode('auto-budget', cfg);
+    const st = readState(cfg.statePath);
+    for (let i = 1; i <= 3; i += 1) {
+      st.proposals.push({
+        id: `spec_m000000${i}`,
+        fingerprint: `fp-m-${i}`,
+        slug: `manual-item-${i}`,
+        title: `Manual item ${i}`,
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+        decision: {
+          pAdopt: 0.9,
+          lane: 'auto_build',
+          laneProbabilities: { auto_build: 0.88, propose_only: 0.1, skip: 0.02 },
+          reviewTax: 0.4,
+        },
+        gate: { action: 'auto_build', effectivePAdopt: 0.88, expectedValue: 0.8, reason: 'Ready' },
+      });
+    }
+    writeState(st, cfg.statePath);
+
+    const env = {
+      GEMINI_API_KEY: 'test-key',
+      SPECULATIVE_DEV_DECISIONS_URL: decisionsStub.url,
+    };
+    // Fill both concurrent slots + enqueue 1 manual item (#1)
+    assert.equal(
+      (await launchSpeculativeBuild('spec_m0000001', { ...cfg, env, dispatchConversation: false })).ok,
+      true,
+    );
+    assert.equal(
+      (await launchSpeculativeBuild('spec_m0000002', { ...cfg, env, dispatchConversation: false })).ok,
+      true,
+    );
+    const manualQueued = await launchSpeculativeBuild('spec_m0000003', {
+      ...cfg,
+      env,
+      enqueueIfBusy: true,
+      dispatchConversation: false,
+    });
+    assert.equal(manualQueued.queued, true);
+    assert.equal(manualQueued.queuePosition, 1);
+
+    // Run auto-budget scan while both concurrent slots are full (daily budget still has 6 remaining)
+    const scanRes = await runSpeculativeScan({
+      ...cfg,
+      workspaceRoot: repo,
+      brainDir,
+      env,
+      ideator: { enabled: false },
+      dispatchConversation: false,
+    });
+    const queueItems = scanRes.view.buildQueue.items;
+    assert.ok(queueItems.length >= 2, `Expected manual + auto-queued overflow, got ${queueItems.length}`);
+    assert.equal(queueItems[0].id, 'spec_m0000003');
+    assert.equal(queueItems[0].priority, 'manual');
+    const autoItem = queueItems.find((q) => q.priority === 'auto');
+    assert.ok(autoItem, 'Expected auto-budget overflow candidate queued behind manual');
+    assert.ok(autoItem.position > queueItems[0].position);
+
+    // Free 1 slot by discarding spec_m0000001, then drain -> manual item launches BEFORE auto item
+    assert.equal(discardProposal('spec_m0000001', { ...cfg, env }).ok, true);
+    const drain1 = await drainBuildQueue({ ...cfg, env, dispatchConversation: false });
+    assert.equal(drain1.launchedCount, 1);
+    assert.equal(drain1.launched[0].proposal.id, 'spec_m0000003');
+    assert.equal(drain1.view.buildQueue.items[0].id, autoItem.id);
+
+    // Free another slot -> auto item now launches
+    assert.equal(discardProposal('spec_m0000002', { ...cfg, env }).ok, true);
+    const drain2 = await drainBuildQueue({ ...cfg, env, dispatchConversation: false });
+    assert.equal(drain2.launchedCount, 1);
+    assert.equal(drain2.launched[0].proposal.id, autoItem.id);
+    assert.equal(drain2.view.counts.queued, 0);
+  } finally {
+    await decisionsStub.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('pollActiveBuildsAndDrain auto-verifies idle dispatched builders, drains next queued build, and avoids empty_diff spin-loop', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  let convStates = {};
+  let getConvCalls = 0;
+
+  // Stub Antigravity Language Server for CreateConversation & GetConversation
+  let nextConvSeq = 1;
+  const lsServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        const id = `conv-builder-${nextConvSeq++}`;
+        convStates[id] = { runState: 'RUN_STATE_RUNNING', updateTime: '2026-06-01T00:00:05.000Z' };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { id } }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        getConvCalls += 1;
+        const st = convStates[body.conversationId] || { runState: 'RUN_STATE_RUNNING', updateTime: '' };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { conversationId: body.conversationId, state: st } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${lsServer.address().port}`;
+
+  try {
+    const env = {
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+    };
+    const st = readState(cfg.statePath);
+    for (let i = 1; i <= 3; i += 1) {
+      st.proposals.push({
+        id: `spec_p000000${i}`,
+        fingerprint: `fp-p-${i}`,
+        slug: `poll-item-${i}`,
+        title: `Poll item ${i}`,
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      });
+    }
+    writeState(st, cfg.statePath);
+
+    // Launch 2 dispatched builds + enqueue 3rd
+    const b1 = await launchSpeculativeBuild('spec_p0000001', { ...cfg, env, enqueueIfBusy: true });
+    const b2 = await launchSpeculativeBuild('spec_p0000002', { ...cfg, env, enqueueIfBusy: true });
+    const b3 = await launchSpeculativeBuild('spec_p0000003', { ...cfg, env, enqueueIfBusy: true });
+    assert.equal(b1.dispatchStatus, 'dispatched');
+    assert.equal(b2.dispatchStatus, 'dispatched');
+    assert.equal(b3.queued, true);
+
+    // Poll while both builders are RUN_STATE_RUNNING -> nothing verified, nothing drained
+    const pollRunning = await pollActiveBuildsAndDrain({ ...cfg, env, minAgeMs: 0 });
+    assert.equal(pollRunning.verified.length, 0);
+    assert.equal(pollRunning.drained.length, 0);
+
+    // Builder 2 goes idle with NO edits -> autoVerifyStatus='empty_diff', does not verify or release slot
+    convStates[b2.conversationId] = {
+      runState: 'RUN_STATE_IDLE',
+      updateTime: '2026-06-01T00:01:00.000Z',
+    };
+    const pollEmpty1 = await pollActiveBuildsAndDrain({ ...cfg, env, minAgeMs: 0 });
+    assert.equal(pollEmpty1.verified.length, 0);
+    assert.equal(pollEmpty1.changed, true);
+    const p2AfterEmpty = pollEmpty1.state.proposals.find((p) => p.id === 'spec_p0000002');
+    assert.equal(p2AfterEmpty.status, 'building');
+    assert.equal(p2AfterEmpty.build.autoVerifyStatus, 'empty_diff');
+
+    // Polling again with IDENTICAL updateTime must not re-run verification / spin-loop
+    const pollEmpty2 = await pollActiveBuildsAndDrain({ ...cfg, env, minAgeMs: 0 });
+    assert.equal(pollEmpty2.changed, false);
+    assert.equal(pollEmpty2.verified.length, 0);
+
+    // Builder 1 writes a clean green change and transitions to RUN_STATE_IDLE
+    fs.writeFileSync(path.join(b1.worktreePath, 'feature.mjs'), 'export const ok = true;\n');
+    convStates[b1.conversationId] = {
+      runState: 'RUN_STATE_IDLE',
+      updateTime: '2026-06-01T00:02:00.000Z',
+    };
+    const pollDone = await pollActiveBuildsAndDrain({ ...cfg, env, minAgeMs: 0 });
+    assert.equal(pollDone.verified.length, 1);
+    assert.equal(pollDone.verified[0].id, 'spec_p0000001');
+    assert.equal(pollDone.verified[0].outcome, 'ready_branch');
+    assert.equal(pollDone.drained.length, 1);
+    assert.equal(pollDone.drained[0].proposal.id, 'spec_p0000003');
+    assert.equal(
+      pollDone.state.proposals.find((p) => p.id === 'spec_p0000001').status,
+      'ready_branch',
+    );
+    assert.equal(
+      pollDone.state.proposals.find((p) => p.id === 'spec_p0000003').status,
+      'building',
+    );
+    assert.equal(pollDone.view.counts.queued, 0);
+    assert.ok(getConvCalls >= 4);
+  } finally {
+    await new Promise((r) => lsServer.close(r));
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
