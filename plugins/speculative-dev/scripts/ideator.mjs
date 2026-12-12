@@ -29,7 +29,11 @@ import {
   mergeLinkedSessions,
   sanitizeSessionLabel,
 } from './harvester.mjs';
-import { AVOID_WORK_OPTIONS, IMPACT_FOCUS_OPTIONS } from './ledger.mjs';
+import {
+  AVOID_WORK_OPTIONS,
+  IMPACT_FOCUS_OPTIONS,
+  VALID_INVALIDITY_CATEGORIES,
+} from './ledger.mjs';
 
 const IMPACT_LABEL_BY_ID = new Map(IMPACT_FOCUS_OPTIONS.map((o) => [o.id, o.label]));
 const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label]));
@@ -477,6 +481,43 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
   }
   if (avoidLines.length > 0) {
     sections.push(`## Avoid Repeating\n${avoidLines.join('\n')}`);
+  }
+
+  const validityFeedback = Array.isArray(options.historySummary?.validityFeedback)
+    ? options.historySummary.validityFeedback.slice(0, 12)
+    : [];
+  if (validityFeedback.length > 0) {
+    const builtMyself = validityFeedback.filter((v) => v && v.feedbackReasonId === 'built_myself');
+    const steeredOrNeg = validityFeedback.filter(
+      (v) => v && (v.polarity === 'negative' || v.polarity === 'steer'),
+    );
+    const vfLines = [];
+    if (builtMyself.length > 0) {
+      vfLines.push(
+        `Ideas the developer implemented themselves (positive direction signal — keep targeting similar high-value areas): ${builtMyself
+          .map((v) => {
+            const repoTag = v.repoName ? ` [${scrubSecrets(v.repoName)}]` : '';
+            const note = v.note ? ` — ${scrubSecrets(v.note)}` : '';
+            return `${scrubSecrets(v.title)}${repoTag}${note}`;
+          })
+          .join('; ')}`,
+      );
+    }
+    if (steeredOrNeg.length > 0) {
+      vfLines.push(
+        `Unimplemented ideas auto-discarded after dev progressed (why not implemented — steer away from these patterns): ${steeredOrNeg
+          .map((v) => {
+            const repoTag = v.repoName ? ` [${scrubSecrets(v.repoName)}]` : '';
+            const label = v.feedbackLabel || v.feedbackReasonId || 'discarded';
+            const detail = v.note || v.invalidityReason || '';
+            return `${scrubSecrets(v.title)}${repoTag} (${scrubSecrets(label)}${detail ? `: ${scrubSecrets(detail)}` : ''})`;
+          })
+          .join('; ')}`,
+      );
+    }
+    if (vfLines.length > 0) {
+      sections.push(`## Feedback On Unimplemented Auto-Discarded Ideas\n${vfLines.join('\n')}`);
+    }
   }
 
   const avoidSpeculativeFeatures = Array.isArray(prefs.avoidWork) && prefs.avoidWork.includes('speculative_features');
@@ -1076,6 +1117,24 @@ export function buildTasteDistillRequest(context = {}, options = {}) {
     );
   }
 
+  const validityFeedback = Array.isArray(context.validityFeedback)
+    ? context.validityFeedback.slice(0, 15)
+    : [];
+  if (validityFeedback.length > 0) {
+    blocks.push(
+      `## Auto-Discarded Ideas & Developer Explanations (Why Not Implemented)\n${validityFeedback
+        .map((v) => {
+          const tag =
+            v.feedbackReasonId === 'built_myself'
+              ? 'BUILT IT MYSELF (VALID TOPIC)'
+              : String(v.feedbackLabel || v.feedbackReasonId || 'DISCARDED').toUpperCase();
+          const detail = v.note || v.invalidityReason || '';
+          return `- [${tag}] ${scrubSecrets(v.title)}${v.repoName ? ` (${scrubSecrets(v.repoName)})` : ''}${detail ? ` — ${scrubSecrets(detail)}` : ''}`;
+        })
+        .join('\n')}`,
+    );
+  }
+
   blocks.push(
     [
       '## Task',
@@ -1178,6 +1237,7 @@ export async function distillTasteMemory(context = {}, options = {}) {
   const hasSignals =
     (Array.isArray(context.ratings) && context.ratings.length > 0) ||
     (Array.isArray(context.history) && context.history.length > 0) ||
+    (Array.isArray(context.validityFeedback) && context.validityFeedback.length > 0) ||
     Boolean(context.preferences?.impactFocus?.length) ||
     Boolean(context.preferences?.avoidWork?.length) ||
     Boolean(context.preferences?.customGuidance);
@@ -1876,6 +1936,510 @@ export async function extractRepoBacklog(context = {}, options = {}) {
       status: isAbort ? 'timeout' : 'network_error',
       error: errMsg,
       items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const VALIDITY_CHECK_SCHEMA = {
+  type: 'object',
+  properties: {
+    invalidItems: {
+      type: 'array',
+      maxItems: 40,
+      items: {
+        type: 'object',
+        properties: {
+          itemId: {
+            type: 'string',
+            description:
+              'Exact itemId from the Backlog & Inbox Items to Audit list (e.g. spec_a1b2c3d4 or blk_a1b2c3d4).',
+          },
+          kind: {
+            type: 'string',
+            enum: ['proposal', 'backlog'],
+            description: 'Exact kind matching the audited item: "proposal" or "backlog".',
+          },
+          category: {
+            type: 'string',
+            enum: [
+              'already_implemented',
+              'superseded',
+              'branch_gone',
+              'obsolete_direction',
+              'duplicate',
+              'non_buildable',
+            ],
+            description: 'Primary reason the idea is no longer valid.',
+          },
+          reason: {
+            type: 'string',
+            description:
+              '1-2 concise plain-English sentences explaining specifically why this idea is no longer valid given recent development.',
+          },
+          evidence: {
+            type: 'string',
+            description:
+              'Concrete grounding evidence from recent commits, changed files, live branches, or sessions above.',
+          },
+          supersededBy: {
+            type: 'string',
+            description:
+              'Optional commit subject, branch, or stronger active item that replaced this idea, or empty string.',
+          },
+        },
+        required: ['itemId', 'kind', 'category', 'reason'],
+      },
+    },
+  },
+  required: ['invalidItems'],
+};
+
+/**
+ * Formats a compact, secret-scrubbed validity audit prompt comparing recent repository
+ * commits/branches/WIP and coding session outcomes against ALL provided Inbox proposals
+ * and watched-repo backlog items.
+ */
+export function buildValidityCheckPrompt(context = {}, _options = {}) {
+  const repos = Array.isArray(context.repos) ? context.repos : [];
+  const sessions = Array.isArray(context.sessions) ? context.sessions : [];
+  const proposals = Array.isArray(context.proposals) ? context.proposals : [];
+  const backlogItems = Array.isArray(context.backlogItems) ? context.backlogItems : [];
+
+  const sections = [];
+
+  if (repos.length > 0) {
+    const repoBlocks = repos.map((r) => {
+      const lines = [`### Repo: ${scrubSecrets(r.repoName || 'unknown')}`];
+      if (r.currentBranch) {
+        lines.push(`- Current branch: ${scrubSecrets(r.currentBranch)}`);
+      }
+      if (Array.isArray(r.liveBranches) && r.liveBranches.length > 0) {
+        lines.push(`- Live branches: ${r.liveBranches.slice(0, 15).map((b) => scrubSecrets(b)).join(', ')}`);
+      }
+      if (Array.isArray(r.dirtyFiles) && r.dirtyFiles.length > 0) {
+        lines.push(`- Uncommitted WIP files: ${r.dirtyFiles.slice(0, 20).map((f) => scrubSecrets(f)).join(', ')}`);
+      }
+      if (Array.isArray(r.recentCommits) && r.recentCommits.length > 0) {
+        lines.push('- Recent commits (newest first):');
+        for (const c of r.recentCommits.slice(0, 10)) {
+          if (typeof c === 'string') {
+            lines.push(`  * ${scrubSecrets(c).slice(0, 220)}`);
+          } else if (c && typeof c === 'object') {
+            const sha = c.sha ? `${String(c.sha).slice(0, 8)} ` : '';
+            const subj = scrubSecrets(c.subject || '').slice(0, 140);
+            const files =
+              Array.isArray(c.files) && c.files.length > 0
+                ? ` [files: ${c.files.slice(0, 8).map((f) => scrubSecrets(f)).join(', ')}]`
+                : '';
+            lines.push(`  * ${sha}${subj}${files}`);
+          }
+        }
+      }
+      return lines.join('\n');
+    });
+    sections.push(`## Recent Repository Development Activity\n${repoBlocks.join('\n\n')}`);
+  }
+
+  if (sessions.length > 0) {
+    const sessionLines = sessions.slice(0, 12).map((s) => {
+      const sid = String(s.shortId || s.conversationId || '').slice(0, 8) || 'session';
+      const repoTag = s.repoName ? ` repo=${scrubSecrets(s.repoName)}` : '';
+      const when = s.latestAt ? ` active=${s.latestAt}` : '';
+      const goals =
+        Array.isArray(s.userGoals) && s.userGoals.length > 0
+          ? scrubSecrets(s.userGoals.join(' / ')).slice(0, 220)
+          : s.lastUserInput
+            ? scrubSecrets(s.lastUserInput).slice(0, 220)
+            : '';
+      const outcome = s.assistantSummary ? `\n  Outcome: ${scrubSecrets(s.assistantSummary).slice(0, 220)}` : '';
+      const files =
+        Array.isArray(s.files) && s.files.length > 0
+          ? ` | files: ${s.files.slice(0, 6).map((f) => scrubSecrets(f)).join(', ')}`
+          : '';
+      return `- [${sid}]${repoTag}${when}${files}${goals ? `\n  Goals: ${goals}` : ''}${outcome}`;
+    });
+    sections.push(`## Recent Coding Session Outcomes\n${sessionLines.join('\n')}`);
+  }
+
+  const auditLines = [];
+  for (const p of proposals) {
+    if (!p || !p.id) continue;
+    const br = p.branchContext ? ` branch=${scrubSecrets(p.branchContext)}` : '';
+    const files =
+      Array.isArray(p.files) && p.files.length > 0
+        ? ` files=[${p.files.slice(0, 6).map((f) => scrubSecrets(f)).join(', ')}]`
+        : '';
+    const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 180);
+    const notes = scrubSecrets(p.technicalNotes || p.implementationSketch || '').slice(0, 200);
+    auditLines.push(
+      `- [${p.id}] kind=proposal repo=${scrubSecrets(p.repoName || 'unknown')}${br}${files}: ${scrubSecrets(p.title)}${summary ? `\n  Summary: ${summary}` : ''}${notes ? `\n  Notes: ${notes}` : ''}`,
+    );
+  }
+  for (const b of backlogItems) {
+    if (!b || !b.id) continue;
+    const files =
+      Array.isArray(b.files) && b.files.length > 0
+        ? ` files=[${b.files.slice(0, 6).map((f) => scrubSecrets(f)).join(', ')}]`
+        : '';
+    const summary = scrubSecrets(b.summary || '').slice(0, 180);
+    const notes = scrubSecrets(b.technicalNotes || '').slice(0, 200);
+    auditLines.push(
+      `- [${b.id}] kind=backlog status=${b.status || 'todo'} repo=${scrubSecrets(b.repoName || 'unknown')}${files}: ${scrubSecrets(b.title)}${summary ? `\n  Summary: ${summary}` : ''}${notes ? `\n  Notes: ${notes}` : ''}`,
+    );
+  }
+  sections.push(`## Backlog & Inbox Items to Audit\n${auditLines.join('\n')}`);
+
+  sections.push(
+    [
+      '## Task (High-Precision Backlog Validity Audit)',
+      'Audit every item in `Backlog & Inbox Items to Audit` against `Recent Repository Development Activity`, `Recent Coding Session Outcomes`, and peer items.',
+      'Flag an item in `invalidItems` ONLY when there is concrete evidence that it is NO LONGER VALID:',
+      '- `already_implemented`: Recent commits, dirty WIP files, or session outcomes show this feature/fix was already built or shipped.',
+      '- `superseded`: A newer architectural decision, commit, or broader active item clearly replaced this idea.',
+      '- `branch_gone`: The item targets a feature branch that was merged or deleted.',
+      '- `obsolete_direction`: Development pivoted to a different approach so this idea no longer fits the codebase.',
+      '- `duplicate`: Strictly duplicates another active item in the list (keep the clearer/broader item and flag only the redundant duplicate).',
+      '- `non_buildable`: Not an actual code/product change (e.g., UI deep link, git push/commit command, or manual click instruction).',
+      '',
+      'Strict precision rules:',
+      '- Do NOT flag valid unimplemented ideas simply because they have not been built yet or look ambitious.',
+      '- Every `itemId` and `kind` MUST match an entry in `Backlog & Inbox Items to Audit` verbatim.',
+      '- Cite specific grounding `evidence` (commit subject, file path, branch, or session outcome) for every flagged item.',
+      '- Return `{"invalidItems": []}` if all items still appear valid.',
+    ].join('\n'),
+  );
+
+  return sections.join('\n\n');
+}
+
+/**
+ * Builds the `POST /v1beta/interactions` request payload for a fast, low-thinking
+ * backlog validity audit (`gemini-4-hydrogen`, `store: false`).
+ */
+export function buildValidityCheckRequest(context = {}, options = {}) {
+  const model = options.model || DEFAULT_IDEATOR_MODEL;
+  const thinkingLevel = String(options.thinkingLevel || 'low').trim().toLowerCase();
+  const input = buildValidityCheckPrompt(context, options);
+  return {
+    model,
+    system_instruction:
+      'You are a rigorous engineering backlog auditor. Compare pending speculative proposals and project backlog items against live repository commits, WIP files, branches, and recent coding sessions. Flag ONLY items that are clearly already implemented, superseded, targeting deleted branches, made obsolete by a direction change, duplicate, or non-buildable. Return strictly valid JSON matching the schema.',
+    input,
+    store: false,
+    ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: VALIDITY_CHECK_SCHEMA,
+    },
+  };
+}
+
+/**
+ * Extracts and validates the JSON payload + token usage from a validity-check
+ * Gemini Interactions API response.
+ */
+export function parseValidityCheckResponse(body) {
+  if (!body || typeof body !== 'object') {
+    throw new Error('Malformed Validity Check response: empty body');
+  }
+  let rawText = '';
+  if (Array.isArray(body.steps)) {
+    const modelSteps = body.steps.filter((s) => s && s.type === 'model_output' && Array.isArray(s.content));
+    const lastStep = modelSteps[modelSteps.length - 1];
+    if (lastStep) {
+      rawText = lastStep.content
+        .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+        .map((c) => c.text)
+        .join('');
+    }
+  }
+  if (!rawText && Array.isArray(body.outputs)) {
+    rawText = body.outputs
+      .filter((o) => o && o.type === 'text' && typeof o.text === 'string')
+      .map((o) => o.text)
+      .join('');
+  }
+  if (!rawText && typeof body.output_text === 'string') {
+    rawText = body.output_text;
+  }
+  if (!rawText.trim()) {
+    throw new Error('Malformed Validity Check response: missing text output');
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('Malformed Validity Check response: output was not valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.invalidItems)) {
+    throw new Error('Malformed Validity Check response: missing invalidItems array');
+  }
+
+  const usage = {
+    inputTokens: Number(
+      body.usage?.total_input_tokens ?? body.usage?.totalInputTokens ?? body.usage?.input_tokens ?? 0,
+    ),
+    outputTokens: Number(
+      body.usage?.total_output_tokens ?? body.usage?.totalOutputTokens ?? body.usage?.output_tokens ?? 0,
+    ),
+  };
+
+  return {
+    model: body.model || DEFAULT_IDEATOR_MODEL,
+    invalidItems: parsed.invalidItems,
+    rawText,
+    usage,
+  };
+}
+
+/**
+ * Grounds raw validity-check findings strictly against eligible `proposed` Inbox proposals
+ * and `todo`/`in_progress` watched-repo backlog items, enforcing 24h restore grace,
+ * secret scrubbing, length caps, and deduplication.
+ */
+export function groundValidityCheckResults(
+  parsed,
+  eligibleProposals = [],
+  eligibleBacklogItems = [],
+  options = {},
+) {
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.invalidItems)
+      ? parsed.invalidItems
+      : [];
+  if (rawList.length === 0) return [];
+
+  const nowMs = options.now instanceof Date ? options.now.getTime() : Date.now();
+  const isWithinGrace = (obj) => {
+    if (!obj || !obj.restoredAt) return false;
+    const restoredMs = Date.parse(obj.restoredAt);
+    return Number.isFinite(restoredMs) && nowMs - restoredMs < RESTORE_GRACE_MS;
+  };
+
+  const proposalById = new Map();
+  for (const p of eligibleProposals || []) {
+    if (!p || !p.id || p.status !== 'proposed') continue;
+    if (isWithinGrace(p)) continue;
+    proposalById.set(String(p.id).trim(), p);
+  }
+
+  const backlogById = new Map();
+  for (const b of eligibleBacklogItems || []) {
+    if (!b || !b.id) continue;
+    if (b.status !== 'todo' && b.status !== 'in_progress') continue;
+    if (isWithinGrace(b)) continue;
+    backlogById.set(String(b.id).trim(), b);
+  }
+
+  if (proposalById.size === 0 && backlogById.size === 0) return [];
+
+  const out = [];
+  const seen = new Set();
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const itemId = String(raw.itemId || '').trim();
+    if (!itemId) continue;
+
+    let kind = raw.kind === 'backlog' ? 'backlog' : raw.kind === 'proposal' ? 'proposal' : '';
+    let matched = null;
+    if (kind === 'proposal') {
+      matched = proposalById.get(itemId) || null;
+    } else if (kind === 'backlog') {
+      matched = backlogById.get(itemId) || null;
+    } else {
+      if (proposalById.has(itemId) && !backlogById.has(itemId)) {
+        kind = 'proposal';
+        matched = proposalById.get(itemId);
+      } else if (backlogById.has(itemId) && !proposalById.has(itemId)) {
+        kind = 'backlog';
+        matched = backlogById.get(itemId);
+      }
+    }
+    if (!matched || !kind) continue;
+
+    const dedupeKey = `${kind}:${itemId}`;
+    if (seen.has(dedupeKey)) continue;
+
+    const category = VALID_INVALIDITY_CATEGORIES.has(raw.category)
+      ? raw.category
+      : 'obsolete_direction';
+    const reason = truncateAtWord(
+      scrubSecrets(String(raw.reason || '').replace(/\s*[—–]\s*/g, ', ')),
+      260,
+    );
+    if (reason.length < 10) continue;
+
+    const evidence = truncateAtWord(
+      scrubSecrets(String(raw.evidence || '').replace(/\s*[—–]\s*/g, ', ')),
+      220,
+    );
+    const supersededBy = truncateAtWord(
+      scrubSecrets(String(raw.supersededBy || '').replace(/\s*[—–]\s*/g, ', ')),
+      120,
+    );
+
+    seen.add(dedupeKey);
+    out.push({
+      itemId,
+      kind,
+      category,
+      reason,
+      evidence,
+      supersededBy,
+      repoPath: String(matched.repoPath || ''),
+    });
+  }
+  return out;
+}
+
+/**
+ * Runs a lightweight live Interactions API validity audit (`gemini-4-hydrogen`,
+ * `thinking_level: 'low'`, `store: false`) over eligible Inbox proposals and
+ * watched-repo backlog items. Fails closed cleanly without fabricating results.
+ */
+export async function evaluateBacklogValidity(context = {}, options = {}) {
+  const ideatorConfig = options.ideatorConfig || {};
+  const decisionsConfig = options.decisionsConfig || {};
+  const env = options.env || process.env;
+
+  if (ideatorConfig.enabled === false) {
+    return {
+      ok: true,
+      status: 'disabled',
+      invalidItems: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const proposals = Array.isArray(context.proposals) ? context.proposals : [];
+  const backlogItems = Array.isArray(context.backlogItems) ? context.backlogItems : [];
+  if (proposals.length === 0 && backlogItems.length === 0) {
+    return {
+      ok: true,
+      status: 'empty_context',
+      invalidItems: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
+  if (!auth.apiKey) {
+    return {
+      ok: false,
+      status: 'unconfigured',
+      error: formatUnconfiguredDecisionsError(auth.keychainService),
+      invalidItems: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return {
+      ok: false,
+      status: 'error',
+      error: 'Global fetch is unavailable in this Node runtime.',
+      invalidItems: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const baseUrl = String(
+    env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL,
+  ).trim();
+  const model = String(
+    env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL,
+  ).trim();
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || 35000;
+  const thinkingLevel = options.thinkingLevel ?? 'low';
+
+  const payload = buildValidityCheckRequest(context, {
+    model,
+    thinkingLevel,
+  });
+  const estimatedInputTokens = estimateTokensFromText(
+    `${payload.system_instruction}\n${payload.input}`,
+  );
+  if (typeof options.onProgress === 'function') {
+    try {
+      options.onProgress({ phase: 'validity_check', approxTokens: estimatedInputTokens });
+    } catch {
+      // ignore callback error
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+
+  try {
+    const res = await fetchFn(baseUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': auth.apiKey,
+        'Api-Revision': DEFAULT_API_REVISION,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try {
+      parsedBody = text ? JSON.parse(text) : null;
+    } catch {
+      parsedBody = null;
+    }
+    if (!res.ok) {
+      const msg = redactSecret(
+        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
+        auth.apiKey,
+      );
+      return {
+        ok: false,
+        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
+        httpStatus: res.status,
+        error: `Backlog validity check failed (${res.status}): ${msg}`,
+        invalidItems: [],
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    }
+
+    const decoded = parseValidityCheckResponse(parsedBody);
+    const invalidItems = groundValidityCheckResults(decoded, proposals, backlogItems, {
+      now: options.now,
+    });
+    const usage =
+      decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
+        ? decoded.usage
+        : {
+            inputTokens: estimatedInputTokens,
+            outputTokens: estimateTokensFromText(decoded.rawText),
+            estimated: true,
+          };
+    return {
+      ok: true,
+      status: 'ok',
+      model: decoded.model,
+      latencyMs: Math.round(Date.now() - started),
+      invalidItems,
+      usage,
+    };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: isAbort ? 'timeout' : 'network_error',
+      error: isAbort
+        ? `Backlog validity check timed out after ${timeoutMs}ms`
+        : `Backlog validity check failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
+      invalidItems: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   } finally {

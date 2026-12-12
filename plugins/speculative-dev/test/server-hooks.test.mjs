@@ -1498,7 +1498,20 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
   }
 
   let decisionsCalls = 0;
-  const mockFetch = async () => {
+  const mockFetch = async (url) => {
+    if (String(url || '').includes('/interactions')) {
+      const interactionPayload = {
+        model: 'gemini-4-hydrogen',
+        steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"invalidItems":[]}' }] }],
+        usage: { total_input_tokens: 120, total_output_tokens: 12 },
+      };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(interactionPayload),
+        json: async () => interactionPayload,
+      };
+    }
     decisionsCalls += 1;
     const payload = {
       model: 'gemini-decision-1',
@@ -1659,8 +1672,10 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
         },
       },
     );
+    const scanSpawns = () =>
+      spawned.filter(([, args]) => Array.isArray(args) && args.includes('scan'));
     assert.equal(offlineSubStop.spawnedScan, false, 'Subfolder must normalize to repoA git root cooldown');
-    assert.equal(spawned.length, 0);
+    assert.equal(scanSpawns().length, 0);
 
     // 2. Per-workspace cooldown: fallback Stop hook for repo B is NOT blocked by repo A's scan
     const stopB = await handleHookEvent(
@@ -1681,7 +1696,7 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
       },
     );
     assert.equal(stopB.spawnedScan, true, 'Repo B must not be blocked by Repo A cooldown');
-    assert.equal(spawned.length, 1);
+    assert.equal(scanSpawns().length, 1);
 
     // 3. Brain watcher ignores subagent-only transcripts, then picks up a brand-new user transcript
     srv.pollBrainActivity(); // initialize baseline

@@ -58,6 +58,7 @@ import {
   IDEATOR_PROMPT_VERSION,
   distillTasteMemory,
   estimateTokensFromText,
+  evaluateBacklogValidity,
   extractRepoBacklog,
   generateCreativeCandidates,
 } from './ideator.mjs';
@@ -68,10 +69,12 @@ import {
   addTasteMemoryRule,
   applyDistilledTasteRules,
   applySyncedBacklogItems,
+  applyValidityDiscardBlock,
   archiveDeletedBranchProposals,
   buildFeedbackSummary,
   buildViewPayload,
   clearProposalsInState,
+  dismissDiscardBlockInState,
   dropAutoQueuedBuildsForTokenLimit,
   evaluateBacklogGraph,
   forgetTasteMemoryRule,
@@ -89,9 +92,11 @@ import {
   rateProposalInState,
   readJsonSafe,
   readState,
+  recordDiscardBlockFeedbackInState,
   recordSessionObservation,
   removeBacklogItemInState,
   resolveProposalOutcome,
+  restoreDiscardBlockItemInState,
   restoreStaleProposal,
   saveUserConfig,
   sessionIdsMatch,
@@ -106,6 +111,7 @@ const BRIEF_FILENAME = '.speculative-brief.md';
 const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
 const STATE_MUTATION_LOCKS = new Map();
 const QUEUE_DRAIN_LOCKS = new Map();
+const ACTIVE_VALIDITY_CHECKS = new Map();
 
 async function withKeyedMutex(lockMap, key, fn) {
   const normalizedKey = path.resolve(String(key || DEFAULT_STATE_PATH));
@@ -1271,6 +1277,27 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     }
     harvesterPatch.threadQuietMinutes = Math.round(mins);
   }
+  if (
+    patch.validityCheckMinutes !== undefined &&
+    patch.validityCheckMinutes !== null &&
+    patch.validityCheckMinutes !== ''
+  ) {
+    const mins = Number(patch.validityCheckMinutes);
+    if (!Number.isFinite(mins) || mins < 0 || mins > 180) {
+      throw new Error(
+        `Invalid validity check interval for validityCheckMinutes: ${patch.validityCheckMinutes} (expected 0..180 minutes)`,
+      );
+    }
+    harvesterPatch.validityCheckMinutes = Math.round(mins);
+  }
+  if (patch.validityCheckEnabled !== undefined) {
+    if (typeof patch.validityCheckEnabled !== 'boolean') {
+      throw new Error(
+        `Invalid validityCheckEnabled value: ${patch.validityCheckEnabled} (expected boolean)`,
+      );
+    }
+    harvesterPatch.validityCheckEnabled = patch.validityCheckEnabled;
+  }
 
   saveUserConfig(
     {
@@ -1433,12 +1460,14 @@ export async function refreshTasteMemory(options = {}) {
   }
   const maxNewRules = Math.max(1, maxRules - pinnedRules.length);
 
+  const feedbackSummary = buildFeedbackSummary(initialState, config);
   const distillRes = await distillTasteMemory(
     {
       preferences: config.preferences,
       pinnedRules,
       ratings: initialState.ratings || [],
       history: initialState.history || [],
+      validityFeedback: feedbackSummary.validityFeedback || [],
     },
     {
       ideatorConfig: config.ideator,
@@ -4257,6 +4286,7 @@ export async function runSpeculativeScan(options = {}) {
         pinnedRules,
         ratings: state.ratings || [],
         history: state.history || [],
+        validityFeedback: historySummary.validityFeedback || [],
       },
       {
         ideatorConfig: config.ideator,
@@ -5406,4 +5436,747 @@ export async function runSpeculativeScan(options = {}) {
     config: latest.config,
     view: buildViewPayload(state, latest.config, options.env, authOpts(options)),
   };
+}
+
+const VALIDITY_RESTORE_GRACE_MS = 24 * 3600 * 1000;
+const VALIDITY_HARVESTED_UI_SOURCES = new Set(['assistant_next_step', 'assistant_offer', 'conversation']);
+const VALIDITY_CHUNK_SIZE = 40;
+const VALIDITY_MAX_CHUNKS = 2;
+
+function isWithinValidityRestoreGrace(item, nowMs) {
+  if (!item || !item.restoredAt) return false;
+  const restoredMs = Date.parse(item.restoredAt);
+  return Number.isFinite(restoredMs) && nowMs - restoredMs < VALIDITY_RESTORE_GRACE_MS;
+}
+
+function runGitSafe(cwd, args, timeout = 4000) {
+  try {
+    const stdout = execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      timeout,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, stdout: String(stdout || '') };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
+
+function collectLightweightRepoDevSnapshot(repoPath, repoNameHint = '') {
+  const resolved = path.resolve(repoPath);
+  const repoName = repoNameHint || path.basename(resolved);
+  if (!fs.existsSync(resolved)) {
+    return {
+      repoPath: resolved,
+      repoName,
+      exists: false,
+      headSha: '',
+      currentBranch: '',
+      liveBranches: [],
+      dirtyFiles: [],
+      recentCommits: [],
+      digest: `${resolved}|missing`,
+    };
+  }
+
+  const headRes = runGitSafe(resolved, ['rev-parse', 'HEAD'], 4000);
+  const headSha = headRes.ok ? headRes.stdout.trim() : '';
+  const brRes = runGitSafe(resolved, ['rev-parse', '--abbrev-ref', 'HEAD'], 4000);
+  const currentBranch = brRes.ok ? brRes.stdout.trim() : '';
+  const refsRes = runGitSafe(resolved, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], 4000);
+  const liveBranches = refsRes.ok
+    ? refsRes.stdout
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const statusRes = runGitSafe(resolved, ['status', '--porcelain'], 4000);
+  const dirtyRaw = statusRes.ok ? statusRes.stdout.replace(/\r?\n$/, '') : '';
+  const dirtyFiles = dirtyRaw
+    ? dirtyRaw
+        .split('\n')
+        .filter((line) => line.length >= 4)
+        .map((line) => {
+          const trimmed = line.slice(3).trim();
+          const arrow = trimmed.indexOf(' -> ');
+          return arrow !== -1 ? trimmed.slice(arrow + 4).trim() : trimmed;
+        })
+        .filter(Boolean)
+        .slice(0, 25)
+    : [];
+
+  const logRes = runGitSafe(
+    resolved,
+    ['log', '-n', '10', '--stat', '--no-color', '--format=__COMMIT__%H\t%s'],
+    5000,
+  );
+  const recentCommits = [];
+  if (logRes.ok && logRes.stdout) {
+    let cur = null;
+    for (const rawLine of logRes.stdout.split('\n')) {
+      if (rawLine.startsWith('__COMMIT__')) {
+        if (cur) recentCommits.push(cur);
+        const rest = rawLine.slice('__COMMIT__'.length);
+        const tab = rest.indexOf('\t');
+        const sha = tab !== -1 ? rest.slice(0, tab).trim() : rest.trim();
+        const subject = tab !== -1 ? rest.slice(tab + 1).trim() : '';
+        cur = { sha: sha.slice(0, 10), subject: subject.slice(0, 140), files: [] };
+        continue;
+      }
+      if (!cur) continue;
+      const pipeIdx = rawLine.indexOf('|');
+      if (pipeIdx !== -1) {
+        const filePart = rawLine.slice(0, pipeIdx).trim();
+        if (filePart && !filePart.includes('files changed') && cur.files.length < 10) {
+          cur.files.push(filePart);
+        }
+      }
+    }
+    if (cur) recentCommits.push(cur);
+  }
+
+  const digest = [
+    resolved,
+    headSha,
+    currentBranch,
+    liveBranches.slice(0, 30).join(','),
+    dirtyRaw,
+  ].join('|');
+
+  return {
+    repoPath: resolved,
+    repoName,
+    exists: true,
+    headSha,
+    currentBranch,
+    liveBranches,
+    dirtyFiles,
+    recentCommits,
+    digest,
+  };
+}
+
+function collectValiditySessionsForRepos(state, config, repoMap, options = {}) {
+  if (Array.isArray(options.sessions)) {
+    return options.sessions.slice(0, 12);
+  }
+  const repoPathSet = new Set(Array.from(repoMap.keys()));
+  const repoNameSet = new Set(
+    Array.from(repoMap.values())
+      .map((r) => String(r.repoName || '').toLowerCase())
+      .filter(Boolean),
+  );
+  const out = [];
+  const seenIds = new Set();
+
+  const matchesReferencedRepo = (wsPath, repoName) => {
+    if (wsPath) {
+      const resolved = path.resolve(wsPath);
+      const gitRoot = findGitRootFast(resolved) || resolved;
+      if (repoPathSet.has(gitRoot) || repoPathSet.has(resolved)) return true;
+      const base = path.basename(gitRoot).toLowerCase();
+      if (base && repoNameSet.has(base)) return true;
+    }
+    if (repoName && repoNameSet.has(String(repoName).toLowerCase())) return true;
+    return false;
+  };
+
+  if (options.scanTranscripts !== false) {
+    try {
+      const transcripts = Array.isArray(options.transcripts)
+        ? options.transcripts
+        : discoverRecentTranscripts({
+            brainDir: options.brainDir,
+            brainDirs: options.brainDirs,
+            trackedSessions: state.sessions,
+            lookbackHours: config.harvester?.lookbackHours ?? 72,
+            maxSessions: 8,
+          });
+      for (const t of transcripts.slice(0, 8)) {
+        const parsed = parseTranscriptFile(t.transcriptPath, {
+          conversationId: t.conversationId,
+          workspaceRoot: t.workspaceRoot,
+        });
+        if (!parsed) continue;
+        const ws = parsed.workspaceRoot || t.workspaceRoot || '';
+        const repoRoot = ws ? findGitRootFast(ws) || path.resolve(ws) : '';
+        const repoName = repoRoot ? path.basename(repoRoot) : '';
+        if (!matchesReferencedRepo(repoRoot || ws, repoName)) continue;
+        const cid = parsed.conversationId || t.conversationId || '';
+        const shortId = String(cid).slice(0, 8);
+        if (cid && seenIds.has(cid)) continue;
+        if (cid) seenIds.add(cid);
+        const userGoals = (parsed.userTurns || [])
+          .slice(-3)
+          .map((u) => String(u?.text || u || '').replace(/\s+/g, ' ').trim().slice(0, 140))
+          .filter(Boolean);
+        const lastAssistant =
+          Array.isArray(parsed.assistantTurns) && parsed.assistantTurns.length > 0
+            ? String(
+                parsed.assistantTurns[parsed.assistantTurns.length - 1]?.text ||
+                  parsed.assistantTurns[parsed.assistantTurns.length - 1] ||
+                  '',
+              )
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 220)
+            : '';
+        out.push({
+          conversationId: cid,
+          shortId,
+          repoName,
+          latestAt: parsed.latestTimestamp || t.mtimeIso || '',
+          userGoals,
+          assistantSummary: lastAssistant,
+          files: Array.isArray(parsed.filesTouched) ? parsed.filesTouched.slice(0, 6) : [],
+        });
+        if (out.length >= 8) break;
+      }
+    } catch {
+      // Non-fatal: fall back to state.sessions below
+    }
+  }
+
+  for (const s of Array.isArray(state.sessions) ? [...state.sessions].reverse() : []) {
+    if (!s || !s.conversationId || seenIds.has(s.conversationId)) continue;
+    const ws = s.workspaceRoot || '';
+    const repoRoot = ws ? findGitRootFast(ws) || path.resolve(ws) : '';
+    const repoName = repoRoot ? path.basename(repoRoot) : '';
+    if (!matchesReferencedRepo(repoRoot || ws, repoName)) continue;
+    seenIds.add(s.conversationId);
+    out.push({
+      conversationId: s.conversationId,
+      shortId: String(s.conversationId).slice(0, 8),
+      repoName,
+      latestAt: s.lastActivityAt || s.observedAt || '',
+      userGoals: s.lastUserInput ? [String(s.lastUserInput).slice(0, 160)] : [],
+      assistantSummary: '',
+      files: [],
+    });
+    if (out.length >= 12) break;
+  }
+
+  return out;
+}
+
+/**
+ * Runs a lightweight, high-precision validity audit over ALL active `proposed` Inbox
+ * proposals and watched-repo `todo`/`in_progress` backlog items against live repository
+ * git state (HEAD, live branches, last 10 commits + touched files, dirty WIP) and recent
+ * coding sessions. Auto-discards invalidated items into ONE grouped discard block so the
+ * developer can review and explain why they weren't implemented (or restore them).
+ */
+export async function runValidityCheck(options = {}) {
+  const { statePath } = resolvePaths(options);
+  const key = path.resolve(String(statePath || DEFAULT_STATE_PATH));
+  const existing = ACTIVE_VALIDITY_CHECKS.get(key);
+  if (existing) {
+    const shared = await existing;
+    return {
+      ...shared,
+      coalesced: true,
+    };
+  }
+  const promise = runValidityCheckInner(options);
+  ACTIVE_VALIDITY_CHECKS.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (ACTIVE_VALIDITY_CHECKS.get(key) === promise) {
+      ACTIVE_VALIDITY_CHECKS.delete(key);
+    }
+  }
+}
+
+async function runValidityCheckInner(options = {}) {
+  const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const trigger =
+    typeof options.trigger === 'string' && options.trigger.trim()
+      ? options.trigger.trim()
+      : options.force
+        ? 'manual'
+        : 'cadence';
+
+  const prefs = normalizePreferences(config.preferences || {});
+  const allProposed = (Array.isArray(initialState.proposals) ? initialState.proposals : []).filter(
+    (p) => p && p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+  );
+  const llmEligibleProposals = allProposed.filter((p) => !isWithinValidityRestoreGrace(p, nowMs));
+
+  const backlogCfg = normalizeBacklogConfig(config.backlog || {});
+  const backlogState = normalizeBacklogState(initialState.backlog);
+  const eligibleBacklogItems = [];
+  for (const reg of backlogCfg.registeredRepos) {
+    if (isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) continue;
+    const stored = backlogState.repos[reg.path];
+    if (!stored || !Array.isArray(stored.items)) continue;
+    for (const item of stored.items) {
+      if (!item || (item.status !== 'todo' && item.status !== 'in_progress')) continue;
+      if (isWithinValidityRestoreGrace(item, nowMs)) continue;
+      eligibleBacklogItems.push({
+        ...item,
+        repoPath: reg.path,
+        repoName: reg.name || stored.repoName || path.basename(reg.path),
+      });
+    }
+  }
+
+  const checkedProposals = allProposed.length;
+  const checkedBacklogItems = eligibleBacklogItems.length;
+
+  if (checkedProposals === 0 && checkedBacklogItems === 0) {
+    const saved = await withStateMutationLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ ...options, now });
+      return writeState(
+        {
+          ...latest.state,
+          lastValidityCheckAt: nowIso,
+          lastValidityCheckStatus: 'idle',
+          lastValidityCheckError: '',
+        },
+        statePath,
+      );
+    });
+    return {
+      ok: true,
+      checkedProposals: 0,
+      checkedBacklogItems: 0,
+      discardedCount: 0,
+      block: null,
+      status: 'idle',
+      skippedReason: 'no_items',
+      error: '',
+      usage: { ideatorCalls: 0, tokensUsed: 0 },
+      state: saved,
+      config,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  }
+
+  const repoNameHints = new Map();
+  for (const p of allProposed) {
+    if (p.repoPath) {
+      const resolved = path.resolve(p.repoPath);
+      if (!repoNameHints.has(resolved)) repoNameHints.set(resolved, p.repoName || path.basename(resolved));
+    }
+  }
+  for (const b of eligibleBacklogItems) {
+    if (b.repoPath) {
+      const resolved = path.resolve(b.repoPath);
+      if (!repoNameHints.has(resolved)) repoNameHints.set(resolved, b.repoName || path.basename(resolved));
+    }
+  }
+
+  const repoMap = new Map();
+  for (const [repoPath, repoName] of repoNameHints.entries()) {
+    repoMap.set(repoPath, collectLightweightRepoDevSnapshot(repoPath, repoName));
+  }
+  const repoSnapshots = Array.from(repoMap.values());
+  const relevantSessions = collectValiditySessionsForRepos(initialState, config, repoMap, options);
+
+  const hashParts = [
+    ...repoSnapshots
+      .map((r) => r.digest)
+      .sort(),
+    ...relevantSessions
+      .map((s) => `${s.conversationId || s.shortId}:${s.latestAt || ''}`)
+      .sort(),
+    ...allProposed
+      .map((p) => `p:${p.id}:${p.branchContext || ''}:${p.updatedAt || ''}`)
+      .sort(),
+    ...eligibleBacklogItems
+      .map((b) => `b:${b.repoPath}:${b.id}:${b.status}:${b.updatedAt || ''}`)
+      .sort(),
+  ];
+  const validityContextHash = crypto.createHash('sha1').update(hashParts.join('\n')).digest('hex');
+
+  if (
+    !options.force &&
+    initialState.lastValidityCheckHash &&
+    initialState.lastValidityCheckHash === validityContextHash
+  ) {
+    const saved = await withStateMutationLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ ...options, now });
+      return writeState(
+        {
+          ...latest.state,
+          lastValidityCheckAt: nowIso,
+          lastValidityCheckStatus: 'unchanged',
+          lastValidityCheckError: '',
+        },
+        statePath,
+      );
+    });
+    return {
+      ok: true,
+      checkedProposals,
+      checkedBacklogItems,
+      discardedCount: 0,
+      block: null,
+      status: 'unchanged',
+      skippedReason: 'unchanged',
+      error: '',
+      usage: { ideatorCalls: 0, tokensUsed: 0 },
+      state: saved,
+      config,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  }
+
+  // Pass 1: Deterministic zero-cost validity checks (non-buildable UI shortcuts & deleted target branches)
+  const deterministicInvalid = [];
+  const deterministicProposalIds = new Set();
+  for (const p of allProposed) {
+    const isHarvested = !p.sourceKind || VALIDITY_HARVESTED_UI_SOURCES.has(p.sourceKind);
+    if (!isWithinValidityRestoreGrace(p, nowMs) && isHarvested && isNonBuildableUiShortcut(p.title)) {
+      deterministicInvalid.push({
+        itemId: p.id,
+        kind: 'proposal',
+        category: 'non_buildable',
+        reason: 'Non-buildable UI navigation link or manual action (not a code task).',
+        evidence: String(p.title || '').slice(0, 140),
+        repoPath: p.repoPath || '',
+      });
+      deterministicProposalIds.add(p.id);
+      continue;
+    }
+    if (p.branchContext && p.repoPath) {
+      const resolved = path.resolve(p.repoPath);
+      const snap = repoMap.get(resolved);
+      if (snap && snap.exists) {
+        const branchStillLive =
+          snap.liveBranches.includes(p.branchContext) ||
+          snap.currentBranch === p.branchContext ||
+          branchExists(resolved, p.branchContext);
+        if (!branchStillLive) {
+          deterministicInvalid.push({
+            itemId: p.id,
+            kind: 'proposal',
+            category: 'branch_gone',
+            reason: `Target branch "${p.branchContext}" was merged or deleted since this proposal was created.`,
+            evidence: `Branch ${p.branchContext} no longer exists in ${snap.repoName}`,
+            repoPath: resolved,
+            clearBranch: true,
+            forceBranchGone: true,
+          });
+          deterministicProposalIds.add(p.id);
+        }
+      }
+    }
+  }
+
+  // Pass 2: Lightweight LLM validity check over remaining proposals + watched backlog items
+  const remainingProposals = llmEligibleProposals.filter((p) => !deterministicProposalIds.has(p.id));
+  const remainingBacklog = eligibleBacklogItems;
+  const combinedRemaining = [
+    ...remainingProposals.map((item) => ({ kind: 'proposal', item })),
+    ...remainingBacklog.map((item) => ({ kind: 'backlog', item })),
+  ];
+
+  const budget = getBudgetSnapshot(initialState, config);
+  let ideatorCallsRemaining = budget.ideatorCallsRemaining;
+  let tokensRemaining = budget.tokensRemaining;
+  let deltaIdeatorCalls = 0;
+  let deltaIdeatorTokens = 0;
+  let deltaTokensUsed = 0;
+  let llmStatus = 'ok';
+  let llmError = '';
+  let llmHadError = false;
+  const llmInvalid = [];
+
+  const validityLlmAllowed =
+    (config.harvester?.validityCheckEnabled !== false || options.force === true) &&
+    config.ideator?.enabled !== false &&
+    options.ideator !== false;
+
+  const reportProgress = (evt) => {
+    if (typeof options.onProgress === 'function') {
+      try {
+        options.onProgress(evt);
+      } catch {
+        // ignore callback errors
+      }
+    }
+  };
+
+  if (combinedRemaining.length > 0 && validityLlmAllowed) {
+    if (ideatorCallsRemaining <= 0 || tokensRemaining <= 0) {
+      llmStatus = 'budget_exhausted';
+      llmError =
+        ideatorCallsRemaining <= 0
+          ? 'Daily ideation call cap reached; skipping LLM validity audit.'
+          : 'Daily token cap reached; skipping LLM validity audit.';
+    } else {
+      const totalChunks = Math.min(
+        VALIDITY_MAX_CHUNKS,
+        Math.ceil(combinedRemaining.length / VALIDITY_CHUNK_SIZE),
+      );
+      for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
+        if (ideatorCallsRemaining <= 0 || tokensRemaining <= 0) break;
+        const slice = combinedRemaining.slice(
+          chunkIdx * VALIDITY_CHUNK_SIZE,
+          (chunkIdx + 1) * VALIDITY_CHUNK_SIZE,
+        );
+        const chunkProposals = slice.filter((e) => e.kind === 'proposal').map((e) => e.item);
+        const chunkBacklog = slice.filter((e) => e.kind === 'backlog').map((e) => e.item);
+        const res = await evaluateBacklogValidity(
+          {
+            repos: repoSnapshots.filter((r) => r.exists),
+            sessions: relevantSessions,
+            proposals: chunkProposals,
+            backlogItems: chunkBacklog,
+          },
+          {
+            ideatorConfig: config.ideator,
+            decisionsConfig: config.decisions,
+            env: options.env,
+            fetchImpl: options.fetchImpl,
+            ideatorFetchImpl: options.ideatorFetchImpl,
+            readKeychainImpl: options.readKeychainImpl,
+            execFileSyncImpl: options.execFileSyncImpl,
+            platform: options.platform,
+            thinkingLevel: options.thinkingLevel ?? 'low',
+            now,
+            onProgress: ({ approxTokens } = {}) => {
+              reportProgress({
+                phase: 'validity_check',
+                approxTokens: deltaTokensUsed + Number(approxTokens || 0),
+              });
+            },
+          },
+        );
+        if (
+          res.status !== 'unconfigured' &&
+          res.status !== 'disabled' &&
+          res.status !== 'empty_context'
+        ) {
+          deltaIdeatorCalls += 1;
+          ideatorCallsRemaining = Math.max(0, ideatorCallsRemaining - 1);
+          const tok =
+            Number(res.usage?.inputTokens || 0) + Number(res.usage?.outputTokens || 0);
+          deltaIdeatorTokens += tok;
+          deltaTokensUsed += tok;
+          tokensRemaining = Math.max(0, tokensRemaining - tok);
+          reportProgress({ phase: 'validity_checked', approxTokens: deltaTokensUsed });
+        }
+        if (!res.ok) {
+          llmHadError = true;
+          llmStatus = res.status || 'error';
+          llmError = res.error || 'Backlog validity check failed.';
+          break;
+        }
+        if (Array.isArray(res.invalidItems) && res.invalidItems.length > 0) {
+          llmInvalid.push(...res.invalidItems);
+        }
+      }
+    }
+  }
+
+  const allInvalidEntries = [...deterministicInvalid, ...llmInvalid];
+  const finalStatus = llmHadError
+    ? allInvalidEntries.length > 0
+      ? 'partial'
+      : llmStatus
+    : llmStatus === 'budget_exhausted'
+      ? allInvalidEntries.length > 0
+        ? 'partial'
+        : 'budget_exhausted'
+      : 'ok';
+
+  const commitRes = await withStateMutationLock(statePath, () => {
+    const latest = loadSyncedStateAndConfig({ ...options, now });
+    let merged = {
+      ...latest.state,
+      dailyUsage: {
+        ...latest.state.dailyUsage,
+        ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
+        ideatorTokensUsed: Number(latest.state.dailyUsage.ideatorTokensUsed || 0) + deltaIdeatorTokens,
+        tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaTokensUsed,
+      },
+      stats: {
+        ...latest.state.stats,
+        ideatorCallsTotal: Number(latest.state.stats.ideatorCallsTotal || 0) + deltaIdeatorCalls,
+        lifetimeTokensUsed: Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaTokensUsed,
+      },
+      lastValidityCheckAt: nowIso,
+      lastValidityCheckStatus: finalStatus,
+      lastValidityCheckError: llmError,
+      ...(!llmHadError && llmStatus !== 'budget_exhausted'
+        ? { lastValidityCheckHash: validityContextHash }
+        : {}),
+    };
+
+    let block = null;
+    let discardedCount = 0;
+    if (allInvalidEntries.length > 0) {
+      const applied = applyValidityDiscardBlock(merged, allInvalidEntries, {
+        now,
+        trigger,
+        checkedProposals,
+        checkedBacklogItems,
+      });
+      merged = applied.state;
+      block = applied.block;
+      discardedCount = applied.discardedCount;
+      if (discardedCount > 0 && !llmHadError && llmStatus !== 'budget_exhausted') {
+        const remainingPropsAfter = (Array.isArray(merged.proposals) ? merged.proposals : []).filter(
+          (p) => p && p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+        );
+        const mergedBacklogState = normalizeBacklogState(merged.backlog);
+        const remainingBacklogAfter = [];
+        for (const reg of backlogCfg.registeredRepos) {
+          if (isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) continue;
+          const stored = mergedBacklogState.repos[reg.path];
+          if (!stored || !Array.isArray(stored.items)) continue;
+          for (const it of stored.items) {
+            if (!it || (it.status !== 'todo' && it.status !== 'in_progress')) continue;
+            if (isWithinValidityRestoreGrace(it, nowMs)) continue;
+            remainingBacklogAfter.push({ ...it, repoPath: reg.path });
+          }
+        }
+        const postHashParts = [
+          ...repoSnapshots.map((r) => r.digest).sort(),
+          ...relevantSessions.map((s) => `${s.conversationId || s.shortId}:${s.latestAt || ''}`).sort(),
+          ...remainingPropsAfter
+            .map((p) => `p:${p.id}:${p.branchContext || ''}:${p.updatedAt || ''}`)
+            .sort(),
+          ...remainingBacklogAfter
+            .map((b) => `b:${b.repoPath}:${b.id}:${b.status}:${b.updatedAt || ''}`)
+            .sort(),
+        ];
+        merged.lastValidityCheckHash = crypto
+          .createHash('sha1')
+          .update(postHashParts.join('\n'))
+          .digest('hex');
+      }
+    }
+
+    const saved = writeState(merged, statePath);
+    return {
+      saved,
+      latestConfig: latest.config,
+      block,
+      discardedCount,
+    };
+  });
+
+  return {
+    ok: !llmHadError || commitRes.discardedCount > 0,
+    checkedProposals,
+    checkedBacklogItems,
+    discardedCount: commitRes.discardedCount,
+    block: commitRes.block,
+    status: finalStatus,
+    error: llmError,
+    usage: {
+      ideatorCalls: deltaIdeatorCalls,
+      tokensUsed: deltaTokensUsed,
+    },
+    state: commitRes.saved,
+    config: commitRes.latestConfig,
+    view: buildViewPayload(commitRes.saved, commitRes.latestConfig, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Records developer feedback ("why wasn't this implemented?") on an auto-discarded
+ * validity block under the per-state mutation lock.
+ */
+export async function submitDiscardBlockFeedback(blockId, payload = {}, options = {}) {
+  const { statePath } = resolvePaths(options);
+  return withStateMutationLock(statePath, () => {
+    const { state, config } = loadSyncedStateAndConfig(options);
+    const res = recordDiscardBlockFeedbackInState(state, blockId, payload, { now: options.now });
+    if (res.code !== 'OK' || !res.block) {
+      return {
+        ok: false,
+        code: res.code,
+        error: res.error || 'Failed to save discard feedback.',
+      };
+    }
+    const saved = writeState(res.state, statePath);
+    return {
+      ok: true,
+      block: res.block,
+      updatedItems: res.updatedItems,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  });
+}
+
+/**
+ * Restores a single auto-discarded proposal or backlog item from a validity discard block
+ * under the per-state mutation lock, granting 24h restore grace and clearing any stale
+ * deleted `branchContext` so the item won't immediately bounce back to discarded.
+ */
+export async function restoreDiscardBlockItem(blockId, itemId, options = {}) {
+  const { statePath } = resolvePaths(options);
+  return withStateMutationLock(statePath, () => {
+    const { state, config } = loadSyncedStateAndConfig(options);
+    const res = restoreDiscardBlockItemInState(state, blockId, itemId, { now: options.now });
+    if (res.code !== 'OK') {
+      return {
+        ok: false,
+        code: res.code,
+        error: res.error || 'Failed to restore item.',
+      };
+    }
+    let nextState = res.state;
+    let restoredProposal = res.restoredProposal || null;
+    if (
+      restoredProposal &&
+      restoredProposal.branchContext &&
+      restoredProposal.repoPath &&
+      fs.existsSync(restoredProposal.repoPath) &&
+      !branchExists(restoredProposal.repoPath, restoredProposal.branchContext)
+    ) {
+      const cleaned = { ...restoredProposal };
+      delete cleaned.branchContext;
+      restoredProposal = cleaned;
+      nextState = {
+        ...nextState,
+        proposals: nextState.proposals.map((p) => (p.id === cleaned.id ? cleaned : p)),
+      };
+    }
+    const saved = writeState(nextState, statePath);
+    return {
+      ok: true,
+      block: res.block,
+      item: res.item,
+      proposal: restoredProposal,
+      backlogItem: res.restoredBacklogItem || null,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  });
+}
+
+/**
+ * Dismisses a validity discard block from the active Inbox view under the mutation lock.
+ */
+export async function dismissDiscardBlock(blockId, options = {}) {
+  const { statePath } = resolvePaths(options);
+  return withStateMutationLock(statePath, () => {
+    const { state, config } = loadSyncedStateAndConfig(options);
+    const res = dismissDiscardBlockInState(state, blockId, { now: options.now });
+    if (res.code !== 'OK' || !res.block) {
+      return {
+        ok: false,
+        code: res.code,
+        error: res.error || `Discard block "${blockId}" not found.`,
+      };
+    }
+    const saved = writeState(res.state, statePath);
+    return {
+      ok: true,
+      block: res.block,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  });
 }

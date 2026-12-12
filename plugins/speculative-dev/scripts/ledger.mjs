@@ -57,6 +57,51 @@ export const AVOID_WORK_OPTIONS = [
   { id: 'dirty_wip', label: 'Touching uncommitted WIP files' },
 ];
 
+export const DISCARD_FEEDBACK_REASONS = [
+  { id: 'built_myself', label: 'Built it myself', polarity: 'positive', description: 'Idea was valid; I implemented it myself.' },
+  { id: 'different_approach', label: 'Different approach', polarity: 'steer', description: 'Solved the problem a different way or pivoted direction.' },
+  { id: 'low_priority', label: 'Not needed / low priority', polarity: 'negative', description: 'Not worth doing or too low-impact.' },
+  { id: 'wrong_scope', label: 'Wrong scope or timing', polarity: 'negative', description: 'Scope was off or timing did not match current work.' },
+  { id: 'distrusted', label: 'Unclear or risky', polarity: 'negative', description: 'Proposal lacked clarity or felt risky to hand off.' },
+  { id: 'other', label: 'Other', polarity: 'neutral', description: 'Custom reason in note.' },
+];
+
+export const VALID_INVALIDITY_CATEGORIES = new Set([
+  'already_implemented',
+  'superseded',
+  'branch_gone',
+  'obsolete_direction',
+  'duplicate',
+  'non_buildable',
+]);
+
+const DISCARD_FEEDBACK_BY_ID = new Map(DISCARD_FEEDBACK_REASONS.map((r) => [r.id, r]));
+
+const LEDGER_SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bsk-(?:proj-|live-|test-)?[0-9A-Za-z_-]{20,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b/g,
+  /\bgithub_pat_[0-9A-Za-z_]{20,}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi,
+  /((?:api[_-]?key|secret|token|password|passwd|auth[_-]?token)\s*[:=]\s*["']?)([^\s"'`,;]{12,})/gi,
+];
+
+function scrubLedgerText(text) {
+  let out = String(text || '');
+  for (const re of LEDGER_SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.source.startsWith('((?:api')) {
+      out = out.replace(re, '$1[REDACTED]');
+    } else {
+      out = out.replace(re, '[REDACTED]');
+    }
+  }
+  return out;
+}
+
 const IMPACT_FOCUS_IDS = new Set(IMPACT_FOCUS_OPTIONS.map((o) => o.id));
 const AVOID_WORK_IDS = new Set(AVOID_WORK_OPTIONS.map((o) => o.id));
 
@@ -353,6 +398,21 @@ export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new 
     status,
     pinned: Boolean(raw.pinned),
     source: VALID_BACKLOG_SOURCES.has(raw.source) ? raw.source : 'doc',
+    ...(typeof raw.dismissedBy === 'string' && raw.dismissedBy.trim()
+      ? { dismissedBy: raw.dismissedBy.trim().slice(0, 40) }
+      : {}),
+    ...(typeof raw.discardBlockId === 'string' && raw.discardBlockId.trim()
+      ? { discardBlockId: raw.discardBlockId.trim().slice(0, 40) }
+      : {}),
+    ...(typeof raw.previousStatus === 'string' && VALID_BACKLOG_STATUSES.has(raw.previousStatus)
+      ? { previousStatus: raw.previousStatus }
+      : {}),
+    ...(typeof raw.dismissReason === 'string' && raw.dismissReason.trim()
+      ? { dismissReason: raw.dismissReason.replace(/\s+/g, ' ').trim().slice(0, 260) }
+      : {}),
+    ...(typeof raw.restoredAt === 'string' && raw.restoredAt.trim()
+      ? { restoredAt: raw.restoredAt.trim() }
+      : {}),
     createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : fallbackIso,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : fallbackIso,
   };
@@ -639,6 +699,94 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
 const DROPPED_TTL_MS = 72 * 3600 * 1000;
 const MAX_DROPPED_FINGERPRINTS = 200;
 const MAX_WORKSPACE_SCANS = 50;
+const MAX_DISCARD_BLOCKS = 20;
+
+export function normalizeDiscardBlockItem(raw = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const itemId = typeof raw.itemId === 'string' ? raw.itemId.trim().slice(0, 64) : '';
+  if (!itemId) return null;
+  const kind = raw.kind === 'backlog' ? 'backlog' : 'proposal';
+  const category = VALID_INVALIDITY_CATEGORIES.has(raw.category) ? raw.category : 'obsolete_direction';
+  const feedbackReasonId =
+    typeof raw.feedbackReasonId === 'string' && DISCARD_FEEDBACK_BY_ID.has(raw.feedbackReasonId)
+      ? raw.feedbackReasonId
+      : null;
+  return {
+    itemId,
+    kind,
+    title: typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim().slice(0, 140) : itemId,
+    repoName: typeof raw.repoName === 'string' ? raw.repoName.trim().slice(0, 80) : '',
+    repoPath: typeof raw.repoPath === 'string' ? raw.repoPath.trim() : '',
+    category,
+    reason: typeof raw.reason === 'string' ? raw.reason.replace(/\s+/g, ' ').trim().slice(0, 260) : '',
+    evidence: typeof raw.evidence === 'string' ? raw.evidence.replace(/\s+/g, ' ').trim().slice(0, 220) : '',
+    supersededBy: typeof raw.supersededBy === 'string' ? raw.supersededBy.replace(/\s+/g, ' ').trim().slice(0, 120) : '',
+    branchContext: typeof raw.branchContext === 'string' ? raw.branchContext.trim().slice(0, 120) : '',
+    previousStatus:
+      typeof raw.previousStatus === 'string' && raw.previousStatus.trim()
+        ? raw.previousStatus.trim()
+        : kind === 'backlog'
+          ? 'todo'
+          : 'proposed',
+    feedbackReasonId,
+    feedbackNote:
+      typeof raw.feedbackNote === 'string'
+        ? scrubLedgerText(raw.feedbackNote).replace(/\s+/g, ' ').trim().slice(0, 200)
+        : '',
+    feedbackAt: typeof raw.feedbackAt === 'string' && raw.feedbackAt.trim() ? raw.feedbackAt.trim() : null,
+    restoredAt: typeof raw.restoredAt === 'string' && raw.restoredAt.trim() ? raw.restoredAt.trim() : null,
+    countedAsNegativeDiscard: Boolean(raw.countedAsNegativeDiscard),
+  };
+}
+
+export function normalizeDiscardBlocks(raw = []) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const blk of raw) {
+    if (!blk || typeof blk !== 'object') continue;
+    const id = typeof blk.id === 'string' && blk.id.trim() ? blk.id.trim().slice(0, 40) : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const items = [];
+    const seenItems = new Set();
+    for (const rawItem of Array.isArray(blk.items) ? blk.items : []) {
+      const normalized = normalizeDiscardBlockItem(rawItem);
+      if (!normalized) continue;
+      const itemKey = `${normalized.kind}:${normalized.itemId}`;
+      if (seenItems.has(itemKey)) continue;
+      seenItems.add(itemKey);
+      items.push(normalized);
+      if (items.length >= 60) break;
+    }
+    if (items.length === 0) continue;
+    out.push({
+      id,
+      createdAt:
+        typeof blk.createdAt === 'string' && blk.createdAt.trim()
+          ? blk.createdAt.trim()
+          : new Date().toISOString(),
+      trigger:
+        typeof blk.trigger === 'string' && blk.trigger.trim()
+          ? blk.trigger.trim().slice(0, 40)
+          : 'cadence',
+      checkedProposals: Math.max(0, Math.round(Number(blk.checkedProposals || 0))),
+      checkedBacklogItems: Math.max(0, Math.round(Number(blk.checkedBacklogItems || 0))),
+      summary: typeof blk.summary === 'string' ? blk.summary.replace(/\s+/g, ' ').trim().slice(0, 260) : '',
+      feedbackSubmittedAt:
+        typeof blk.feedbackSubmittedAt === 'string' && blk.feedbackSubmittedAt.trim()
+          ? blk.feedbackSubmittedAt.trim()
+          : null,
+      dismissedAt:
+        typeof blk.dismissedAt === 'string' && blk.dismissedAt.trim()
+          ? blk.dismissedAt.trim()
+          : null,
+      items,
+    });
+    if (out.length >= MAX_DISCARD_BLOCKS) break;
+  }
+  return out;
+}
 
 export function pruneDroppedFingerprints(raw, nowMs = Date.now()) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -688,11 +836,16 @@ export function emptyState(now = new Date()) {
     lastIdeatorContextHash: '',
     lastIdeatorStatus: 'idle',
     lastIdeatorError: '',
+    lastValidityCheckAt: null,
+    lastValidityCheckHash: '',
+    lastValidityCheckStatus: 'idle',
+    lastValidityCheckError: '',
     lastScanSessionsCount: 0,
     proposalsClearedAt: null,
     onboardingNotifiedAt: null,
     sessions: [],
     proposals: [],
+    discardBlocks: [],
     droppedFingerprints: {},
     dailyUsage: {
       date: todayKey(now),
@@ -714,6 +867,8 @@ export function emptyState(now = new Date()) {
       expired: 0,
       dropped: 0,
       staleMarked: 0,
+      validityDiscarded: 0,
+      validityFeedbackSubmitted: 0,
       thumbsUp: 0,
       thumbsDown: 0,
       unsettledThumbsUp: 0,
@@ -765,6 +920,17 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
         ? parsed.proposalsClearedAt
         : null,
     proposals,
+    lastValidityCheckAt:
+      typeof parsed.lastValidityCheckAt === 'string' && parsed.lastValidityCheckAt.trim()
+        ? parsed.lastValidityCheckAt.trim()
+        : null,
+    lastValidityCheckHash: typeof parsed.lastValidityCheckHash === 'string' ? parsed.lastValidityCheckHash : '',
+    lastValidityCheckStatus:
+      typeof parsed.lastValidityCheckStatus === 'string' && parsed.lastValidityCheckStatus.trim()
+        ? parsed.lastValidityCheckStatus.trim()
+        : 'idle',
+    lastValidityCheckError: typeof parsed.lastValidityCheckError === 'string' ? parsed.lastValidityCheckError : '',
+    discardBlocks: normalizeDiscardBlocks(parsed.discardBlocks),
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
     stats: { ...base.stats, ...(parsed.stats || {}) },
@@ -803,6 +969,11 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const tokenLimitOverflow = normalizeTokenLimitOverflow(cap.tokenLimitOverflow);
   const scanCooldownMinutes = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15));
   const threadQuietMinutes = Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5));
+  const validityCheckRaw = Number(config.harvester?.validityCheckMinutes ?? 10);
+  const validityCheckMinutes = Number.isFinite(validityCheckRaw)
+    ? Math.max(0, Math.min(180, Math.round(validityCheckRaw)))
+    : 10;
+  const validityCheckEnabled = config.harvester?.validityCheckEnabled !== false;
   const tokensUsed = Number(usage.tokensUsed || 0);
   const ideatorTokensUsed = Number(usage.ideatorTokensUsed || 0);
   const decisionTokensUsed = Number(usage.decisionTokensUsed || 0);
@@ -846,6 +1017,8 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     maxDiffLines: Number(cap.maxDiffLines ?? 250),
     scanCooldownMinutes,
     threadQuietMinutes,
+    validityCheckMinutes,
+    validityCheckEnabled,
     builderModel: cap.builderModel || 'flash',
   };
 }
@@ -1667,8 +1840,11 @@ export function clearProposalsInState(state, options = {}) {
     state: {
       ...state,
       proposals: [],
+      discardBlocks: [],
       droppedFingerprints: {},
       lastIdeatorContextHash: '',
+      lastValidityCheckAt: null,
+      lastValidityCheckHash: '',
       lastScanByWorkspace: {},
       proposalsClearedAt: nowIso,
       ratings: nextRatings,
@@ -1710,6 +1886,694 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
   return {
     state: { ...state, proposals: nextProposals },
     proposal: updated,
+    code: 'OK',
+  };
+}
+
+/**
+ * Auto-discards invalid `proposed` Inbox proposals and watched-repo `todo`/`in_progress`
+ * backlog items in ONE grouped discard block so the user can review why they were invalidated
+ * and submit structured feedback (or undo via Restore).
+ *
+ * Never touches `building`, `queued`, `ready_branch`, or terminal proposals.
+ * Does NOT immediately increment `stats.discarded` so `built_myself` feedback won't penalize
+ * Beta-Binomial hit rate; increments `stats.validityDiscarded` instead.
+ */
+export function applyValidityDiscardBlock(state, invalidEntries = [], options = {}) {
+  if (!Array.isArray(invalidEntries) || invalidEntries.length === 0) {
+    return { state, block: null, discardedCount: 0 };
+  }
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+  const blockId =
+    typeof options.blockId === 'string' && options.blockId.trim()
+      ? options.blockId.trim().slice(0, 40)
+      : `vblk_${crypto.randomBytes(4).toString('hex')}`;
+
+  const deduped = new Map();
+  for (const raw of invalidEntries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const itemId = String(raw.itemId || raw.proposalId || '').trim();
+    if (!itemId) continue;
+    const kind = raw.kind === 'backlog' ? 'backlog' : 'proposal';
+    const key = `${kind}:${itemId}`;
+    const prev = deduped.get(key);
+    if (!prev) {
+      deduped.set(key, {
+        itemId,
+        kind,
+        category: VALID_INVALIDITY_CATEGORIES.has(raw.category) ? raw.category : 'obsolete_direction',
+        reason: String(raw.reason || 'No longer valid after recent development.').replace(/\s+/g, ' ').trim().slice(0, 260),
+        evidence: String(raw.evidence || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+        supersededBy: String(raw.supersededBy || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+        repoPath: typeof raw.repoPath === 'string' ? raw.repoPath.trim() : '',
+        clearBranch: Boolean(raw.clearBranch),
+        forceBranchGone: Boolean(raw.forceBranchGone),
+      });
+    } else {
+      deduped.set(key, {
+        ...prev,
+        category: prev.forceBranchGone ? prev.category : raw.forceBranchGone ? (VALID_INVALIDITY_CATEGORIES.has(raw.category) ? raw.category : 'branch_gone') : prev.category,
+        reason: prev.forceBranchGone ? prev.reason : raw.forceBranchGone ? String(raw.reason || prev.reason).slice(0, 260) : (prev.reason || String(raw.reason || '').slice(0, 260)),
+        evidence: prev.evidence || String(raw.evidence || '').slice(0, 220),
+        supersededBy: prev.supersededBy || String(raw.supersededBy || '').slice(0, 120),
+        repoPath: prev.repoPath || (typeof raw.repoPath === 'string' ? raw.repoPath.trim() : ''),
+        clearBranch: Boolean(prev.clearBranch || raw.clearBranch),
+        forceBranchGone: Boolean(prev.forceBranchGone || raw.forceBranchGone),
+      });
+    }
+  }
+  if (deduped.size === 0) {
+    return { state, block: null, discardedCount: 0 };
+  }
+
+  const blockItems = [];
+  const transitionedProposalIds = new Set();
+  const nextStats = { ...state.stats };
+
+  const nextProposals = (Array.isArray(state.proposals) ? state.proposals : []).map((p) => {
+    if (!p || p.status !== 'proposed' || !p.id) return p;
+    const entry = deduped.get(`proposal:${p.id}`);
+    if (!entry) return p;
+    const effectiveForceBranchGone = Boolean(entry.forceBranchGone && p.branchContext);
+    if (!effectiveForceBranchGone && isWithinRestoreGrace(p, nowMs)) {
+      return p;
+    }
+    transitionedProposalIds.add(p.id);
+    nextStats.validityDiscarded = Number(nextStats.validityDiscarded || 0) + 1;
+    const updated = {
+      ...p,
+      status: 'discarded',
+      discardedBy: 'validity_scan',
+      discardBlockId: blockId,
+      previousStatus: 'proposed',
+      resolutionReason: entry.reason,
+      resolvedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    delete updated.queue;
+    if (entry.clearBranch) {
+      delete updated.branchContext;
+    }
+    blockItems.push({
+      itemId: p.id,
+      kind: 'proposal',
+      title: String(p.title || p.id).slice(0, 140),
+      repoName: String(p.repoName || '').slice(0, 80),
+      repoPath: String(p.repoPath || ''),
+      category: entry.category,
+      reason: entry.reason,
+      evidence: entry.evidence,
+      supersededBy: entry.supersededBy,
+      branchContext: entry.clearBranch ? '' : String(p.branchContext || ''),
+      previousStatus: 'proposed',
+      feedbackReasonId: null,
+      feedbackNote: '',
+      feedbackAt: null,
+      restoredAt: null,
+      countedAsNegativeDiscard: false,
+    });
+    return updated;
+  });
+
+  const baseBacklog = normalizeBacklogState(state.backlog);
+  const nextBacklogRepos = { ...baseBacklog.repos };
+  let backlogMutated = false;
+
+  for (const entry of deduped.values()) {
+    if (entry.kind !== 'backlog') continue;
+    let targetRepoKey = '';
+    if (entry.repoPath) {
+      const resolved = path.resolve(entry.repoPath);
+      if (nextBacklogRepos[resolved]) targetRepoKey = resolved;
+      else if (nextBacklogRepos[entry.repoPath]) targetRepoKey = entry.repoPath;
+    }
+    if (!targetRepoKey) {
+      for (const [k, repoEntry] of Object.entries(nextBacklogRepos)) {
+        if ((repoEntry.items || []).some((it) => it && it.id === entry.itemId)) {
+          targetRepoKey = k;
+          break;
+        }
+      }
+    }
+    if (!targetRepoKey || !nextBacklogRepos[targetRepoKey]) continue;
+    const repoEntry = nextBacklogRepos[targetRepoKey];
+    const idx = repoEntry.items.findIndex((it) => it && it.id === entry.itemId);
+    if (idx === -1) continue;
+    const item = repoEntry.items[idx];
+    if (item.status !== 'todo' && item.status !== 'in_progress') continue;
+    if (isWithinRestoreGrace(item, nowMs)) continue;
+
+    const updatedItem = {
+      ...item,
+      status: 'dismissed',
+      dismissedBy: 'validity_scan',
+      discardBlockId: blockId,
+      previousStatus: item.status,
+      dismissReason: entry.reason,
+      updatedAt: nowIso,
+    };
+    const nextItems = [...repoEntry.items];
+    nextItems[idx] = updatedItem;
+    nextBacklogRepos[targetRepoKey] = { ...repoEntry, items: nextItems };
+    backlogMutated = true;
+    nextStats.validityDiscarded = Number(nextStats.validityDiscarded || 0) + 1;
+    blockItems.push({
+      itemId: item.id,
+      kind: 'backlog',
+      title: String(item.title || item.id).slice(0, 140),
+      repoName: String(repoEntry.repoName || path.basename(targetRepoKey)).slice(0, 80),
+      repoPath: targetRepoKey,
+      category: entry.category,
+      reason: entry.reason,
+      evidence: entry.evidence,
+      supersededBy: entry.supersededBy,
+      branchContext: '',
+      previousStatus: item.status,
+      feedbackReasonId: null,
+      feedbackNote: '',
+      feedbackAt: null,
+      restoredAt: null,
+      countedAsNegativeDiscard: false,
+    });
+  }
+
+  if (blockItems.length === 0) {
+    return { state, block: null, discardedCount: 0 };
+  }
+
+  const nextRatings = (Array.isArray(state.ratings) ? state.ratings : []).map((r) =>
+    transitionedProposalIds.has(r.id) ? { ...r, settled: true } : r,
+  );
+  nextStats.unsettledThumbsUp = nextRatings.filter((r) => !r.settled && r.rating === 'up').length;
+  nextStats.unsettledThumbsDown = nextRatings.filter((r) => !r.settled && r.rating === 'down').length;
+
+  const proposalCount = blockItems.filter((it) => it.kind === 'proposal').length;
+  const backlogCount = blockItems.filter((it) => it.kind === 'backlog').length;
+  const summaryParts = [];
+  if (proposalCount > 0) {
+    summaryParts.push(`${proposalCount} inbox ${proposalCount === 1 ? 'proposal' : 'proposals'}`);
+  }
+  if (backlogCount > 0) {
+    summaryParts.push(`${backlogCount} backlog ${backlogCount === 1 ? 'item' : 'items'}`);
+  }
+  const summary =
+    typeof options.summary === 'string' && options.summary.trim()
+      ? options.summary.replace(/\s+/g, ' ').trim().slice(0, 260)
+      : `Auto-discarded ${summaryParts.join(' and ')} no longer valid after recent development.`;
+
+  const block = {
+    id: blockId,
+    createdAt: nowIso,
+    trigger:
+      typeof options.trigger === 'string' && options.trigger.trim()
+        ? options.trigger.trim().slice(0, 40)
+        : 'cadence',
+    checkedProposals: Math.max(0, Math.round(Number(options.checkedProposals || 0))),
+    checkedBacklogItems: Math.max(0, Math.round(Number(options.checkedBacklogItems || 0))),
+    summary,
+    feedbackSubmittedAt: null,
+    dismissedAt: null,
+    items: blockItems,
+  };
+
+  const existingBlocks = normalizeDiscardBlocks(state.discardBlocks);
+  const nextBlocks = [block, ...existingBlocks].slice(0, MAX_DISCARD_BLOCKS);
+
+  return {
+    state: {
+      ...state,
+      proposals: nextProposals,
+      backlog: backlogMutated ? { repos: nextBacklogRepos } : state.backlog,
+      ratings: nextRatings,
+      stats: nextStats,
+      discardBlocks: nextBlocks,
+    },
+    block,
+    discardedCount: blockItems.length,
+  };
+}
+
+/**
+ * Records structured developer feedback ("why wasn't this implemented?") on one, several,
+ * or all pending items inside an auto-discarded validity block.
+ */
+export function recordDiscardBlockFeedbackInState(state, blockId, payload = {}, options = {}) {
+  const blocks = normalizeDiscardBlocks(state.discardBlocks);
+  const blkIdx = blocks.findIndex((b) => b.id === blockId);
+  if (blkIdx === -1) {
+    return { state, block: null, updatedItems: [], code: 'NOT_FOUND', error: `Discard block "${blockId}" not found.` };
+  }
+  const block = blocks[blkIdx];
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+
+  const isInvalidNote = (rawNote) =>
+    rawNote !== undefined && rawNote !== null && typeof rawNote !== 'string';
+
+  let requests = [];
+  if (payload && payload.applyToAll === true) {
+    const reasonId = String(payload.reasonId || '').trim();
+    if (!DISCARD_FEEDBACK_BY_ID.has(reasonId)) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'INVALID_REASON',
+        error: `Unknown feedback reason "${reasonId}". Valid options: ${DISCARD_FEEDBACK_REASONS.map((r) => r.id).join(', ')}.`,
+      };
+    }
+    if (isInvalidNote(payload.note)) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'INVALID_NOTE',
+        error: 'Feedback note must be a string.',
+      };
+    }
+    const note = typeof payload.note === 'string' ? payload.note : '';
+    requests = block.items
+      .filter((it) => !it.restoredAt && !it.feedbackAt)
+      .map((it) => ({ itemId: it.itemId, reasonId, note }));
+    if (requests.length === 0) {
+      return {
+        state,
+        block,
+        updatedItems: [],
+        code: 'NO_PENDING_ITEMS',
+        error: 'No unanswered items left in this discard block.',
+      };
+    }
+  } else if (Array.isArray(payload?.items) && payload.items.length > 0) {
+    for (const it of payload.items) {
+      if (!it || typeof it !== 'object') {
+        return {
+          state,
+          block: null,
+          updatedItems: [],
+          code: 'INVALID_FEEDBACK',
+          error: 'Each feedback entry in items[] must be an object.',
+        };
+      }
+      if (isInvalidNote(it.note)) {
+        return {
+          state,
+          block: null,
+          updatedItems: [],
+          code: 'INVALID_NOTE',
+          error: 'Feedback note must be a string.',
+        };
+      }
+    }
+    requests = payload.items.map((it) => ({
+      itemId: String(it?.itemId || '').trim(),
+      reasonId: String(it?.reasonId || '').trim(),
+      note: typeof it?.note === 'string' ? it.note : '',
+    }));
+  } else if (payload && typeof payload.itemId === 'string' && payload.itemId.trim()) {
+    if (isInvalidNote(payload.note)) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'INVALID_NOTE',
+        error: 'Feedback note must be a string.',
+      };
+    }
+    requests = [
+      {
+        itemId: payload.itemId.trim(),
+        reasonId: String(payload.reasonId || '').trim(),
+        note: typeof payload.note === 'string' ? payload.note : '',
+      },
+    ];
+  } else {
+    return {
+      state,
+      block: null,
+      updatedItems: [],
+      code: 'INVALID_FEEDBACK',
+      error: 'Feedback payload must provide itemId + reasonId, items[], or applyToAll: true.',
+    };
+  }
+
+  for (const req of requests) {
+    if (!req.itemId) {
+      return { state, block: null, updatedItems: [], code: 'INVALID_FEEDBACK', error: 'Feedback itemId is required.' };
+    }
+    if (!DISCARD_FEEDBACK_BY_ID.has(req.reasonId)) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'INVALID_REASON',
+        error: `Unknown feedback reason "${req.reasonId}". Valid options: ${DISCARD_FEEDBACK_REASONS.map((r) => r.id).join(', ')}.`,
+      };
+    }
+    const found = block.items.find((it) => it.itemId === req.itemId);
+    if (!found) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'ITEM_NOT_FOUND',
+        error: `Item "${req.itemId}" not found in discard block "${blockId}".`,
+      };
+    }
+    if (found.restoredAt) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'ITEM_RESTORED',
+        error: `Item "${req.itemId}" was already restored.`,
+      };
+    }
+  }
+
+  const nextItems = block.items.map((it) => ({ ...it }));
+  const nextStats = { ...state.stats };
+  const nextHistory = Array.isArray(state.history) ? [...state.history] : [];
+  const prevMem = normalizeTasteMemory(state.tasteMemory, 0);
+  let signalDelta = 0;
+  const updatedItems = [];
+
+  for (const req of requests) {
+    const idx = nextItems.findIndex((it) => it.itemId === req.itemId);
+    if (idx === -1) continue;
+    const item = nextItems[idx];
+    const reasonMeta = DISCARD_FEEDBACK_BY_ID.get(req.reasonId);
+    const note = scrubLedgerText(req.note).replace(/\s+/g, ' ').trim().slice(0, 200);
+    const wasAnswered = Boolean(item.feedbackAt);
+    const prevReasonId = item.feedbackReasonId;
+    const isNegativeOrSteer = reasonMeta.polarity === 'negative' || reasonMeta.polarity === 'steer';
+
+    if (!wasAnswered) {
+      nextStats.validityFeedbackSubmitted = Number(nextStats.validityFeedbackSubmitted || 0) + 1;
+    }
+
+    let countedAsNegativeDiscard = Boolean(item.countedAsNegativeDiscard);
+    if (item.kind === 'proposal') {
+      if (isNegativeOrSteer && !countedAsNegativeDiscard) {
+        nextStats.discarded = Number(nextStats.discarded || 0) + 1;
+        countedAsNegativeDiscard = true;
+      } else if (!isNegativeOrSteer && countedAsNegativeDiscard) {
+        nextStats.discarded = Math.max(0, Number(nextStats.discarded || 0) - 1);
+        countedAsNegativeDiscard = false;
+      }
+    }
+
+    const historyOutcome = isNegativeOrSteer
+      ? 'discarded'
+      : req.reasonId === 'built_myself'
+        ? 'self_implemented'
+        : 'validity_discarded';
+    const historyReason = `[${reasonMeta.label}] ${note || item.reason || ''}`.trim().slice(0, 260);
+    const proposalRef =
+      item.kind === 'proposal'
+        ? (state.proposals || []).find((p) => p && p.id === item.itemId) || null
+        : null;
+    const historyEntry = {
+      id: item.itemId,
+      kind: item.kind,
+      validityItemKind: item.kind,
+      discardBlockId: block.id,
+      title: item.title,
+      repoName: item.repoName || '',
+      outcome: historyOutcome,
+      feedbackReasonId: req.reasonId,
+      reason: historyReason,
+      pAdopt: proposalRef?.decision?.pAdopt ?? null,
+      lane: proposalRef?.decision?.lane ?? null,
+      reviewTax: proposalRef?.decision?.reviewTax ?? null,
+      rating: proposalRef?.rating || null,
+      at: nowIso,
+    };
+    const existingHistIdx = nextHistory.findIndex(
+      (h) => h && h.discardBlockId === block.id && h.id === item.itemId,
+    );
+    if (existingHistIdx !== -1) {
+      nextHistory[existingHistIdx] = historyEntry;
+    } else {
+      nextHistory.push(historyEntry);
+    }
+
+    if (!wasAnswered || prevReasonId !== req.reasonId) {
+      signalDelta += 1;
+    }
+
+    const updatedItem = {
+      ...item,
+      feedbackReasonId: req.reasonId,
+      feedbackNote: note,
+      feedbackAt: nowIso,
+      countedAsNegativeDiscard,
+    };
+    nextItems[idx] = updatedItem;
+    updatedItems.push(updatedItem);
+  }
+
+  const allDone = nextItems.every((it) => Boolean(it.restoredAt) || Boolean(it.feedbackAt));
+  const nextBlock = {
+    ...block,
+    items: nextItems,
+    feedbackSubmittedAt: allDone ? nowIso : block.feedbackSubmittedAt,
+  };
+  const nextBlocks = [...blocks];
+  nextBlocks[blkIdx] = nextBlock;
+
+  const nextTasteMemory =
+    signalDelta > 0 ? { ...prevMem, signalCounter: prevMem.signalCounter + signalDelta } : prevMem;
+
+  return {
+    state: {
+      ...state,
+      discardBlocks: nextBlocks,
+      stats: nextStats,
+      history: nextHistory.slice(-100),
+      tasteMemory: nextTasteMemory,
+      lastIdeatorContextHash: '',
+    },
+    block: nextBlock,
+    updatedItems,
+    code: 'OK',
+  };
+}
+
+/**
+ * Restores an auto-discarded proposal or backlog item from a validity discard block,
+ * granting a 24h restore grace period and cleanly reversing any negative discard stat.
+ */
+export function restoreDiscardBlockItemInState(state, blockId, itemId, options = {}) {
+  const blocks = normalizeDiscardBlocks(state.discardBlocks);
+  const blkIdx = blocks.findIndex((b) => b.id === blockId);
+  if (blkIdx === -1) {
+    return { state, block: null, item: null, code: 'NOT_FOUND', error: `Discard block "${blockId}" not found.` };
+  }
+  const block = blocks[blkIdx];
+  const itemIdx = block.items.findIndex((it) => it.itemId === itemId);
+  if (itemIdx === -1) {
+    return {
+      state,
+      block,
+      item: null,
+      code: 'ITEM_NOT_FOUND',
+      error: `Item "${itemId}" not found in discard block "${blockId}".`,
+    };
+  }
+  const item = block.items[itemIdx];
+  if (item.restoredAt) {
+    return {
+      state,
+      block,
+      item,
+      code: 'ALREADY_RESTORED',
+      error: `Item "${itemId}" was already restored.`,
+    };
+  }
+
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const nextStats = { ...state.stats };
+  let nextProposals = state.proposals;
+  let nextBacklog = state.backlog;
+  let restoredProposal = null;
+  let restoredBacklogItem = null;
+
+  if (item.kind === 'proposal') {
+    const pIdx = (state.proposals || []).findIndex((p) => p && p.id === item.itemId);
+    if (pIdx === -1) {
+      return {
+        state,
+        block,
+        item,
+        code: 'PROPOSAL_NOT_FOUND',
+        error: `Proposal "${item.itemId}" no longer exists in ledger.`,
+      };
+    }
+    const prev = state.proposals[pIdx];
+    if (prev.status !== 'discarded' || prev.discardedBy !== 'validity_scan') {
+      return {
+        state,
+        block,
+        item,
+        code: 'NOT_RESTORABLE',
+        previousStatus: prev.status,
+        error: `Proposal "${item.itemId}" cannot be restored (status: ${prev.status}).`,
+      };
+    }
+    const updated = {
+      ...prev,
+      status: 'proposed',
+      restoredAt: nowIso,
+      updatedAt: nowIso,
+    };
+    delete updated.discardedBy;
+    delete updated.discardBlockId;
+    delete updated.resolutionReason;
+    delete updated.resolvedAt;
+    delete updated.previousStatus;
+    nextProposals = [...state.proposals];
+    nextProposals[pIdx] = updated;
+    restoredProposal = updated;
+    if (item.countedAsNegativeDiscard) {
+      nextStats.discarded = Math.max(0, Number(nextStats.discarded || 0) - 1);
+    }
+  } else {
+    const baseBacklog = normalizeBacklogState(state.backlog);
+    const nextRepos = { ...baseBacklog.repos };
+    let targetRepoKey = '';
+    if (item.repoPath) {
+      const resolved = path.resolve(item.repoPath);
+      if (nextRepos[resolved]) targetRepoKey = resolved;
+      else if (nextRepos[item.repoPath]) targetRepoKey = item.repoPath;
+    }
+    if (!targetRepoKey) {
+      for (const [k, repoEntry] of Object.entries(nextRepos)) {
+        if ((repoEntry.items || []).some((it) => it && it.id === item.itemId)) {
+          targetRepoKey = k;
+          break;
+        }
+      }
+    }
+    if (!targetRepoKey || !nextRepos[targetRepoKey]) {
+      return {
+        state,
+        block,
+        item,
+        code: 'BACKLOG_NOT_FOUND',
+        error: `Backlog repository for item "${item.itemId}" not found.`,
+      };
+    }
+    const repoEntry = nextRepos[targetRepoKey];
+    const bIdx = repoEntry.items.findIndex((it) => it && it.id === item.itemId);
+    if (bIdx === -1) {
+      return {
+        state,
+        block,
+        item,
+        code: 'BACKLOG_NOT_FOUND',
+        error: `Backlog item "${item.itemId}" not found.`,
+      };
+    }
+    const prevItem = repoEntry.items[bIdx];
+    const restoredStatus =
+      item.previousStatus === 'in_progress' || prevItem.previousStatus === 'in_progress'
+        ? 'in_progress'
+        : 'todo';
+    const updatedItem = {
+      ...prevItem,
+      status: restoredStatus,
+      restoredAt: nowIso,
+      updatedAt: nowIso,
+    };
+    delete updatedItem.dismissedBy;
+    delete updatedItem.discardBlockId;
+    delete updatedItem.dismissReason;
+    delete updatedItem.previousStatus;
+    const nextRepoItems = [...repoEntry.items];
+    nextRepoItems[bIdx] = updatedItem;
+    nextRepos[targetRepoKey] = { ...repoEntry, items: nextRepoItems };
+    nextBacklog = { repos: nextRepos };
+    restoredBacklogItem = updatedItem;
+  }
+
+  const hadFeedback = Boolean(item.feedbackAt);
+  if (hadFeedback) {
+    nextStats.validityFeedbackSubmitted = Math.max(
+      0,
+      Number(nextStats.validityFeedbackSubmitted || 0) - 1,
+    );
+  }
+  const prevHistory = Array.isArray(state.history) ? state.history : [];
+  const nextHistory = prevHistory.filter(
+    (h) => !(h && h.id === item.itemId && h.discardBlockId === block.id),
+  );
+  const historyChanged = nextHistory.length !== prevHistory.length;
+
+  const nextItems = block.items.map((it, idx) =>
+    idx === itemIdx
+      ? {
+          ...it,
+          restoredAt: nowIso,
+          feedbackReasonId: null,
+          feedbackNote: '',
+          feedbackAt: null,
+          countedAsNegativeDiscard: false,
+        }
+      : { ...it },
+  );
+  const allDone = nextItems.every((it) => Boolean(it.restoredAt) || Boolean(it.feedbackAt));
+  const nextBlock = {
+    ...block,
+    items: nextItems,
+    feedbackSubmittedAt: allDone ? block.feedbackSubmittedAt || nowIso : block.feedbackSubmittedAt,
+  };
+  const nextBlocks = [...blocks];
+  nextBlocks[blkIdx] = nextBlock;
+
+  return {
+    state: {
+      ...state,
+      proposals: nextProposals,
+      backlog: nextBacklog,
+      stats: nextStats,
+      history: nextHistory,
+      discardBlocks: nextBlocks,
+      ...(hadFeedback || historyChanged ? { lastIdeatorContextHash: '' } : {}),
+    },
+    block: nextBlock,
+    item: nextItems[itemIdx],
+    restoredProposal,
+    restoredBacklogItem,
+    code: 'OK',
+  };
+}
+
+/**
+ * Dismisses a validity discard block from the active Inbox view without deleting ledger history.
+ */
+export function dismissDiscardBlockInState(state, blockId, options = {}) {
+  const blocks = normalizeDiscardBlocks(state.discardBlocks);
+  const blkIdx = blocks.findIndex((b) => b.id === blockId);
+  if (blkIdx === -1) {
+    return { state, block: null, code: 'NOT_FOUND', error: `Discard block "${blockId}" not found.` };
+  }
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const nextBlock = {
+    ...blocks[blkIdx],
+    dismissedAt: blocks[blkIdx].dismissedAt || nowIso,
+  };
+  const nextBlocks = [...blocks];
+  nextBlocks[blkIdx] = nextBlock;
+  return {
+    state: {
+      ...state,
+      discardBlocks: nextBlocks,
+    },
+    block: nextBlock,
     code: 'OK',
   };
 }
@@ -2352,8 +3216,21 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
 }
 
 export function buildFeedbackSummary(state, config = {}) {
-  const recentDiscardReasons = state.history
-    .filter((h) => h.outcome === 'discarded' || h.outcome === 'flushed_red')
+  const normalizedBlocksForFeedback = normalizeDiscardBlocks(state.discardBlocks);
+  const restoredBlockItemKeys = new Set();
+  for (const blk of normalizedBlocksForFeedback) {
+    for (const item of blk.items) {
+      if (item.restoredAt) {
+        restoredBlockItemKeys.add(`${blk.id}:${item.itemId}`);
+      }
+    }
+  }
+  const recentDiscardReasons = (Array.isArray(state.history) ? state.history : [])
+    .filter((h) => {
+      if (!h || (h.outcome !== 'discarded' && h.outcome !== 'flushed_red')) return false;
+      if (h.discardBlockId && restoredBlockItemKeys.has(`${h.discardBlockId}:${h.id}`)) return false;
+      return true;
+    })
     .slice(-6)
     .reverse()
     .map((h) => ({ title: h.title, reason: h.reason }));
@@ -2403,12 +3280,48 @@ export function buildFeedbackSummary(state, config = {}) {
     kind: r.kind,
     pinned: Boolean(r.pinned),
   }));
+  const validityFeedback = [];
+  for (const blk of normalizedBlocksForFeedback) {
+    for (const item of blk.items) {
+      if (!item.feedbackAt || !item.feedbackReasonId || item.restoredAt) continue;
+      const reasonMeta = DISCARD_FEEDBACK_BY_ID.get(item.feedbackReasonId);
+      if (!reasonMeta) continue;
+      validityFeedback.push({
+        blockId: blk.id,
+        itemId: item.itemId,
+        title: item.title,
+        repoName: item.repoName || '',
+        kind: item.kind,
+        invalidityCategory: item.category,
+        invalidityReason: item.reason,
+        feedbackReasonId: item.feedbackReasonId,
+        feedbackLabel: reasonMeta.label,
+        polarity: reasonMeta.polarity,
+        note: item.feedbackNote || '',
+        feedbackAt: item.feedbackAt,
+      });
+    }
+  }
+  validityFeedback.sort((a, b) => Date.parse(b.feedbackAt || '') - Date.parse(a.feedbackAt || ''));
+  const recentValidityFeedback = validityFeedback.slice(0, 12);
+  const seenDiscardTitles = new Set(recentDiscardReasons.map((d) => `${d.title}|${d.reason}`));
+  const mergedDiscardReasons = [...recentDiscardReasons];
+  for (const vf of recentValidityFeedback) {
+    if (vf.polarity !== 'negative' && vf.polarity !== 'steer') continue;
+    const reasonText = `[${vf.feedbackLabel}] ${vf.note || vf.invalidityReason || ''}`.trim();
+    const key = `${vf.title}|${reasonText}`;
+    if (seenDiscardTitles.has(key)) continue;
+    seenDiscardTitles.add(key);
+    mergedDiscardReasons.push({ title: vf.title, reason: reasonText });
+    if (mergedDiscardReasons.length >= 8) break;
+  }
   return {
     adopted: state.stats.adopted,
     discarded: state.stats.discarded + state.stats.flushedRed,
     thumbsUp: Number(state.stats.thumbsUp || 0),
     thumbsDown: Number(state.stats.thumbsDown || 0),
-    recentDiscardReasons,
+    recentDiscardReasons: mergedDiscardReasons,
+    validityFeedback: recentValidityFeedback,
     recentUpvoted,
     recentDownvoted,
     anglePreferences,
@@ -2586,6 +3499,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     tokenLimitOverflow: budget.tokenLimitOverflow,
     scanCooldownMinutes: Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15)),
     threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),
+    validityCheckEnabled: budget.validityCheckEnabled,
+    validityCheckMinutes: budget.validityCheckMinutes,
     activeThreadStaleMinutes,
     autoScanWhileActive: config.harvester?.autoScanWhileActive !== false,
     ambientPollIntervalSec: Math.max(
@@ -2645,6 +3560,86 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     if (r.repoName) repoNamesSet.add(r.repoName);
   }
   const knownRepos = Array.from(repoNamesSet).sort((a, b) => a.localeCompare(b));
+  const normalizedBlocks = normalizeDiscardBlocks(state.discardBlocks).map((blk) => {
+    const items = blk.items.map((it) => {
+      const reasonMeta = it.feedbackReasonId ? DISCARD_FEEDBACK_BY_ID.get(it.feedbackReasonId) : null;
+      return {
+        ...it,
+        ...(reasonMeta
+          ? { feedbackLabel: reasonMeta.label, feedbackPolarity: reasonMeta.polarity }
+          : {}),
+      };
+    });
+    const pendingCount = items.filter((it) => !it.feedbackAt && !it.restoredAt).length;
+    const answeredCount = items.filter((it) => Boolean(it.feedbackAt) && !it.restoredAt).length;
+    const restoredCount = items.filter((it) => Boolean(it.restoredAt)).length;
+    return {
+      ...blk,
+      items,
+      totalCount: items.length,
+      pendingCount,
+      answeredCount,
+      restoredCount,
+      isComplete: pendingCount === 0,
+    };
+  });
+  const discardBlocks = normalizedBlocks.filter((blk) => !blk.dismissedAt && blk.pendingCount > 0);
+  const recentCompletedDiscardBlocks = normalizedBlocks
+    .filter((blk) => !blk.dismissedAt && blk.pendingCount === 0)
+    .slice(0, 5);
+  const proposalById = new Map(
+    (Array.isArray(state.proposals) ? state.proposals : [])
+      .filter((p) => p && p.id)
+      .map((p) => [p.id, p]),
+  );
+  const isBacklogItemRestorable = (item) => {
+    const checkRepo = (repoEntry) =>
+      Boolean(
+        repoEntry &&
+          Array.isArray(repoEntry.items) &&
+          repoEntry.items.some(
+            (b) => b && b.id === item.itemId && b.status === 'dismissed' && b.dismissedBy === 'validity_scan',
+          ),
+      );
+    if (item.repoPath) {
+      const resolved = path.resolve(item.repoPath);
+      if (checkRepo(backlogState.repos[resolved]) || checkRepo(backlogState.repos[item.repoPath])) {
+        return true;
+      }
+    }
+    return Object.values(backlogState.repos).some(checkRepo);
+  };
+  const recentValidityDiscardedItems = [];
+  const seenValidityDiscardedKeys = new Set();
+  for (const blk of normalizedBlocks) {
+    if (!blk.dismissedAt && blk.pendingCount > 0) continue;
+    for (const it of blk.items) {
+      if (it.restoredAt) continue;
+      const dedupeKey = `${it.kind}:${it.itemId}`;
+      if (seenValidityDiscardedKeys.has(dedupeKey)) continue;
+      if (it.kind === 'proposal') {
+        const prop = proposalById.get(it.itemId);
+        if (!prop || prop.status !== 'discarded' || prop.discardedBy !== 'validity_scan') continue;
+      } else if (!isBacklogItemRestorable(it)) {
+        continue;
+      }
+      seenValidityDiscardedKeys.add(dedupeKey);
+      recentValidityDiscardedItems.push({
+        blockId: blk.id,
+        itemId: it.itemId,
+        kind: it.kind,
+        title: it.title,
+        repoName: it.repoName || '',
+        category: it.category || 'obsolete_direction',
+        reason: it.reason || '',
+        discardedAt: blk.createdAt || null,
+      });
+      if (recentValidityDiscardedItems.length >= 10) break;
+    }
+    if (recentValidityDiscardedItems.length >= 10) break;
+  }
+  const pendingFeedbackBlocks = discardBlocks.length;
+  const pendingFeedbackItems = discardBlocks.reduce((sum, blk) => sum + blk.pendingCount, 0);
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
@@ -2662,6 +3657,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       impactFocus: IMPACT_FOCUS_OPTIONS,
       avoidWork: AVOID_WORK_OPTIONS,
     },
+    discardFeedbackReasons: DISCARD_FEEDBACK_REASONS,
     ideaSizeCatalog: IDEA_SIZE_CATALOG,
     tasteMemory: {
       enabled: config.memory?.enabled !== false,
@@ -2703,6 +3699,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       queued: orderedQueue.length,
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
       stale: allStaleProposals.length,
+      pendingFeedbackBlocks,
+      pendingFeedbackItems,
     },
     buildQueue: {
       maxConcurrent: budget.maxConcurrentBuilds,
@@ -2730,6 +3728,21 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     activeProposals,
     staleProposals,
     resolvedProposals,
+    discardBlocks,
+    recentCompletedDiscardBlocks,
+    recentValidityDiscardedItems,
+    validityCheck: {
+      enabled: budget.validityCheckEnabled && budget.validityCheckMinutes > 0,
+      configEnabled: budget.validityCheckEnabled,
+      intervalMinutes: budget.validityCheckMinutes,
+      checking: Boolean(options.ambient?.validityChecking),
+      lastCheckAt: state.lastValidityCheckAt || null,
+      lastStatus: state.lastValidityCheckStatus || 'idle',
+      lastError: state.lastValidityCheckError || '',
+      nextCheckAt: options.ambient?.nextValidityCheckAt || null,
+      pendingBlocks: pendingFeedbackBlocks,
+      pendingItems: pendingFeedbackItems,
+    },
     sessionsTracked,
     activeThreadsCount,
     droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,

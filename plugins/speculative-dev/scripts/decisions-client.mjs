@@ -723,6 +723,15 @@ function buildFeedbackBlock(historySummary = {}) {
   const tasteRules = Array.isArray(historySummary.tasteRules)
     ? historySummary.tasteRules.slice(0, 8)
     : [];
+  const validityFeedback = Array.isArray(historySummary.validityFeedback)
+    ? historySummary.validityFeedback.slice(0, 12)
+    : [];
+  const validityNegOrSteer = validityFeedback
+    .filter((v) => v && (v.polarity === 'negative' || v.polarity === 'steer'))
+    .slice(0, 6);
+  const validityBuiltMyself = validityFeedback
+    .filter((v) => v && v.feedbackReasonId === 'built_myself')
+    .slice(0, 6);
   const hasPrefs =
     Boolean(prefs.impactFocus?.length) ||
     Boolean(prefs.avoidWork?.length) ||
@@ -738,6 +747,8 @@ function buildFeedbackBlock(historySummary = {}) {
     recentRejects.length === 0 &&
     recentUpvoted.length === 0 &&
     recentDownvoted.length === 0 &&
+    validityNegOrSteer.length === 0 &&
+    validityBuiltMyself.length === 0 &&
     !hasPrefs &&
     tasteRules.length === 0
   ) {
@@ -814,6 +825,30 @@ function buildFeedbackBlock(historySummary = {}) {
     lines.push('Recently discarded proposals (avoid repeating similar noise):');
     for (const r of recentRejects) {
       lines.push(`- ${scrubFeedbackText(r.title)}${r.reason ? ` (reason: ${scrubFeedbackText(r.reason)})` : ''}`);
+    }
+  }
+  if (validityNegOrSteer.length > 0) {
+    lines.push(
+      "Unimplemented ideas auto-discarded after dev progressed (developer explained why they weren't implemented):",
+    );
+    for (const v of validityNegOrSteer) {
+      const repoTag = v.repoName ? ` [${scrubFeedbackText(v.repoName)}]` : '';
+      const why = v.feedbackLabel || v.feedbackReasonId || 'discarded';
+      const detail = v.note || v.invalidityReason || '';
+      lines.push(
+        `- ${scrubFeedbackText(v.title)}${repoTag} (${scrubFeedbackText(why)}${detail ? `: ${scrubFeedbackText(detail)}` : ''})`,
+      );
+    }
+  }
+  if (validityBuiltMyself.length > 0) {
+    lines.push(
+      'Ideas the developer actually built themselves before auto-build — topic/direction was on target:',
+    );
+    for (const v of validityBuiltMyself) {
+      const repoTag = v.repoName ? ` [${scrubFeedbackText(v.repoName)}]` : '';
+      lines.push(
+        `- ${scrubFeedbackText(v.title)}${repoTag}${v.note ? ` (note: ${scrubFeedbackText(v.note)})` : ''}`,
+      );
     }
   }
   return lines.join('\n');

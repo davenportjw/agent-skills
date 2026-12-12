@@ -162,6 +162,10 @@
       box-sizing: border-box;
     }
 
+    [hidden] {
+      display: none !important;
+    }
+
     body {
       margin: 0;
       padding: 0;
@@ -1130,7 +1134,7 @@
     .resolved-row {
       display: flex;
       justify-content: space-between;
-      align-items: baseline;
+      align-items: center;
       gap: 8px;
       font-size: 11.5px;
       padding-top: 6px;
@@ -1144,9 +1148,22 @@
       white-space: nowrap;
     }
 
+    .resolved-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
     .resolved-outcome {
       color: var(--ui-muted);
       flex-shrink: 0;
+    }
+
+    button.resolved-restore-btn {
+      padding: 2px 8px;
+      min-block-size: 24px;
+      font-size: 11px;
     }
 
     dialog {
@@ -2348,6 +2365,10 @@
       outline-offset: 1px;
     }
 
+    .size-filter-bar[hidden] {
+      display: none;
+    }
+
     .repo-filter-bar {
       display: flex;
       flex-wrap: wrap;
@@ -2357,7 +2378,8 @@
       margin-top: 8px;
     }
 
-    .repo-filter-bar[hidden] {
+    .repo-filter-bar[hidden],
+    .repo-filter-bar:empty {
       display: none;
     }
 
@@ -2569,6 +2591,239 @@
       line-height: 1.45;
       flex: 1 1 220px;
     }
+
+    /* Auto-discarded validity feedback blocks */
+    .discard-blocks-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .discard-block {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      border-color: color-mix(in srgb, var(--ui-warn) 35%, var(--ui-border));
+    }
+
+    .discard-block-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+    }
+
+    .discard-block-title-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .discard-block-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .discard-block-summary {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-fg);
+      line-height: 1.45;
+    }
+
+    .discard-batch-form,
+    .discard-item-form {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .discard-batch-form {
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-subtle);
+    }
+
+    .discard-fieldset {
+      border: 0;
+      margin: 0;
+      padding: 0;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .discard-legend {
+      padding: 0;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .discard-chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .discard-chip-group[aria-invalid="true"] {
+      padding: 4px;
+      margin: -4px;
+      border-radius: 8px;
+      outline: 1.5px solid var(--ui-err);
+    }
+
+    .discard-chip-group button.pref-chip[aria-pressed="true"] {
+      font-weight: 600;
+    }
+
+    .discard-chip-group button.pref-chip[aria-pressed="true"]::before {
+      content: "✓ ";
+    }
+
+    .discard-chip-group button.pref-chip[data-polarity="positive"][aria-pressed="true"] {
+      background: var(--ui-ok-bg);
+      color: var(--ui-ok);
+      border-color: var(--ui-ok);
+    }
+
+    .discard-chip-group button.pref-chip[data-polarity="negative"][aria-pressed="true"] {
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+      border-color: var(--ui-warn);
+    }
+
+    .discard-note-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .discard-note-field {
+      flex: 1 1 190px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .discard-note-label {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .discard-note-input {
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 8px;
+      min-block-size: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      width: 100%;
+    }
+
+    .discard-note-input:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 1px;
+    }
+
+    .discard-note-input[aria-invalid="true"] {
+      border-color: var(--ui-err);
+    }
+
+    .discard-note-row > button[type="submit"] {
+      align-self: flex-end;
+    }
+
+    .discard-form-error {
+      font-size: 11.5px;
+      color: var(--ui-err);
+      line-height: 1.35;
+    }
+
+    .discard-items-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .discard-item {
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .discard-item-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px 8px;
+    }
+
+    .discard-item-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+
+    .discard-item-title-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .discard-item-title {
+      margin: 0;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .discard-item-reason {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-warn);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .discard-item-evidence {
+      margin: 0;
+      font-size: 11px;
+      color: var(--ui-muted);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .discard-item-resolved {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      padding-top: 4px;
+      border-top: 1px solid var(--ui-border);
+      line-height: 1.4;
+    }
   </style>
 </head>
 <body>
@@ -2685,7 +2940,7 @@
         </div>
       </section>
 
-      <section aria-label="Speculative proposals">
+      <section id="proposals-section" aria-label="Speculative proposals">
         <div class="proposals-toolbar">
           <span id="proposals-heading" class="proposals-heading">Proposals (0)</span>
           <div class="proposals-toolbar-actions">
@@ -2696,11 +2951,16 @@
               <button type="button" class="size-filter-btn" data-size-filter="L" aria-pressed="false" aria-label="Filter L Feature or subsystem">L</button>
               <button type="button" class="size-filter-btn" data-size-filter="XL" aria-pressed="false" aria-label="Filter XL Big bet or epic">XL</button>
             </div>
+            <button id="btn-check-validity" class="compact-btn" type="button" title="Run a quick validity scan across all active proposals and watched backlog items">Check validity</button>
             <button id="btn-clear-proposals" class="danger compact-btn" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
           </div>
         </div>
         <div id="repo-filter-bar" class="repo-filter-bar" hidden></div>
         <div id="proposals-list" class="list" style="margin-top: 8px;"></div>
+      </section>
+
+      <section id="discard-blocks-section" class="discard-blocks-section" aria-label="Auto-discarded ideas awaiting feedback" hidden>
+        <div id="discard-blocks-list" class="list"></div>
       </section>
 
       <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
@@ -2893,6 +3153,10 @@
               Scan interval (min)
               <input id="cap-interval" name="scanCooldownMinutes" type="number" min="0" max="180" required>
             </label>
+            <label class="field" for="cap-validity-interval">
+              Validity check (min)
+              <input id="cap-validity-interval" name="validityCheckMinutes" type="number" min="0" max="180" required title="Quick backlog validity scan cadence in minutes during active dev (0 = manual only)">
+            </label>
             <label class="field" for="cap-diff">
               Max diff lines
               <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
@@ -3036,6 +3300,7 @@
             <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save budget.</li>
             <li><strong>Calibration &amp; re-ranking:</strong> Raw P(adopt) blends with your Beta-Binomial empirical prior (from past Adopted/Discarded/Flushed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
             <li><strong>Reduce &amp; consolidation:</strong> Active proposals are audited against new commits, live branches, and each other. Shipped work, deleted branches, overlapping duplicates, and low re-scores move to <strong>Stale ideas to review</strong> (never silently deleted) where you can <strong>Restore</strong> (24-hour grace) or <strong>Dismiss</strong>.</li>
+            <li><strong>Periodic quick validity scan:</strong> Every <span id="hiw-validity-min">10</span> minutes during active development (or on demand via <strong>Check validity</strong>), a lightweight audit checks all active Inbox proposals and watched-project backlog items against live commits and branches, auto-discarding no-longer-valid items into a grouped <strong>Discarded · No longer valid</strong> feedback block where you can <strong>Restore</strong> (24-hour grace) or tag why they weren't implemented.</li>
           </ul>
         </article>
 
@@ -3105,10 +3370,10 @@
       <article class="card hiw-loop-card">
         <div class="hiw-stage-head">
           <h2 class="card-title">Closed-loop learning</h2>
-          <span id="hiw-feedback-pill" class="pill mono">0 up / 0 down · 0 resolved</span>
+          <span id="hiw-feedback-pill" class="pill mono">0 up / 0 down · 0 resolved · 0 awaiting feedback</span>
         </div>
         <p class="hiw-intro">
-          Setup preferences and auto-distilled <strong>Taste memory</strong> rules (refreshed every few ratings or on demand, with Pin and Forget controls) steer both ideation and scoring. Thumbs up/down ratings nudge your empirical prior and block downvoted proposals from auto-building, while adopting or discarding settles calibration.
+          Setup preferences, structured <strong>Discarded · No longer valid</strong> feedback ("why it wasn't implemented" reason chips and optional notes), and auto-distilled <strong>Taste memory</strong> rules (refreshed every few signals or on demand, with Pin and Forget controls) steer both ideation and <code>gemini-decision-1</code> scoring. Thumbs up/down ratings nudge your empirical prior and block downvoted proposals from auto-building, while adopting or discarding settles calibration.
         </p>
         <div class="hiw-footer">
           <span id="hiw-tokens-pill" class="mono hiw-muted">Speculation tokens today: ~0 / ~400k</span>
@@ -3158,6 +3423,7 @@
     const proposalsHeading = document.getElementById('proposals-heading');
     const sizeFilterBar = document.getElementById('size-filter-bar');
     const repoFilterBar = document.getElementById('repo-filter-bar');
+    const btnCheckValidity = document.getElementById('btn-check-validity');
     const btnClearProposals = document.getElementById('btn-clear-proposals');
     const btnClearProposalsSettings = document.getElementById('btn-clear-proposals-settings');
     const settingsProposalsPill = document.getElementById('settings-proposals-pill');
@@ -3180,6 +3446,7 @@
     const hiwTokensPill = document.getElementById('hiw-tokens-pill');
     const hiwFlowIngestSub = document.getElementById('hiw-flow-ingest-sub');
     const hiwCooldownMin = document.getElementById('hiw-cooldown-min');
+    const hiwValidityMin = document.getElementById('hiw-validity-min');
     const hiwPollSec = document.getElementById('hiw-poll-sec');
     const hiwMaxSessions = document.getElementById('hiw-max-sessions');
     const hiwMaxDiff = document.getElementById('hiw-max-diff');
@@ -3242,6 +3509,8 @@
     const backlogAddDepends = document.getElementById('backlog-add-depends');
     const backlogAddPriority = document.getElementById('backlog-add-priority');
     const proposalsList = document.getElementById('proposals-list');
+    const discardBlocksSection = document.getElementById('discard-blocks-section');
+    const discardBlocksList = document.getElementById('discard-blocks-list');
     const queueBanner = document.getElementById('queue-banner');
     const queueBannerTitle = document.getElementById('queue-banner-title');
     const queueBannerSub = document.getElementById('queue-banner-sub');
@@ -3280,6 +3549,9 @@
     let prefsEditing = false;
     let memoryAddOpen = false;
     let memoryDistilling = false;
+    let validityCheckInFlight = false;
+    let lastDiscardBlocksSignature = '';
+    const discardFeedbackDrafts = new Map();
     let discoveredRepos = [];
     let discoverLoaded = false;
     const syncingProjectPaths = new Set();
@@ -3724,7 +3996,11 @@
           k === 'role' ||
           k === 'type' ||
           k === 'title' ||
-          k === 'datetime'
+          k === 'datetime' ||
+          k === 'for' ||
+          k === 'enterkeyhint' ||
+          k === 'maxlength' ||
+          k === 'autocomplete'
         ) {
           node.setAttribute(k, v);
         } else {
@@ -3793,12 +4069,30 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+        const err = new Error(data.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        err.code = data.code || '';
+        if (data && data.view) err.view = data.view;
+        err.data = data;
+        throw err;
       }
       if (data && data.view) {
         lastEtag = '';
       }
       return data;
+    }
+
+    function reconcileDiscardBlockError(err) {
+      if (err && err.view) {
+        lastEtag = '';
+        renderView(err.view);
+        return true;
+      }
+      if (err && err.status === 409) {
+        void pollState({ background: false, force: true });
+        return true;
+      }
+      return false;
     }
 
     const SAFE_UI_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/;
@@ -4527,6 +4821,575 @@
         svg.append(p);
       }
       return svg;
+    }
+
+    const DISCARD_CATEGORY_LABELS = {
+      already_implemented: 'Already built',
+      superseded: 'Superseded',
+      branch_gone: 'Branch removed',
+      obsolete_direction: 'Direction changed',
+      duplicate: 'Duplicate',
+      non_buildable: 'Non-buildable',
+    };
+
+    const FALLBACK_DISCARD_FEEDBACK_REASONS = [
+      { id: 'built_myself', label: 'Built it myself', polarity: 'positive', description: 'Good idea — I implemented it manually or in another session.' },
+      { id: 'different_approach', label: 'Different approach', polarity: 'steer', description: 'Right problem, but I solved it a different way.' },
+      { id: 'low_priority', label: 'Not needed / low priority', polarity: 'negative', description: 'Not worth building or no longer relevant to my goals.' },
+      { id: 'wrong_scope', label: 'Wrong scope or timing', polarity: 'negative', description: 'Too big, too small, or proposed at the wrong point in the work.' },
+      { id: 'distrusted', label: 'Unclear or risky', polarity: 'negative', description: 'Did not trust the framing, safety, or blast radius.' },
+      { id: 'other', label: 'Other', polarity: 'neutral', description: 'Another reason (add an optional note).' },
+    ];
+
+    function safeDomId(value) {
+      return String(value || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    }
+
+    function getDiscardDraft(key) {
+      let draft = discardFeedbackDrafts.get(key);
+      if (!draft) {
+        draft = { reasonId: '', note: '', error: '' };
+        discardFeedbackDrafts.set(key, draft);
+      }
+      return draft;
+    }
+
+    function clearBlockDiscardDrafts(blockId) {
+      const prefix = `${blockId}:`;
+      for (const k of Array.from(discardFeedbackDrafts.keys())) {
+        if (k.startsWith(prefix)) discardFeedbackDrafts.delete(k);
+      }
+    }
+
+    function pruneDiscardDrafts(blocks) {
+      const validKeys = new Set();
+      for (const blk of blocks) {
+        if (!blk || !blk.id) continue;
+        if (Number(blk.pendingCount || 0) >= 2) {
+          validKeys.add(`${blk.id}:batch`);
+        }
+        for (const item of Array.isArray(blk.items) ? blk.items : []) {
+          if (item && item.itemId && !item.feedbackAt && !item.restoredAt) {
+            validKeys.add(`${blk.id}:${item.itemId}`);
+          }
+        }
+      }
+      for (const k of Array.from(discardFeedbackDrafts.keys())) {
+        if (!validKeys.has(k)) discardFeedbackDrafts.delete(k);
+      }
+    }
+
+    function computeDiscardBlocksSignature(blocks, reasons) {
+      return JSON.stringify({
+        reasons: reasons.map((r) => [r.id, r.label, r.polarity]),
+        blocks: blocks.map((blk) => ({
+          id: blk.id,
+          createdAt: blk.createdAt || '',
+          summary: blk.summary || '',
+          checkedProposals: blk.checkedProposals ?? 0,
+          checkedBacklogItems: blk.checkedBacklogItems ?? 0,
+          pendingCount: blk.pendingCount ?? 0,
+          answeredCount: blk.answeredCount ?? 0,
+          restoredCount: blk.restoredCount ?? 0,
+          items: (Array.isArray(blk.items) ? blk.items : []).map((it) => ({
+            itemId: it.itemId,
+            kind: it.kind,
+            title: it.title,
+            repoName: it.repoName || '',
+            category: it.category || '',
+            reason: it.reason || '',
+            evidence: it.evidence || '',
+            supersededBy: it.supersededBy || '',
+            branchContext: it.branchContext || '',
+            feedbackReasonId: it.feedbackReasonId || '',
+            feedbackLabel: it.feedbackLabel || '',
+            feedbackNote: it.feedbackNote || '',
+            feedbackAt: it.feedbackAt || '',
+            restoredAt: it.restoredAt || '',
+          })),
+        })),
+      });
+    }
+
+    function refreshDiscardRelativeTimes() {
+      if (!discardBlocksList) return;
+      for (const timeNode of discardBlocksList.querySelectorAll('time[data-relative-ts]')) {
+        const iso = timeNode.getAttribute('data-relative-ts') || '';
+        const prefix = timeNode.getAttribute('data-relative-prefix') || '';
+        if (iso) {
+          timeNode.textContent = `${prefix}${formatRelativeTime(iso)}`;
+        }
+      }
+    }
+
+    function captureDiscardFocusState() {
+      if (!discardBlocksSection) return null;
+      const active = document.activeElement;
+      if (!active || !discardBlocksSection.contains(active)) return null;
+      const formEl = active.closest('[data-draft-key]');
+      if (!formEl) return null;
+      const draftKey = formEl.getAttribute('data-draft-key') || '';
+      if (!draftKey) return null;
+      if (active.matches('input[name="note"]')) {
+        const draft = getDiscardDraft(draftKey);
+        draft.note = active.value;
+        return {
+          draftKey,
+          role: 'note',
+          selectionStart: typeof active.selectionStart === 'number' ? active.selectionStart : active.value.length,
+          selectionEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : active.value.length,
+        };
+      }
+      if (active.matches('button[data-reason-id]')) {
+        return {
+          draftKey,
+          role: 'chip',
+          reasonId: active.getAttribute('data-reason-id') || '',
+        };
+      }
+      if (active.matches('button[type="submit"]')) {
+        return { draftKey, role: 'submit' };
+      }
+      return null;
+    }
+
+    function restoreDiscardFocusState(focusState) {
+      if (!focusState || !discardBlocksSection) return;
+      const forms = discardBlocksSection.querySelectorAll('[data-draft-key]');
+      let targetForm = null;
+      for (const f of forms) {
+        if (f.getAttribute('data-draft-key') === focusState.draftKey) {
+          targetForm = f;
+          break;
+        }
+      }
+      if (!targetForm) return;
+      if (focusState.role === 'note') {
+        const input = targetForm.querySelector('input[name="note"]');
+        if (input) {
+          input.focus({ preventScroll: true });
+          try {
+            input.setSelectionRange(focusState.selectionStart, focusState.selectionEnd);
+          } catch {
+            // ignore unsupported selection range
+          }
+        }
+      } else if (focusState.role === 'chip') {
+        for (const btn of targetForm.querySelectorAll('button[data-reason-id]')) {
+          if (btn.getAttribute('data-reason-id') === focusState.reasonId) {
+            btn.focus({ preventScroll: true });
+            break;
+          }
+        }
+      } else if (focusState.role === 'submit') {
+        const btn = targetForm.querySelector('button[type="submit"]');
+        if (btn) btn.focus({ preventScroll: true });
+      }
+    }
+
+    function buildDiscardFeedbackForm({
+      blockId,
+      itemId = '',
+      itemTitle = '',
+      isBatch = false,
+      pendingCount = 0,
+      reasons = FALLBACK_DISCARD_FEEDBACK_REASONS,
+    }) {
+      const draftKey = isBatch ? `${blockId}:batch` : `${blockId}:${itemId}`;
+      const draft = getDiscardDraft(draftKey);
+      const idSlug = safeDomId(draftKey);
+      const legendId = `discard-legend-${idSlug}`;
+      const noteId = `discard-note-${idSlug}`;
+      const errId = `discard-err-${idSlug}`;
+
+      const form = el('form', {
+        className: isBatch ? 'discard-batch-form' : 'discard-item-form',
+        'data-draft-key': draftKey,
+        'aria-labelledby': legendId,
+      });
+      form.noValidate = true;
+
+      const legendText = isBatch
+        ? `Why weren't these implemented? (Apply to all ${pendingCount} remaining)`
+        : "Why wasn't this implemented?";
+
+      const chipGroup = el('div', {
+        className: 'discard-chip-group',
+        role: 'group',
+        'aria-label': isBatch ? 'Reason for all remaining items' : `Reason for ${itemTitle || 'item'}`,
+        'aria-describedby': errId,
+      });
+
+      const errorEl = el('div', {
+        id: errId,
+        className: 'discard-form-error',
+        role: 'status',
+        'aria-live': 'polite',
+      });
+
+      const syncErrorUi = (message) => {
+        draft.error = message || '';
+        if (draft.error) {
+          errorEl.textContent = draft.error;
+          errorEl.hidden = false;
+          chipGroup.setAttribute('aria-invalid', 'true');
+        } else {
+          errorEl.textContent = '';
+          errorEl.hidden = true;
+          chipGroup.removeAttribute('aria-invalid');
+        }
+      };
+
+      const chipButtons = [];
+      for (const reason of reasons) {
+        const isSelected = draft.reasonId === reason.id;
+        const chipBtn = el('button', {
+          type: 'button',
+          className: 'pref-chip',
+          'data-reason-id': reason.id,
+          'data-polarity': reason.polarity || 'neutral',
+          'aria-pressed': String(isSelected),
+          title: reason.description || reason.label,
+          textContent: reason.label,
+        });
+        chipBtn.addEventListener('click', () => {
+          draft.reasonId = draft.reasonId === reason.id ? '' : reason.id;
+          for (const other of chipButtons) {
+            const oid = other.getAttribute('data-reason-id');
+            other.setAttribute('aria-pressed', String(draft.reasonId === oid));
+          }
+          if (draft.reasonId) syncErrorUi('');
+        });
+        chipButtons.push(chipBtn);
+        chipGroup.append(chipBtn);
+      }
+
+      const noteLabel = el('label', {
+        for: noteId,
+        className: 'discard-note-label',
+        textContent: isBatch ? 'Optional note for all remaining' : 'Optional note',
+      });
+
+      const noteInput = el('input', {
+        id: noteId,
+        name: 'note',
+        type: 'text',
+        className: 'discard-note-input',
+        maxlength: '200',
+        enterkeyhint: 'done',
+        autocomplete: 'off',
+        placeholder: 'Optional note (improves future scans)',
+        'aria-describedby': errId,
+      });
+      noteInput.value = draft.note || '';
+      noteInput.addEventListener('input', () => {
+        draft.note = noteInput.value;
+      });
+      // IME-safe Enter handling per Modern Web Guidance (guards Safari WebKit keyCode 229 too)
+      noteInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (ev.isComposing || ev.keyCode === 229) return;
+          form.requestSubmit();
+        }
+      });
+
+      const submitBtn = el('button', {
+        type: 'submit',
+        className: isBatch ? 'primary compact-btn' : 'compact-btn',
+        textContent: isBatch ? 'Apply to all' : 'Save feedback',
+      });
+
+      syncErrorUi(draft.error);
+
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const selectedReasonId = (draft.reasonId || '').trim();
+        if (!selectedReasonId) {
+          syncErrorUi('Select a reason above before saving feedback.');
+          if (chipButtons[0]) chipButtons[0].focus();
+          return;
+        }
+        syncErrorUi('');
+        const noteText = noteInput.value.trim();
+        submitBtn.disabled = true;
+        const prevLabel = submitBtn.textContent;
+        submitBtn.textContent = 'Saving...';
+        try {
+          const payload = isBatch
+            ? { applyToAll: true, reasonId: selectedReasonId, note: noteText }
+            : { itemId, reasonId: selectedReasonId, note: noteText };
+          const res = await postJson(
+            `/api/discard-blocks/${encodeURIComponent(blockId)}/feedback`,
+            payload,
+          );
+          if (isBatch) {
+            clearBlockDiscardDrafts(blockId);
+          } else {
+            discardFeedbackDrafts.delete(draftKey);
+          }
+          if (res.view) renderView(res.view);
+          if (isBatch) {
+            const count = Array.isArray(res.updatedItems) ? res.updatedItems.length : pendingCount;
+            showFeedback(`Saved feedback for ${count} discarded idea${count === 1 ? '' : 's'}`);
+          } else {
+            showFeedback(`Saved feedback for ${itemTitle || 'discarded idea'}`);
+          }
+        } catch (err) {
+          if (err?.status === 409 || err?.view) {
+            if (isBatch) {
+              clearBlockDiscardDrafts(blockId);
+            } else {
+              discardFeedbackDrafts.delete(draftKey);
+            }
+          }
+          const reconciled = reconcileDiscardBlockError(err);
+          if (!reconciled) {
+            syncErrorUi(err.message || 'Failed to save feedback.');
+          }
+          showFeedback(err.message || 'Failed to save feedback', true);
+          submitBtn.textContent = prevLabel;
+          submitBtn.disabled = false;
+        }
+      });
+
+      const fieldset = el('fieldset', { className: 'discard-fieldset' }, [
+        el('legend', { id: legendId, className: 'discard-legend', textContent: legendText }),
+        chipGroup,
+        el('div', { className: 'discard-note-row' }, [
+          el('div', { className: 'discard-note-field' }, [noteLabel, noteInput]),
+          submitBtn,
+        ]),
+        errorEl,
+      ]);
+      form.append(fieldset);
+      return form;
+    }
+
+    function renderDiscardBlockCard(block, reasons) {
+      const blockDomId = safeDomId(block.id);
+      const headingId = `discard-block-title-${blockDomId}`;
+      const pendingCount = Number(block.pendingCount ?? 0);
+
+      const btnSkip = el('button', {
+        type: 'button',
+        className: 'compact-btn',
+        'data-action': 'dismiss-block',
+        textContent: 'Skip feedback',
+      });
+      btnSkip.addEventListener('click', async () => {
+        btnSkip.disabled = true;
+        try {
+          const res = await postJson(
+            `/api/discard-blocks/${encodeURIComponent(block.id)}/dismiss`,
+            {},
+          );
+          clearBlockDiscardDrafts(block.id);
+          if (res.view) renderView(res.view);
+          showFeedback('Skipped feedback for discarded block (undo anytime in Settings → Recent outcomes)');
+        } catch (err) {
+          if (err?.status === 409 || err?.view) {
+            clearBlockDiscardDrafts(block.id);
+          }
+          reconcileDiscardBlockError(err);
+          showFeedback(err.message || 'Failed to skip feedback', true);
+          btnSkip.disabled = false;
+        }
+      });
+
+      const titleWrapChildren = [
+        el('h2', { id: headingId, className: 'card-title', textContent: 'Discarded · No longer valid' }),
+        el('span', {
+          className: 'pill stale',
+          textContent: `${pendingCount} awaiting feedback`,
+        }),
+      ];
+      if (block.createdAt) {
+        titleWrapChildren.push(
+          el('time', {
+            className: 'provenance-time',
+            datetime: block.createdAt,
+            'data-relative-ts': block.createdAt,
+            'data-relative-prefix': 'checked ',
+            title: formatTimestampFull(block.createdAt) || block.createdAt,
+            textContent: `checked ${formatRelativeTime(block.createdAt)}`,
+          }),
+        );
+      }
+
+      const cardChildren = [
+        el('div', { className: 'discard-block-head' }, [
+          el('div', { className: 'discard-block-title-wrap' }, titleWrapChildren),
+          btnSkip,
+        ]),
+      ];
+
+      if (block.summary) {
+        cardChildren.push(el('p', { className: 'discard-block-summary', textContent: block.summary }));
+      }
+
+      const checkedP = Number(block.checkedProposals ?? 0);
+      const checkedB = Number(block.checkedBacklogItems ?? 0);
+      cardChildren.push(
+        el('div', {
+          className: 'discard-block-meta mono',
+          textContent: `Checked ${checkedP} proposal${checkedP === 1 ? '' : 's'} · ${checkedB} backlog`,
+        }),
+      );
+
+      if (pendingCount >= 2) {
+        cardChildren.push(
+          buildDiscardFeedbackForm({
+            blockId: block.id,
+            isBatch: true,
+            pendingCount,
+            reasons,
+          }),
+        );
+      }
+
+      const itemsList = el('div', { className: 'discard-items-list' });
+      for (const item of Array.isArray(block.items) ? block.items : []) {
+        const kindLabel = item.kind === 'backlog' ? 'Backlog' : 'Inbox';
+        const categoryLabel = DISCARD_CATEGORY_LABELS[item.category] || 'No longer valid';
+        const metaParts = [];
+        if (item.repoName) metaParts.push(item.repoName);
+        if (item.branchContext) metaParts.push(`branch: ${item.branchContext}`);
+        if (item.ideaSize) metaParts.push(`size ${item.ideaSize}`);
+
+        const headChildren = [
+          el('div', { className: 'discard-item-title-wrap' }, [
+            el('div', { className: 'discard-item-title-line' }, [
+              el('h3', { className: 'discard-item-title', textContent: item.title || item.itemId }),
+              el('span', { className: 'pill unscored', textContent: kindLabel }),
+              el('span', { className: 'pill stale', textContent: categoryLabel }),
+            ]),
+            ...(metaParts.length > 0
+              ? [el('div', { className: 'meta-row', textContent: metaParts.join(' · ') })]
+              : []),
+          ]),
+        ];
+
+        if (!item.restoredAt) {
+          const btnRestore = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            'data-action': 'restore-discard-item',
+            textContent: 'Restore',
+          });
+          btnRestore.addEventListener('click', async () => {
+            btnRestore.disabled = true;
+            try {
+              const res = await postJson(
+                `/api/discard-blocks/${encodeURIComponent(block.id)}/items/${encodeURIComponent(item.itemId)}/restore`,
+                {},
+              );
+              discardFeedbackDrafts.delete(`${block.id}:${item.itemId}`);
+              if (res.view) renderView(res.view);
+              showFeedback(`Restored ${item.title || item.itemId}`);
+            } catch (err) {
+              if (err?.status === 409 || err?.view) {
+                discardFeedbackDrafts.delete(`${block.id}:${item.itemId}`);
+              }
+              reconcileDiscardBlockError(err);
+              showFeedback(err.message || 'Failed to restore item', true);
+              btnRestore.disabled = false;
+            }
+          });
+          headChildren.push(btnRestore);
+        }
+
+        const itemChildren = [el('div', { className: 'discard-item-head' }, headChildren)];
+
+        if (item.reason) {
+          itemChildren.push(el('p', { className: 'discard-item-reason', textContent: item.reason }));
+        }
+        const evidenceParts = [];
+        if (item.evidence) evidenceParts.push(`Evidence: ${item.evidence}`);
+        if (item.supersededBy) evidenceParts.push(`Superseded by: ${item.supersededBy}`);
+        if (evidenceParts.length > 0) {
+          itemChildren.push(
+            el('p', {
+              className: 'discard-item-evidence mono',
+              textContent: evidenceParts.join(' · '),
+            }),
+          );
+        }
+
+        if (item.restoredAt) {
+          itemChildren.push(
+            el('div', {
+              className: 'discard-item-resolved',
+              textContent: 'Restored to active list (protected 24h)',
+            }),
+          );
+        } else if (item.feedbackAt) {
+          const label = item.feedbackLabel || item.feedbackReasonId || 'Recorded';
+          const noteSuffix = item.feedbackNote ? ` — ${item.feedbackNote}` : '';
+          itemChildren.push(
+            el('div', {
+              className: 'discard-item-resolved',
+              textContent: `Feedback saved: ${label}${noteSuffix} · Feeds Taste memory`,
+            }),
+          );
+        } else {
+          itemChildren.push(
+            buildDiscardFeedbackForm({
+              blockId: block.id,
+              itemId: item.itemId,
+              itemTitle: item.title || item.itemId,
+              isBatch: false,
+              reasons,
+            }),
+          );
+        }
+
+        itemsList.append(
+          el('article', { className: 'discard-item', 'data-item-id': item.itemId }, itemChildren),
+        );
+      }
+
+      cardChildren.push(itemsList);
+      return el(
+        'section',
+        {
+          className: 'card discard-block',
+          'data-block-id': block.id,
+          'aria-labelledby': headingId,
+        },
+        cardChildren,
+      );
+    }
+
+    function renderDiscardBlocks(view) {
+      if (!discardBlocksSection || !discardBlocksList) return;
+      const blocks = Array.isArray(view?.discardBlocks) ? view.discardBlocks : [];
+      const reasons =
+        Array.isArray(view?.discardFeedbackReasons) && view.discardFeedbackReasons.length > 0
+          ? view.discardFeedbackReasons
+          : FALLBACK_DISCARD_FEEDBACK_REASONS;
+      pruneDiscardDrafts(blocks);
+
+      if (blocks.length === 0) {
+        discardBlocksSection.hidden = true;
+        if (discardBlocksList.childElementCount > 0) {
+          discardBlocksList.replaceChildren();
+        }
+        lastDiscardBlocksSignature = '';
+        return;
+      }
+
+      discardBlocksSection.hidden = false;
+      const nextSig = computeDiscardBlocksSignature(blocks, reasons);
+      if (nextSig === lastDiscardBlocksSignature && discardBlocksList.childElementCount > 0) {
+        refreshDiscardRelativeTimes();
+        return;
+      }
+
+      const focusState = captureDiscardFocusState();
+      discardBlocksList.replaceChildren(...blocks.map((blk) => renderDiscardBlockCard(blk, reasons)));
+      lastDiscardBlocksSignature = nextSig;
+      restoreDiscardFocusState(focusState);
     }
 
     function renderPreferenceChips(container, options, selectedSet, groupName) {
@@ -5333,6 +6196,13 @@
             ? `Proposals (${active.length})`
             : `Proposals (${filteredActive.length} of ${active.length} · ${filterTags.join(' · ')})`;
       }
+      if (btnCheckValidity) {
+        const isCheckingValidity = Boolean(
+          view.validityCheck?.checking || view.ambient?.validityChecking || validityCheckInFlight,
+        );
+        btnCheckValidity.disabled = isCheckingValidity;
+        btnCheckValidity.textContent = isCheckingValidity ? 'Checking...' : 'Check validity';
+      }
       if (btnClearProposals) {
         btnClearProposals.disabled = !canClear;
       }
@@ -5432,6 +6302,8 @@
         }
       }
 
+      renderDiscardBlocks(view);
+
       staleList.replaceChildren();
       if (stale.length > 0) {
         staleSection.hidden = false;
@@ -5482,6 +6354,7 @@
         document.getElementById('cap-ideator').value = b.ideatorCallsCap ?? 24;
         document.getElementById('cap-tokens').value = b.tokensCap ?? 400000;
         document.getElementById('cap-interval').value = b.scanCooldownMinutes ?? 15;
+        document.getElementById('cap-validity-interval').value = b.validityCheckMinutes ?? 10;
         document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
         const overflowVal = b.tokenLimitOverflow === 'queue_next_day' ? 'queue_next_day' : 'drop';
         const radioDrop = document.getElementById('overflow-drop');
@@ -5491,13 +6364,83 @@
       }
 
       resolvedList.replaceChildren();
-      if (resolved.length > 0) {
+      const validityDiscarded = Array.isArray(view.recentValidityDiscardedItems)
+        ? view.recentValidityDiscardedItems
+        : [];
+      const buildResolvedRestoreButton = (blockId, itemId, title) => {
+        const btn = el('button', {
+          type: 'button',
+          className: 'compact-btn resolved-restore-btn',
+          'data-action': 'restore-resolved-item',
+          'data-block-id': blockId,
+          'data-item-id': itemId,
+          textContent: 'Restore',
+          'aria-label': `Restore ${title || itemId}`,
+        });
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const res = await postJson(
+              `/api/discard-blocks/${encodeURIComponent(blockId)}/items/${encodeURIComponent(itemId)}/restore`,
+              {},
+            );
+            discardFeedbackDrafts.delete(`${blockId}:${itemId}`);
+            if (res.view) renderView(res.view);
+            showFeedback(`Restored ${title || itemId}`);
+          } catch (err) {
+            if (err?.status === 409 || err?.view) {
+              discardFeedbackDrafts.delete(`${blockId}:${itemId}`);
+            }
+            reconcileDiscardBlockError(err);
+            showFeedback(err.message || 'Failed to restore item', true);
+            btn.disabled = false;
+          }
+        });
+        return btn;
+      };
+      if (resolved.length > 0 || validityDiscarded.length > 0) {
         resolvedSection.hidden = false;
+        const shownProposalIds = new Set();
+        const validityProposalMap = new Map(
+          validityDiscarded
+            .filter((it) => it && it.kind === 'proposal' && it.itemId)
+            .map((it) => [it.itemId, it]),
+        );
         for (const r of resolved.slice(0, 8)) {
+          shownProposalIds.add(r.id);
+          const vMatch = validityProposalMap.get(r.id);
+          const restoreBlockId =
+            r.status === 'discarded' && r.discardedBy === 'validity_scan'
+              ? r.discardBlockId || vMatch?.blockId || ''
+              : '';
+          const actionsChildren = [
+            el('span', {
+              className: 'resolved-outcome',
+              textContent: restoreBlockId ? 'auto-discarded' : r.status.replace('_', ' '),
+            }),
+          ];
+          if (restoreBlockId) {
+            actionsChildren.push(buildResolvedRestoreButton(restoreBlockId, r.id, r.title));
+          }
           resolvedList.append(
             el('li', { className: 'resolved-row' }, [
               el('span', { className: 'resolved-title', textContent: r.title }),
-              el('span', { className: 'resolved-outcome', textContent: r.status.replace('_', ' ') }),
+              el('span', { className: 'resolved-actions' }, actionsChildren),
+            ]),
+          );
+        }
+        for (const it of validityDiscarded) {
+          if (!it || !it.blockId || !it.itemId) continue;
+          if (it.kind === 'proposal' && shownProposalIds.has(it.itemId)) continue;
+          const outcomeLabel =
+            it.kind === 'backlog' ? 'backlog · auto-discarded' : 'auto-discarded';
+          resolvedList.append(
+            el('li', { className: 'resolved-row', 'data-validity-discarded-kind': it.kind }, [
+              el('span', { className: 'resolved-title', textContent: it.title || it.itemId }),
+              el('span', { className: 'resolved-actions' }, [
+                el('span', { className: 'resolved-outcome', textContent: outcomeLabel }),
+                buildResolvedRestoreButton(it.blockId, it.itemId, it.title || it.itemId),
+              ]),
             ]),
           );
         }
@@ -5552,8 +6495,11 @@
       const queuedCount = Number(counts.queued ?? 0);
       const proposedCount = Number(counts.proposed ?? 0);
       const staleCount = Math.max(stale.length, Number(counts.stale ?? 0));
+      const pendingFeedbackItems = Number(counts.pendingFeedbackItems ?? view.validityCheck?.pendingItems ?? 0);
       const droppedRemembered = Number(view.droppedRemembered ?? 0);
-      hiwTiersPill.textContent = `${readyCount + buildingCount + queuedCount + proposedCount} active · ${staleCount} stale`;
+      const feedbackTierSuffix =
+        pendingFeedbackItems > 0 ? ` · ${pendingFeedbackItems} awaiting feedback` : '';
+      hiwTiersPill.textContent = `${readyCount + buildingCount + queuedCount + proposedCount} active · ${staleCount} stale${feedbackTierSuffix}`;
       hiwCountReady.textContent = `${readyCount} right now`;
       hiwCountBuilding.textContent = `${buildingCount} right now`;
       if (hiwCountQueued) hiwCountQueued.textContent = `${queuedCount} right now`;
@@ -5566,7 +6512,7 @@
       const memRules = Array.isArray(view.tasteMemory?.rules) ? view.tasteMemory.rules : [];
       const pinnedRules = memRules.filter((r) => r.pinned).length;
       hiwFeedbackPill.textContent =
-        `${stats.thumbsUp ?? 0} up / ${stats.thumbsDown ?? 0} down · ${memRules.length} rule${memRules.length === 1 ? '' : 's'}${pinnedRules > 0 ? ` (${pinnedRules} pinned)` : ''} · ${cal.resolved ?? 0} resolved`;
+        `${stats.thumbsUp ?? 0} up / ${stats.thumbsDown ?? 0} down · ${memRules.length} rule${memRules.length === 1 ? '' : 's'}${pinnedRules > 0 ? ` (${pinnedRules} pinned)` : ''} · ${cal.resolved ?? 0} resolved · ${pendingFeedbackItems} awaiting feedback`;
       hiwTokensPill.textContent =
         `Speculation tokens today: ${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)}${liveSuffix}`;
 
@@ -5576,6 +6522,12 @@
           cooldownMin > 0 ? `Hooks, ${cooldownMin}m timer, diffs` : 'Hooks, live poll, diffs';
       }
       if (hiwCooldownMin) hiwCooldownMin.textContent = String(cooldownMin);
+      if (hiwValidityMin) {
+        const validityMin = Number(
+          view.validityCheck?.intervalMinutes ?? policy.validityCheckMinutes ?? b.validityCheckMinutes ?? 10,
+        );
+        hiwValidityMin.textContent = String(validityMin);
+      }
       if (hiwPollSec) hiwPollSec.textContent = String(policy.ambientPollIntervalSec ?? 20);
       if (hiwMaxSessions) hiwMaxSessions.textContent = String(policy.maxSessionsContext ?? 8);
       if (hiwMaxDiff) hiwMaxDiff.textContent = String(policy.maxDiffLines ?? b.maxDiffLines ?? 250);
@@ -5959,6 +6911,48 @@
       }
     });
 
+    if (btnCheckValidity) {
+      btnCheckValidity.addEventListener('click', async () => {
+        validityCheckInFlight = true;
+        btnCheckValidity.disabled = true;
+        btnCheckValidity.textContent = 'Checking...';
+        updateSyncStatus(true, currentView);
+        scheduleNextPoll(750);
+        try {
+          const res = await postJson('/api/validity-check', { force: true });
+          validityCheckInFlight = false;
+          if (res.view) renderView(res.view);
+          const totalChecked = Number(res.checkedProposals || 0) + Number(res.checkedBacklogItems || 0);
+          const discarded = Number(res.discardedCount || 0);
+          if (res.ok === false) {
+            showFeedback(res.error || `Validity check could not run (${res.status || 'error'})`, true);
+          } else if (discarded > 0) {
+            showFeedback(
+              `Validity check: ${discarded} idea${discarded === 1 ? '' : 's'} discarded into feedback block`,
+            );
+          } else if (totalChecked === 0) {
+            showFeedback('No active proposals or backlog items to check');
+          } else if (res.status === 'skipped' && res.skippedReason) {
+            showFeedback(`Validity check skipped: ${res.skippedReason}`);
+          } else {
+            showFeedback(
+              `Validity check: all ${totalChecked} idea${totalChecked === 1 ? '' : 's'} still valid`,
+            );
+          }
+        } catch (err) {
+          validityCheckInFlight = false;
+          updateSyncStatus(true, currentView);
+          showFeedback(err.message || 'Validity check failed', true);
+        } finally {
+          validityCheckInFlight = false;
+          const stillChecking = Boolean(currentView?.validityCheck?.checking || currentView?.ambient?.validityChecking);
+          btnCheckValidity.disabled = stillChecking;
+          btnCheckValidity.textContent = stillChecking ? 'Checking...' : 'Check validity';
+          updateSyncStatus(true, currentView);
+        }
+      });
+    }
+
     btnScan.addEventListener('click', async () => {
       btnScan.disabled = true;
       const prevText = btnScan.textContent;
@@ -6196,6 +7190,7 @@
           dailyTokenEstimateCap: Number(document.getElementById('cap-tokens').value),
           tokenLimitOverflow: overflowChecked ? overflowChecked.value : 'drop',
           scanCooldownMinutes: Number(document.getElementById('cap-interval').value),
+          validityCheckMinutes: Number(document.getElementById('cap-validity-interval').value),
           maxDiffLines: Number(document.getElementById('cap-diff').value),
         });
         budgetDirty = false;
@@ -6251,9 +7246,15 @@
       }
       const ambient = view?.ambient || {};
       const cooldownMin = Number(ambient.scanCooldownMinutes ?? view?.budget?.scanCooldownMinutes ?? 15);
-      if (ambient.scanning) {
+      const isValidityChecking = Boolean(
+        view?.validityCheck?.checking || ambient.validityChecking || validityCheckInFlight,
+      );
+      if (ambient.scanning || btnScan.disabled) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Scanning';
+      } else if (isValidityChecking) {
+        syncDot.dataset.state = 'scanning';
+        syncLabel.textContent = 'Checking validity';
       } else if (ambient.listening && view?.decisionsConfigured) {
         syncDot.dataset.state = 'synced';
         syncLabel.textContent = cooldownMin > 0 ? `Listening · ${cooldownMin}m` : 'Listening';
@@ -6267,6 +7268,14 @@
         if (ambient.listening) {
           parts.push(cooldownMin > 0 ? `Ambient timer: every ${cooldownMin}m` : 'Ambient listener active');
         }
+        const validityMin = Number(
+          view.validityCheck?.intervalMinutes ??
+            ambient.validityCheckMinutes ??
+            view.budget?.validityCheckMinutes ??
+            10,
+        );
+        const validityEnabled = view.validityCheck?.configEnabled !== false && validityMin > 0;
+        parts.push(validityEnabled ? `Validity check: every ${validityMin}m` : 'Validity check: manual only');
         if (ambient.nextScanEligibleAt) {
           const remMs = Date.parse(ambient.nextScanEligibleAt) - Date.now();
           if (Number.isFinite(remMs) && remMs > 30_000) {
@@ -6277,6 +7286,9 @@
           parts.push(`${view.sessionsTracked} chat${view.sessionsTracked === 1 ? '' : 's'} tracked`);
         }
         parts.push(`Last scan ${formatRelativeTime(view.lastScanAt)}`);
+        if (view.validityCheck?.lastCheckAt) {
+          parts.push(`Last validity check ${formatRelativeTime(view.validityCheck.lastCheckAt)}`);
+        }
         syncStatusEl.title = parts.join(' · ');
       }
     }
@@ -6294,7 +7306,15 @@
 
     function nextPollDelayMs() {
       if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
-      if (currentView?.ambient?.scanning || btnScan.disabled) return 1000;
+      if (
+        currentView?.ambient?.scanning ||
+        currentView?.validityCheck?.checking ||
+        currentView?.ambient?.validityChecking ||
+        btnScan.disabled ||
+        validityCheckInFlight
+      ) {
+        return 1000;
+      }
       const isRemote = window.__ANTIGRAVITY_SIDECAR_CONFIG__?.remoteHost === true;
       return isRemote ? REMOTE_POLL_MS : POLL_MS;
     }
