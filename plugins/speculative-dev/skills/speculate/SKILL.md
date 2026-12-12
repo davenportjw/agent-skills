@@ -53,6 +53,7 @@ Include this pill when presenting inbox results so the user can open the Right A
    - Discard noise with a short reason (`discard <id> --reason "..."`)
    - Rate helpfulness with thumbs up/down (`rate <id> up|down|clear`) to train future ideation and `gemini-decision-1` scoring
    - Restore or clear stale proposals (`restore <id>` or `dismiss-stale`)
+   - Run a quick validity check (`validity-check --force`) or answer/restore items in any grouped **Discarded · No longer valid** feedback block (`feedback list|submit|restore|dismiss`) so structured "why it wasn't implemented" reasons feed Taste Memory and `gemini-decision-1`
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
 4. **Build, Queue & Silent-Flush verify**:
@@ -94,8 +95,16 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth c
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Tune concurrency, daily safety caps, ambient scan timer & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --builds 8 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --thread-quiet 5 --max-diff 250
+# Tune concurrency, daily safety caps, ambient scan timer, validity check cadence & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis; --validity-interval 0 disables automatic validity checks)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --builds 8 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --validity-interval 10 --thread-quiet 5 --max-diff 250
+
+# Periodic quick validity scan & grouped auto-discarded feedback blocks (feeds Taste Memory & scoring)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs validity-check --force
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback list
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback submit <blockId> --item <itemId> --reason built_myself --note "Optional context"
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback submit <blockId> --all --reason low_priority
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback restore <blockId> <itemId>
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback dismiss <blockId>
 
 # Manage setup preferences and auto-distilled Taste Memory rules
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs prefs show

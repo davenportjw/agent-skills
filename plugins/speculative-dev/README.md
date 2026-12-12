@@ -12,6 +12,7 @@ Most coding sessions leave obvious, small follow-ups behind ("next we should add
 2. **Adversarial fan-out & reduce across sessions and branches** (`scripts/ideator.mjs`, optional): when a Gemini API key is configured and session/branch context has changed (or on manual **Scan now**), sends a compact, secret-scrubbed digest of up to 8 recent sessions, active branch/worktree diffs across up to 5 repos, and current `proposed` inbox items to **`gemini-4-hydrogen`** (`POST /v1beta/interactions`, `store: false`, `thinking_level: "medium"`, up to `4` ideas/scan):
    - **Fan-out (5 lenses + rough `S`/`M`/`L`/`XL` size rating)**: adopts a constructively adversarial Principal Engineer / Product Strategist stance to push past small test-only chores and surface **`bold_feature`** (`L`/`XL` net-new or orthogonal capabilities) and **`adversarial_challenge`** (`M`/`L`/`XL` blind-spot or architectural pushback) alongside **`creative_leverage`**, **`cross_session_pattern`**, and selective **`branch_momentum`** slices. Every idea carries a rough `ideaSize` rating (`S` <150 lines quick win, `M` ~150–400 lines focused slice, `L` ~400–1k+ lines feature/subsystem, `XL` multi-branch big bet/epic), an optional 1-sentence **`challengeNote`** naming the assumption being challenged, a ~50-word plain-English **`impactSummary`**, and structured **`technicalNotes`** validated against live repos and live git branches (`refs/heads/*`). Only `S` ideas are constrained to the `<=250`-line auto-build cap.
    - **Reduce**: flags existing `proposed` items that are now shipped, superseded, targeting deleted branches, or repetitive low-leverage busywork as `stale` (`staleReason`, optional `supersededByTitle`) inside a reviewable **Stale ideas to review** section (with **Restore** and **Dismiss** / **Dismiss all** actions; restored items get a 24-hour grace period).
+   - **Periodic quick validity scan & grouped feedback block**: every `10` minutes during active development (`validityCheckMinutes`, configurable under **Settings → Budget & calibration** or `0` for manual-only, plus the Inbox **Check validity** button), audits all active Inbox proposals and watched-project backlog items against live commits, branches, and recent sessions. Ideas that are already built, superseded, targeting removed branches, or obsolete are auto-discarded into a grouped **Discarded · No longer valid** feedback block (never blocking popups) with **Restore** (24h grace), **Skip feedback**, and structured "why it wasn't implemented" reason chips + optional note (per-item or **Apply to all**) that feed directly into Taste Memory and `gemini-decision-1`.
    - **Size filter & UI/CLI badges**: the Inbox displays an `S`/`M`/`L`/`XL` badge and optional `Challenge:` callout on every card, provides an `All / S / M / L / XL` size filter bar, and prints `[S]`–`[XL]` tags in `speculative-cli.mjs status`.
    - Disable anytime via `"ideator": { "enabled": false }` in `~/.config/agent-skills/speculative-dev.json` or cap via `dailyIdeatorCalls` (`24`/day default). Env overrides: `SPECULATIVE_DEV_IDEATOR_URL`, `SPECULATIVE_DEV_IDEATOR_MODEL`.
 3. **Score with `gemini-decision-1`** (`scripts/decisions-client.mjs`): every literal and synthesized candidate passes through a single `POST /v1beta/decisions` forward pass (zero output tokens) asking three calibrated questions:
@@ -83,8 +84,16 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs scan --workspace "$(pwd
 node plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Update daily caps, ambient scan timer & thread quiet window (minutes)
-node plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 8 --concurrent 2 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --thread-quiet 5 --max-diff 250
+# Update daily caps, ambient scan timer, validity check cadence & thread quiet window (minutes)
+node plugins/speculative-dev/scripts/speculative-cli.mjs budget --builds 8 --concurrent 2 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --validity-interval 10 --thread-quiet 5 --max-diff 250
+
+# Run a quick backlog validity scan & handle grouped auto-discarded feedback blocks
+node plugins/speculative-dev/scripts/speculative-cli.mjs validity-check --force
+node plugins/speculative-dev/scripts/speculative-cli.mjs feedback list
+node plugins/speculative-dev/scripts/speculative-cli.mjs feedback submit <blockId> --item <itemId> --reason built_myself --note "Merged yesterday"
+node plugins/speculative-dev/scripts/speculative-cli.mjs feedback submit <blockId> --all --reason low_priority
+node plugins/speculative-dev/scripts/speculative-cli.mjs feedback restore <blockId> <itemId>
+node plugins/speculative-dev/scripts/speculative-cli.mjs feedback dismiss <blockId>
 
 # Build, verify (Silent Flush), adopt, discard, or manage stale proposals
 node plugins/speculative-dev/scripts/speculative-cli.mjs build <id> --force
@@ -124,7 +133,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `GET /api/state` — Full inbox, budget, and calibration view
 - `GET /api/events` — Server-Sent Events stream synced with disk state
 - `POST /api/mode` — `{ "mode": "propose" | "auto-budget" }`
-- `POST /api/budget` — Update daily caps and timer (`dailySpeculativeBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `dailyTokenEstimateCap`, `scanCooldownMinutes`, `maxDiffLines`)
+- `POST /api/budget` — Update daily caps and timers (`dailySpeculativeBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `dailyTokenEstimateCap`, `scanCooldownMinutes`, `validityCheckMinutes`, `maxDiffLines`)
 - `POST /api/preferences` — Save or skip 3-question setup preferences (`impactFocus`, `avoidWork`, `focusRepos`, `ignoreRepos`, `customGuidance`)
 - `POST /api/memory/distill` — Run on-demand Taste Memory distillation (preserves pinned rules)
 - `POST /api/memory/rules` — Add a manual pinned Taste Memory rule (`{ "text": "...", "kind": "prefer" | "avoid", "repo"?: "..." }`)
@@ -138,6 +147,10 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/projects/items/:id` — Update a backlog item (`status`, `priority`, `dependsOn`, `title`, `summary`, `technicalNotes`, `pinned`)
 - `POST /api/projects/items/:id/remove` — Remove a backlog item and clean dangling dependency references
 - `POST /api/scan` — Run harvest + creative cross-session/branch ideation (`gemini-4-hydrogen`, if enabled) + idle backlog backfill + Decisions scoring (`gemini-decision-1`)
+- `POST /api/validity-check` — Run quick periodic validity scan across all active Inbox proposals and watched-project backlog items (`{ "force"?: true }`)
+- `POST /api/discard-blocks/:blockId/feedback` — Submit structured "why it wasn't implemented" feedback for one item (`{ "itemId", "reasonId", "note"?: "..." }`) or all remaining (`{ "applyToAll": true, "reasonId", "note"?: "..." }`)
+- `POST /api/discard-blocks/:blockId/items/:itemId/restore` — Restore an auto-discarded proposal or backlog item back to active status (24h grace)
+- `POST /api/discard-blocks/:blockId/dismiss` — Skip/dismiss remaining feedback prompts for a discard block
 - `POST /api/auth/refresh` — Clear Keychain cache, re-check auth, and broadcast SSE
 - `POST /api/notify` — Refresh from disk & broadcast SSE
 - `POST /api/proposals/:id/build` — Create isolated worktree (+ dispatch Antigravity conversation when in an active Antigravity shell)

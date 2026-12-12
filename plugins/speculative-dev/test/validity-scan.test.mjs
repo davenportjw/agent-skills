@@ -1126,3 +1126,180 @@ test('hooks emit SessionStart pending-feedback notice, pass triggerValidityCheck
   assert.equal(noKeyRes.ok, false);
   assert.equal(noKeyRes.status, 'unconfigured');
 });
+
+test('Stage B UI contract & end-to-end HTTP flow: served HTML exposes validity trigger, grouped discard block, cadence input, IME-safe submit, and draft preservation', async () => {
+  const tmp = makeTempDir();
+  const repoDir = path.join(tmp, 'ui-flow-repo');
+  initGitRepo(repoDir, 'main');
+  const statePath = path.join(tmp, 'state.json');
+  const configPath = path.join(tmp, 'config.json');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  const st = emptyState();
+  st.proposals = [
+    makeProposal('spec_ui_1', { repoName: 'ui-flow-repo', repoPath: repoDir, title: 'Add OAuth PKCE flow' }),
+    makeProposal('spec_ui_2', { repoName: 'ui-flow-repo', repoPath: repoDir, title: 'Add dark mode toggle' }),
+    makeProposal('spec_ui_3', { repoName: 'ui-flow-repo', repoPath: repoDir, title: 'Add CSV export' }),
+  ];
+  writeState(st, statePath);
+
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath: configPath,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60_000,
+    ambientStartupDelayMs: 60_000,
+    env: { GEMINI_API_KEY: 'test-ui-flow-key-1234567890' },
+    fetchImpl: async () =>
+      makeMockInteractionsResponse([
+        {
+          itemId: 'spec_ui_1',
+          kind: 'proposal',
+          category: 'already_implemented',
+          reason: 'PKCE auth was merged on main.',
+          evidence: 'src/auth.mjs',
+        },
+        {
+          itemId: 'spec_ui_2',
+          kind: 'proposal',
+          category: 'superseded',
+          reason: 'Replaced by system color-scheme theme.',
+          evidence: 'ui/styles.css',
+          supersededBy: 'System light-dark() tokens',
+        },
+        {
+          itemId: 'spec_ui_3',
+          kind: 'proposal',
+          category: 'obsolete_direction',
+          reason: 'Export moved to JSONL.',
+          evidence: 'src/export.mjs',
+        },
+      ]),
+  });
+
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.server.address();
+
+  try {
+    // 1. Fetch served HTML and verify CSRF injection + Stage B UI contract
+    const htmlRes = await httpRequest(port, '/', { method: 'GET' });
+    assert.equal(htmlRes.status, 200);
+    const html = htmlRes.raw;
+
+    const csrfMatch = html.match(/<meta name="speculative-csrf" content="([^"]+)">/);
+    assert.ok(csrfMatch && csrfMatch[1] === srv.csrfToken, 'Expected injected CSRF token in served HTML');
+    const csrf = { 'x-speculative-csrf': csrfMatch[1] };
+
+    // Valid JS syntax across inline <script>
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    assert.equal(scripts.length, 1);
+    assert.doesNotThrow(() => new Function(scripts[0]), 'Inline UI script must parse cleanly');
+
+    // No innerHTML XSS sinks
+    assert.doesNotMatch(html, /\.innerHTML\b/, 'UI must render dynamic data via textContent/el(), never innerHTML');
+
+    // Core Stage B DOM elements & placement order
+    assert.match(html, /id="btn-check-validity"/);
+    assert.match(html, /Check validity/);
+    assert.match(html, /id="discard-blocks-section"/);
+    assert.match(html, /id="cap-validity-interval"[^>]*name="validityCheckMinutes"[^>]*min="0"[^>]*max="180"/);
+    assert.match(html, /id="hiw-validity-min"/);
+
+    const proposalsIdx = html.indexOf('id="proposals-section"');
+    const discardBlocksIdx = html.indexOf('id="discard-blocks-section"');
+    const staleIdx = html.indexOf('id="stale-section"');
+    assert.ok(proposalsIdx > 0 && discardBlocksIdx > proposalsIdx && staleIdx > discardBlocksIdx,
+      'discard-blocks-section must appear between proposals-section and stale-section');
+
+    // Header keeps Scan now as sole primary CTA
+    const topbarMatch = html.match(/<header class="topbar">([\s\S]*?)<\/header>/);
+    assert.ok(topbarMatch);
+    assert.equal((topbarMatch[1].match(/class="primary"/g) || []).length, 1, 'Scan now must remain sole primary CTA in topbar');
+
+    // Endpoint wiring, IME-safe submit, labels, and polling draft preservation
+    assert.ok(html.includes('/api/validity-check'));
+    assert.ok(html.includes('/api/discard-blocks/'));
+    assert.ok(html.includes('applyToAll'));
+    assert.ok(html.includes('ev.isComposing || ev.keyCode === 229'));
+    assert.ok(html.includes("enterkeyhint: 'done'"));
+    assert.ok(html.includes('Discarded · No longer valid'));
+    assert.ok(html.includes('Skip feedback'));
+    assert.ok(html.includes('Apply to all'));
+    assert.ok(html.includes('Save feedback'));
+    assert.ok(html.includes('Restore'));
+    assert.ok(html.includes('Restored to active list (protected 24h)'));
+    assert.ok(html.includes('discardFeedbackDrafts'));
+    assert.ok(html.includes('computeDiscardBlocksSignature'));
+    assert.ok(html.includes('captureDiscardFocusState'));
+    assert.ok(html.includes('restoreDiscardFocusState'));
+    for (const label of [
+      'Already built',
+      'Superseded',
+      'Branch removed',
+      'Direction changed',
+      'Duplicate',
+      'Non-buildable',
+    ]) {
+      assert.ok(html.includes(label), `Missing plain-English discard category label: ${label}`);
+    }
+
+    // 2. End-to-end HTTP flow using CSRF token extracted from served HTML
+    const budgetRes = await httpRequest(port, '/api/budget', {
+      method: 'POST',
+      headers: csrf,
+      body: { validityCheckMinutes: 15 },
+    });
+    assert.equal(budgetRes.status, 200);
+    assert.equal(budgetRes.json.view.budget.validityCheckMinutes, 15);
+    assert.equal(budgetRes.json.view.policy.validityCheckMinutes, 15);
+    assert.equal(budgetRes.json.view.validityCheck.intervalMinutes, 15);
+
+    const vcRes = await httpRequest(port, '/api/validity-check', {
+      method: 'POST',
+      headers: csrf,
+      body: { force: true },
+    });
+    assert.equal(vcRes.status, 200);
+    assert.equal(vcRes.json.ok, true);
+    assert.equal(vcRes.json.discardedCount, 3);
+    const blockId = vcRes.json.block.id;
+
+    // GET /api/state serves populated discardBlocks + discardFeedbackReasons
+    const stateRes = await httpRequest(port, '/api/state', { method: 'GET' });
+    assert.equal(stateRes.status, 200);
+    assert.equal(stateRes.json.discardBlocks.length, 1);
+    assert.equal(stateRes.json.discardBlocks[0].pendingCount, 3);
+    assert.equal(stateRes.json.counts.pendingFeedbackBlocks, 1);
+    assert.equal(stateRes.json.counts.pendingFeedbackItems, 3);
+    assert.equal(stateRes.json.discardFeedbackReasons.length, 6);
+
+    // Restore one item -> pendingCount becomes 2 (batch bar still applicable)
+    const restRes = await httpRequest(
+      port,
+      `/api/discard-blocks/${encodeURIComponent(blockId)}/items/spec_ui_2/restore`,
+      { method: 'POST', headers: csrf, body: {} },
+    );
+    assert.equal(restRes.status, 200);
+    assert.equal(restRes.json.view.discardBlocks[0].pendingCount, 2);
+    assert.equal(restRes.json.view.discardBlocks[0].restoredCount, 1);
+
+    // Batch applyToAll feedback resolves the remaining 2 items and completes the block
+    const batchRes = await httpRequest(
+      port,
+      `/api/discard-blocks/${encodeURIComponent(blockId)}/feedback`,
+      {
+        method: 'POST',
+        headers: csrf,
+        body: { applyToAll: true, reasonId: 'built_myself', note: 'Merged directly' },
+      },
+    );
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchRes.json.updatedItems.length, 2);
+    assert.equal(batchRes.json.view.discardBlocks.length, 0);
+    assert.equal(batchRes.json.view.counts.pendingFeedbackItems, 0);
+  } finally {
+    await srv.close();
+  }
+});
