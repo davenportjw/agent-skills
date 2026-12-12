@@ -1469,7 +1469,20 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
   }
 
   let decisionsCalls = 0;
-  const mockFetch = async () => {
+  const mockFetch = async (url) => {
+    if (String(url || '').includes('/interactions')) {
+      const interactionPayload = {
+        model: 'gemini-4-hydrogen',
+        steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"invalidItems":[]}' }] }],
+        usage: { total_input_tokens: 120, total_output_tokens: 12 },
+      };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(interactionPayload),
+        json: async () => interactionPayload,
+      };
+    }
     decisionsCalls += 1;
     const payload = {
       model: 'gemini-decision-1',

@@ -125,6 +125,10 @@
       box-sizing: border-box;
     }
 
+    [hidden] {
+      display: none !important;
+    }
+
     body {
       margin: 0;
       padding: 0;
@@ -1014,7 +1018,7 @@
     .resolved-row {
       display: flex;
       justify-content: space-between;
-      align-items: baseline;
+      align-items: center;
       gap: 8px;
       font-size: 11.5px;
       padding-top: 6px;
@@ -1028,9 +1032,22 @@
       white-space: nowrap;
     }
 
+    .resolved-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
     .resolved-outcome {
       color: var(--ui-muted);
       flex-shrink: 0;
+    }
+
+    button.resolved-restore-btn {
+      padding: 2px 8px;
+      min-block-size: 24px;
+      font-size: 11px;
     }
 
     dialog {
@@ -1818,6 +1835,12 @@
     .size-filter-btn:focus-visible {
       outline: 2px solid var(--ui-accent, #1a73e8);
       outline-offset: 1px;
+    }
+
+    .size-filter-bar[hidden],
+    .branch-filter-bar[hidden],
+    .branch-filter-bar:empty {
+      display: none;
     }
 
     .branch-filter-bar { flex-wrap: wrap; margin-top: 6px; }
@@ -2954,7 +2977,9 @@
         const br = String(p?.branchContext || '').trim();
         if (br) counts.set(br, (counts.get(br) || 0) + 1);
       }
-      if (counts.size === 0 && activeBranchFilter === 'ALL') {
+      const onlySingleBranchAllItems =
+        counts.size === 1 && Array.from(counts.values())[0] === activeList.length;
+      if ((counts.size === 0 || onlySingleBranchAllItems) && activeBranchFilter === 'ALL' && !groupByBranch) {
         branchFilterBar.hidden = true;
         branchFilterBar.replaceChildren();
         return;
@@ -5315,13 +5340,79 @@
       }
 
       resolvedList.replaceChildren();
-      if (resolved.length > 0) {
+      const validityDiscarded = Array.isArray(view.recentValidityDiscardedItems)
+        ? view.recentValidityDiscardedItems
+        : [];
+      const buildResolvedRestoreButton = (blockId, itemId, title) => {
+        const btn = el('button', {
+          type: 'button',
+          className: 'compact-btn resolved-restore-btn',
+          'data-action': 'restore-resolved-item',
+          'data-block-id': blockId,
+          'data-item-id': itemId,
+          textContent: 'Restore',
+          'aria-label': `Restore ${title || itemId}`,
+        });
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const res = await postJson(
+              `/api/discard-blocks/${encodeURIComponent(blockId)}/items/${encodeURIComponent(itemId)}/restore`,
+              {},
+            );
+            discardFeedbackDrafts.delete(`${blockId}:${itemId}`);
+            if (res.view) renderView(res.view);
+            showFeedback(`Restored ${title || itemId}`);
+          } catch (err) {
+            showFeedback(err.message || 'Failed to restore item', true);
+            btn.disabled = false;
+          }
+        });
+        return btn;
+      };
+      if (resolved.length > 0 || validityDiscarded.length > 0) {
         resolvedSection.hidden = false;
+        const shownProposalIds = new Set();
+        const validityProposalMap = new Map(
+          validityDiscarded
+            .filter((it) => it && it.kind === 'proposal' && it.itemId)
+            .map((it) => [it.itemId, it]),
+        );
         for (const r of resolved.slice(0, 8)) {
+          shownProposalIds.add(r.id);
+          const vMatch = validityProposalMap.get(r.id);
+          const restoreBlockId =
+            r.status === 'discarded' && r.discardedBy === 'validity_scan'
+              ? r.discardBlockId || vMatch?.blockId || ''
+              : '';
+          const actionsChildren = [
+            el('span', {
+              className: 'resolved-outcome',
+              textContent: restoreBlockId ? 'auto-discarded' : r.status.replace('_', ' '),
+            }),
+          ];
+          if (restoreBlockId) {
+            actionsChildren.push(buildResolvedRestoreButton(restoreBlockId, r.id, r.title));
+          }
           resolvedList.append(
             el('li', { className: 'resolved-row' }, [
               el('span', { className: 'resolved-title', textContent: r.title }),
-              el('span', { className: 'resolved-outcome', textContent: r.status.replace('_', ' ') }),
+              el('span', { className: 'resolved-actions' }, actionsChildren),
+            ]),
+          );
+        }
+        for (const it of validityDiscarded) {
+          if (!it || !it.blockId || !it.itemId) continue;
+          if (it.kind === 'proposal' && shownProposalIds.has(it.itemId)) continue;
+          const outcomeLabel =
+            it.kind === 'backlog' ? 'backlog · auto-discarded' : 'auto-discarded';
+          resolvedList.append(
+            el('li', { className: 'resolved-row', 'data-validity-discarded-kind': it.kind }, [
+              el('span', { className: 'resolved-title', textContent: it.title || it.itemId }),
+              el('span', { className: 'resolved-actions' }, [
+                el('span', { className: 'resolved-outcome', textContent: outcomeLabel }),
+                buildResolvedRestoreButton(it.blockId, it.itemId, it.title || it.itemId),
+              ]),
             ]),
           );
         }

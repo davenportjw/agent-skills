@@ -1769,6 +1769,7 @@ export function clearProposalsInState(state, options = {}) {
       discardBlocks: [],
       droppedFingerprints: {},
       lastIdeatorContextHash: '',
+      lastValidityCheckAt: null,
       lastValidityCheckHash: '',
       lastScanByWorkspace: {},
       proposalsClearedAt: nowIso,
@@ -2054,6 +2055,9 @@ export function recordDiscardBlockFeedbackInState(state, blockId, payload = {}, 
   const now = options.now instanceof Date ? options.now : new Date();
   const nowIso = now.toISOString();
 
+  const isInvalidNote = (rawNote) =>
+    rawNote !== undefined && rawNote !== null && typeof rawNote !== 'string';
+
   let requests = [];
   if (payload && payload.applyToAll === true) {
     const reasonId = String(payload.reasonId || '').trim();
@@ -2064,6 +2068,15 @@ export function recordDiscardBlockFeedbackInState(state, blockId, payload = {}, 
         updatedItems: [],
         code: 'INVALID_REASON',
         error: `Unknown feedback reason "${reasonId}". Valid options: ${DISCARD_FEEDBACK_REASONS.map((r) => r.id).join(', ')}.`,
+      };
+    }
+    if (isInvalidNote(payload.note)) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'INVALID_NOTE',
+        error: 'Feedback note must be a string.',
       };
     }
     const note = typeof payload.note === 'string' ? payload.note : '';
@@ -2080,12 +2093,41 @@ export function recordDiscardBlockFeedbackInState(state, blockId, payload = {}, 
       };
     }
   } else if (Array.isArray(payload?.items) && payload.items.length > 0) {
+    for (const it of payload.items) {
+      if (!it || typeof it !== 'object') {
+        return {
+          state,
+          block: null,
+          updatedItems: [],
+          code: 'INVALID_FEEDBACK',
+          error: 'Each feedback entry in items[] must be an object.',
+        };
+      }
+      if (isInvalidNote(it.note)) {
+        return {
+          state,
+          block: null,
+          updatedItems: [],
+          code: 'INVALID_NOTE',
+          error: 'Feedback note must be a string.',
+        };
+      }
+    }
     requests = payload.items.map((it) => ({
       itemId: String(it?.itemId || '').trim(),
       reasonId: String(it?.reasonId || '').trim(),
       note: typeof it?.note === 'string' ? it.note : '',
     }));
   } else if (payload && typeof payload.itemId === 'string' && payload.itemId.trim()) {
+    if (isInvalidNote(payload.note)) {
+      return {
+        state,
+        block: null,
+        updatedItems: [],
+        code: 'INVALID_NOTE',
+        error: 'Feedback note must be a string.',
+      };
+    }
     requests = [
       {
         itemId: payload.itemId.trim(),
@@ -2182,6 +2224,7 @@ export function recordDiscardBlockFeedbackInState(state, blockId, payload = {}, 
     const historyEntry = {
       id: item.itemId,
       kind: item.kind,
+      validityItemKind: item.kind,
       discardBlockId: block.id,
       title: item.title,
       repoName: item.repoName || '',
@@ -2383,9 +2426,29 @@ export function restoreDiscardBlockItemInState(state, blockId, itemId, options =
     restoredBacklogItem = updatedItem;
   }
 
+  const hadFeedback = Boolean(item.feedbackAt);
+  if (hadFeedback) {
+    nextStats.validityFeedbackSubmitted = Math.max(
+      0,
+      Number(nextStats.validityFeedbackSubmitted || 0) - 1,
+    );
+  }
+  const prevHistory = Array.isArray(state.history) ? state.history : [];
+  const nextHistory = prevHistory.filter(
+    (h) => !(h && h.id === item.itemId && h.discardBlockId === block.id),
+  );
+  const historyChanged = nextHistory.length !== prevHistory.length;
+
   const nextItems = block.items.map((it, idx) =>
     idx === itemIdx
-      ? { ...it, restoredAt: nowIso, countedAsNegativeDiscard: false }
+      ? {
+          ...it,
+          restoredAt: nowIso,
+          feedbackReasonId: null,
+          feedbackNote: '',
+          feedbackAt: null,
+          countedAsNegativeDiscard: false,
+        }
       : { ...it },
   );
   const allDone = nextItems.every((it) => Boolean(it.restoredAt) || Boolean(it.feedbackAt));
@@ -2403,7 +2466,9 @@ export function restoreDiscardBlockItemInState(state, blockId, itemId, options =
       proposals: nextProposals,
       backlog: nextBacklog,
       stats: nextStats,
+      history: nextHistory,
       discardBlocks: nextBlocks,
+      ...(hadFeedback || historyChanged ? { lastIdeatorContextHash: '' } : {}),
     },
     block: nextBlock,
     item: nextItems[itemIdx],
@@ -3077,8 +3142,21 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
 }
 
 export function buildFeedbackSummary(state, config = {}) {
-  const recentDiscardReasons = state.history
-    .filter((h) => h.outcome === 'discarded' || h.outcome === 'flushed_red')
+  const normalizedBlocksForFeedback = normalizeDiscardBlocks(state.discardBlocks);
+  const restoredBlockItemKeys = new Set();
+  for (const blk of normalizedBlocksForFeedback) {
+    for (const item of blk.items) {
+      if (item.restoredAt) {
+        restoredBlockItemKeys.add(`${blk.id}:${item.itemId}`);
+      }
+    }
+  }
+  const recentDiscardReasons = (Array.isArray(state.history) ? state.history : [])
+    .filter((h) => {
+      if (!h || (h.outcome !== 'discarded' && h.outcome !== 'flushed_red')) return false;
+      if (h.discardBlockId && restoredBlockItemKeys.has(`${h.discardBlockId}:${h.id}`)) return false;
+      return true;
+    })
     .slice(-6)
     .reverse()
     .map((h) => ({ title: h.title, reason: h.reason }));
@@ -3129,7 +3207,7 @@ export function buildFeedbackSummary(state, config = {}) {
     pinned: Boolean(r.pinned),
   }));
   const validityFeedback = [];
-  for (const blk of normalizeDiscardBlocks(state.discardBlocks)) {
+  for (const blk of normalizedBlocksForFeedback) {
     for (const item of blk.items) {
       if (!item.feedbackAt || !item.feedbackReasonId || item.restoredAt) continue;
       const reasonMeta = DISCARD_FEEDBACK_BY_ID.get(item.feedbackReasonId);
@@ -3428,6 +3506,57 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const recentCompletedDiscardBlocks = normalizedBlocks
     .filter((blk) => !blk.dismissedAt && blk.pendingCount === 0)
     .slice(0, 5);
+  const proposalById = new Map(
+    (Array.isArray(state.proposals) ? state.proposals : [])
+      .filter((p) => p && p.id)
+      .map((p) => [p.id, p]),
+  );
+  const isBacklogItemRestorable = (item) => {
+    const checkRepo = (repoEntry) =>
+      Boolean(
+        repoEntry &&
+          Array.isArray(repoEntry.items) &&
+          repoEntry.items.some(
+            (b) => b && b.id === item.itemId && b.status === 'dismissed' && b.dismissedBy === 'validity_scan',
+          ),
+      );
+    if (item.repoPath) {
+      const resolved = path.resolve(item.repoPath);
+      if (checkRepo(backlogState.repos[resolved]) || checkRepo(backlogState.repos[item.repoPath])) {
+        return true;
+      }
+    }
+    return Object.values(backlogState.repos).some(checkRepo);
+  };
+  const recentValidityDiscardedItems = [];
+  const seenValidityDiscardedKeys = new Set();
+  for (const blk of normalizedBlocks) {
+    if (!blk.dismissedAt && blk.pendingCount > 0) continue;
+    for (const it of blk.items) {
+      if (it.restoredAt) continue;
+      const dedupeKey = `${it.kind}:${it.itemId}`;
+      if (seenValidityDiscardedKeys.has(dedupeKey)) continue;
+      if (it.kind === 'proposal') {
+        const prop = proposalById.get(it.itemId);
+        if (!prop || prop.status !== 'discarded' || prop.discardedBy !== 'validity_scan') continue;
+      } else if (!isBacklogItemRestorable(it)) {
+        continue;
+      }
+      seenValidityDiscardedKeys.add(dedupeKey);
+      recentValidityDiscardedItems.push({
+        blockId: blk.id,
+        itemId: it.itemId,
+        kind: it.kind,
+        title: it.title,
+        repoName: it.repoName || '',
+        category: it.category || 'obsolete_direction',
+        reason: it.reason || '',
+        discardedAt: blk.createdAt || null,
+      });
+      if (recentValidityDiscardedItems.length >= 10) break;
+    }
+    if (recentValidityDiscardedItems.length >= 10) break;
+  }
   const pendingFeedbackBlocks = discardBlocks.length;
   const pendingFeedbackItems = discardBlocks.reduce((sum, blk) => sum + blk.pendingCount, 0);
   return {
@@ -3517,6 +3646,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     resolvedProposals,
     discardBlocks,
     recentCompletedDiscardBlocks,
+    recentValidityDiscardedItems,
     validityCheck: {
       enabled: budget.validityCheckEnabled && budget.validityCheckMinutes > 0,
       configEnabled: budget.validityCheckEnabled,

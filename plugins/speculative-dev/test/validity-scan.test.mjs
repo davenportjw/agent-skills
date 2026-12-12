@@ -1303,3 +1303,452 @@ test('Stage B UI contract & end-to-end HTTP flow: served HTML exposes validity t
     await srv.close();
   }
 });
+
+test('Fix 1: validity cadence is independent of lastScanAt/decisionCalls and respects disk lastValidityCheckAt updates/clears', async () => {
+  const tmp = makeTempDir();
+  const repoDir = path.join(tmp, 'cadence-repo');
+  initGitRepo(repoDir, 'main');
+  const statePath = path.join(tmp, 'state.json');
+  const configPath = path.join(tmp, 'config.json');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  const nowMs = Date.now();
+  const oneMinAgoIso = new Date(nowMs - 60_000).toISOString();
+  const thirtyMinAgoIso = new Date(nowMs - 30 * 60_000).toISOString();
+
+  const st = emptyState(new Date(nowMs));
+  st.lastScanAt = oneMinAgoIso;
+  st.lastValidityCheckAt = thirtyMinAgoIso;
+  // Exhaust decisionCalls completely while ideatorCalls/tokens remain available
+  st.dailyUsage.decisionCalls = 9999;
+  st.proposals = [
+    makeProposal('spec_cad_1', { repoName: 'cadence-repo', repoPath: repoDir, title: 'Add health metrics' }),
+  ];
+  writeState(st, statePath);
+
+  let fetchCalls = 0;
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath: configPath,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60_000,
+    ambientStartupDelayMs: 60_000,
+    env: { GEMINI_API_KEY: 'test-cadence-key-1234567890' },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return makeMockInteractionsResponse([]);
+    },
+  });
+
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.server.address();
+  const csrf = { 'x-speculative-csrf': srv.csrfToken };
+
+  try {
+    // 1. Overdue validity (30m ago) triggers even though lastScanAt is 1m ago and decisionCalls is exhausted
+    const viewBefore = srv.getView();
+    assert.equal(
+      viewBefore.validityCheck.nextCheckAt,
+      new Date(Date.parse(thirtyMinAgoIso) + 10 * 60_000).toISOString(),
+      'nextCheckAt must derive from disk lastValidityCheckAt, not lastScanAt',
+    );
+    assert.equal(
+      srv.triggerValidityCheck({ reason: 'cadence' }),
+      true,
+      'Overdue validity check must trigger despite recent lastScanAt and exhausted decisionCalls',
+    );
+
+    // Wait for debounced cadence execution (60ms timer + fast mock fetch)
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(fetchCalls, 1, 'Cadence validity check must execute LLM call');
+
+    // Immediately after run, cadence blocks re-trigger
+    assert.equal(srv.triggerValidityCheck({ reason: 'cadence' }), false);
+
+    // 2. Backdate state.lastValidityCheckAt on disk to 30m ago -> stale in-memory lastValidityMs must NOT override disk
+    const onDisk = readState(statePath);
+    onDisk.lastValidityCheckAt = thirtyMinAgoIso;
+    onDisk.lastValidityCheckHash = '';
+    onDisk.lastScanAt = new Date().toISOString();
+    writeState(onDisk, statePath);
+
+    const viewAfterBackdate = srv.getView();
+    assert.equal(
+      viewAfterBackdate.validityCheck.nextCheckAt,
+      new Date(Date.parse(thirtyMinAgoIso) + 10 * 60_000).toISOString(),
+      'Backdated disk lastValidityCheckAt must not be masked by stale in-memory lastValidityMs',
+    );
+    assert.equal(
+      srv.triggerValidityCheck({ reason: 'cadence' }),
+      true,
+      'Backdated disk lastValidityCheckAt must make cadence trigger due immediately',
+    );
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(fetchCalls, 2);
+
+    // 3. Clearing lastValidityCheckAt to null on disk -> due immediately
+    const clearedDisk = readState(statePath);
+    clearedDisk.lastValidityCheckAt = null;
+    clearedDisk.lastValidityCheckHash = '';
+    writeState(clearedDisk, statePath);
+    assert.equal(srv.getView().validityCheck.nextCheckAt, null);
+    assert.equal(srv.triggerValidityCheck({ reason: 'cadence' }), true);
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(fetchCalls, 3);
+
+    // 4. Exhausting ideatorCalls stops automatic cadence triggers
+    const cappedDisk = readState(statePath);
+    cappedDisk.lastValidityCheckAt = null;
+    cappedDisk.dailyUsage.ideatorCalls = 999;
+    writeState(cappedDisk, statePath);
+    assert.equal(
+      srv.triggerValidityCheck({ reason: 'cadence' }),
+      false,
+      'Exhausted ideatorCallsRemaining must pause automatic cadence validity checks',
+    );
+
+    // Clear all proposals resets disk lastValidityCheckAt as well
+    const clearRes = await httpRequest(port, '/api/proposals/clear', {
+      method: 'POST',
+      headers: csrf,
+      body: {},
+    });
+    assert.equal(clearRes.status, 200);
+    assert.equal(readState(statePath).lastValidityCheckAt, null);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Fix 2: concurrent POST /api/validity-check and direct runValidityCheck coalesce into a single in-flight LLM call', async () => {
+  const tmp = makeTempDir();
+  const repoDir = path.join(tmp, 'coalesce-repo');
+  initGitRepo(repoDir, 'main');
+  const statePath = path.join(tmp, 'state.json');
+  const configPath = path.join(tmp, 'config.json');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  const st = emptyState();
+  st.proposals = [
+    makeProposal('spec_coal_1', { repoName: 'coalesce-repo', repoPath: repoDir, title: 'Add retry backoff' }),
+  ];
+  writeState(st, statePath);
+
+  let fetchCalls = 0;
+  let releaseFetch = null;
+  let fetchStartedResolve = null;
+  const fetchStarted = new Promise((r) => {
+    fetchStartedResolve = r;
+  });
+
+  const delayedFetch = async () => {
+    fetchCalls += 1;
+    fetchStartedResolve?.();
+    await new Promise((resolve) => {
+      releaseFetch = resolve;
+    });
+    return makeMockInteractionsResponse([
+      {
+        itemId: 'spec_coal_1',
+        kind: 'proposal',
+        category: 'already_implemented',
+        reason: 'Retry backoff already landed.',
+        evidence: 'src/retry.js',
+      },
+    ]);
+  };
+
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath: configPath,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60_000,
+    ambientStartupDelayMs: 60_000,
+    env: { GEMINI_API_KEY: 'test-coalesce-key-1234567890' },
+    fetchImpl: delayedFetch,
+  });
+
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.server.address();
+  const csrf = { 'x-speculative-csrf': srv.csrfToken };
+
+  try {
+    const req1Promise = httpRequest(port, '/api/validity-check', {
+      method: 'POST',
+      headers: csrf,
+      body: { force: true },
+    });
+    await fetchStarted;
+
+    // While req1 is in flight, fire a concurrent manual POST AND a cadence trigger
+    const req2Promise = httpRequest(port, '/api/validity-check', {
+      method: 'POST',
+      headers: csrf,
+      body: { force: true },
+    });
+    assert.equal(
+      srv.triggerValidityCheck({ reason: 'cadence', force: true }),
+      false,
+      'triggerValidityCheck must not fire duplicate check while manual check is in flight',
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, 1, 'Exactly 1 LLM call must be in flight across concurrent requests');
+
+    releaseFetch();
+    const [res1, res2] = await Promise.all([req1Promise, req2Promise]);
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    assert.equal(res1.json.ok, true);
+    assert.equal(res2.json.ok, true);
+    assert.equal(res1.json.discardedCount, 1);
+    assert.equal(res2.json.discardedCount, 1);
+    assert.equal(res2.json.coalesced, true);
+    assert.equal(fetchCalls, 1, 'Concurrent POST /api/validity-check calls must make exactly 1 LLM call');
+  } finally {
+    await srv.close();
+  }
+
+  // Also verify direct runner.mjs single-flight coalescing on the same statePath
+  const directState = emptyState();
+  directState.proposals = [
+    makeProposal('spec_coal_2', { repoName: 'coalesce-repo', repoPath: repoDir, title: 'Add trace IDs' }),
+  ];
+  writeState(directState, statePath);
+  let directCalls = 0;
+  let releaseDirect = null;
+  let directStartedResolve = null;
+  const directStarted = new Promise((r) => {
+    directStartedResolve = r;
+  });
+  const directFetch = async () => {
+    directCalls += 1;
+    directStartedResolve?.();
+    await new Promise((resolve) => {
+      releaseDirect = resolve;
+    });
+    return makeMockInteractionsResponse([]);
+  };
+  const p1 = runValidityCheck({
+    statePath,
+    userConfigPath: configPath,
+    env: { GEMINI_API_KEY: 'test-coalesce-key-1234567890' },
+    fetchImpl: directFetch,
+    sessions: [],
+    force: true,
+  });
+  await directStarted;
+  const p2 = runValidityCheck({
+    statePath,
+    userConfigPath: configPath,
+    env: { GEMINI_API_KEY: 'test-coalesce-key-1234567890' },
+    fetchImpl: directFetch,
+    sessions: [],
+    force: true,
+  });
+  releaseDirect();
+  const [d1, d2] = await Promise.all([p1, p2]);
+  assert.equal(directCalls, 1);
+  assert.equal(d1.ok, true);
+  assert.equal(d2.ok, true);
+  assert.equal(d2.coalesced, true);
+});
+
+test('Fix 3, 4 & 5: restore cleans feedback history/stats, non-string note returns 400 INVALID_NOTE, Skip feedback exposes Settings recovery, and empty filter dot stays hidden', async () => {
+  const tmp = makeTempDir();
+  const repoDir = path.join(tmp, 'hardening-repo');
+  initGitRepo(repoDir, 'main');
+  const statePath = path.join(tmp, 'state.json');
+  const configPath = path.join(tmp, 'config.json');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ backlog: { registeredRepos: [{ path: repoDir, name: 'hardening-repo' }] } }),
+    'utf8',
+  );
+
+  const st = emptyState(new Date('2026-04-10T10:00:00.000Z'));
+  st.proposals = [
+    makeProposal('spec_h1', { repoName: 'hardening-repo', repoPath: repoDir, title: 'Add negative feedback restore check' }),
+    makeProposal('spec_h2', { repoName: 'hardening-repo', repoPath: repoDir, title: 'Recover after skip feedback' }),
+  ];
+  st.backlog = {
+    repos: {
+      [repoDir]: {
+        repoPath: repoDir,
+        repoName: 'hardening-repo',
+        items: [
+          {
+            id: 'blk_h1',
+            key: 'recover-backlog',
+            title: 'Backlog item recoverable after skip feedback',
+            status: 'todo',
+            priority: 1,
+          },
+        ],
+      },
+    },
+  };
+  const applied = applyValidityDiscardBlock(
+    st,
+    [
+      {
+        itemId: 'spec_h1',
+        kind: 'proposal',
+        category: 'obsolete_direction',
+        reason: 'Superseded by simpler design.',
+        repoPath: repoDir,
+      },
+      {
+        itemId: 'spec_h2',
+        kind: 'proposal',
+        category: 'already_implemented',
+        reason: 'Already handled.',
+        repoPath: repoDir,
+      },
+      {
+        itemId: 'blk_h1',
+        kind: 'backlog',
+        category: 'already_implemented',
+        reason: 'Already shipped.',
+        repoPath: repoDir,
+      },
+    ],
+    { now: new Date('2026-04-10T10:05:00.000Z'), checkedProposals: 2, checkedBacklogItems: 1 },
+  );
+  const blockId = applied.block.id;
+  writeState(applied.state, statePath);
+
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath: configPath,
+    brainDir,
+    ambient: false,
+    env: { GEMINI_API_KEY: 'test-hardening-key-1234567890' },
+  });
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.server.address();
+  const csrf = { 'x-speculative-csrf': srv.csrfToken };
+
+  try {
+    // 1. Non-string note returns HTTP 400 INVALID_NOTE across single item, items[], and applyToAll
+    for (const badBody of [
+      { itemId: 'spec_h1', reasonId: 'low_priority', note: 12345 },
+      { itemId: 'spec_h1', reasonId: 'low_priority', note: { text: 'obj' } },
+      { applyToAll: true, reasonId: 'low_priority', note: ['arr'] },
+      { items: [{ itemId: 'spec_h1', reasonId: 'low_priority', note: true }] },
+    ]) {
+      const badRes = await httpRequest(port, `/api/discard-blocks/${blockId}/feedback`, {
+        method: 'POST',
+        headers: csrf,
+        body: badBody,
+      });
+      assert.equal(badRes.status, 400);
+      assert.equal(badRes.json.code, 'INVALID_NOTE');
+    }
+
+    // 2. Submit negative feedback on spec_h1 -> tags state.history with discardBlockId & validityItemKind
+    const fbRes = await httpRequest(port, `/api/discard-blocks/${blockId}/feedback`, {
+      method: 'POST',
+      headers: csrf,
+      body: { itemId: 'spec_h1', reasonId: 'low_priority', note: 'Not worth doing right now' },
+    });
+    assert.equal(fbRes.status, 200);
+    const afterFb = readState(statePath);
+    assert.equal(afterFb.stats.discarded, 1);
+    assert.equal(afterFb.stats.validityFeedbackSubmitted, 1);
+    const histEntry = afterFb.history.find((h) => h.id === 'spec_h1' && h.discardBlockId === blockId);
+    assert.ok(histEntry, 'History entry must be tagged with discardBlockId');
+    assert.equal(histEntry.validityItemKind, 'proposal');
+
+    const cfg = loadConfig({ userConfigPath: configPath });
+    const summaryBeforeRestore = buildFeedbackSummary(afterFb, cfg);
+    assert.ok(summaryBeforeRestore.recentDiscardReasons.some((r) => r.title.includes('negative feedback restore check')));
+    assert.equal(summaryBeforeRestore.validityFeedback.length, 1);
+
+    // 3. Restore spec_h1 -> removes history entry, decrements stats.discarded & stats.validityFeedbackSubmitted, cleans feedback summary
+    const restFbRes = await httpRequest(
+      port,
+      `/api/discard-blocks/${blockId}/items/spec_h1/restore`,
+      { method: 'POST', headers: csrf, body: {} },
+    );
+    assert.equal(restFbRes.status, 200);
+    const afterRestore = readState(statePath);
+    assert.equal(afterRestore.stats.discarded, 0);
+    assert.equal(afterRestore.stats.validityFeedbackSubmitted, 0);
+    assert.equal(
+      afterRestore.history.some((h) => h.id === 'spec_h1' && h.discardBlockId === blockId),
+      false,
+      'Restoring an answered discard block item must remove its history entry',
+    );
+    const restoredBlockItem = afterRestore.discardBlocks[0].items.find((i) => i.itemId === 'spec_h1');
+    assert.ok(restoredBlockItem.restoredAt);
+    assert.equal(restoredBlockItem.feedbackAt, null);
+    assert.equal(restoredBlockItem.feedbackReasonId, null);
+    assert.equal(restoredBlockItem.feedbackNote, '');
+
+    const summaryAfterRestore = buildFeedbackSummary(afterRestore, cfg);
+    assert.equal(
+      summaryAfterRestore.recentDiscardReasons.some((r) => r.title.includes('negative feedback restore check')),
+      false,
+      'Restored idea must not pollute recentDiscardReasons',
+    );
+    assert.equal(summaryAfterRestore.validityFeedback.length, 0);
+
+    // 4. Dismiss block ("Skip feedback") -> hides active discardBlocks, exposes recentValidityDiscardedItems for BOTH proposal & backlog
+    const disRes = await httpRequest(port, `/api/discard-blocks/${blockId}/dismiss`, {
+      method: 'POST',
+      headers: csrf,
+      body: {},
+    });
+    assert.equal(disRes.status, 200);
+    assert.equal(disRes.json.view.discardBlocks.length, 0);
+    const recoverable = disRes.json.view.recentValidityDiscardedItems;
+    assert.equal(recoverable.length, 2);
+    const recProp = recoverable.find((it) => it.kind === 'proposal' && it.itemId === 'spec_h2');
+    const recBacklog = recoverable.find((it) => it.kind === 'backlog' && it.itemId === 'blk_h1');
+    assert.ok(recProp && recProp.blockId === blockId && recProp.repoName === 'hardening-repo' && recProp.discardedAt);
+    assert.ok(recBacklog && recBacklog.blockId === blockId && recBacklog.repoName === 'hardening-repo' && recBacklog.discardedAt);
+
+    // Restore both via the Settings recovery endpoint
+    const recPropRestore = await httpRequest(
+      port,
+      `/api/discard-blocks/${blockId}/items/spec_h2/restore`,
+      { method: 'POST', headers: csrf, body: {} },
+    );
+    assert.equal(recPropRestore.status, 200);
+    assert.equal(recPropRestore.json.proposal.status, 'proposed');
+    assert.equal(recPropRestore.json.view.recentValidityDiscardedItems.length, 1);
+
+    const recBacklogRestore = await httpRequest(
+      port,
+      `/api/discard-blocks/${blockId}/items/blk_h1/restore`,
+      { method: 'POST', headers: csrf, body: {} },
+    );
+    assert.equal(recBacklogRestore.status, 200);
+    assert.equal(recBacklogRestore.json.backlogItem.status, 'todo');
+    assert.equal(recBacklogRestore.json.view.recentValidityDiscardedItems.length, 0);
+
+    // 5. Served UI HTML contract: Settings restore recovery + hidden/empty filter CSS prevents stray dot
+    const htmlRes = await httpRequest(port, '/', { method: 'GET' });
+    assert.equal(htmlRes.status, 200);
+    const html = htmlRes.raw;
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    assert.equal(scripts.length, 1);
+    assert.doesNotThrow(() => new Function(scripts[0]), 'Inline UI script must parse cleanly');
+    assert.doesNotMatch(html, /\.innerHTML\b/);
+    assert.ok(html.includes('recentValidityDiscardedItems'));
+    assert.ok(html.includes('restore-resolved-item'));
+    assert.match(html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
+    assert.match(html, /\.branch-filter-bar:empty/);
+    assert.ok(html.includes('onlySingleBranchAllItems'));
+  } finally {
+    await srv.close();
+  }
+});

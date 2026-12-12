@@ -107,6 +107,7 @@ const BRIEF_FILENAME = '.speculative-brief.md';
 const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_red', 'expired']);
 const STATE_MUTATION_LOCKS = new Map();
 const QUEUE_DRAIN_LOCKS = new Map();
+const ACTIVE_VALIDITY_CHECKS = new Map();
 
 async function withKeyedMutex(lockMap, key, fn) {
   const normalizedKey = path.resolve(String(key || DEFAULT_STATE_PATH));
@@ -5321,6 +5322,28 @@ function collectValiditySessionsForRepos(state, config, repoMap, options = {}) {
  * developer can review and explain why they weren't implemented (or restore them).
  */
 export async function runValidityCheck(options = {}) {
+  const { statePath } = resolvePaths(options);
+  const key = path.resolve(String(statePath || DEFAULT_STATE_PATH));
+  const existing = ACTIVE_VALIDITY_CHECKS.get(key);
+  if (existing) {
+    const shared = await existing;
+    return {
+      ...shared,
+      coalesced: true,
+    };
+  }
+  const promise = runValidityCheckInner(options);
+  ACTIVE_VALIDITY_CHECKS.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (ACTIVE_VALIDITY_CHECKS.get(key) === promise) {
+      ACTIVE_VALIDITY_CHECKS.delete(key);
+    }
+  }
+}
+
+async function runValidityCheckInner(options = {}) {
   const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
   const now = options.now instanceof Date ? options.now : new Date();
   const nowMs = now.getTime();

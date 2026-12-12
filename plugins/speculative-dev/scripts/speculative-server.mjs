@@ -256,12 +256,15 @@ export function createSpeculativeServer(options = {}) {
   let closed = false;
   let ambientInFlight = false;
   let validityInFlight = false;
+  let activeValidityPromise = null;
   let buildPollInFlight = false;
   let pendingAmbientTrigger = null;
   let pendingValidityTrigger = null;
   let brainBaselineInitialized = false;
   let lastGlobalAmbientMs = 0;
   let lastValidityMs = 0;
+  let lastValidityFailedAtMs = 0;
+  let lastValidityFailedStateMtimeMs = 0;
   let nextScanSeq = 0;
   const activeOpKeys = new Set();
   const activeScanTokens = new Map();
@@ -278,6 +281,22 @@ export function createSpeculativeServer(options = {}) {
     ambientState.inFlightTokensApprox = total;
   }
 
+  function resolveEffectiveValidityMs(state) {
+    const diskValidityIso = state?.lastValidityCheckAt || state?.validityCheck?.lastCheckAt || null;
+    const diskValidityMs = diskValidityIso ? Date.parse(diskValidityIso) : 0;
+    const validDiskMs = Number.isFinite(diskValidityMs) && diskValidityMs > 0 ? diskValidityMs : 0;
+    if (validityInFlight || activeValidityPromise) {
+      return Math.max(lastValidityMs || 0, validDiskMs);
+    }
+    if (validDiskMs > 0) {
+      return validDiskMs;
+    }
+    if (lastValidityFailedAtMs > 0 && statMtimeMs(statePath) === lastValidityFailedStateMtimeMs) {
+      return lastValidityFailedAtMs;
+    }
+    return 0;
+  }
+
   function buildAmbientSnapshot(state, config) {
     const cooldownMin = Math.max(0, Number(config?.harvester?.scanCooldownMinutes ?? 15));
     const diskLastMs = state?.lastScanAt ? Date.parse(state.lastScanAt) : 0;
@@ -291,13 +310,7 @@ export function createSpeculativeServer(options = {}) {
     const validityIntervalMin = Number.isFinite(validityRaw)
       ? Math.max(0, Math.min(180, Math.round(validityRaw)))
       : 10;
-    const diskValidityIso = state?.lastValidityCheckAt || state?.validityCheck?.lastCheckAt || null;
-    const diskValidityMs = diskValidityIso ? Date.parse(diskValidityIso) : 0;
-    const effectiveValidityMs = Math.max(
-      lastValidityMs || 0,
-      Number.isFinite(diskValidityMs) ? diskValidityMs : 0,
-      lastMs || 0,
-    );
+    const effectiveValidityMs = resolveEffectiveValidityMs(state);
     const nextValidityCheckAt =
       ambientState.listening && validityEnabled && validityIntervalMin > 0 && effectiveValidityMs > 0
         ? new Date(effectiveValidityMs + validityIntervalMin * 60_000).toISOString()
@@ -532,46 +545,77 @@ export function createSpeculativeServer(options = {}) {
     return false;
   }
 
-  async function executeValidityCheck({ reason = 'cadence', workspaceRoot = '', force = false } = {}) {
-    if (closed || validityInFlight || ambientInFlight) return null;
+  function runServerValidityCheck({ reason = 'cadence', workspaceRoot = '', force = false } = {}) {
+    if (activeValidityPromise) {
+      return activeValidityPromise.then((res) =>
+        res ? { ...res, coalesced: true, view: getFreshView() } : res,
+      );
+    }
     validityInFlight = true;
     ambientState.validityChecking = true;
-    const scanKey = `validity-${++nextScanSeq}`;
+    const scanKey = `validity-${reason}-${++nextScanSeq}`;
     lastValidityMs = Date.now();
     if (sseClients.size > 0) broadcast(getFreshView());
-    try {
-      const result = await runValidityCheck({
-        ...runnerOpts,
-        workspaceRoot,
-        force,
-        trigger: reason,
-        onProgress: ({ approxTokens } = {}) => {
-          setScanInFlightTokens(scanKey, approxTokens);
-          if (sseClients.size > 0 && !closed) broadcast(getFreshView());
-        },
-      });
-      setScanInFlightTokens(scanKey, 0);
-      ambientState.lastValidityCheckAt = new Date().toISOString();
-      ambientState.lastValiditySummary = `checked=${result.checkedProposals}p+${result.checkedBacklogItems}b discarded=${result.discardedCount} status=${result.status}`;
-      log(`[speculative-dev] validity check (${reason}): ${ambientState.lastValiditySummary}`);
-      broadcast(result.view || getFreshView());
-      return result;
-    } catch (err) {
-      ambientState.lastValiditySummary = `error: ${err?.message || 'validity check failed'}`;
-      log(`[speculative-dev] validity check (${reason}) failed: ${err?.message || err}`);
-      return null;
-    } finally {
-      setScanInFlightTokens(scanKey, 0);
-      validityInFlight = false;
-      ambientState.validityChecking = false;
-      if (sseClients.size > 0 && !closed) broadcast(getFreshView());
-      if (pendingAmbientTrigger && !closed) {
-        const next = pendingAmbientTrigger;
-        pendingAmbientTrigger = null;
-        setImmediate(() => {
-          triggerAmbientScan(next);
+
+    const promise = (async () => {
+      try {
+        const result = await runValidityCheck({
+          ...runnerOpts,
+          workspaceRoot,
+          force,
+          trigger: reason,
+          onProgress: ({ approxTokens } = {}) => {
+            setScanInFlightTokens(scanKey, approxTokens);
+            if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+          },
         });
+        setScanInFlightTokens(scanKey, 0);
+        lastValidityFailedAtMs = 0;
+        lastValidityFailedStateMtimeMs = 0;
+        const recordedAt = result?.state?.lastValidityCheckAt || new Date().toISOString();
+        const parsedRecorded = Date.parse(recordedAt);
+        lastValidityMs = Number.isFinite(parsedRecorded) ? parsedRecorded : Date.now();
+        ambientState.lastValidityCheckAt = recordedAt;
+        ambientState.lastValiditySummary = `checked=${result.checkedProposals}p+${result.checkedBacklogItems}b discarded=${result.discardedCount} status=${result.status}`;
+        log(`[speculative-dev] validity check (${reason}): ${ambientState.lastValiditySummary}`);
+        const view = broadcast(result.view || getFreshView());
+        return { ...result, view };
+      } catch (err) {
+        lastValidityFailedAtMs = Date.now();
+        lastValidityFailedStateMtimeMs = statMtimeMs(statePath);
+        ambientState.lastValiditySummary = `error: ${err?.message || 'validity check failed'}`;
+        log(`[speculative-dev] validity check (${reason}) failed: ${err?.message || err}`);
+        throw err;
+      } finally {
+        setScanInFlightTokens(scanKey, 0);
+        validityInFlight = false;
+        activeValidityPromise = null;
+        ambientState.validityChecking = false;
+        if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+        if (pendingAmbientTrigger && !closed) {
+          const next = pendingAmbientTrigger;
+          pendingAmbientTrigger = null;
+          setImmediate(() => {
+            triggerAmbientScan(next);
+          });
+        }
       }
+    })();
+
+    activeValidityPromise = promise;
+    return promise;
+  }
+
+  async function executeValidityCheck({ reason = 'cadence', workspaceRoot = '', force = false } = {}) {
+    if (closed || validityInFlight || activeValidityPromise) return null;
+    if (ambientInFlight) {
+      pendingValidityTrigger = pendingValidityTrigger || { reason, workspaceRoot, force };
+      return null;
+    }
+    try {
+      return await runServerValidityCheck({ reason, workspaceRoot, force });
+    } catch {
+      return null;
     }
   }
 
@@ -589,21 +633,25 @@ export function createSpeculativeServer(options = {}) {
     const state = readState(statePath);
     if (!hasEligibleValidityItems(state, config)) return false;
 
+    if (!force) {
+      const auth = resolveDecisionsAuth(
+        config.decisions || {},
+        env,
+        hasAuthOpts ? authOpts : undefined,
+      );
+      if (!auth.apiKey) return false;
+      const budget = getBudgetSnapshot(state, config);
+      if (budget.ideatorCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;
+    }
+
     const nowMs = Date.now();
     if (!force && intervalMin > 0) {
-      const diskMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;
-      const diskScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
-      const lastMs = Math.max(
-        lastValidityMs || 0,
-        Number.isFinite(diskMs) ? diskMs : 0,
-        lastGlobalAmbientMs || 0,
-        Number.isFinite(diskScanMs) ? diskScanMs : 0,
-      );
+      const lastMs = resolveEffectiveValidityMs(state);
       if (lastMs > 0 && nowMs - lastMs < intervalMin * 60_000) return false;
     }
 
-    if (validityInFlight) return false;
-    if (ambientInFlight) {
+    if (validityInFlight || activeValidityPromise) return false;
+    if (ambientInFlight || ambientLaunchTimer) {
       pendingValidityTrigger = { reason, workspaceRoot, force };
       return true;
     }
@@ -1543,32 +1591,15 @@ export function createSpeculativeServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/validity-check') {
         const body = await readJsonBody(req);
-        const scanKey = `validity-manual-${++nextScanSeq}`;
-        activeOpKeys.add(scanKey);
-        ambientState.validityChecking = true;
-        if (sseClients.size > 0) broadcast(getFreshView());
-        let result;
-        try {
-          result = await runValidityCheck({
-            ...runnerOpts,
-            force: body.force !== false,
-            trigger: 'manual',
-            onProgress: ({ approxTokens } = {}) => {
-              setScanInFlightTokens(scanKey, approxTokens);
-              if (sseClients.size > 0 && !closed) broadcast(getFreshView());
-            },
-          });
-        } finally {
-          activeOpKeys.delete(scanKey);
-          setScanInFlightTokens(scanKey, 0);
-          ambientState.validityChecking = validityInFlight;
-        }
-        lastValidityMs = Date.now();
-        ambientState.lastValidityCheckAt = new Date().toISOString();
-        ambientState.lastValiditySummary = `checked=${result.checkedProposals}p+${result.checkedBacklogItems}b discarded=${result.discardedCount} status=${result.status}`;
-        const view = broadcast(result.view);
+        clearTimeout(validityLaunchTimer);
+        validityLaunchTimer = null;
+        const result = await runServerValidityCheck({
+          reason: 'manual',
+          force: body.force !== false,
+        });
         sendJson(res, 200, {
           ok: result.ok,
+          coalesced: Boolean(result.coalesced),
           checkedProposals: result.checkedProposals,
           checkedBacklogItems: result.checkedBacklogItems,
           discardedCount: result.discardedCount,
@@ -1576,7 +1607,7 @@ export function createSpeculativeServer(options = {}) {
           status: result.status,
           skippedReason: result.skippedReason || '',
           error: result.error || '',
-          view,
+          view: result.view,
         });
         return;
       }
@@ -1690,6 +1721,10 @@ export function createSpeculativeServer(options = {}) {
       if (req.method === 'POST' && pathname === '/api/proposals/clear') {
         await readJsonBody(req);
         const result = clearAllProposals(runnerOpts);
+        lastValidityMs = 0;
+        lastValidityFailedAtMs = 0;
+        lastValidityFailedStateMtimeMs = 0;
+        ambientState.lastValidityCheckAt = null;
         const view = broadcast(result.view);
         sendJson(res, 200, {
           ok: true,
