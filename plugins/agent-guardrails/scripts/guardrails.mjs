@@ -13,13 +13,15 @@
  *   - post-edit      (PostToolUse: edit/write tools)
  *       Reset read counters for edited files
  *   - pre-invocation (PreInvocation)
- *       Inject one-time 150K/185K context ceiling, truncated-log quarantine, and swarm-polling nudges
+ *       Inject one-time 150K/185K context ceiling (resetting cleanly after compaction, plus +60K follow-ups past 185K),
+ *       truncated-log quarantine, and swarm-polling nudges
  *
  * Machine-local / private overrides (never committed to git):
  *   Place optional JSON at `~/.gemini/config/agent-guardrails.local.json` (or set `AGY_GUARDRAILS_CONFIG`):
  *   {
  *     "ctxSoftLimit": 150000,
  *     "ctxHardLimit": 185000,
+ *     "ctxRepeatStep": 60000,         // Follow-up nudge increment past ctxHardLimit (0 disables)
  *     "smallSliceMaxLines": 260,
  *     "microLoopTriggerCount": 2,
  *     "repeatReadWarnCount": 4,
@@ -53,6 +55,7 @@ export function loadConfig() {
   const defaults = {
     ctxSoftLimit: 150_000,
     ctxHardLimit: 185_000,
+    ctxRepeatStep: 60_000,
     smallSliceMaxLines: 260,
     microLoopTriggerCount: 2, // Deny once on the 3rd small slice
     repeatReadWarnCount: 4,
@@ -68,6 +71,10 @@ export function loadConfig() {
     return {
       ctxSoftLimit: Number.isFinite(raw.ctxSoftLimit) ? raw.ctxSoftLimit : defaults.ctxSoftLimit,
       ctxHardLimit: Number.isFinite(raw.ctxHardLimit) ? raw.ctxHardLimit : defaults.ctxHardLimit,
+      ctxRepeatStep:
+        Number.isFinite(raw.ctxRepeatStep) && raw.ctxRepeatStep >= 0
+          ? raw.ctxRepeatStep
+          : defaults.ctxRepeatStep,
       smallSliceMaxLines: Number.isFinite(raw.smallSliceMaxLines) ? raw.smallSliceMaxLines : defaults.smallSliceMaxLines,
       microLoopTriggerCount: Number.isFinite(raw.microLoopTriggerCount) ? raw.microLoopTriggerCount : defaults.microLoopTriggerCount,
       repeatReadWarnCount: Number.isFinite(raw.repeatReadWarnCount) ? raw.repeatReadWarnCount : defaults.repeatReadWarnCount,
@@ -130,6 +137,8 @@ function loadState(conversationId) {
       pendingNotices: Array.isArray(parsed.pendingNotices) ? parsed.pendingNotices : [],
       ctx150Warned: Boolean(parsed.ctx150Warned),
       ctx185Warned: Boolean(parsed.ctx185Warned),
+      nextCtxWarnAt: Number.isFinite(parsed.nextCtxWarnAt) ? parsed.nextCtxWarnAt : 0,
+      lastCheckpointKey: typeof parsed.lastCheckpointKey === "string" ? parsed.lastCheckpointKey : "",
       lastTruncWarnInv: Number.isFinite(parsed.lastTruncWarnInv) ? parsed.lastTruncWarnInv : -10,
       lastPollWarnInv: Number.isFinite(parsed.lastPollWarnInv) ? parsed.lastPollWarnInv : -10,
     };
@@ -139,6 +148,8 @@ function loadState(conversationId) {
       pendingNotices: [],
       ctx150Warned: false,
       ctx185Warned: false,
+      nextCtxWarnAt: 0,
+      lastCheckpointKey: "",
       lastTruncWarnInv: -10,
       lastPollWarnInv: -10,
     };
@@ -594,9 +605,20 @@ function readTranscriptTail(transcriptPath) {
   return records;
 }
 
+function checkpointKey(record) {
+  if (!record || typeof record !== "object") return "";
+  if (record.step_index !== undefined && record.step_index !== null) {
+    return `step:${record.step_index}:${record.created_at || ""}`;
+  }
+  if (record.created_at) {
+    return `ts:${record.created_at}`;
+  }
+  return `tok:${record.input_tokens || 0}:${record.cache_read_tokens || 0}:${record.output_tokens || 0}:${String(record.content || "").slice(0, 64)}`;
+}
+
 /**
- * Evaluate PreInvocation: context ceiling (150K/185K), truncated log quarantine,
- * bare swarm polling guard, and pending read_file notices.
+ * Evaluate PreInvocation: context ceiling (150K/185K + compaction reset + post-hard-limit
+ * follow-ups), truncated log quarantine, bare swarm polling guard, and pending read_file notices.
  */
 export function handlePreInvocation(payload, opts = {}) {
   const cfg = opts.config || loadConfig();
@@ -608,39 +630,94 @@ export function handlePreInvocation(payload, opts = {}) {
 
   const records = readTranscriptTail(payload?.transcriptPath);
 
-  // 1. Latest context size (input_tokens + cache_read_tokens)
+  // Locate the most recent compaction boundary (CHECKPOINT) in the transcript tail.
+  // CHECKPOINT records carry the *pre-compaction* token counts used to generate the summary,
+  // so anything at or before latestCkptIdx belongs to the prior compaction cycle.
+  let latestCkptIdx = -1;
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i]?.type === "CHECKPOINT") {
+      latestCkptIdx = i;
+      break;
+    }
+  }
+
+  if (latestCkptIdx >= 0) {
+    const ckKey = checkpointKey(records[latestCkptIdx]);
+    if (ckKey !== state.lastCheckpointKey) {
+      state.lastCheckpointKey = ckKey;
+      state.ctx150Warned = false;
+      state.ctx185Warned = false;
+      state.nextCtxWarnAt = 0;
+      state.files = {};
+      state.pendingNotices = [];
+      dirty = true;
+    }
+  }
+
+  // 1. Latest context size (input_tokens + cache_read_tokens) strictly after the latest CHECKPOINT
   if (!isDisabled(cfg, "context")) {
     let latestCtx = 0;
-    for (let i = records.length - 1; i >= 0; i--) {
+    let foundLatestCtx = false;
+    for (let i = records.length - 1; i > latestCkptIdx; i--) {
       const r = records[i];
+      if (r?.type === "CHECKPOINT") continue;
       if ("input_tokens" in r || "cache_read_tokens" in r) {
         latestCtx = Number(r.input_tokens || 0) + Number(r.cache_read_tokens || 0);
+        foundLatestCtx = true;
         break;
       }
     }
 
-    if (latestCtx >= cfg.ctxHardLimit && !state.ctx185Warned) {
-      state.ctx185Warned = true;
-      state.ctx150Warned = true;
+    // Also clear latches when freshly compacted (no post-checkpoint turn yet) or if context
+    // dropped well below ctxSoftLimit after the CHECKPOINT scrolled past the tail window.
+    const resetThreshold = Math.max(0, Math.min(100_000, Math.floor(cfg.ctxSoftLimit * 0.7)));
+    const droppedBelowReset =
+      (latestCkptIdx >= 0 && !foundLatestCtx) ||
+      (foundLatestCtx && latestCtx > 0 && latestCtx < resetThreshold);
+    if (droppedBelowReset && (state.ctx150Warned || state.ctx185Warned || state.nextCtxWarnAt > 0)) {
+      state.ctx150Warned = false;
+      state.ctx185Warned = false;
+      state.nextCtxWarnAt = 0;
       dirty = true;
-      notices.push(
-        `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxHardLimit / 1000)}K] Approaching the 200K penalty zone. ` +
-        `Finish only the active atomic step, report progress clearly, and recommend /compact or hand off remaining work to a fresh session/subagent.`
-      );
-    } else if (latestCtx >= cfg.ctxSoftLimit && !state.ctx150Warned) {
-      state.ctx150Warned = true;
-      dirty = true;
-      notices.push(
-        `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxSoftLimit / 1000)}K] At the next natural milestone (or before a long review/pause), ` +
-        `recommend /compact or delegate remaining independent work to a fresh subagent/session instead of running past 200K.`
-      );
+    }
+
+    if (foundLatestCtx) {
+      if (latestCtx >= cfg.ctxHardLimit && !state.ctx185Warned) {
+        state.ctx185Warned = true;
+        state.ctx150Warned = true;
+        state.nextCtxWarnAt = cfg.ctxRepeatStep > 0 ? latestCtx + cfg.ctxRepeatStep : 0;
+        dirty = true;
+        notices.push(
+          `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxHardLimit / 1000)}K] Approaching the 200K penalty zone. ` +
+          `Finish only the active atomic step, report progress clearly, and recommend /compact or hand off remaining work to a fresh session/subagent.`
+        );
+      } else if (state.ctx185Warned && cfg.ctxRepeatStep > 0) {
+        const escalateAt = state.nextCtxWarnAt > 0
+          ? state.nextCtxWarnAt
+          : cfg.ctxHardLimit + cfg.ctxRepeatStep;
+        if (latestCtx >= escalateAt) {
+          state.nextCtxWarnAt = latestCtx + cfg.ctxRepeatStep;
+          dirty = true;
+          notices.push(
+            `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K] Still uncompacted above ${Math.round(cfg.ctxHardLimit / 1000)}K (high cache-miss cost after >5m pauses). ` +
+            `Recommend /compact at the next pause or hand off remaining work to a fresh session/subagent.`
+          );
+        }
+      } else if (latestCtx >= cfg.ctxSoftLimit && !state.ctx150Warned) {
+        state.ctx150Warned = true;
+        dirty = true;
+        notices.push(
+          `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxSoftLimit / 1000)}K] At the next natural milestone (or before a long review/pause), ` +
+          `recommend /compact or delegate remaining independent work to a fresh subagent/session instead of running past 200K.`
+        );
+      }
     }
   }
 
-  // 2. Truncated tool output since the last PLANNER_RESPONSE
+  // 2. Truncated tool output since the last PLANNER_RESPONSE (in current compaction cycle)
   if (!isDisabled(cfg, "log-quarantine")) {
     let lastPlannerIdx = -1;
-    for (let i = records.length - 1; i >= 0; i--) {
+    for (let i = records.length - 1; i > latestCkptIdx; i--) {
       if (records[i].type === "PLANNER_RESPONSE" || Array.isArray(records[i].tool_calls)) {
         lastPlannerIdx = i;
         break;
@@ -670,7 +747,7 @@ export function handlePreInvocation(payload, opts = {}) {
   // 3. Consecutive bare swarm polling turns (read_board / swarm_wait only)
   if (!isDisabled(cfg, "swarm-poll") && (invNum - state.lastPollWarnInv) >= 4) {
     let consecutivePolls = 0;
-    for (let i = records.length - 1; i >= 0; i--) {
+    for (let i = records.length - 1; i > latestCkptIdx; i--) {
       const r = records[i];
       if (!Array.isArray(r.tool_calls) || r.tool_calls.length === 0) continue;
       const allPoll = r.tool_calls.every((tc) => tc.name === "read_board" || tc.name === "swarm_wait");
