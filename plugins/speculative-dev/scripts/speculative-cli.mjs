@@ -290,7 +290,9 @@ function printStatus(view, { groupByBranch = false } = {}) {
         const statusLabel =
           p.status === 'queued'
             ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}${p.queue?.forNextDay ? ' tomorrow' : ''}`
-            : p.status;
+            : p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention'
+              ? 'building · needs attention'
+              : p.status;
         lines.push(`${indent}${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${ctxBranch}${branch}  ${p.title}`);
         const proposedLine = formatProposedLineCli(p);
         if (proposedLine) lines.push(`${indent}  ${proposedLine}`);
@@ -303,6 +305,11 @@ function printStatus(view, { groupByBranch = false } = {}) {
         if (techNotes) {
           const noteLabel = p.technicalNotesQuality === 'legacy' ? 'Legacy notes' : 'Notes';
           lines.push(`${indent}  ${noteLabel}: ${techNotes}`);
+        }
+        if (p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention') {
+          lines.push(
+            `${indent}  Needs review: ${p.build.verifyReason || 'Worktree has files needing manual review.'} (fix in worktree, then run: speculative-cli.mjs verify ${p.id})`,
+          );
         }
         if (p.status === 'ready_branch' && p.build?.branch) {
           const mr = p.build.mergeReadiness;

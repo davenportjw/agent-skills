@@ -858,3 +858,94 @@ test('10. Flow D/E & docstring polish: dirty primary warns on adopt, already-mer
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });
+
+test('11. Already-tracked repo dotfiles (.npmrc, .env.development) can be edited cleanly, while inline secrets in tracked files return needs_attention and preserve worktree', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    // Commit tracked .npmrc, .env.development, and config.js into base repo
+    fs.writeFileSync(path.join(repo, '.npmrc'), 'audit=false\n');
+    fs.writeFileSync(path.join(repo, '.env.development'), 'VITE_API_URL=http://localhost:3000\n');
+    fs.writeFileSync(path.join(repo, 'config.js'), 'export const apiUrl = "http://localhost:3000";\n');
+    runGit(repo, ['add', '.npmrc', '.env.development', 'config.js']);
+    runGit(repo, ['commit', '-m', 'add tracked repo config files']);
+
+    const st = readState(cfg.statePath);
+    st.proposals.push(
+      {
+        id: 'spec_dot0001',
+        fingerprint: 'fp-dot-1',
+        slug: 'edit-tracked-npmrc',
+        title: 'Pin exact npm versions in .npmrc',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        files: ['.npmrc', '.env.development', 'index.js'],
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_dot0002',
+        fingerprint: 'fp-dot-2',
+        slug: 'builder-committed-npmrc',
+        title: 'Commit tracked .npmrc edit directly',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_sec0003',
+        fingerprint: 'fp-sec-3',
+        slug: 'tracked-config-secret',
+        title: 'Update config helper',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+    );
+    writeState(st, cfg.statePath);
+
+    // 1. Uncommitted edits to tracked .npmrc & .env.development (no secrets) auto-commit cleanly!
+    const b1 = await launchSpeculativeBuild('spec_dot0001', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(path.join(b1.worktreePath, '.npmrc'), 'save-exact=true\n');
+    fs.appendFileSync(path.join(b1.worktreePath, '.env.development'), 'VITE_FEATURE_X=true\n');
+    fs.writeFileSync(path.join(b1.worktreePath, 'index.js'), 'export const add = (a, b) => a + b;\nexport const ver = 2;\n');
+    const v1 = flushWorktreeForProposal('spec_dot0001', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v1.ok, true, `Editing tracked .npmrc/.env.development should succeed, got: ${v1.verification?.reason}`);
+    assert.equal(v1.outcome, 'ready_branch');
+    assert.equal(fs.existsSync(b1.worktreePath), true);
+
+    // 2. Builder-committed edit to tracked .npmrc also passes readiness cleanly!
+    const b2 = await launchSpeculativeBuild('spec_dot0002', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(path.join(b2.worktreePath, '.npmrc'), 'fund=false\n');
+    runGit(b2.worktreePath, ['add', '.npmrc']);
+    runGit(b2.worktreePath, ['commit', '-m', 'disable npm fund']);
+    const v2 = flushWorktreeForProposal('spec_dot0002', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v2.ok, true, `Committed edit to tracked .npmrc should pass, got: ${v2.verification?.reason}`);
+    assert.equal(v2.outcome, 'ready_branch');
+
+    // 3. Inline secret added to tracked config.js (Flow C3) returns needs_attention and preserves worktree!
+    const b3 = await launchSpeculativeBuild('spec_sec0003', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(path.join(b3.worktreePath, 'config.js'), 'export const token = "sk-live-secret1234567890";\n');
+    const v3 = flushWorktreeForProposal('spec_sec0003', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v3.ok, false);
+    assert.equal(v3.outcome, 'needs_attention');
+    assert.equal(v3.verification.flushed, false);
+    assert.equal(fs.existsSync(b3.worktreePath), true, 'Worktree must be preserved on inline secret in tracked file');
+    assert.equal(runGit(b3.worktreePath, ['rev-list', '--count', `${b3.proposal.build.baseCommit}..HEAD`]), '0');
+
+    // CLI status shows needs attention hint & verify command
+    const statusOut = [];
+    const statusCode = await runCli(
+      ['status', '--state', cfg.statePath, '--config', cfg.userConfigPath],
+      { stdout: (s) => statusOut.push(s), stderr: (s) => statusOut.push(s), notify: false },
+    );
+    assert.equal(statusCode, 0);
+    assert.match(statusOut.join('\n'), /building · needs attention/);
+    assert.match(statusOut.join('\n'), /Needs review:.*speculative-cli\.mjs verify spec_sec0003/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});

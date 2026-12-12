@@ -575,8 +575,34 @@ function isDisallowedSpecFile(filePath) {
   if (!rel) return false;
   if (rel === BRIEF_FILENAME || rel.endsWith(`/${BRIEF_FILENAME}`)) return true;
   if (rel === '.worktrees' || rel.startsWith('.worktrees/')) return true;
-  if (isSecretOrSensitiveFile(rel)) return true;
   return isEphemeralRepoFile(rel);
+}
+
+function fileExistsInGitRef(worktreePath, ref, relPath) {
+  const cleanRef = String(ref || '').trim();
+  const cleanPath = normalizeRelRepoPath(relPath);
+  if (!cleanRef || !cleanPath) return false;
+  const res = runGitSpawn(worktreePath, ['cat-file', '-e', `${cleanRef}:${cleanPath}`]);
+  return res.status === 0;
+}
+
+function findAddedSecretFilesInUnifiedDiff(diffText) {
+  if (!diffText) return [];
+  const hits = new Set();
+  let currentFile = '';
+  for (const line of String(diffText).split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      currentFile = m ? normalizeRelRepoPath(m[2]) : '';
+      continue;
+    }
+    if (!line.startsWith('+') || line.startsWith('+++')) continue;
+    const body = line.slice(1);
+    if (INLINE_SECRET_CONTENT_RE.test(body) && currentFile) {
+      hits.add(currentFile);
+    }
+  }
+  return Array.from(hits);
 }
 
 function restoreOutOfScopeGeneratedSidecars(worktreePath, targetFiles = []) {
@@ -858,6 +884,7 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     mergeable: null,
     conflictFiles: [],
     disallowedFiles: [],
+    sensitiveFiles: [],
     hasConflictMarkers: false,
     inProgressGitOp: '',
     reason: '',
@@ -920,6 +947,7 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
   }
 
   const disallowedSet = new Set();
+  const sensitiveSet = new Set();
   const lsBrief = runGitSpawn(worktreePath, ['ls-files', '--', BRIEF_FILENAME]);
   if (lsBrief.status === 0 && String(lsBrief.stdout || '').trim()) {
     disallowedSet.add(BRIEF_FILENAME);
@@ -934,6 +962,17 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
         }
       }
     }
+    // Only treat sensitive filenames (e.g. .env, .npmrc, *.key) as sensitive when newly added
+    // relative to baseCommit; edits to already-tracked repo dotfiles are scanned for inline secrets.
+    const addedOnly = runGitSpawn(worktreePath, ['diff', '--diff-filter=A', '--name-only', '-z', `${diffBase}..HEAD`]);
+    if (addedOnly.status === 0 && addedOnly.stdout) {
+      for (const rawPath of String(addedOnly.stdout).split('\0')) {
+        const cleanPath = normalizeRelRepoPath(rawPath);
+        if (cleanPath && isSecretOrSensitiveFile(cleanPath)) {
+          sensitiveSet.add(cleanPath);
+        }
+      }
+    }
   }
   const disallowedFiles = Array.from(disallowedSet);
 
@@ -944,8 +983,12 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     const unified = runGitSpawn(worktreePath, ['diff', '--no-color', '--unified=0', `${diffBase}..HEAD`]);
     if (unified.status === 0 && unified.stdout) {
       hasConflictMarkers = hasAddedConflictMarkersInUnifiedDiff(unified.stdout);
+      for (const secretFile of findAddedSecretFilesInUnifiedDiff(unified.stdout)) {
+        sensitiveSet.add(secretFile);
+      }
     }
   }
+  const sensitiveFiles = Array.from(sensitiveSet);
 
   const mergeCheck =
     targetRef && headCommit
@@ -977,6 +1020,8 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     reason = `Branch "${branch}" has 0 commits ahead of ${baseBranch || 'base commit'}`;
   } else if (disallowedFiles.length > 0) {
     reason = `Branch commits disallowed or ephemeral file(s): ${disallowedFiles.slice(0, 4).join(', ')}`;
+  } else if (sensitiveFiles.length > 0) {
+    reason = `Branch contains newly added sensitive file(s) or inline secrets: ${sensitiveFiles.slice(0, 4).join(', ')}`;
   } else if (hasConflictMarkers) {
     reason = 'Committed diff contains unresolved git conflict markers';
   } else if (committedDiffLines === 0 && options.allowEmptyDiff !== true) {
@@ -1003,6 +1048,7 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     mergeable: mergeCheck.mergeable,
     conflictFiles: mergeCheck.conflictFiles,
     disallowedFiles,
+    sensitiveFiles,
     hasConflictMarkers,
     inProgressGitOp,
     reason: clean
@@ -1393,21 +1439,40 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
       });
     }
 
-    // Fail closed WITHOUT deleting the worktree if untracked sensitive/secret files or unexpected
-    // dotfiles are present so secrets are never auto-committed and legitimate work is preserved.
-    const sensitiveUntracked = [];
+    // Fail closed WITHOUT deleting the worktree if untracked/newly-added sensitive files,
+    // unexpected dotfiles, or inline secrets in tracked diffs are present.
+    const sensitiveSet = new Set();
+    const baseRefForExistence = baseCommit || 'HEAD';
     for (const rel of snap.untrackedPaths) {
       if (
         isSecretOrSensitiveFile(rel) ||
         isUnexpectedUntrackedDotfile(rel) ||
         fileContainsLikelySecret(worktreePath, rel)
       ) {
-        sensitiveUntracked.push(rel);
+        sensitiveSet.add(rel);
       }
     }
-    if (sensitiveUntracked.length > 0) {
-      const sample = sensitiveUntracked.slice(0, 4).join(', ');
-      const reason = `Refused to auto-commit sensitive or unexpected untracked file(s) (${sample}); worktree preserved for review.`;
+    for (const entry of snap.allEntries) {
+      if (entry.status === '??') continue;
+      const norm = normalizeRelRepoPath(entry.path);
+      if (
+        norm &&
+        isSecretOrSensitiveFile(norm) &&
+        !fileExistsInGitRef(worktreePath, baseRefForExistence, norm)
+      ) {
+        sensitiveSet.add(norm);
+      }
+    }
+    const dirtyDiff = runGitSpawn(worktreePath, ['diff', '--no-color', '--unified=0', 'HEAD']);
+    if (dirtyDiff.status === 0 && dirtyDiff.stdout) {
+      for (const secretFile of findAddedSecretFilesInUnifiedDiff(dirtyDiff.stdout)) {
+        sensitiveSet.add(secretFile);
+      }
+    }
+    const sensitiveFiles = Array.from(sensitiveSet);
+    if (sensitiveFiles.length > 0) {
+      const sample = sensitiveFiles.slice(0, 4).join(', ');
+      const reason = `Refused to auto-commit sensitive file(s) or inline secrets (${sample}); worktree preserved for review.`;
       return {
         ok: false,
         outcome: 'needs_attention',
@@ -1428,7 +1493,8 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
           committedDiffLines: 0,
           mergeable: null,
           conflictFiles: [],
-          disallowedFiles: sensitiveUntracked,
+          disallowedFiles: [],
+          sensitiveFiles,
           hasConflictMarkers: false,
           inProgressGitOp: '',
           autoCommitted: false,
@@ -1515,6 +1581,26 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
   const mergeReadiness = { ...readiness, autoCommitted };
 
   if (!readiness.clean) {
+    if (
+      Array.isArray(readiness.sensitiveFiles) &&
+      readiness.sensitiveFiles.length > 0 &&
+      readiness.disallowedFiles.length === 0 &&
+      !readiness.hasConflictMarkers &&
+      !readiness.inProgressGitOp &&
+      readiness.mergeable !== false
+    ) {
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        reason: `${readiness.reason}; worktree preserved for review.`,
+        diffLines: readiness.committedDiffLines || diffLines,
+        maxDiffLines,
+        testExitCode,
+        testOutput,
+        flushed: false,
+        mergeReadiness,
+      };
+    }
     return flushWorktreeResult(repoRoot, worktreePath, branch, {
       reason: `${readiness.reason}; flushed worktree.`,
       diffLines: readiness.committedDiffLines || diffLines,
@@ -4086,7 +4172,8 @@ function findMatchingTaskLogMtimeMs(tasksDir, taskId) {
     let maxMtime = 0;
     for (const name of fs.readdirSync(tasksDir)) {
       if (!name.endsWith('.log')) continue;
-      if (name === `${leaf}.log` || name.includes(leaf)) {
+      const stem = name.slice(0, -4);
+      if (stem === leaf || stem.startsWith(`${leaf}-`) || stem.endsWith(`_${leaf}`)) {
         const st = fs.statSync(path.join(tasksDir, name));
         if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
       }
