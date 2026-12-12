@@ -387,10 +387,15 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /id="cap-interval"/);
     assert.match(html, /id="prefs-setup-card"/);
     assert.match(html, /id="taste-panel"/);
+    assert.match(html, /id="prefs-summary"/);
+    assert.match(html, /id="btn-edit-prefs"/);
     assert.match(html, /id="prefs-form"/);
+    assert.match(html, /<fieldset class="pref-fieldset">/);
     assert.match(html, /id="memory-rules-list"/);
     assert.match(html, /id="btn-refresh-memory"/);
+    assert.match(html, /id="btn-toggle-add-rule"/);
     assert.match(html, /id="memory-add-form"/);
+    assert.match(html, /id="known-repos-datalist"/);
     assert.match(html, /id="stale-section"/);
     assert.match(html, /id="tokens-inline"/);
     assert.match(html, /id="token-meter"/);
