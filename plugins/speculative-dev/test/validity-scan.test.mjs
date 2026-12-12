@@ -910,13 +910,16 @@ test('HTTP server validity-check & discard-block routes enforce CSRF, support bu
     assert.equal(restoreRes.json.proposal.status, 'proposed');
     assert.equal(restoreRes.json.view.counts.pendingFeedbackItems, 1);
 
-    // Duplicate restore returns 409
+    // Duplicate restore returns 409 with fresh view for stale second-tab reconciliation
     const restoreAgain = await httpRequest(
       port,
       `/api/discard-blocks/${blockId}/items/spec_srv_2/restore`,
       { method: 'POST', headers: csrf, body: {} },
     );
     assert.equal(restoreAgain.status, 409);
+    assert.equal(restoreAgain.json.code, 'ALREADY_RESTORED');
+    assert.ok(restoreAgain.json.view && typeof restoreAgain.json.view === 'object');
+    assert.equal(restoreAgain.json.view.counts.pendingFeedbackItems, 1);
 
     // 5. Submit feedback on remaining item over HTTP
     const fbRes = await httpRequest(port, `/api/discard-blocks/${blockId}/feedback`, {
@@ -1264,6 +1267,8 @@ test('Stage B UI contract & end-to-end HTTP flow: served HTML exposes validity t
     assert.equal(vcRes.status, 200);
     assert.equal(vcRes.json.ok, true);
     assert.equal(vcRes.json.discardedCount, 3);
+    assert.equal(vcRes.json.view.validityCheck.checking, false);
+    assert.equal(vcRes.json.view.ambient.validityChecking, false);
     const blockId = vcRes.json.block.id;
 
     // GET /api/state serves populated discardBlocks + discardFeedbackReasons
@@ -1508,6 +1513,10 @@ test('Fix 2: concurrent POST /api/validity-check and direct runValidityCheck coa
     assert.equal(res1.json.discardedCount, 1);
     assert.equal(res2.json.discardedCount, 1);
     assert.equal(res2.json.coalesced, true);
+    assert.equal(res1.json.view.validityCheck.checking, false);
+    assert.equal(res1.json.view.ambient.validityChecking, false);
+    assert.equal(res2.json.view.validityCheck.checking, false);
+    assert.equal(res2.json.view.ambient.validityChecking, false);
     assert.equal(fetchCalls, 1, 'Concurrent POST /api/validity-check calls must make exactly 1 LLM call');
   } finally {
     await srv.close();
@@ -1748,6 +1757,348 @@ test('Fix 3, 4 & 5: restore cleans feedback history/stats, non-string note retur
     assert.match(html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
     assert.match(html, /\.branch-filter-bar:empty/);
     assert.ok(html.includes('onlySingleBranchAllItems'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Round 2 Fix: hook fallback validity cadence runs independently of scanCooldownMinutes over 2h (5m/10m and 15m/10m on pre-invocation & stop)', async () => {
+  const scenarios = [
+    { event: 'pre-invocation', scanCooldownMinutes: 5, validityCheckMinutes: 10, expectedScans: 24, expectedValidity: 12 },
+    { event: 'pre-invocation', scanCooldownMinutes: 15, validityCheckMinutes: 10, expectedScans: 8, expectedValidity: 12 },
+    { event: 'stop', scanCooldownMinutes: 5, validityCheckMinutes: 10, expectedScans: 24, expectedValidity: 12 },
+    { event: 'stop', scanCooldownMinutes: 15, validityCheckMinutes: 10, expectedScans: 8, expectedValidity: 12 },
+  ];
+
+  for (const sc of scenarios) {
+    const tmp = makeTempDir('spec-hook-cadence-');
+    const repoDir = path.join(tmp, 'cadence-hook-repo');
+    initGitRepo(repoDir, 'main');
+    const statePath = path.join(tmp, 'state.json');
+    const configPath = path.join(tmp, 'config.json');
+    const env = { GEMINI_API_KEY: 'test-hook-cadence-key-1234567890' };
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        harvester: {
+          autoScanWhileActive: true,
+          autoScanOnStop: true,
+          scanCooldownMinutes: sc.scanCooldownMinutes,
+          validityCheckEnabled: true,
+          validityCheckMinutes: sc.validityCheckMinutes,
+        },
+      }),
+      'utf8',
+    );
+
+    const t0Ms = Date.parse('2026-04-10T10:00:00.000Z');
+    const t0Iso = new Date(t0Ms).toISOString();
+    const seed = emptyState(new Date(t0Ms));
+    seed.lastScanAt = t0Iso;
+    seed.lastScanByWorkspace = { [fs.realpathSync(repoDir)]: t0Iso };
+    seed.lastValidityCheckAt = t0Iso;
+    seed.proposals = [
+      makeProposal('spec_hook_cad_1', {
+        repoName: 'cadence-hook-repo',
+        repoPath: repoDir,
+        title: 'Keep auditing active proposal on independent cadence',
+      }),
+    ];
+    writeState(seed, statePath);
+
+    const scanMinutes = [];
+    const validityMinutes = [];
+    let simultaneousCount = 0;
+
+    for (let minute = 1; minute <= 120; minute += 1) {
+      const now = new Date(t0Ms + minute * 60_000);
+      const spawnedThisTick = [];
+      const payload =
+        sc.event === 'pre-invocation'
+          ? {
+              conversationId: 'conv-cadence-22223333',
+              workspacePaths: [repoDir],
+              lastUserInput: `turn ${minute}`,
+            }
+          : {
+              conversationId: 'conv-cadence-22223333',
+              workspacePaths: [repoDir],
+              lastUserInput: `turn ${minute}`,
+              fullyIdle: true,
+            };
+
+      const res = await handleHookEvent(sc.event, JSON.stringify(payload), {
+        statePath,
+        userConfigPath: configPath,
+        env,
+        now,
+        notify: false,
+        spawnFn: (_bin, args) => {
+          spawnedThisTick.push(args);
+          return { on() {}, unref() {} };
+        },
+      });
+
+      if (res.spawnedScan) {
+        scanMinutes.push(minute);
+        assert.ok(
+          spawnedThisTick.some((a) => a.includes('scan') && a.includes('--quiet')),
+          `Expected scan --quiet spawn at minute ${minute}`,
+        );
+      }
+      if (res.spawnedValidityCheck) {
+        validityMinutes.push(minute);
+        assert.ok(
+          spawnedThisTick.some((a) => a.includes('validity-check') && a.includes('--quiet')),
+          `Expected validity-check --quiet spawn at minute ${minute}`,
+        );
+      }
+      if (res.spawnedScan && res.spawnedValidityCheck) {
+        simultaneousCount += 1;
+      }
+
+      if (res.spawnedScan || res.spawnedValidityCheck) {
+        const latest = readState(statePath, now);
+        const nowIso = now.toISOString();
+        if (res.spawnedScan) {
+          latest.lastScanAt = nowIso;
+          latest.lastScanByWorkspace = {
+            ...(latest.lastScanByWorkspace || {}),
+            [fs.realpathSync(repoDir)]: nowIso,
+          };
+        }
+        if (res.spawnedValidityCheck) {
+          latest.lastValidityCheckAt = nowIso;
+        }
+        writeState(latest, statePath);
+      }
+    }
+
+    assert.equal(
+      scanMinutes.length,
+      sc.expectedScans,
+      `${sc.event} (${sc.scanCooldownMinutes}m/${sc.validityCheckMinutes}m) scan count mismatch: ${JSON.stringify(scanMinutes)}`,
+    );
+    assert.deepEqual(
+      validityMinutes,
+      [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+      `${sc.event} (${sc.scanCooldownMinutes}m/${sc.validityCheckMinutes}m) must spawn validity checks strictly every 10m`,
+    );
+    assert.equal(validityMinutes.length, sc.expectedValidity);
+    assert.ok(
+      simultaneousCount > 0,
+      `${sc.event} (${sc.scanCooldownMinutes}m/${sc.validityCheckMinutes}m) must allow scan and validity-check to spawn on the same tick when both are due`,
+    );
+  }
+});
+
+test('Round 2 Polish: POST /api/validity-check returns checking=false, 409 conflict includes fresh view, CLI feedback list --all lists dismissed/completed blocks, and UI has skip-feedback hint & 409 reconciliation', async () => {
+  const tmp = makeTempDir('spec-r2-polish-');
+  const repoDir = path.join(tmp, 'polish-repo');
+  initGitRepo(repoDir, 'main');
+  const statePath = path.join(tmp, 'state.json');
+  const configPath = path.join(tmp, 'config.json');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(brainDir, { recursive: true });
+  const env = { GEMINI_API_KEY: 'test-r2-polish-key-1234567890' };
+
+  const st = emptyState(new Date('2026-04-10T10:00:00.000Z'));
+  st.proposals = [
+    makeProposal('spec_p1', { repoName: 'polish-repo', repoPath: repoDir, title: 'Add streaming metrics' }),
+    makeProposal('spec_p2', { repoName: 'polish-repo', repoPath: repoDir, title: 'Add query caching' }),
+    makeProposal('spec_p3', { repoName: 'polish-repo', repoPath: repoDir, title: 'Add audit log export' }),
+  ];
+  writeState(st, statePath);
+
+  let validityPass = 0;
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath: configPath,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60_000,
+    ambientStartupDelayMs: 60_000,
+    env,
+    fetchImpl: async () => {
+      validityPass += 1;
+      if (validityPass === 1) {
+        return makeMockInteractionsResponse([
+          {
+            itemId: 'spec_p1',
+            kind: 'proposal',
+            category: 'already_implemented',
+            reason: 'Streaming metrics already landed.',
+            evidence: 'src/metrics.mjs',
+          },
+          {
+            itemId: 'spec_p2',
+            kind: 'proposal',
+            category: 'superseded',
+            reason: 'Superseded by shared cache.',
+            evidence: 'src/cache.mjs',
+          },
+        ]);
+      }
+      return makeMockInteractionsResponse([
+        {
+          itemId: 'spec_p3',
+          kind: 'proposal',
+          category: 'obsolete_direction',
+          reason: 'Export moved out of scope.',
+          evidence: 'docs/plan.md',
+        },
+      ]);
+    },
+  });
+
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.server.address();
+  const csrf = { 'x-speculative-csrf': srv.csrfToken };
+
+  try {
+    // 1. POST /api/validity-check clears checking flag BEFORE building response view
+    const vc1 = await httpRequest(port, '/api/validity-check', {
+      method: 'POST',
+      headers: csrf,
+      body: { force: true },
+    });
+    assert.equal(vc1.status, 200);
+    assert.equal(vc1.json.ok, true);
+    assert.equal(vc1.json.discardedCount, 2);
+    assert.equal(vc1.json.view.validityCheck.checking, false);
+    assert.equal(vc1.json.view.ambient.validityChecking, false);
+    assert.equal(vc1.json.view.ambient.inFlightTokensApprox, 0);
+    const block1Id = vc1.json.block.id;
+
+    // 2. Restore spec_p1 -> 200; double-restore -> 409 WITH fresh view
+    const rest1 = await httpRequest(
+      port,
+      `/api/discard-blocks/${encodeURIComponent(block1Id)}/items/spec_p1/restore`,
+      { method: 'POST', headers: csrf, body: {} },
+    );
+    assert.equal(rest1.status, 200);
+
+    const restDup = await httpRequest(
+      port,
+      `/api/discard-blocks/${encodeURIComponent(block1Id)}/items/spec_p1/restore`,
+      { method: 'POST', headers: csrf, body: {} },
+    );
+    assert.equal(restDup.status, 409);
+    assert.equal(restDup.json.code, 'ALREADY_RESTORED');
+    assert.ok(restDup.json.view && typeof restDup.json.view === 'object');
+    assert.equal(restDup.json.view.counts.pendingFeedbackItems, 1);
+    assert.ok(restDup.json.view.activeProposals.some((p) => p.id === 'spec_p1'));
+
+    // 3. Feedback on already-restored item -> 409 WITH fresh view
+    const fbRestored = await httpRequest(
+      port,
+      `/api/discard-blocks/${encodeURIComponent(block1Id)}/feedback`,
+      {
+        method: 'POST',
+        headers: csrf,
+        body: { itemId: 'spec_p1', reasonId: 'built_myself', note: 'Stale second tab' },
+      },
+    );
+    assert.equal(fbRestored.status, 409);
+    assert.equal(fbRestored.json.code, 'ITEM_RESTORED');
+    assert.ok(fbRestored.json.view && typeof fbRestored.json.view === 'object');
+    assert.equal(fbRestored.json.view.counts.pendingFeedbackItems, 1);
+
+    // 4. Dismiss block1 so it becomes a dismissed block with spec_p2 still restorable
+    const dis1 = await httpRequest(port, `/api/discard-blocks/${encodeURIComponent(block1Id)}/dismiss`, {
+      method: 'POST',
+      headers: csrf,
+      body: {},
+    });
+    assert.equal(dis1.status, 200);
+
+    // Create a second block and complete it via feedback to test completed status + 409 NO_PENDING_ITEMS
+    const vc2 = await httpRequest(port, '/api/validity-check', {
+      method: 'POST',
+      headers: csrf,
+      body: { force: true },
+    });
+    assert.equal(vc2.status, 200);
+    assert.equal(vc2.json.view.validityCheck.checking, false);
+    const block2Id = vc2.json.block.id;
+
+    const fb2 = await httpRequest(port, `/api/discard-blocks/${encodeURIComponent(block2Id)}/feedback`, {
+      method: 'POST',
+      headers: csrf,
+      body: { itemId: 'spec_p3', reasonId: 'low_priority' },
+    });
+    assert.equal(fb2.status, 200);
+
+    const fb2Again = await httpRequest(port, `/api/discard-blocks/${encodeURIComponent(block2Id)}/feedback`, {
+      method: 'POST',
+      headers: csrf,
+      body: { applyToAll: true, reasonId: 'low_priority' },
+    });
+    assert.equal(fb2Again.status, 409);
+    assert.equal(fb2Again.json.code, 'NO_PENDING_ITEMS');
+    assert.ok(fb2Again.json.view && typeof fb2Again.json.view === 'object');
+    assert.equal(fb2Again.json.view.discardBlocks.length, 0);
+
+    // 5. CLI `feedback list` vs `feedback list --all` (JSON + plain text + --help)
+    const run = async (argv) => {
+      const out = [];
+      const err = [];
+      const code = await runCli(argv, {
+        stdout: (s) => out.push(s),
+        stderr: (s) => err.push(s),
+        env,
+        notify: false,
+      });
+      return { code, stdout: out.join('\n'), stderr: err.join('\n') };
+    };
+
+    const helpRes = await run(['--help']);
+    assert.equal(helpRes.code, 0);
+    assert.ok(helpRes.stdout.includes('list [--all]'));
+
+    const defaultList = await run(['feedback', 'list', '--json', '--state', statePath, '--config', configPath]);
+    assert.equal(defaultList.code, 0);
+    assert.equal(JSON.parse(defaultList.stdout).discardBlocks.length, 0);
+
+    const allJsonRes = await run(['feedback', 'list', '--all', '--json', '--state', statePath, '--config', configPath]);
+    assert.equal(allJsonRes.code, 0);
+    const allJson = JSON.parse(allJsonRes.stdout);
+    assert.equal(allJson.ok, true);
+    assert.equal(allJson.includeAll, true);
+    assert.equal(allJson.discardBlocks.length, 2);
+    const dismissedBlk = allJson.discardBlocks.find((b) => b.id === block1Id);
+    const completedBlk = allJson.discardBlocks.find((b) => b.id === block2Id);
+    assert.ok(dismissedBlk && dismissedBlk.status === 'dismissed' && dismissedBlk.dismissedAt);
+    assert.ok(dismissedBlk.items.some((it) => it.itemId === 'spec_p2'));
+    assert.ok(completedBlk && completedBlk.status === 'completed');
+    assert.ok(completedBlk.items.some((it) => it.itemId === 'spec_p3'));
+
+    const allTextRes = await run(['feedback', 'list', '--all', '--state', statePath, '--config', configPath]);
+    assert.equal(allTextRes.code, 0);
+    assert.ok(allTextRes.stdout.includes(block1Id));
+    assert.ok(allTextRes.stdout.includes('spec_p2'));
+    assert.ok(allTextRes.stdout.includes('[dismissed]'));
+    assert.ok(allTextRes.stdout.includes(`feedback restore ${block1Id} spec_p2`));
+    assert.ok(allTextRes.stdout.includes(block2Id));
+    assert.ok(allTextRes.stdout.includes('[completed]'));
+    assert.ok(allTextRes.stdout.includes(`feedback restore ${block2Id} spec_p3`));
+
+    // 6. Served UI HTML contract for skip-feedback recovery hint + 409 reconciliation
+    const htmlRes = await httpRequest(port, '/', { method: 'GET' });
+    assert.equal(htmlRes.status, 200);
+    const html = htmlRes.raw;
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    assert.equal(scripts.length, 1);
+    assert.doesNotThrow(() => new Function(scripts[0]), 'Inline UI script must parse cleanly');
+    assert.doesNotMatch(html, /\.innerHTML\b/);
+    assert.ok(
+      html.includes('Skipped feedback for discarded block (undo anytime in Settings → Recent outcomes)'),
+      'Skip feedback toast must hint at Settings → Recent outcomes recovery',
+    );
+    assert.ok(html.includes('reconcileDiscardBlockError'));
+    assert.ok(html.includes('err.status = res.status'));
+    assert.ok(html.includes('err.view = data.view'));
   } finally {
     await srv.close();
   }

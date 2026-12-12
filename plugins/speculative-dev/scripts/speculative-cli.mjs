@@ -51,6 +51,7 @@ import {
   DISCARD_FEEDBACK_REASONS,
   buildViewPayload,
   loadConfig,
+  normalizeDiscardBlocks,
   readJsonSafe,
   readState,
 } from './ledger.mjs';
@@ -445,7 +446,7 @@ function usageText() {
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
     '  validity-check [--force] [--quiet]             Audit active proposals & backlog items for validity',
-    '  feedback [list|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
+    '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
     '                                                 Review auto-discarded blocks, explain why, or restore',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
     '  budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timers',
@@ -933,14 +934,50 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   if (command === 'feedback') {
     const sub = args[0] || 'list';
     if (sub === 'list') {
-      const { view } = getView();
-      const blocks = Array.isArray(view.discardBlocks) ? view.discardBlocks : [];
+      const includeAll = Boolean(flags.all);
+      const { view, state } = getView();
+      let blocks;
+      if (includeAll) {
+        const reasonById = new Map(DISCARD_FEEDBACK_REASONS.map((r) => [r.id, r]));
+        blocks = normalizeDiscardBlocks(state.discardBlocks).map((blk) => {
+          const items = (blk.items || []).map((it) => {
+            const reasonMeta = it.feedbackReasonId ? reasonById.get(it.feedbackReasonId) : null;
+            return {
+              ...it,
+              ...(reasonMeta
+                ? { feedbackLabel: reasonMeta.label, feedbackPolarity: reasonMeta.polarity }
+                : {}),
+            };
+          });
+          const pendingCount = items.filter((it) => !it.feedbackAt && !it.restoredAt).length;
+          const answeredCount = items.filter((it) => Boolean(it.feedbackAt) && !it.restoredAt).length;
+          const restoredCount = items.filter((it) => Boolean(it.restoredAt)).length;
+          const status = blk.dismissedAt
+            ? 'dismissed'
+            : pendingCount === 0
+              ? 'completed'
+              : 'pending';
+          return {
+            ...blk,
+            items,
+            totalCount: items.length,
+            pendingCount,
+            answeredCount,
+            restoredCount,
+            isComplete: pendingCount === 0,
+            status,
+          };
+        });
+      } else {
+        blocks = Array.isArray(view.discardBlocks) ? view.discardBlocks : [];
+      }
       if (!flags.quiet) {
         if (flags.json) {
           out(
             JSON.stringify(
               {
                 ok: true,
+                ...(includeAll ? { includeAll: true } : {}),
                 discardBlocks: blocks,
                 reasons: DISCARD_FEEDBACK_REASONS,
               },
@@ -949,19 +986,37 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             ),
           );
         } else if (blocks.length === 0) {
-          out('No auto-discarded blocks awaiting feedback.');
+          out(
+            includeAll
+              ? 'No auto-discarded blocks recorded.'
+              : 'No auto-discarded blocks awaiting feedback.',
+          );
         } else {
-          const lines = [`Auto-discarded blocks awaiting feedback (${blocks.length}):`];
+          const lines = [
+            includeAll
+              ? `Auto-discarded blocks (${blocks.length}):`
+              : `Auto-discarded blocks awaiting feedback (${blocks.length}):`,
+          ];
           for (const blk of blocks) {
-            lines.push(`  ${blk.id} (${blk.pendingCount}/${blk.totalCount} pending) — ${blk.summary}`);
+            const blkStatus =
+              blk.status || (blk.dismissedAt ? 'dismissed' : blk.pendingCount === 0 ? 'completed' : 'pending');
+            const headerBadge = includeAll
+              ? `[${blkStatus}] (${blk.pendingCount}/${blk.totalCount} pending)`
+              : `(${blk.pendingCount}/${blk.totalCount} pending)`;
+            lines.push(`  ${blk.id} ${headerBadge} — ${blk.summary}`);
             for (const it of blk.items || []) {
               const stateTag = it.restoredAt
                 ? '[restored]'
                 : it.feedbackAt
                   ? `[saved: ${it.feedbackLabel || it.feedbackReasonId}]`
-                  : '[pending]';
+                  : blk.dismissedAt
+                    ? '[dismissed]'
+                    : '[pending]';
               lines.push(`    ${stateTag} ${it.itemId} (${it.kind}${it.repoName ? `, ${it.repoName}` : ''}) ${it.title}`);
               if (it.reason) lines.push(`      Why invalid (${it.category}): ${it.reason}`);
+              if (includeAll && !it.restoredAt) {
+                lines.push(`      Restore: speculative-cli.mjs feedback restore ${blk.id} ${it.itemId}`);
+              }
             }
           }
           lines.push(

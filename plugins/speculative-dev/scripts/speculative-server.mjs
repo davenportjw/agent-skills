@@ -558,8 +558,9 @@ export function createSpeculativeServer(options = {}) {
     if (sseClients.size > 0) broadcast(getFreshView());
 
     const promise = (async () => {
+      let result = null;
       try {
-        const result = await runValidityCheck({
+        result = await runValidityCheck({
           ...runnerOpts,
           workspaceRoot,
           force,
@@ -569,7 +570,6 @@ export function createSpeculativeServer(options = {}) {
             if (sseClients.size > 0 && !closed) broadcast(getFreshView());
           },
         });
-        setScanInFlightTokens(scanKey, 0);
         lastValidityFailedAtMs = 0;
         lastValidityFailedStateMtimeMs = 0;
         const recordedAt = result?.state?.lastValidityCheckAt || new Date().toISOString();
@@ -578,8 +578,6 @@ export function createSpeculativeServer(options = {}) {
         ambientState.lastValidityCheckAt = recordedAt;
         ambientState.lastValiditySummary = `checked=${result.checkedProposals}p+${result.checkedBacklogItems}b discarded=${result.discardedCount} status=${result.status}`;
         log(`[speculative-dev] validity check (${reason}): ${ambientState.lastValiditySummary}`);
-        const view = broadcast(result.view || getFreshView());
-        return { ...result, view };
       } catch (err) {
         lastValidityFailedAtMs = Date.now();
         lastValidityFailedStateMtimeMs = statMtimeMs(statePath);
@@ -587,11 +585,14 @@ export function createSpeculativeServer(options = {}) {
         log(`[speculative-dev] validity check (${reason}) failed: ${err?.message || err}`);
         throw err;
       } finally {
+        activeOpKeys.delete(scanKey);
         setScanInFlightTokens(scanKey, 0);
         validityInFlight = false;
         activeValidityPromise = null;
         ambientState.validityChecking = false;
-        if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+        if (!result && sseClients.size > 0 && !closed) {
+          broadcast(getFreshView());
+        }
         if (pendingAmbientTrigger && !closed) {
           const next = pendingAmbientTrigger;
           pendingAmbientTrigger = null;
@@ -600,6 +601,8 @@ export function createSpeculativeServer(options = {}) {
           });
         }
       }
+      const view = closed ? getFreshView() : broadcast(getFreshView());
+      return { ...result, view };
     })();
 
     activeValidityPromise = promise;
@@ -1637,7 +1640,7 @@ export function createSpeculativeServer(options = {}) {
               : result.code === 'ALREADY_RESTORED' || result.code === 'NOT_RESTORABLE'
                 ? 409
                 : 400;
-          sendJson(res, status, result);
+          sendJson(res, status, status === 409 ? { ...result, view: getFreshView() } : result);
           return;
         }
         const view = broadcast(result.view);
@@ -1674,7 +1677,7 @@ export function createSpeculativeServer(options = {}) {
                 : result.code === 'ITEM_RESTORED' || result.code === 'NO_PENDING_ITEMS'
                   ? 409
                   : 400;
-            sendJson(res, status, result);
+            sendJson(res, status, status === 409 ? { ...result, view: getFreshView() } : result);
             return;
           }
           const view = broadcast(result.view);

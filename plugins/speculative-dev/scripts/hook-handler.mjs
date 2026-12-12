@@ -339,12 +339,7 @@ function shouldSpawnBackgroundValidityCheck(state, config, env, nowMs, options =
   const auth = resolveDecisionsAuth(config.decisions, env, options);
   if (!auth.apiKey) return false;
   const lastValidityMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;
-  const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
-  const effectiveLastMs = Math.max(
-    Number.isFinite(lastValidityMs) ? lastValidityMs : 0,
-    Number.isFinite(lastScanMs) ? lastScanMs : 0,
-  );
-  if (effectiveLastMs > 0 && nowMs - effectiveLastMs < intervalMin * 60_000) {
+  if (Number.isFinite(lastValidityMs) && lastValidityMs > 0 && nowMs - lastValidityMs < intervalMin * 60_000) {
     return false;
   }
   return true;
@@ -569,7 +564,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       } catch {
         spawnedScan = false;
       }
-    } else if (
+    }
+    if (
       !daemonOwnsAmbient &&
       !notifyRes.validityScheduled &&
       options.allowSpawn !== false &&
@@ -696,7 +692,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       } catch {
         spawnedScan = false;
       }
-    } else if (
+    }
+    if (
       !daemonOwnsAmbient &&
       !notifyRes.validityScheduled &&
       options.allowSpawn !== false &&

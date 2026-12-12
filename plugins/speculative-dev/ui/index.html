@@ -3288,12 +3288,30 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+        const err = new Error(data.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        err.code = data.code || '';
+        if (data && data.view) err.view = data.view;
+        err.data = data;
+        throw err;
       }
       if (data && data.view) {
         lastEtag = '';
       }
       return data;
+    }
+
+    function reconcileDiscardBlockError(err) {
+      if (err && err.view) {
+        lastEtag = '';
+        renderView(err.view);
+        return true;
+      }
+      if (err && err.status === 409) {
+        void pollState({ background: false, force: true });
+        return true;
+      }
+      return false;
     }
 
     const SAFE_UI_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/;
@@ -4310,7 +4328,17 @@
             showFeedback(`Saved feedback for ${itemTitle || 'discarded idea'}`);
           }
         } catch (err) {
-          syncErrorUi(err.message || 'Failed to save feedback.');
+          if (err?.status === 409 || err?.view) {
+            if (isBatch) {
+              clearBlockDiscardDrafts(blockId);
+            } else {
+              discardFeedbackDrafts.delete(draftKey);
+            }
+          }
+          const reconciled = reconcileDiscardBlockError(err);
+          if (!reconciled) {
+            syncErrorUi(err.message || 'Failed to save feedback.');
+          }
           showFeedback(err.message || 'Failed to save feedback', true);
           submitBtn.textContent = prevLabel;
           submitBtn.disabled = false;
@@ -4350,8 +4378,12 @@
           );
           clearBlockDiscardDrafts(block.id);
           if (res.view) renderView(res.view);
-          showFeedback('Skipped feedback for discarded block');
+          showFeedback('Skipped feedback for discarded block (undo anytime in Settings → Recent outcomes)');
         } catch (err) {
+          if (err?.status === 409 || err?.view) {
+            clearBlockDiscardDrafts(block.id);
+          }
+          reconcileDiscardBlockError(err);
           showFeedback(err.message || 'Failed to skip feedback', true);
           btnSkip.disabled = false;
         }
@@ -4448,6 +4480,10 @@
               if (res.view) renderView(res.view);
               showFeedback(`Restored ${item.title || item.itemId}`);
             } catch (err) {
+              if (err?.status === 409 || err?.view) {
+                discardFeedbackDrafts.delete(`${block.id}:${item.itemId}`);
+              }
+              reconcileDiscardBlockError(err);
               showFeedback(err.message || 'Failed to restore item', true);
               btnRestore.disabled = false;
             }
@@ -5364,6 +5400,10 @@
             if (res.view) renderView(res.view);
             showFeedback(`Restored ${title || itemId}`);
           } catch (err) {
+            if (err?.status === 409 || err?.view) {
+              discardFeedbackDrafts.delete(`${blockId}:${itemId}`);
+            }
+            reconcileDiscardBlockError(err);
             showFeedback(err.message || 'Failed to restore item', true);
             btn.disabled = false;
           }
