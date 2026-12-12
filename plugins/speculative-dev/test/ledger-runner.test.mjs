@@ -5,8 +5,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { makeCandidate } from '../scripts/harvester.mjs';
+import { harvestCandidates, listLiveGitBranches, makeCandidate } from '../scripts/harvester.mjs';
 import {
+  archiveDeletedBranchProposals,
   buildFeedbackSummary,
   buildViewPayload,
   emptyState,
@@ -2545,4 +2546,61 @@ test('proposedAt stays immutable across rescans while spawning sessions merge an
   assert.equal(collidingProv.sessions.length, 2);
   assert.notEqual(collidingProv.sessions[0].displayId, collidingProv.sessions[1].displayId);
   assert.match(collidingProv.label, /session-alpha-0001.*session-beta-0002/);
+});
+
+test('Stale-proposal auto-archive guard cross-checks live git branches during harvest and retains active/protected proposals', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    const repoName = path.basename(repo);
+    for (const b of ['feat/live-keep', 'feat/deleted-soon']) {
+      execFileSync('git', ['checkout', '-b', b], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '--allow-empty', '-m', `commit on ${b}`], { cwd: repo, stdio: 'ignore' });
+    }
+    execFileSync('git', ['checkout', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['branch', '-D', 'feat/deleted-soon'], { cwd: repo, stdio: 'ignore' });
+
+    const live = listLiveGitBranches(repo);
+    assert.equal(live.has('main'), true);
+    assert.equal(live.has('feat/live-keep'), true);
+    assert.equal(live.has('feat/deleted-soon'), false);
+    assert.equal(listLiveGitBranches(path.join(cfg.dir, 'missing-repo')), null);
+
+    // 1. harvestCandidates cross-checks proposals against live branches without clobbering active/queued items
+    const t0 = new Date('2026-12-11T12:00:00Z');
+    const proposals = [
+      { id: 'spec_live', fingerprint: 'fp-live', status: 'proposed', title: 'Live branch', repoPath: repo, branchContext: 'refs/heads/feat/live-keep' },
+      { id: 'spec_dead', fingerprint: 'fp-dead', status: 'proposed', title: 'Deleted branch', repoPath: repo, branchContext: 'feat/deleted-soon' },
+      { id: 'spec_queued', fingerprint: 'fp-q', status: 'queued', title: 'Queued dead', repoPath: repo, branchContext: 'feat/deleted-soon' },
+      { id: 'spec_adopted', fingerprint: 'fp-ad', status: 'adopted', title: 'Adopted dead', repoPath: repo, branchContext: 'feat/deleted-soon' },
+      { id: 'spec_unreadable', fingerprint: 'fp-miss', status: 'proposed', title: 'Missing repo', repoPath: path.join(cfg.dir, 'missing-repo'), branchContext: 'feat/gone' },
+    ];
+    const staleOut = [];
+    harvestCandidates({ workspaceRoot: repo, transcripts: [], maxCandidates: 4, proposals, staleBranchEntriesOut: staleOut });
+    assert.deepEqual(staleOut.map((e) => e.proposalId), ['spec_dead']);
+
+    // 2. archiveDeletedBranchProposals marks only missing-branch `proposed` items stale and retains active/protected items
+    const guarded = archiveDeletedBranchProposals({ ...emptyState(t0), proposals }, new Map([[path.resolve(repo), live], [path.resolve(cfg.dir, 'missing-repo'), null]]), { now: t0 });
+    assert.deepEqual(guarded.branchArchivedIds, ['spec_dead']);
+    const byId = Object.fromEntries(guarded.state.proposals.map((p) => [p.id, p]));
+    assert.equal(byId.spec_live.status, 'proposed');
+    assert.equal(byId.spec_live.branchContext, 'refs/heads/feat/live-keep');
+    assert.equal(byId.spec_dead.status, 'stale');
+    assert.equal(byId.spec_dead.branchContext, undefined);
+    assert.match(byId.spec_dead.staleReason, /feat\/deleted-soon/);
+    assert.equal(byId.spec_queued.status, 'queued');
+    assert.equal(byId.spec_adopted.status, 'adopted');
+    assert.equal(byId.spec_unreadable.status, 'proposed');
+
+    // 3. runSpeculativeScan enforces deleted-branch guard even when candidates=[] and retains active-branch items
+    writeState({ ...emptyState(t0), proposals: [proposals[0], proposals[1]] }, cfg.statePath);
+    const scan = await runSpeculativeScan({ ...cfg, candidates: [], env: { GEMINI_NO_KEYRING: '1' } });
+    assert.equal(scan.ok, true);
+    assert.equal(scan.staleMarkedCount, 1);
+    assert.deepEqual(scan.view.activeProposals.map((p) => p.id), ['spec_live']);
+    assert.deepEqual(scan.view.staleProposals.map((p) => p.id), ['spec_dead']);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
 });

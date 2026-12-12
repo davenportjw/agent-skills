@@ -12,7 +12,7 @@
  * calibrated scoring by `gemini-decision-1`.
  */
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1214,6 +1214,65 @@ export function extractCandidatesFromTranscript(parsed, repoContext = {}) {
   return results;
 }
 
+export function normalizeBranchContext(branch) {
+  return String(branch || '').trim().replace(/^refs\/heads\//, '');
+}
+
+/**
+ * Lists all live local git branches (`refs/heads/*`) for a repository.
+ * Returns `null` when missing, not a git repo, or unborn so callers fail safe.
+ */
+export function listLiveGitBranches(repoPath) {
+  if (!repoPath || !fs.existsSync(repoPath)) return null;
+  const res = spawnSync('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
+    cwd: repoPath,
+    encoding: 'utf8',
+    timeout: 3000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.error || res.status !== 0) return null;
+  const branches = new Set(String(res.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  return branches.size > 0 ? branches : null;
+}
+
+/**
+ * Cross-checks `proposed` items with `branchContext` against live git branches
+ * and returns stale-archive entries for deleted/merged branches.
+ */
+export function collectMissingBranchStaleEntries(proposals = [], options = {}) {
+  if (!Array.isArray(proposals) || proposals.length === 0) return [];
+  const provided = options.liveBranchesByRepo;
+  const cache = provided instanceof Map ? provided : new Map();
+  const getBranches = (repoPath) => {
+    const key = path.resolve(repoPath);
+    if (cache.has(key)) return cache.get(key);
+    const raw = provided && !(provided instanceof Map) ? provided[repoPath] ?? provided[key] : undefined;
+    const set =
+      raw instanceof Set ? raw
+        : Array.isArray(raw) ? new Set(raw.map(normalizeBranchContext).filter(Boolean))
+          : raw === null ? null : listLiveGitBranches(repoPath);
+    cache.set(key, set);
+    return set;
+  };
+  const staleEntries = [];
+  for (const p of proposals) {
+    if (!p || p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
+    const branchName = normalizeBranchContext(p.branchContext);
+    const live = branchName ? getBranches(p.repoPath) : null;
+    if (live && !live.has(branchName)) {
+      staleEntries.push({
+        proposalId: p.id,
+        branchContext: branchName,
+        repoPath: p.repoPath,
+        reason: `Target branch "${branchName}" was merged or deleted since this proposal was created.`,
+        clearBranch: true,
+        forceBranchGone: true,
+      });
+    }
+  }
+  return staleEntries;
+}
+
 /**
  * End-to-end harvest across tracked/recent sessions and active workspace repo.
  */
@@ -1245,6 +1304,16 @@ export function harvestCandidates(options = {}) {
     if (!repoCache.has(rp)) repoCache.set(rp, inspectRepoContext(rp));
     return repoCache.get(rp);
   };
+  const liveBranchesByRepo =
+    options.liveBranchesByRepo instanceof Map ? options.liveBranchesByRepo : new Map();
+  const getLiveBranches = (rp) => {
+    if (!rp) return null;
+    const resolved = path.resolve(rp);
+    if (!liveBranchesByRepo.has(resolved)) {
+      liveBranchesByRepo.set(resolved, listLiveGitBranches(rp));
+    }
+    return liveBranchesByRepo.get(resolved);
+  };
 
   const candidates = [];
   const seenByFingerprint = new Map();
@@ -1267,6 +1336,12 @@ export function harvestCandidates(options = {}) {
         if (primary) existing.conversationId = primary.id;
       }
       return;
+    }
+    if (c.branchContext && c.repoPath) {
+      const live = getLiveBranches(c.repoPath);
+      if (live && !live.has(normalizeBranchContext(c.branchContext))) {
+        delete c.branchContext;
+      }
     }
     seenByFingerprint.set(c.fingerprint, c);
     candidates.push(c);
@@ -1302,6 +1377,18 @@ export function harvestCandidates(options = {}) {
         addUnique(makeCandidate(todo));
         if (candidates.length >= maxCandidates) break;
       }
+    }
+  }
+
+  if (Array.isArray(options.proposals) && options.proposals.length > 0) {
+    const staleBranchEntries = collectMissingBranchStaleEntries(options.proposals, {
+      liveBranchesByRepo,
+    });
+    if (Array.isArray(options.staleBranchEntriesOut)) {
+      options.staleBranchEntriesOut.push(...staleBranchEntries);
+    }
+    if (typeof options.onStaleBranchProposals === 'function' && staleBranchEntries.length > 0) {
+      options.onStaleBranchProposals(staleBranchEntries);
     }
   }
 

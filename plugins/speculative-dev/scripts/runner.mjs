@@ -45,6 +45,7 @@ import {
   hasUserTurnFast,
   inspectRepoContext,
   isNonBuildableUiShortcut,
+  listLiveGitBranches,
   makeCandidate,
   parseTranscriptFile,
   readNonDefaultGitBranchFast,
@@ -66,6 +67,7 @@ import {
   addTasteMemoryRule,
   applyDistilledTasteRules,
   applySyncedBacklogItems,
+  archiveDeletedBranchProposals,
   buildFeedbackSummary,
   buildViewPayload,
   clearProposalsInState,
@@ -4034,6 +4036,7 @@ export async function runSpeculativeScan(options = {}) {
   let candidates;
   let builtSnapshot = null;
   let discoveredTranscripts = null;
+  const liveBranchesByRepo = new Map();
   const scannedSessionIds = new Set(state.sessions.map((s) => s.conversationId).filter(Boolean));
   const observedSessionsToPersist = new Map();
   const trackObservedSession = (sess) => {
@@ -4070,6 +4073,8 @@ export async function runSpeculativeScan(options = {}) {
       transcripts: options.transcripts,
       excludeFingerprints,
       ignoreRepos: prefs.ignoreRepos,
+      proposals: state.proposals,
+      liveBranchesByRepo,
     });
     for (const c of literalCandidates) {
       if (c?.sourceSessionId) scannedSessionIds.add(c.sourceSessionId);
@@ -4826,7 +4831,7 @@ export async function runSpeculativeScan(options = {}) {
     // Deterministic staleness sweep:
     // 1. Flag harvested transcript `proposed` items that are non-buildable UI links/shortcuts
     //    (never sweeps backlog/manual/ideator items, and honors 24h restore grace).
-    // 2. Flag any `proposed` item whose target branch was merged/deleted.
+    // 2. Cross-check `proposed` items with `branchContext` against live git branches.
     const HARVESTED_SWEEP_SOURCES = new Set(['assistant_next_step', 'assistant_offer', 'conversation']);
     const preStaleProposedIds = new Set(
       state.proposals.filter((p) => p.status === 'proposed').map((p) => p.id),
@@ -4840,21 +4845,23 @@ export async function runSpeculativeScan(options = {}) {
             proposalId: p.id,
             reason: 'Non-buildable UI navigation link or manual action (not a code task).',
           });
-          continue;
-        }
-        if (!p.branchContext || !p.repoPath) continue;
-        if (!fs.existsSync(p.repoPath)) continue;
-        if (!branchExists(p.repoPath, p.branchContext)) {
-          staleEntries.push({
-            proposalId: p.id,
-            reason: `Target branch "${p.branchContext}" was merged or deleted since this proposal was created.`,
-            clearBranch: true,
-            forceBranchGone: true,
-          });
         }
       }
     }
-    const staleRes = markProposalsStale(state, staleEntries, { now });
+    if (options.checkDeletedBranches !== false) {
+      for (const p of state.proposals) {
+        if (p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
+        const resolved = path.resolve(p.repoPath);
+        if (!liveBranchesByRepo.has(resolved)) {
+          liveBranchesByRepo.set(resolved, listLiveGitBranches(p.repoPath));
+        }
+      }
+    }
+    const staleRes = archiveDeletedBranchProposals(
+      state,
+      options.checkDeletedBranches === false ? null : liveBranchesByRepo,
+      { now, extraEntries: staleEntries },
+    );
     state = staleRes.state;
     staleMarkedCount = state.proposals.filter(
       (p) => p.status === 'stale' && (prevProposedIds.has(p.id) || preStaleProposedIds.has(p.id)),

@@ -1518,6 +1518,51 @@ export function markProposalsStale(state, staleEntries = [], options = {}) {
 }
 
 /**
+ * Auto-archive guard for proposals tied to deleted or merged branches.
+ * Cross-checks `proposed` items with `branchContext` against live git branches
+ * (Map/object of repoPath -> Set|Array, or `(repoPath, branch, proposal) => boolean|null`)
+ * and marks missing-branch items stale via `markProposalsStale`.
+ */
+export function archiveDeletedBranchProposals(state, branchCheckOrMap, options = {}) {
+  const proposals = Array.isArray(state?.proposals) ? state.proposals : [];
+  const extraEntries = Array.isArray(options.extraEntries) ? options.extraEntries : [];
+  const branchEntries = [];
+  const norm = (b) => String(b || '').trim().replace(/^refs\/heads\//, '');
+  if (branchCheckOrMap && proposals.length > 0) {
+    const isFn = typeof branchCheckOrMap === 'function';
+    const isMap = branchCheckOrMap instanceof Map;
+    for (const p of proposals) {
+      if (!p || p.status !== 'proposed' || !p.branchContext || !p.repoPath) continue;
+      const branchName = norm(p.branchContext);
+      if (!branchName) continue;
+      const raw = isFn ? null
+        : isMap ? branchCheckOrMap.get(p.repoPath) ?? branchCheckOrMap.get(path.resolve(p.repoPath))
+          : branchCheckOrMap[p.repoPath] ?? branchCheckOrMap[path.resolve(p.repoPath)];
+      const exists = isFn ? branchCheckOrMap(p.repoPath, branchName, p)
+        : raw instanceof Set ? raw.has(branchName)
+          : Array.isArray(raw) ? raw.some((b) => norm(b) === branchName) : null;
+      if (exists === false) {
+        branchEntries.push({
+          proposalId: p.id,
+          reason: `Target branch "${branchName}" was merged or deleted since this proposal was created.`,
+          clearBranch: true,
+          forceBranchGone: true,
+        });
+      }
+    }
+  }
+  const combined = [...extraEntries, ...branchEntries];
+  if (combined.length === 0) return { state, archivedIds: [], branchArchivedIds: [] };
+  const res = markProposalsStale(state, combined, { now: options.now });
+  const branchIds = new Set(branchEntries.map((e) => e.proposalId));
+  return {
+    state: res.state,
+    archivedIds: res.markedIds,
+    branchArchivedIds: res.markedIds.filter((id) => branchIds.has(id)),
+  };
+}
+
+/**
  * Clears all proposals from the inbox ledger (plus dropped-fingerprint and scan-cooldown caches)
  * for fast testing and clean rescans without inflating discard calibration stats or wiping
  * user preferences, taste memory, or watched project backlogs.
