@@ -437,9 +437,10 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /Idea size \(rough scope\)/);
     assert.match(html, /id="size-filter-bar"/);
     assert.match(html, /data-size-filter="XL"/);
-    assert.match(html, /id="branch-filter-bar"/);
-    assert.match(html, /data-branch-filter/);
-    assert.match(html, /branch-group-header/);
+    assert.match(html, /id="repo-filter-bar"/);
+    assert.match(html, /data-repo-filter/);
+    assert.match(html, /repo-group-header/);
+    assert.doesNotMatch(html, /id="branch-filter-bar"/);
     assert.match(html, /card-challenge/);
     assert.match(html, /bold feature/);
     assert.match(html, /Review tax \(0–3\)/);

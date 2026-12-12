@@ -2348,9 +2348,113 @@
       outline-offset: 1px;
     }
 
-    .branch-filter-bar { flex-wrap: wrap; margin-top: 6px; }
-    .branch-group { display: flex; flex-direction: column; gap: 8px; }
-    .branch-group-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px; font-size: 11.5px; font-weight: 600; color: var(--ui-muted); }
+    .repo-filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 8px;
+      margin-top: 8px;
+    }
+
+    .repo-filter-bar[hidden] {
+      display: none;
+    }
+
+    .repo-filter-chips {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    button.repo-filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      min-block-size: 26px;
+      border-radius: 999px;
+      border: 1px solid var(--ui-border);
+      background: transparent;
+      color: var(--ui-muted);
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1.3;
+    }
+
+    button.repo-filter-chip:hover:not(:disabled) {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    button.repo-filter-chip[aria-pressed="true"] {
+      background: var(--ui-chip-focus-bg);
+      color: var(--ui-chip-focus-fg);
+      border-color: var(--ui-chip-focus-border);
+    }
+
+    button.repo-filter-chip[aria-pressed="true"]:hover:not(:disabled) {
+      background: var(--ui-chip-focus-bg);
+      color: var(--ui-chip-focus-fg);
+      filter: brightness(0.97);
+    }
+
+    .repo-filter-count {
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      opacity: 0.78;
+    }
+
+    button.repo-group-toggle {
+      padding: 3px 8px;
+      min-block-size: 26px;
+      font-size: 11.5px;
+      margin-inline-start: auto;
+    }
+
+    button.repo-group-toggle[aria-pressed="true"] {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      border-color: var(--ui-border);
+    }
+
+    @media (forced-colors: active) {
+      button.repo-filter-chip[aria-pressed="true"],
+      button.repo-group-toggle[aria-pressed="true"] {
+        border: 2px solid Highlight;
+      }
+    }
+
+    .repo-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .repo-group + .repo-group {
+      margin-top: 6px;
+    }
+
+    .repo-group-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 2px;
+      border-bottom: 1px solid var(--ui-divider);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .repo-group-count {
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--ui-muted);
+    }
 
     button.compact-btn {
       padding: 3px 9px;
@@ -2578,7 +2682,7 @@
             <button id="btn-clear-proposals" class="danger compact-btn" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
           </div>
         </div>
-        <div id="branch-filter-bar" class="size-filter-bar branch-filter-bar" role="group" aria-label="Filter proposals by branch context" hidden></div>
+        <div id="repo-filter-bar" class="repo-filter-bar" hidden></div>
         <div id="proposals-list" class="list" style="margin-top: 8px;"></div>
       </section>
 
@@ -3036,7 +3140,7 @@
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const proposalsHeading = document.getElementById('proposals-heading');
     const sizeFilterBar = document.getElementById('size-filter-bar');
-    const branchFilterBar = document.getElementById('branch-filter-bar');
+    const repoFilterBar = document.getElementById('repo-filter-bar');
     const btnClearProposals = document.getElementById('btn-clear-proposals');
     const btnClearProposalsSettings = document.getElementById('btn-clear-proposals-settings');
     const settingsProposalsPill = document.getElementById('settings-proposals-pill');
@@ -3181,19 +3285,19 @@
         // ignore
       }
     }
-    let activeBranchFilter = 'ALL';
-    let groupByBranch = false;
+    let activeRepoFilter = 'ALL';
+    let groupByRepo = false;
     try {
-      activeBranchFilter = window.sessionStorage?.getItem('speculative_branch_filter') || 'ALL';
-      groupByBranch = window.sessionStorage?.getItem('speculative_branch_group') === '1';
+      activeRepoFilter = window.sessionStorage?.getItem('speculative_repo_filter') || 'ALL';
+      groupByRepo = window.sessionStorage?.getItem('speculative_repo_group') === '1';
     } catch { /* ignore */ }
-    function setActiveBranchFilter(next) {
-      activeBranchFilter = String(next || '').trim() || 'ALL';
-      try { window.sessionStorage?.setItem('speculative_branch_filter', activeBranchFilter); } catch { /* ignore */ }
+    function setActiveRepoFilter(next) {
+      activeRepoFilter = String(next || '').trim() || 'ALL';
+      try { window.sessionStorage?.setItem('speculative_repo_filter', activeRepoFilter); } catch { /* ignore */ }
     }
-    function setGroupByBranch(next) {
-      groupByBranch = Boolean(next);
-      try { window.sessionStorage?.setItem('speculative_branch_group', groupByBranch ? '1' : '0'); } catch { /* ignore */ }
+    function setGroupByRepo(next) {
+      groupByRepo = Boolean(next);
+      try { window.sessionStorage?.setItem('speculative_repo_group', groupByRepo ? '1' : '0'); } catch { /* ignore */ }
     }
     const openDetailsKeys = new Set();
     try {
@@ -3289,43 +3393,97 @@
       });
     }
 
-    function updateBranchFilterButtons(activeList = []) {
-      if (!branchFilterBar) return;
-      const counts = new Map();
-      for (const p of activeList) {
-        const br = String(p?.branchContext || '').trim();
-        if (br) counts.set(br, (counts.get(br) || 0) + 1);
-      }
-      if (counts.size === 0 && activeBranchFilter === 'ALL') {
-        branchFilterBar.hidden = true;
-        branchFilterBar.replaceChildren();
-        return;
-      }
-      branchFilterBar.hidden = false;
-      const branches = Array.from(counts.keys()).sort((a, b) =>
-        a === 'main' ? -1 : b === 'main' ? 1 : a.localeCompare(b),
-      );
-      if (activeBranchFilter !== 'ALL' && !counts.has(activeBranchFilter)) branches.push(activeBranchFilter);
-      branchFilterBar.replaceChildren(
-        el('button', { type: 'button', className: 'size-filter-btn', 'data-branch-filter': 'ALL', 'aria-pressed': String(activeBranchFilter === 'ALL'), textContent: 'All branches' }),
-        ...branches.map((br) => {
-          const count = counts.get(br) || 0;
-          return el('button', { type: 'button', className: 'size-filter-btn mono', 'data-branch-filter': br, 'aria-pressed': String(activeBranchFilter === br), textContent: count > 0 ? `${br} ${count}` : br, 'aria-label': `Filter branch ${br} (${count})` });
-        }),
-        el('button', { type: 'button', className: 'size-filter-btn', 'data-branch-group': 'toggle', 'aria-pressed': String(groupByBranch), textContent: 'Group', title: 'Group proposals by branch context' }),
-      );
+    function resolveProposalRepo(proposal) {
+      const explicit = String(proposal?.repoName || '').trim();
+      if (explicit) return explicit;
+      const rawPath = String(proposal?.repoPath || '').trim();
+      if (!rawPath) return '';
+      const parts = rawPath.split(/[\\/]/).filter(Boolean);
+      return parts[parts.length - 1] || '';
     }
 
-    if (branchFilterBar) {
-      branchFilterBar.addEventListener('click', (e) => {
-        if (e.target.closest('[data-branch-group]')) {
-          setGroupByBranch(!groupByBranch);
+    function updateRepoFilterButtons(allActive = [], sizeScoped = allActive) {
+      if (!repoFilterBar) return;
+      const allRepos = new Set();
+      for (const p of allActive) {
+        const repo = resolveProposalRepo(p);
+        if (repo) allRepos.add(repo);
+      }
+      if (allRepos.size < 2 && activeRepoFilter === 'ALL') {
+        repoFilterBar.hidden = true;
+        repoFilterBar.replaceChildren();
+        return;
+      }
+      const counts = new Map();
+      for (const p of sizeScoped) {
+        const repo = resolveProposalRepo(p);
+        if (repo) counts.set(repo, (counts.get(repo) || 0) + 1);
+      }
+      repoFilterBar.hidden = false;
+      const repos = Array.from(allRepos).sort((a, b) => a.localeCompare(b));
+      if (activeRepoFilter !== 'ALL' && !allRepos.has(activeRepoFilter)) repos.push(activeRepoFilter);
+
+      const chipGroup = el(
+        'div',
+        { className: 'repo-filter-chips', role: 'group', 'aria-label': 'Filter proposals by repository' },
+        [
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'repo-filter-chip',
+              'data-repo-filter': 'ALL',
+              'aria-pressed': String(activeRepoFilter === 'ALL'),
+              'aria-label': `Show all repositories (${sizeScoped.length})`,
+            },
+            ['All repos'],
+          ),
+          ...repos.map((repo) => {
+            const count = counts.get(repo) || 0;
+            return el(
+              'button',
+              {
+                type: 'button',
+                className: 'repo-filter-chip',
+                'data-repo-filter': repo,
+                'aria-pressed': String(activeRepoFilter === repo),
+                'aria-label': `Filter repository ${repo} (${count})`,
+              },
+              [
+                el('span', { textContent: repo }),
+                el('span', { className: 'repo-filter-count', textContent: String(count) }),
+              ],
+            );
+          }),
+        ],
+      );
+
+      const children = [chipGroup];
+      if (activeRepoFilter === 'ALL' && allRepos.size >= 2) {
+        children.push(
+          el('button', {
+            type: 'button',
+            className: 'ghost-btn repo-group-toggle',
+            'data-repo-group': 'toggle',
+            'aria-pressed': String(groupByRepo),
+            textContent: 'Group by repo',
+            title: 'Group proposals under repository headers',
+          }),
+        );
+      }
+      repoFilterBar.replaceChildren(...children);
+    }
+
+    if (repoFilterBar) {
+      repoFilterBar.addEventListener('click', (e) => {
+        if (e.target.closest('[data-repo-group]')) {
+          setGroupByRepo(!groupByRepo);
           if (currentView) renderView(currentView);
           return;
         }
-        const btn = e.target.closest('[data-branch-filter]');
+        const btn = e.target.closest('[data-repo-filter]');
         if (!btn) return;
-        setActiveBranchFilter(btn.getAttribute('data-branch-filter') || 'ALL');
+        setActiveRepoFilter(btn.getAttribute('data-repo-filter') || 'ALL');
         if (currentView) renderView(currentView);
       });
     }
@@ -5124,17 +5282,25 @@
       const totalTrackedProposals = active.length + staleTotal + resolved.length;
       const canClear = totalTrackedProposals > 0 || droppedRemembered > 0;
 
-      updateSizeFilterButtons(active);
-      updateBranchFilterButtons(active);
-      const filteredActive = active.filter((p) => {
+      const repoScopedActive =
+        activeRepoFilter === 'ALL'
+          ? active
+          : active.filter((p) => resolveProposalRepo(p) === activeRepoFilter);
+      const sizeScopedActive =
+        activeSizeFilter === 'ALL'
+          ? active
+          : active.filter((p) => resolveIdeaSize(p) === activeSizeFilter);
+
+      updateSizeFilterButtons(repoScopedActive);
+      updateRepoFilterButtons(active, sizeScopedActive);
+      const filteredActive = repoScopedActive.filter((p) => {
         if (activeSizeFilter !== 'ALL' && resolveIdeaSize(p) !== activeSizeFilter) return false;
-        if (activeBranchFilter !== 'ALL' && String(p.branchContext || '').trim() !== activeBranchFilter) return false;
         return true;
       });
 
       const filterTags = [];
+      if (activeRepoFilter !== 'ALL') filterTags.push(activeRepoFilter);
       if (activeSizeFilter !== 'ALL') filterTags.push(activeSizeFilter);
-      if (activeBranchFilter !== 'ALL') filterTags.push(activeBranchFilter);
       if (proposalsHeading) {
         proposalsHeading.textContent =
           active.length === 0 || filterTags.length === 0
@@ -5198,7 +5364,7 @@
         });
         showAllBtn.addEventListener('click', () => {
           setActiveSizeFilter('ALL');
-          setActiveBranchFilter('ALL');
+          setActiveRepoFilter('ALL');
           if (currentView) renderView(currentView);
         });
         proposalsList.append(
@@ -5207,19 +5373,26 @@
             showAllBtn,
           ]),
         );
-      } else if (groupByBranch) {
+      } else if (groupByRepo && activeRepoFilter === 'ALL') {
         const groups = new Map();
         for (const p of filteredActive) {
-          const key = String(p.branchContext || '').trim() || 'No branch';
+          const key = resolveProposalRepo(p) || 'Other';
           if (!groups.has(key)) groups.set(key, []);
           groups.get(key).push(p);
         }
-        for (const [branchKey, items] of groups.entries()) {
+        const sortedRepos = Array.from(groups.keys()).sort((a, b) =>
+          a === 'Other' ? 1 : b === 'Other' ? -1 : a.localeCompare(b),
+        );
+        for (const repoKey of sortedRepos) {
+          const items = groups.get(repoKey) || [];
           proposalsList.append(
-            el('div', { className: 'branch-group', 'data-branch-group-name': branchKey }, [
-              el('div', { className: 'branch-group-header' }, [
-                el('span', { className: 'mono', textContent: branchKey }),
-                el('span', { textContent: String(items.length) }),
+            el('div', { className: 'repo-group', 'data-repo-group-name': repoKey }, [
+              el('div', { className: 'repo-group-header' }, [
+                el('span', { textContent: repoKey }),
+                el('span', {
+                  className: 'repo-group-count',
+                  textContent: `${items.length} proposal${items.length === 1 ? '' : 's'}`,
+                }),
               ]),
               ...items.map((p) => renderProposalCard(p, view)),
             ]),
