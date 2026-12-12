@@ -39,8 +39,12 @@ import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
   holdAutoQueuedBuildsForThread,
+  isRepoIgnored,
   isSafeConversationId,
   loadConfig,
+  normalizeBacklogConfig,
+  normalizeBacklogState,
+  normalizePreferences,
   readJsonSafe,
   readState,
   recordSessionObservation,
@@ -238,6 +242,7 @@ function notifySidecarBestEffort(port, timeoutMs = 600, payload = {}) {
             finish({
               notified: res.statusCode === 200,
               scanScheduled: Boolean(parsed?.scanScheduled),
+              validityScheduled: Boolean(parsed?.validityScheduled),
               ambientListening: parsed?.ambientListening !== false,
             });
           });
@@ -303,6 +308,48 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   return true;
 }
 
+function hasPendingValidityAuditItems(state, config) {
+  const prefs = normalizePreferences(config?.preferences || {});
+  if (
+    (Array.isArray(state?.proposals) ? state.proposals : []).some(
+      (p) => p && p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+    )
+  ) {
+    return true;
+  }
+  const backlogCfg = normalizeBacklogConfig(config?.backlog || {});
+  const backlogState = normalizeBacklogState(state?.backlog);
+  for (const reg of backlogCfg.registeredRepos) {
+    if (isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) continue;
+    const stored = backlogState.repos[reg.path];
+    if (!stored || !Array.isArray(stored.items)) continue;
+    if (stored.items.some((it) => it && (it.status === 'todo' || it.status === 'in_progress'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shouldSpawnBackgroundValidityCheck(state, config, env, nowMs, options = {}) {
+  if (config.harvester?.validityCheckEnabled === false) return false;
+  const rawMin = Number(config.harvester?.validityCheckMinutes ?? 10);
+  const intervalMin = Number.isFinite(rawMin) ? Math.max(0, Math.min(180, Math.round(rawMin))) : 10;
+  if (intervalMin <= 0) return false;
+  if (!hasPendingValidityAuditItems(state, config)) return false;
+  const auth = resolveDecisionsAuth(config.decisions, env, options);
+  if (!auth.apiKey) return false;
+  const lastValidityMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;
+  const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
+  const effectiveLastMs = Math.max(
+    Number.isFinite(lastValidityMs) ? lastValidityMs : 0,
+    Number.isFinite(lastScanMs) ? lastScanMs : 0,
+  );
+  if (effectiveLastMs > 0 && nowMs - effectiveLastMs < intervalMin * 60_000) {
+    return false;
+  }
+  return true;
+}
+
 export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}) {
   const env = options.env || process.env;
   const statePath = options.statePath || DEFAULT_STATE_PATH;
@@ -327,6 +374,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const readyBranches = state.proposals.filter((p) => p.status === 'ready_branch').length;
     const queued = state.proposals.filter((p) => p.status === 'queued').length;
     const proposed = state.proposals.filter((p) => p.status === 'proposed').length;
+    const pendingFeedbackItems = (Array.isArray(state.discardBlocks) ? state.discardBlocks : []).reduce(
+      (sum, blk) => {
+        if (!blk || blk.dismissedAt || !Array.isArray(blk.items)) return sum;
+        return sum + blk.items.filter((it) => it && !it.feedbackAt && !it.restoredAt).length;
+      },
+      0,
+    );
     const authOpts = {};
     if (typeof options.readKeychainImpl === 'function') {
       authOpts.readKeychainImpl = options.readKeychainImpl;
@@ -352,7 +406,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
     }
 
-    if (readyBranches === 0 && queued === 0 && proposed === 0) {
+    if (readyBranches === 0 && queued === 0 && proposed === 0 && pendingFeedbackItems === 0) {
       if (!showOnboardingNotice) {
         return { stdout: {}, spawnedScan: false };
       }
@@ -381,6 +435,11 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     }
     if (proposed > 0) {
       parts.push(`${proposed} ${proposed === 1 ? 'proposal' : 'proposals'}`);
+    }
+    if (pendingFeedbackItems > 0) {
+      parts.push(
+        `${pendingFeedbackItems} discarded ${pendingFeedbackItems === 1 ? 'idea' : 'ideas'} awaiting feedback`,
+      );
     }
     const onboardingSuffix = showOnboardingNotice
       ? ' Connect a Gemini API key via `/speculate` to enable scoring.'
@@ -458,7 +517,15 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
     }
 
-    let notifyRes = { notified: false, scanScheduled: false, ambientListening: false };
+    let notifyRes = {
+      notified: false,
+      scanScheduled: false,
+      validityScheduled: false,
+      ambientListening: false,
+    };
+    const validityEnabledForHook =
+      config.harvester?.validityCheckEnabled !== false &&
+      Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
       notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
@@ -468,11 +535,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         transcriptPath: info.transcriptPath,
         active: true,
         triggerScan: config.harvester?.autoScanWhileActive !== false,
+        triggerValidityCheck: validityEnabledForHook,
       });
     }
 
     const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
     let spawnedScan = false;
+    let spawnedValidityCheck = false;
     if (
       !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
@@ -500,12 +569,38 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       } catch {
         spawnedScan = false;
       }
+    } else if (
+      !daemonOwnsAmbient &&
+      !notifyRes.validityScheduled &&
+      options.allowSpawn !== false &&
+      shouldSpawnBackgroundValidityCheck(nextState, config, env, now.getTime(), {
+        readKeychainImpl: options.readKeychainImpl,
+      })
+    ) {
+      const spawnFn = options.spawnFn || spawn;
+      const args = [CLI_SCRIPT, 'validity-check', '--quiet'];
+      if (options.statePath) args.push('--state', options.statePath);
+      if (options.userConfigPath) args.push('--config', options.userConfigPath);
+      try {
+        const child = spawnFn(process.execPath, args, {
+          detached: true,
+          stdio: 'ignore',
+          env,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+        spawnedValidityCheck = true;
+      } catch {
+        spawnedValidityCheck = false;
+      }
     }
 
     return {
       stdout: {},
       spawnedScan,
+      spawnedValidityCheck,
       daemonScanScheduled: notifyRes.scanScheduled,
+      daemonValidityScheduled: Boolean(notifyRes.validityScheduled),
       heldQueuedIds,
     };
   }
@@ -547,7 +642,15 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       writeState(nextState, statePath);
     }
 
-    let notifyRes = { notified: false, scanScheduled: false, ambientListening: false };
+    let notifyRes = {
+      notified: false,
+      scanScheduled: false,
+      validityScheduled: false,
+      ambientListening: false,
+    };
+    const validityEnabledForHook =
+      config.harvester?.validityCheckEnabled !== false &&
+      Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
       notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
@@ -557,6 +660,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         transcriptPath: info.transcriptPath,
         active: stillActive,
         triggerScan: Boolean(config.harvester?.autoScanOnStop),
+        triggerValidityCheck: validityEnabledForHook,
       });
     }
 
@@ -565,6 +669,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     // that would bypass the timer.
     const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
     let spawnedScan = false;
+    let spawnedValidityCheck = false;
     if (
       !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
@@ -591,12 +696,38 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       } catch {
         spawnedScan = false;
       }
+    } else if (
+      !daemonOwnsAmbient &&
+      !notifyRes.validityScheduled &&
+      options.allowSpawn !== false &&
+      shouldSpawnBackgroundValidityCheck(nextState, config, env, now.getTime(), {
+        readKeychainImpl: options.readKeychainImpl,
+      })
+    ) {
+      const spawnFn = options.spawnFn || spawn;
+      const args = [CLI_SCRIPT, 'validity-check', '--quiet'];
+      if (options.statePath) args.push('--state', options.statePath);
+      if (options.userConfigPath) args.push('--config', options.userConfigPath);
+      try {
+        const child = spawnFn(process.execPath, args, {
+          detached: true,
+          stdio: 'ignore',
+          env,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+        spawnedValidityCheck = true;
+      } catch {
+        spawnedValidityCheck = false;
+      }
     }
 
     return {
       stdout: { decision: 'allow' },
       spawnedScan,
+      spawnedValidityCheck,
       daemonScanScheduled: notifyRes.scanScheduled,
+      daemonValidityScheduled: Boolean(notifyRes.validityScheduled),
     };
   }
 

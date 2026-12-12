@@ -48,6 +48,7 @@ import {
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
+  DISCARD_FEEDBACK_REASONS,
   buildViewPayload,
   loadConfig,
   readJsonSafe,
@@ -61,6 +62,7 @@ import {
   discardProposal,
   discoverBacklogRepos,
   dismissAllStaleProposals,
+  dismissDiscardBlock,
   drainBuildQueue,
   enqueueSpeculativeBuild,
   flushWorktreeForProposal,
@@ -72,9 +74,12 @@ import {
   refreshTasteMemory,
   registerBacklogRepo,
   removeBacklogItem,
+  restoreDiscardBlockItem,
   restoreProposal,
   runSpeculativeScan,
+  runValidityCheck,
   setSpeculativeMode,
+  submitDiscardBlockFeedback,
   syncRepoBacklog,
   unqueueSpeculativeBuild,
   unregisterBacklogRepo,
@@ -107,6 +112,7 @@ export function parseArgs(argv = []) {
         'skip',
         'verify',
         'group-by-branch',
+        'all',
         'help',
       ].includes(key)
     ) {
@@ -208,6 +214,7 @@ export function filterViewByBranch(view, branchName = '') {
     activeProposals,
     staleProposals,
     counts: {
+      ...(view.counts || {}),
       readyBranches: activeProposals.filter((p) => p.status === 'ready_branch').length,
       building: activeProposals.filter((p) => p.status === 'building').length,
       queued: activeProposals.filter((p) => p.status === 'queued').length,
@@ -232,8 +239,8 @@ function printStatus(view, { groupByBranch = false } = {}) {
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
-    `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
+    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, max diff ${b.maxDiffLines} lines`,
+    `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale${(view.counts.pendingFeedbackItems ?? 0) > 0 ? `, ${view.counts.pendingFeedbackItems} awaiting feedback` : ''}`,
   ];
   if (queuedCount > 0 && view.buildQueue?.waitingReason) {
     lines.push(`Build queue: ${view.buildQueue.waitingReason}`);
@@ -314,6 +321,19 @@ function printStatus(view, { groupByBranch = false } = {}) {
       }
       if (p.staleReason) {
         lines.push(`    Why stale: ${p.staleReason}`);
+      }
+    }
+  }
+  if (Array.isArray(view.discardBlocks) && view.discardBlocks.length > 0) {
+    lines.push('');
+    lines.push('Auto-discarded ideas awaiting feedback:');
+    for (const blk of view.discardBlocks) {
+      lines.push(`  ${blk.id} (${blk.pendingCount} pending of ${blk.totalCount}) — ${blk.summary}`);
+      for (const it of blk.items || []) {
+        if (it.feedbackAt || it.restoredAt) continue;
+        const repoTag = it.repoName ? ` [${it.repoName}]` : '';
+        lines.push(`    - ${it.itemId} [${it.kind}]${repoTag} ${it.title}`);
+        if (it.reason) lines.push(`      Why invalid (${it.category}): ${it.reason}`);
       }
     }
   }
@@ -424,9 +444,12 @@ function usageText() {
     '                                                 Save Gemini API key to OS Keychain (TTY or stdin)',
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
+    '  validity-check [--force] [--quiet]             Audit active proposals & backlog items for validity',
+    '  feedback [list|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
+    '                                                 Review auto-discarded blocks, explain why, or restore',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
-    '  budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timer',
-    '         [--decisions N] [--ideator N] [--tokens N] [--max-diff N] [--interval M] [--thread-quiet M] [--no-drain]',
+    '  budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timers',
+    '         [--decisions N] [--ideator N] [--tokens N] [--max-diff N] [--interval M] [--validity-interval M] [--thread-quiet M] [--no-drain]',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
@@ -472,6 +495,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     userConfigPath,
     env,
     fetchImpl: io.fetchImpl,
+    ideatorFetchImpl: io.ideatorFetchImpl,
     readKeychainImpl: io.readKeychainImpl,
   };
 
@@ -815,6 +839,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
     if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
+    if (flags['validity-interval'] !== undefined) patch.validityCheckMinutes = flags['validity-interval'];
     if (flags['thread-quiet'] !== undefined) patch.threadQuietMinutes = flags['thread-quiet'];
     if (flags.model !== undefined) patch.builderModel = flags.model;
 
@@ -825,7 +850,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Interval: ${b.scanCooldownMinutes ?? 15}m | Max diff: ${b.maxDiffLines} lines`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -853,7 +878,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount }, null, 2)
-            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, builds=${latestBudget.buildsCap}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, tokens=${latestBudget.tokensCap}, interval=${latestBudget.scanCooldownMinutes}m, maxDiffLines=${latestBudget.maxDiffLines}${drainNote}`,
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, builds=${latestBudget.buildsCap}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, tokens=${latestBudget.tokensCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, maxDiffLines=${latestBudget.maxDiffLines}${drainNote}`,
         );
       }
       return 0;
@@ -861,6 +886,181 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut(err?.message || String(err));
       return 1;
     }
+  }
+
+  if (command === 'validity-check') {
+    const res = await runValidityCheck({
+      ...runnerOpts,
+      force: Boolean(flags.force),
+      trigger: 'cli',
+    });
+    if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: res.ok,
+                checkedProposals: res.checkedProposals,
+                checkedBacklogItems: res.checkedBacklogItems,
+                discardedCount: res.discardedCount,
+                block: res.block,
+                status: res.status,
+                skippedReason: res.skippedReason || '',
+                error: res.error || '',
+                view: res.view,
+              },
+              null,
+              2,
+            )
+          : [
+              `Validity check (${res.status}): checked ${res.checkedProposals} proposal${res.checkedProposals === 1 ? '' : 's'}, ${res.checkedBacklogItems} backlog item${res.checkedBacklogItems === 1 ? '' : 's'}; discarded ${res.discardedCount}.`,
+              ...(res.block
+                ? [
+                    `Created discard block ${res.block.id}: ${res.block.summary}`,
+                    ...res.block.items.map(
+                      (it) => `  - ${it.itemId} [${it.kind}] ${it.title} (${it.category}: ${it.reason})`,
+                    ),
+                  ]
+                : []),
+              ...(res.error ? [`Notice: ${res.error}`] : []),
+            ].join('\n'),
+      );
+    }
+    return res.ok ? 0 : 1;
+  }
+
+  if (command === 'feedback') {
+    const sub = args[0] || 'list';
+    if (sub === 'list') {
+      const { view } = getView();
+      const blocks = Array.isArray(view.discardBlocks) ? view.discardBlocks : [];
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(
+            JSON.stringify(
+              {
+                ok: true,
+                discardBlocks: blocks,
+                reasons: DISCARD_FEEDBACK_REASONS,
+              },
+              null,
+              2,
+            ),
+          );
+        } else if (blocks.length === 0) {
+          out('No auto-discarded blocks awaiting feedback.');
+        } else {
+          const lines = [`Auto-discarded blocks awaiting feedback (${blocks.length}):`];
+          for (const blk of blocks) {
+            lines.push(`  ${blk.id} (${blk.pendingCount}/${blk.totalCount} pending) — ${blk.summary}`);
+            for (const it of blk.items || []) {
+              const stateTag = it.restoredAt
+                ? '[restored]'
+                : it.feedbackAt
+                  ? `[saved: ${it.feedbackLabel || it.feedbackReasonId}]`
+                  : '[pending]';
+              lines.push(`    ${stateTag} ${it.itemId} (${it.kind}${it.repoName ? `, ${it.repoName}` : ''}) ${it.title}`);
+              if (it.reason) lines.push(`      Why invalid (${it.category}): ${it.reason}`);
+            }
+          }
+          lines.push(
+            `Reasons: ${DISCARD_FEEDBACK_REASONS.map((r) => `${r.id} (${r.label})`).join(', ')}`,
+          );
+          out(lines.join('\n'));
+        }
+      }
+      return 0;
+    }
+    if (sub === 'submit') {
+      const blockId = args[1];
+      const reasonId = typeof flags.reason === 'string' ? flags.reason.trim() : '';
+      const note = typeof flags.note === 'string' ? flags.note : '';
+      const itemId = typeof flags.item === 'string' ? flags.item.trim() : '';
+      const applyToAll = Boolean(flags.all);
+      if (!blockId || !reasonId || (!applyToAll && !itemId)) {
+        errOut(
+          'Usage: speculative-cli.mjs feedback submit <blockId> (--item <itemId> | --all) --reason <reasonId> [--note "..."]',
+        );
+        return 1;
+      }
+      const payload = applyToAll
+        ? { applyToAll: true, reasonId, note }
+        : { itemId, reasonId, note };
+      const res = await submitDiscardBlockFeedback(blockId, payload, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                { ok: true, block: res.block, updatedItems: res.updatedItems },
+                null,
+                2,
+              )
+            : `Saved feedback (${reasonId}) for ${res.updatedItems.length} item${res.updatedItems.length === 1 ? '' : 's'} in ${blockId}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'restore') {
+      const blockId = args[1];
+      const itemId = args[2];
+      if (!blockId || !itemId) {
+        errOut('Usage: speculative-cli.mjs feedback restore <blockId> <itemId>');
+        return 1;
+      }
+      const res = await restoreDiscardBlockItem(blockId, itemId, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  block: res.block,
+                  item: res.item,
+                  proposal: res.proposal,
+                  backlogItem: res.backlogItem,
+                },
+                null,
+                2,
+              )
+            : `Restored ${itemId} from ${blockId}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'dismiss') {
+      const blockId = args[1];
+      if (!blockId) {
+        errOut('Usage: speculative-cli.mjs feedback dismiss <blockId>');
+        return 1;
+      }
+      const res = await dismissDiscardBlock(blockId, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, block: res.block }, null, 2)
+            : `Dismissed discard block ${blockId}.`,
+        );
+      }
+      return 0;
+    }
+    errOut(`Unknown feedback subcommand "${sub}". Expected: list, submit, restore, or dismiss.`);
+    return 1;
   }
 
   if (command === 'scan') {

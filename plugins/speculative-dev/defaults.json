@@ -46,7 +46,9 @@
     "threadQuietMinutes": 5,
     "activeThreadStaleMinutes": 10,
     "ambientEnabled": true,
-    "ambientPollIntervalMs": 20000
+    "ambientPollIntervalMs": 20000,
+    "validityCheckEnabled": true,
+    "validityCheckMinutes": 10
   },
   "preferences": {
     "configured": false,
