@@ -17,7 +17,7 @@
     "runtime": "agy",
     "model": "gemini-4-hydrogen",
     "thinkingLevel": "medium",
-    "timeoutMs": 60000,
+    "timeoutMs": 90000,
     "maxIdeasPerScan": 4,
     "maxSessionsContext": 8
   },

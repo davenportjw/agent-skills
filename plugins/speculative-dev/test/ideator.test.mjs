@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -1080,7 +1082,7 @@ test('buildAgyChildEnv strips Gemini API keys and sets all headless anti-recursi
 });
 
 test('resolveAgyModelSlug, resolveAgyBinary precedence, buildAgyPromptText, and parseAgyEnvelope', () => {
-  assert.equal(DEFAULT_IDEATOR_TIMEOUT_MS, 60000);
+  assert.equal(DEFAULT_IDEATOR_TIMEOUT_MS, 90000);
   // Model slug mapping
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'low'), 'gemini-4-hydrogen-low');
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'medium'), 'gemini-4-hydrogen-medium');
@@ -1279,5 +1281,135 @@ test('static invariant: only decisions-client.mjs references Interactions API or
       false,
       `${file} must not reference x-goog-api-key`,
     );
+  }
+});
+
+test('real spawn path strips Gemini API keys, passes schema file, awaits conversations clean, and removes leftover CLI brain dir before resolving', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-agy-spawn-'));
+  const fakeHome = path.join(tmpRoot, 'home');
+  const fakeBin = path.join(tmpRoot, 'fake-agy');
+  const logFile = path.join(tmpRoot, 'calls.jsonl');
+  const convId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  // Fake agy executable written in Node (no shell quoting issues)
+  const script = [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    `const logFile = ${JSON.stringify(logFile)};`,
+    `const convId = ${JSON.stringify(convId)};`,
+    'const args = process.argv.slice(2);',
+    'const record = {',
+    '  args,',
+    '  hasGeminiKey: "GEMINI_API_KEY" in process.env,',
+    '  hasGoogleKey: "GOOGLE_API_KEY" in process.env,',
+    '  hasSpecKey: "SPECULATIVE_DEV_API_KEY" in process.env,',
+    '  agyHeadless: process.env.AGY_HEADLESS,',
+    '  specDisable: process.env.SPECULATIVE_DEV_DISABLE,',
+    '};',
+    'const schemaIdx = args.indexOf("--json-schema");',
+    'if (schemaIdx >= 0 && args[schemaIdx + 1]) {',
+    '  record.schemaExists = fs.existsSync(args[schemaIdx + 1]);',
+    '}',
+    'fs.appendFileSync(logFile, JSON.stringify(record) + "\\n");',
+    'if (args[0] === "conversations" && args[1] === "clean") {',
+    '  // Intentionally leave brain/<convId> behind to mirror real agy conversations clean behavior',
+    '  setTimeout(() => process.exit(0), 50);',
+    '} else {',
+    '  const brainDir = path.join(process.env.HOME, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");',
+    '  fs.mkdirSync(brainDir, { recursive: true });',
+    '  fs.writeFileSync(path.join(brainDir, "transcript.jsonl"), "stub\\n");',
+    '  console.log("Booting headless session...");',
+    '  console.log(JSON.stringify({',
+    '    conversation_id: convId,',
+    '    status: "SUCCESS",',
+    '    model: "gemini-4-hydrogen-low",',
+    '    structured_output: { invalidItems: [] },',
+    '    usage: { input_tokens: 500, cache_read_tokens: 120, output_tokens: 30 },',
+    '  }));',
+    '}',
+  ].join('\n');
+  fs.writeFileSync(fakeBin, script, { mode: 0o755 });
+
+  try {
+    const res = await evaluateBacklogValidity(
+      {
+        proposals: [
+          {
+            id: 'spec_spawn_1',
+            title: 'Test real spawn cleanup',
+            repoName: 'repo-alpha',
+            repoPath: '/tmp/repo-alpha',
+            status: 'proposed',
+          },
+        ],
+        backlogItems: [],
+      },
+      {
+        env: {
+          PATH: process.env.PATH,
+          HOME: fakeHome,
+          SPECULATIVE_DEV_AGY_BIN: fakeBin,
+          GEMINI_API_KEY: 'AIzaSyMustBeStripped12345678901234',
+          GOOGLE_API_KEY: 'AIzaSyMustBeStripped23456789012345',
+          SPECULATIVE_DEV_API_KEY: 'AIzaSyMustBeStripped34567890123456',
+          GEMINI_NO_KEYRING: '1',
+        },
+      },
+    );
+
+    // Immediately upon resolution (zero extra wait, as in one-shot CLI process.exit):
+    assert.equal(res.ok, true);
+    assert.equal(res.usage.inputTokens, 380);
+    assert.equal(res.usage.outputTokens, 30);
+
+    const leakedBrainDir = path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', convId);
+    assert.equal(
+      fs.existsSync(leakedBrainDir),
+      false,
+      'Leftover CLI brain dir must be removed BEFORE evaluateBacklogValidity resolves',
+    );
+
+    const calls = fs
+      .readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(calls.length, 2, 'Expected 1 --print call followed by 1 awaited conversations clean call');
+    assert.equal(calls[0].hasGeminiKey, false);
+    assert.equal(calls[0].hasGoogleKey, false);
+    assert.equal(calls[0].hasSpecKey, false);
+    assert.equal(calls[0].agyHeadless, '1');
+    assert.equal(calls[0].specDisable, '1');
+    assert.equal(calls[0].schemaExists, true);
+    assert.deepEqual(calls[1].args, ['conversations', 'clean', '--yes', convId]);
+    assert.equal(calls[1].hasGeminiKey, false);
+
+    // Also verify standalone top-level-await ESM process settles cleanly (never exits 13) and cleans brain dir before exit
+    const ideatorUrl = new URL('../scripts/ideator.mjs', import.meta.url).href;
+    const standaloneOut = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { evaluateBacklogValidity } from ${JSON.stringify(ideatorUrl)};` +
+          `const r = await evaluateBacklogValidity({ proposals: [{ id: "spec_tla", title: "TLA check", repoName: "r", repoPath: "/tmp/r", status: "proposed" }], backlogItems: [] });` +
+          `console.log(JSON.stringify({ ok: r.ok, status: r.status }));`,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH,
+          HOME: fakeHome,
+          SPECULATIVE_DEV_AGY_BIN: fakeBin,
+          GEMINI_NO_KEYRING: '1',
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.deepEqual(JSON.parse(standaloneOut.trim()), { ok: true, status: 'ok' });
+    assert.equal(fs.existsSync(leakedBrainDir), false, 'Standalone top-level-await exit must leave zero CLI brain dirs');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

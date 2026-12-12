@@ -46,7 +46,7 @@ const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label])
 
 export const DEFAULT_IDEATOR_RUNTIME = 'agy';
 export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
-export const DEFAULT_IDEATOR_TIMEOUT_MS = 60000;
+export const DEFAULT_IDEATOR_TIMEOUT_MS = 90000;
 export const INTERNAL_LLM_MARKER = '[speculative-dev:internal-llm]';
 export const IDEATOR_PROMPT_VERSION = 'v3-whats-new-notes';
 const MAX_AGY_PROMPT_CHARS = 200000;
@@ -493,7 +493,7 @@ function extractStructuredPayload(body, label) {
   return { parsed, rawText: rawText.trim() };
 }
 
-function cleanupEphemeralAgyConversation(agyBin, conversationId, childEnv) {
+async function cleanupEphemeralAgyConversation(agyBin, conversationId, childEnv) {
   const convId = String(conversationId || '').trim();
   if (!agyBin || !convId || !SAFE_CONVERSATION_ID_RE.test(convId)) return;
   const removeLeftoverCliBrainDir = () => {
@@ -512,29 +512,34 @@ function cleanupEphemeralAgyConversation(agyBin, conversationId, childEnv) {
     }
   };
   try {
-    const cleaner = spawn(agyBin, ['conversations', 'clean', '--yes', convId], {
-      cwd: os.tmpdir(),
-      env: childEnv,
-      stdio: 'ignore',
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        resolve();
+      };
+      const cleaner = spawn(agyBin, ['conversations', 'clean', '--yes', convId], {
+        cwd: os.tmpdir(),
+        env: childEnv,
+        stdio: 'ignore',
+      });
+      const killTimer = setTimeout(() => {
+        try {
+          cleaner.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        done();
+      }, 4000);
+      killTimer.unref?.();
+      cleaner.on('close', done);
+      cleaner.on('error', done);
     });
-    const killTimer = setTimeout(() => {
-      try {
-        cleaner.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }, 8000);
-    killTimer.unref?.();
-    cleaner.on('close', () => {
-      clearTimeout(killTimer);
-      removeLeftoverCliBrainDir();
-    });
-    cleaner.on('error', () => {
-      clearTimeout(killTimer);
-      removeLeftoverCliBrainDir();
-    });
-    cleaner.unref?.();
   } catch {
+    // best-effort cleanup
+  } finally {
     removeLeftoverCliBrainDir();
   }
 }
@@ -563,7 +568,8 @@ async function runAgyStructuredPrompt({
   const estimatedInputTokens = estimateTokensFromText(promptText);
   const childEnv = buildAgyChildEnv(env);
   const effectiveTimeoutMs = Math.max(1000, Number(timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS);
-  const timeoutSec = Math.max(5, Math.ceil(effectiveTimeoutMs / 1000));
+  const rawTimeoutSec = Math.max(5, Math.ceil(effectiveTimeoutMs / 1000));
+  const timeoutSec = effectiveTimeoutMs >= 10000 ? Math.max(5, rawTimeoutSec - 2) : rawTimeoutSec;
   const started = Date.now();
 
   if (typeof options.agyExecImpl === 'function') {
@@ -803,7 +809,7 @@ async function runAgyStructuredPrompt({
       try {
         const partial = parseAgyEnvelope(execResult.stdout);
         if (partial?.conversation_id) {
-          cleanupEphemeralAgyConversation(agyBin, partial.conversation_id, childEnv);
+          await cleanupEphemeralAgyConversation(agyBin, partial.conversation_id, childEnv);
         }
       } catch {
         // ignore partial parse failure
@@ -827,7 +833,7 @@ async function runAgyStructuredPrompt({
     }
 
     if (envelope?.conversation_id) {
-      cleanupEphemeralAgyConversation(agyBin, envelope.conversation_id, childEnv);
+      await cleanupEphemeralAgyConversation(agyBin, envelope.conversation_id, childEnv);
     }
 
     if (execResult.exitCode !== 0) {
