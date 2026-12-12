@@ -266,6 +266,32 @@ test('In-flight builds sync real transcript tokens monotonically (excluding cach
     assert.equal(again.changed, false);
     assert.equal(again.delta, 0);
 
+    // Rebuilt session with prior accumulated tokensUsed still counts new session delta accurately
+    const rebuiltState = {
+      ...pollRunning.state,
+      proposals: pollRunning.state.proposals.map((p) =>
+        p.id === 'spec_tok00001'
+          ? {
+              ...p,
+              build: {
+                ...p.build,
+                conversationId: 'builder-rebuilt-session-2',
+                promptTokensEstimate: 200,
+                sessionTokensUsed: 200,
+                tokensUsed: 3400, // 3200 from prior run + 200 prompt for rebuild
+              },
+            }
+          : p,
+      ),
+    };
+    const rebuiltSync = syncBuildTranscriptTokens(rebuiltState, 'spec_tok00001', {
+      readConversationTokens: () => ({ inputTokens: 600, outputTokens: 200, cacheReadTokens: 0 }),
+    });
+    assert.equal(rebuiltSync.changed, true);
+    assert.equal(rebuiltSync.delta, 600, 'Should add 800 - 200 new session delta even when cumulative tokensUsed is 3400');
+    assert.equal(rebuiltSync.proposal.build.sessionTokensUsed, 800);
+    assert.equal(rebuiltSync.proposal.build.tokensUsed, 4000);
+
     // Builder finishes with additional 500 tokens -> pollActiveBuildsAndDrain MUST still auto-verify even past cap!
     fs.appendFileSync(
       path.join(logsDir, 'transcript.jsonl'),
@@ -431,6 +457,9 @@ test('Overflow drop vs queue_next_day policies, auto-queue cleanup preserving ma
     assert.equal(pollDay2.drained[0].proposal.id, 'spec_tok00001');
     const p2Day2 = pollDay2.state.proposals.find((p) => p.id === 'spec_tok00002');
     assert.equal(p2Day2.status, 'queued', 'maxConcurrentBuilds=1 holds second item until slot opens');
+    assert.equal(p2Day2.queue.forNextDay, false, 'Stale forNextDay flag clears after local date rollover');
+    const p2ViewItem = pollDay2.view.buildQueue.items.find((x) => x.id === 'spec_tok00002');
+    assert.equal(p2ViewItem.forNextDay, false);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });

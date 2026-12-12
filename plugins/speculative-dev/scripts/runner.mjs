@@ -2343,6 +2343,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
         handoffCommand,
         launchedAt: nowIso,
         promptTokensEstimate: approxBuildPromptTokens,
+        sessionTokensUsed: approxBuildPromptTokens,
         tokensUsed: Number(proposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
       },
     };
@@ -3048,9 +3049,14 @@ export function syncBuildTranscriptTokens(state, proposalId, options = {}) {
   if (!usage) return { state, changed: false, delta: 0, proposal };
 
   const prevAccounted = Math.max(0, Math.round(Number(build.tokensUsed || 0)));
+  const prevSessionAccounted = Math.max(
+    0,
+    Math.round(Number(build.sessionTokensUsed ?? build.tokensUsed ?? 0)),
+  );
   const promptBaseline = Math.max(0, Math.round(Number(build.promptTokensEstimate || 0)));
-  const nextBuildTokens = Math.max(prevAccounted, promptBaseline, usage.totalTokens);
-  const delta = Math.max(0, nextBuildTokens - prevAccounted);
+  const nextSessionTokens = Math.max(prevSessionAccounted, promptBaseline, usage.totalTokens);
+  const delta = Math.max(0, nextSessionTokens - prevSessionAccounted);
+  const nextBuildTokens = prevAccounted + delta;
 
   const prevInput = Number(build.transcriptInputTokens ?? -1);
   const prevOutput = Number(build.transcriptOutputTokens ?? -1);
@@ -3069,6 +3075,7 @@ export function syncBuildTranscriptTokens(state, proposalId, options = {}) {
     ...proposal,
     build: {
       ...build,
+      sessionTokensUsed: nextSessionTokens,
       tokensUsed: nextBuildTokens,
       transcriptInputTokens: usage.inputTokens,
       transcriptOutputTokens: usage.outputTokens,

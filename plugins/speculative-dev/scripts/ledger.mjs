@@ -734,9 +734,18 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
   const parsed = readJsonSafe(statePath);
   if (!parsed || typeof parsed !== 'object') return base;
   const date = todayKey(now);
-  const usage = parsed.dailyUsage && parsed.dailyUsage.date === date
+  const rolledOver = !(parsed.dailyUsage && parsed.dailyUsage.date === date);
+  const usage = !rolledOver
     ? { ...base.dailyUsage, ...parsed.dailyUsage }
     : base.dailyUsage;
+  const rawProposals = Array.isArray(parsed.proposals) ? parsed.proposals : [];
+  const proposals = rolledOver
+    ? rawProposals.map((p) =>
+        p && p.status === 'queued' && p.queue?.forNextDay
+          ? { ...p, queue: { ...p.queue, forNextDay: false } }
+          : p,
+      )
+    : rawProposals;
   const ratings = Array.isArray(parsed.ratings) ? parsed.ratings.slice(-100) : [];
   const history = Array.isArray(parsed.history) ? parsed.history.slice(-100) : [];
   const fallbackSignals = ratings.length + history.length;
@@ -755,7 +764,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
       typeof parsed.proposalsClearedAt === 'string' && parsed.proposalsClearedAt.trim()
         ? parsed.proposalsClearedAt
         : null,
-    proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
+    proposals,
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
     stats: { ...base.stats, ...(parsed.stats || {}) },
@@ -2463,6 +2472,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       provenance.sessions.find((s) => s.hasFullId) || provenance.sessions[0] || null;
     const next = {
       ...p,
+      ...(p.status === 'queued' && p.queue?.forNextDay && !budget.tokenLimitReached
+        ? { queue: { ...p.queue, forNextDay: false } }
+        : {}),
       proposedAt,
       provenance,
       linkedSessions: provenance.sessions,
@@ -2712,7 +2724,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
         queuedAt: p.queue?.queuedAt || p.updatedAt || null,
         reason: p.queue?.reason || '',
         lastError: p.queue?.lastError || '',
-        forNextDay: Boolean(p.queue?.forNextDay),
+        forNextDay: Boolean(p.queue?.forNextDay && budget.tokenLimitReached),
       })),
     },
     activeProposals,
