@@ -4756,11 +4756,30 @@
         if (typeof proposal.build.diffLines === 'number') {
           lines.push(`Diff size: ${proposal.build.diffLines} lines`);
         }
+        const mr = proposal.build.mergeReadiness;
+        if (mr) {
+          const targetBranch = mr.baseBranch || proposal.build.baseBranch || 'base';
+          const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
+          const nCommits = Number(mr.commitsAhead ?? 1);
+          lines.push(
+            mr.clean
+              ? `Merge readiness: Clean to merge into ${targetBranch} · ${nCommits} commit${nCommits === 1 ? '' : 's'}${shortSha ? ` · ${shortSha}` : ''}`
+              : `Merge readiness: ${mr.reason || 'Not clean to merge'}`,
+          );
+        }
+        const mergeRoot = proposal.build.repoRoot || proposal.repoPath || '';
+        if (proposal.status === 'ready_branch' && mergeRoot) {
+          const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+          lines.push(`Merge command: cd ${q(mergeRoot)} && git merge --no-ff ${q(proposal.build.branch)}`);
+        }
         if (proposal.build.handoffCommand) {
           lines.push(`Handoff: ${proposal.build.handoffCommand}`);
         }
         if (proposal.build.dispatchError) {
           lines.push(`Dispatch note: ${proposal.build.dispatchError}`);
+        }
+        if (proposal.build.autoVerifyDeferredReason) {
+          lines.push(`Auto-verify waiting: ${proposal.build.autoVerifyDeferredReason}`);
         }
         if (proposal.build.autoVerifyStatus === 'empty_diff') {
           lines.push('Auto-verify: builder finished with no changes yet.');
@@ -4949,6 +4968,20 @@
       const provenanceRow = buildCardProvenanceRow(proposal);
       if (provenanceRow) {
         cardChildren.push(provenanceRow);
+      }
+      if (proposal.status === 'ready_branch' && proposal.build?.mergeReadiness?.clean) {
+        const mr = proposal.build.mergeReadiness;
+        const targetBranch = mr.baseBranch || proposal.build.baseBranch || 'base';
+        const nCommits = Number(mr.commitsAhead ?? 1);
+        const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
+        const mergeSummary = [
+          `Clean to merge into ${targetBranch}`,
+          `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
+          shortSha,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        cardChildren.push(el('div', { className: 'meta-row mono', textContent: mergeSummary }));
       }
       if (proposal.nonBuildable) {
         cardChildren.push(
@@ -6861,8 +6894,9 @@
             res.drainedCount > 0
               ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
               : '';
+          const mergeHint = res.mergeCommand ? ` · Merge: ${res.mergeCommand}` : '';
           showFeedback(
-            `${res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted'}${drainSuffix}`,
+            `${res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted'}${mergeHint}${drainSuffix}`,
           );
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');

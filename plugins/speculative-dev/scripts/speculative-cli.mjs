@@ -304,6 +304,22 @@ function printStatus(view, { groupByBranch = false } = {}) {
           const noteLabel = p.technicalNotesQuality === 'legacy' ? 'Legacy notes' : 'Notes';
           lines.push(`${indent}  ${noteLabel}: ${techNotes}`);
         }
+        if (p.status === 'ready_branch' && p.build?.branch) {
+          const mr = p.build.mergeReadiness;
+          const targetBranch = mr?.baseBranch || p.build.baseBranch || 'base';
+          const shortSha = mr?.headCommit ? String(mr.headCommit).slice(0, 7) : '';
+          const commitsCount = Number(mr?.commitsAhead ?? 0);
+          if (mr?.clean) {
+            lines.push(
+              `${indent}  Merge: clean into ${targetBranch} (${commitsCount} commit${commitsCount === 1 ? '' : 's'}${shortSha ? `, ${shortSha}` : ''})`,
+            );
+          }
+          const mergeRoot = p.build.repoRoot || p.repoPath || '';
+          if (mergeRoot) {
+            const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+            lines.push(`${indent}  Merge cmd: cd ${q(mergeRoot)} && git merge --no-ff ${q(p.build.branch)}`);
+          }
+        }
       }
     }
   } else if (view.branchFilter) {
@@ -1428,14 +1444,25 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         drainedCount > 0
           ? `\nStarted ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}.`
           : '';
+      const mr = res.verification?.mergeReadiness || null;
+      const shaNote =
+        res.ok && mr?.headCommit
+          ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
+          : '';
       out(
         flags.json
           ? JSON.stringify(
-              { ok: res.ok, outcome: res.outcome, verification: res.verification, drainedCount },
+              {
+                ok: res.ok,
+                outcome: res.outcome,
+                verification: res.verification,
+                mergeReadiness: mr,
+                drainedCount,
+              },
               null,
               2,
             )
-          : `${res.outcome}: ${res.verification.reason}${drainNote}`,
+          : `${res.outcome}: ${res.verification.reason}${shaNote}${drainNote}`,
       );
     }
     return res.ok ? 0 : 1;
@@ -1470,6 +1497,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         drainedCount > 0
           ? `\nStarted ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}.`
           : '';
+      const mr = res.mergeReadiness || null;
+      const mergeMetaLine =
+        mr?.clean && mr.headCommit
+          ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
+          : '';
+      const mergeCmdLine = res.mergeCommand ? `\nMerge: ${res.mergeCommand}` : '';
       out(
         flags.json
           ? JSON.stringify(
@@ -1479,12 +1512,14 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 branch: res.branch,
                 worktreePath: res.worktreePath,
                 nextCommand: res.nextCommand,
+                mergeCommand: res.mergeCommand || '',
+                mergeReadiness: mr,
                 drainedCount,
               },
               null,
               2,
             )
-          : `Adopted ${res.proposal.id}: ${res.proposal.title}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
+          : `Adopted ${res.proposal.id}: ${res.proposal.title}${mergeMetaLine}${mergeCmdLine}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
       );
     }
     return 0;

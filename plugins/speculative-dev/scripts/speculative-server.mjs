@@ -2006,6 +2006,8 @@ export function createSpeculativeServer(options = {}) {
             ok: result.ok,
             outcome: result.outcome,
             verification: result.verification,
+            mergeReadiness:
+              result.verification?.mergeReadiness || result.proposal?.build?.mergeReadiness || null,
             proposal: result.proposal,
             drainedCount,
             view,
@@ -2022,7 +2024,9 @@ export function createSpeculativeServer(options = {}) {
             const status =
               result.code === 'NOT_FOUND'
                 ? 404
-                : result.code === 'ALREADY_RESOLVED' || result.code === 'NOT_READY'
+                : result.code === 'ALREADY_RESOLVED' ||
+                    result.code === 'NOT_READY' ||
+                    result.code === 'NOT_CLEAN_TO_MERGE'
                   ? 409
                   : 400;
             sendJson(res, status, result);
@@ -2039,6 +2043,8 @@ export function createSpeculativeServer(options = {}) {
             branch: result.branch,
             worktreePath: result.worktreePath,
             nextCommand: result.nextCommand,
+            mergeCommand: result.mergeCommand || '',
+            mergeReadiness: result.mergeReadiness || null,
             drainedCount: drain.launchedCount,
             view,
           });
