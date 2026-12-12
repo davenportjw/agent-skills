@@ -307,8 +307,12 @@ function printStatus(view, { groupByBranch = false } = {}) {
           lines.push(`${indent}  ${noteLabel}: ${techNotes}`);
         }
         if (p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention') {
+          const fixAction =
+            Number(p.build?.mergeReadiness?.commitsAhead ?? 0) > 0
+              ? 'remove/rewrite in commit'
+              : 'fix in worktree';
           lines.push(
-            `${indent}  Needs review: ${p.build.verifyReason || 'Worktree has files needing manual review.'} (fix in worktree, then run: speculative-cli.mjs verify ${p.id})`,
+            `${indent}  Needs review: ${p.build.verifyReason || 'Worktree has files needing manual review.'} (${fixAction}, then run: speculative-cli.mjs verify ${p.id})`,
           );
         }
         if (p.status === 'ready_branch' && p.build?.branch) {

@@ -949,3 +949,105 @@ test('11. Already-tracked repo dotfiles (.npmrc, .env.development) can be edited
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });
+
+test('12. Real credentials added to tracked .npmrc / .env.* (G1/G2, uncommitted or committed) and renames to .env.production return needs_attention while preserving worktree', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    fs.writeFileSync(path.join(repo, '.npmrc'), 'audit=false\n');
+    fs.writeFileSync(path.join(repo, '.env.development'), 'VITE_API_URL=http://localhost:3000\n');
+    fs.writeFileSync(path.join(repo, 'config.json'), '{"feature":true}\n');
+    runGit(repo, ['add', '.npmrc', '.env.development', 'config.json']);
+    runGit(repo, ['commit', '-m', 'add tracked npmrc env and config']);
+
+    const st = readState(cfg.statePath);
+    for (const [id, slug] of [
+      ['spec_g1u0001', 'g1-npmrc-token-uncommitted'],
+      ['spec_g1c0002', 'g1-npmrc-token-committed'],
+      ['spec_g2u0003', 'g2-envdev-secrets-uncommitted'],
+      ['spec_g2c0004', 'g2-envdev-secrets-committed'],
+      ['spec_ren0005', 'rename-to-env-production'],
+    ]) {
+      st.proposals.push({
+        id,
+        fingerprint: `fp-${id}`,
+        slug,
+        title: slug,
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      });
+    }
+    writeState(st, cfg.statePath);
+
+    // G1 uncommitted: //registry.npmjs.org/:_authToken=npm_... in tracked .npmrc -> needs_attention, not committed, worktree kept
+    const g1u = await launchSpeculativeBuild('spec_g1u0001', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(
+      path.join(g1u.worktreePath, '.npmrc'),
+      '//registry.npmjs.org/:_authToken=npm_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\n',
+    );
+    const vG1u = flushWorktreeForProposal('spec_g1u0001', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(vG1u.ok, false);
+    assert.equal(vG1u.outcome, 'needs_attention');
+    assert.equal(vG1u.verification.flushed, false);
+    assert.equal(fs.existsSync(g1u.worktreePath), true);
+    assert.equal(runGit(g1u.worktreePath, ['rev-list', '--count', `${g1u.proposal.build.baseCommit}..HEAD`]), '0');
+
+    // G1 committed by builder: also caught as needs_attention and worktree preserved
+    const g1c = await launchSpeculativeBuild('spec_g1c0002', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(
+      path.join(g1c.worktreePath, '.npmrc'),
+      '//registry.npmjs.org/:_authToken=npm_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\n',
+    );
+    runGit(g1c.worktreePath, ['add', '.npmrc']);
+    runGit(g1c.worktreePath, ['commit', '-m', 'oops npmrc auth token']);
+    const vG1c = flushWorktreeForProposal('spec_g1c0002', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(vG1c.ok, false);
+    assert.equal(vG1c.outcome, 'needs_attention');
+    assert.equal(vG1c.verification.flushed, false);
+    assert.equal(fs.existsSync(g1c.worktreePath), true);
+    assert.match(vG1c.verification.reason, /added inline secrets in: \.npmrc/);
+
+    // G2 uncommitted: STRIPE_SECRET_KEY=sk_live_..., DATABASE_URL=postgres://admin:pass@..., VITE_API_KEY=...
+    const g2u = await launchSpeculativeBuild('spec_g2u0003', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(
+      path.join(g2u.worktreePath, '.env.development'),
+      ['STRIPE_SECRET_KEY=', 'sk', '_live_', '51HxAbCdEfGhIjKlMnOpQrStUvWxYz\n'].join('') + 'DATABASE_URL=postgres://admin:Sup3rS3cret@db.prod.internal:5432/app\nVITE_API_KEY=abcdef1234567890\n',
+    );
+    const vG2u = flushWorktreeForProposal('spec_g2u0003', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(vG2u.ok, false);
+    assert.equal(vG2u.outcome, 'needs_attention');
+    assert.equal(vG2u.verification.flushed, false);
+    assert.equal(fs.existsSync(g2u.worktreePath), true);
+    assert.equal(runGit(g2u.worktreePath, ['rev-list', '--count', `${g2u.proposal.build.baseCommit}..HEAD`]), '0');
+
+    // G2 committed by builder: also caught as needs_attention and worktree preserved
+    const g2c = await launchSpeculativeBuild('spec_g2c0004', { ...cfg, force: true, dispatchConversation: false });
+    fs.appendFileSync(
+      path.join(g2c.worktreePath, '.env.development'),
+      'DATABASE_URL=postgres://admin:Sup3rS3cret@db.prod.internal:5432/app\nVITE_API_KEY=abcdef1234567890\n',
+    );
+    runGit(g2c.worktreePath, ['add', '.env.development']);
+    runGit(g2c.worktreePath, ['commit', '-m', 'oops env credentials']);
+    const vG2c = flushWorktreeForProposal('spec_g2c0004', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(vG2c.ok, false);
+    assert.equal(vG2c.outcome, 'needs_attention');
+    assert.equal(vG2c.verification.flushed, false);
+    assert.equal(fs.existsSync(g2c.worktreePath), true);
+
+    // Rename attack: git mv config.json .env.production committed -> caught by --no-renames as newly added sensitive file
+    const ren = await launchSpeculativeBuild('spec_ren0005', { ...cfg, force: true, dispatchConversation: false });
+    runGit(ren.worktreePath, ['mv', 'config.json', '.env.production']);
+    runGit(ren.worktreePath, ['commit', '-m', 'rename to env production']);
+    const vRen = flushWorktreeForProposal('spec_ren0005', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(vRen.ok, false);
+    assert.equal(vRen.outcome, 'needs_attention');
+    assert.equal(vRen.verification.flushed, false);
+    assert.equal(fs.existsSync(ren.worktreePath), true);
+    assert.match(vRen.verification.reason, /newly added sensitive file\(s\): \.env\.production/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});

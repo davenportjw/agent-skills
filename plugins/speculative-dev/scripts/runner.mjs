@@ -531,7 +531,10 @@ const SAFE_REPO_DOTFILE_RE =
   /^(?:\.gitignore|\.gitattributes|\.gitmodules|\.editorconfig|\.nvmrc|\.node-version|\.python-version|\.tool-versions|\.eslintrc(?:\..+)?|\.prettierrc(?:\..+)?|\.prettierignore|\.eslintignore|\.stylelintrc(?:\..+)?|\.browserslistrc|\.dockerignore|\.npmignore|\.github\/.+|\.vscode\/.+)$/i;
 
 const INLINE_SECRET_CONTENT_RE =
-  /(?:-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|\bsk-(?:live|proj|test)-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{35}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bAKIA[0-9A-Z]{16}\b|(?:^|\n)\s*(?:API_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AWS_SECRET_ACCESS_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*['"]?[A-Za-z0-9_/+=-]{8,})/i;
+  /(?:-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk|rk)[-_](?:live|proj|test)[-_][A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9]{20,}\b|\bAIza[0-9A-Za-z_-]{35}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|[a-z][a-z0-9+.-]*:\/\/[^/\s:'"`]+:[^@\s'"`]+@|(?::_authToken|_auth|_password)\s*=\s*(?!\$\{?[A-Za-z0-9_]+\}?\s*$)\S{4,}|(?:^|\n)\s*(?:export\s+)?[A-Z0-9_.-]*(?:API_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN|NPM_TOKEN|DB_PASSWORD|DATABASE_PASSWORD|AWS_SECRET_ACCESS_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?!\$\{?[A-Za-z0-9_]+\}?["']?\s*$)['"]?[A-Za-z0-9_/+=-]{8,})/i;
+
+const SENSITIVE_FILE_LINE_SECRET_RE =
+  /(?:(?::_authToken|_auth|_password)\s*=\s*(?!\$\{?[A-Za-z0-9_]+\}?\s*$)\S+|[a-z][a-z0-9+.-]*:\/\/[^/\s:'"`]+:[^@\s'"`]+@|^\s*(?:export\s+)?[A-Z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|AUTH|CREDENTIAL|PRIVATE)[A-Z0-9_.-]*\s*=\s*(?!\$\{?[A-Za-z0-9_]+\}?["']?\s*$)(?!["']?(?:true|false|null|none|changeme|placeholder|example|your[_-][a-z0-9_-]+|xxx+)["']?\s*$)['"]?[^\s'"#]{4,})/i;
 
 function isGeneratedSidecarFile(filePath) {
   const rel = normalizeRelRepoPath(filePath);
@@ -598,7 +601,11 @@ function findAddedSecretFilesInUnifiedDiff(diffText) {
     }
     if (!line.startsWith('+') || line.startsWith('+++')) continue;
     const body = line.slice(1);
-    if (INLINE_SECRET_CONTENT_RE.test(body) && currentFile) {
+    const isSensitive = Boolean(currentFile && isSecretOrSensitiveFile(currentFile));
+    if (
+      currentFile &&
+      (INLINE_SECRET_CONTENT_RE.test(body) || (isSensitive && SENSITIVE_FILE_LINE_SECRET_RE.test(body)))
+    ) {
       hits.add(currentFile);
     }
   }
@@ -947,29 +954,42 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
   }
 
   const disallowedSet = new Set();
-  const sensitiveSet = new Set();
+  const newlyAddedSensitiveSet = new Set();
+  const inlineSecretSet = new Set();
   const lsBrief = runGitSpawn(worktreePath, ['ls-files', '--', BRIEF_FILENAME]);
   if (lsBrief.status === 0 && String(lsBrief.stdout || '').trim()) {
     disallowedSet.add(BRIEF_FILENAME);
   }
+  let hasChangedFileEntries = false;
   if (diffBase && commitsAhead > 0) {
-    const nameOnly = runGitSpawn(worktreePath, ['diff', '--name-only', '-z', `${diffBase}..HEAD`]);
+    const nameOnly = runGitSpawn(worktreePath, ['diff', '--no-renames', '--name-only', '-z', `${diffBase}..HEAD`]);
     if (nameOnly.status === 0 && nameOnly.stdout) {
       for (const rawPath of String(nameOnly.stdout).split('\0')) {
         const cleanPath = normalizeRelRepoPath(rawPath);
-        if (cleanPath && isDisallowedSpecFile(cleanPath)) {
-          disallowedSet.add(cleanPath);
+        if (cleanPath) {
+          if (cleanPath !== BRIEF_FILENAME) hasChangedFileEntries = true;
+          if (isDisallowedSpecFile(cleanPath)) {
+            disallowedSet.add(cleanPath);
+          }
         }
       }
     }
     // Only treat sensitive filenames (e.g. .env, .npmrc, *.key) as sensitive when newly added
-    // relative to baseCommit; edits to already-tracked repo dotfiles are scanned for inline secrets.
-    const addedOnly = runGitSpawn(worktreePath, ['diff', '--diff-filter=A', '--name-only', '-z', `${diffBase}..HEAD`]);
+    // (including via rename, thanks to `--no-renames`) relative to baseCommit; edits to
+    // already-tracked repo dotfiles are scanned for inline secrets below.
+    const addedOnly = runGitSpawn(worktreePath, [
+      'diff',
+      '--no-renames',
+      '--diff-filter=A',
+      '--name-only',
+      '-z',
+      `${diffBase}..HEAD`,
+    ]);
     if (addedOnly.status === 0 && addedOnly.stdout) {
       for (const rawPath of String(addedOnly.stdout).split('\0')) {
         const cleanPath = normalizeRelRepoPath(rawPath);
         if (cleanPath && isSecretOrSensitiveFile(cleanPath)) {
-          sensitiveSet.add(cleanPath);
+          newlyAddedSensitiveSet.add(cleanPath);
         }
       }
     }
@@ -984,11 +1004,11 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     if (unified.status === 0 && unified.stdout) {
       hasConflictMarkers = hasAddedConflictMarkersInUnifiedDiff(unified.stdout);
       for (const secretFile of findAddedSecretFilesInUnifiedDiff(unified.stdout)) {
-        sensitiveSet.add(secretFile);
+        inlineSecretSet.add(secretFile);
       }
     }
   }
-  const sensitiveFiles = Array.from(sensitiveSet);
+  const sensitiveFiles = Array.from(new Set([...newlyAddedSensitiveSet, ...inlineSecretSet]));
 
   const mergeCheck =
     targetRef && headCommit
@@ -1021,10 +1041,17 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
   } else if (disallowedFiles.length > 0) {
     reason = `Branch commits disallowed or ephemeral file(s): ${disallowedFiles.slice(0, 4).join(', ')}`;
   } else if (sensitiveFiles.length > 0) {
-    reason = `Branch contains newly added sensitive file(s) or inline secrets: ${sensitiveFiles.slice(0, 4).join(', ')}`;
+    const parts = [];
+    if (newlyAddedSensitiveSet.size > 0) {
+      parts.push(`newly added sensitive file(s): ${Array.from(newlyAddedSensitiveSet).slice(0, 4).join(', ')}`);
+    }
+    if (inlineSecretSet.size > 0) {
+      parts.push(`added inline secrets in: ${Array.from(inlineSecretSet).slice(0, 4).join(', ')}`);
+    }
+    reason = `Branch contains ${parts.join('; ')}`;
   } else if (hasConflictMarkers) {
     reason = 'Committed diff contains unresolved git conflict markers';
-  } else if (committedDiffLines === 0 && options.allowEmptyDiff !== true) {
+  } else if (committedDiffLines === 0 && !hasChangedFileEntries && options.allowEmptyDiff !== true) {
     reason = 'Committed diff is empty (0 changed lines)';
   } else if (maxDiffLines !== null && committedDiffLines > maxDiffLines) {
     reason = `Committed diff size (${committedDiffLines} lines) exceeded maxDiffLines cap (${maxDiffLines})`;
@@ -1316,7 +1343,8 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
   restoreOutOfScopeGeneratedSidecars(worktreePath, targetFiles);
 
   const diffLines = countChangedLines(worktreePath, baseCommit);
-  if (diffLines === 0 && options.allowEmptyDiff !== true) {
+  const hasAnyFileChanges = diffLines > 0 || listWorktreeChangedFiles(worktreePath, baseCommit).length > 0;
+  if (!hasAnyFileChanges && options.allowEmptyDiff !== true) {
     return {
       earlyResult: {
         ok: false,
