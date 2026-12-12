@@ -24,9 +24,9 @@
   "budget": {
     "dailyDecisionCalls": 200,
     "dailyIdeatorCalls": 24,
-    "dailySpeculativeBuilds": 8,
     "maxConcurrentBuilds": 2,
     "dailyTokenEstimateCap": 400000,
+    "tokenLimitOverflow": "drop",
     "maxDiffLines": 250,
     "builderModel": "flash"
   },

@@ -1106,7 +1106,9 @@ export function evaluateBranchPrediction(decision, context = {}) {
   const mode = context.mode === 'auto-budget' ? 'auto-budget' : 'propose';
   const decCfg = context.decisionsConfig || {};
   const calCfg = context.calibrationConfig || {};
-  const budgetRemaining = context.budgetRemaining || { builds: 0, tokens: 0 };
+  const budgetRemaining = context.budgetRemaining || { tokens: 0 };
+  const tokenLimitOverflow =
+    context.tokenLimitOverflow === 'queue_next_day' ? 'queue_next_day' : 'drop';
 
   if (!decision) {
     return {
@@ -1202,7 +1204,8 @@ export function evaluateBranchPrediction(decision, context = {}) {
           'Held: related conversation thread is currently active or settling.',
       };
     }
-    if (autoEligible && Number(budgetRemaining.builds) > 0 && Number(budgetRemaining.tokens) > 0) {
+    const tokensRemaining = Number(budgetRemaining.tokens ?? 0);
+    if (autoEligible && tokensRemaining > 0) {
       return {
         action: 'auto_build',
         autoEligible: true,
@@ -1213,14 +1216,19 @@ export function evaluateBranchPrediction(decision, context = {}) {
         reason: `Calibrated P(adopt)=${effectivePAdopt}, lane=auto_build, review_tax=${decision.reviewTax.toFixed(2)}, EV=+${expectedValue}.`,
       };
     }
-    if (autoEligible && (Number(budgetRemaining.builds) <= 0 || Number(budgetRemaining.tokens) <= 0)) {
+    if (autoEligible && tokensRemaining <= 0) {
       return {
         action: 'propose',
+        autoEligible: true,
+        deferredByTokenLimit: true,
         effectivePAdopt,
         expectedValue,
         throttled: false,
         prior,
-        reason: 'Qualified for auto-build, but daily speculative budget is exhausted; queued as proposal.',
+        reason:
+          tokenLimitOverflow === 'queue_next_day'
+            ? 'Qualified for auto-build, but daily token limit is reached; queued for next day.'
+            : 'Qualified for auto-build, but daily token limit is reached; overflow dropped (kept in inbox).',
       };
     }
   }

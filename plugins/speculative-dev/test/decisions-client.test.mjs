@@ -215,13 +215,33 @@ test('Beta-Binomial prior, low-hit-rate auto-throttle, and EV/budget policy gate
   assert.equal(autoAllow.throttled, false);
   assert.ok(autoAllow.expectedValue > 0.25);
 
-  // Auto-budget with exhausted daily builds falls back to propose
-  const exhausted = evaluateBranchPrediction(highDecision, {
+  // Legacy `builds: 0` is retired and does NOT block auto_build when tokens remain
+  const legacyBuildsIgnored = evaluateBranchPrediction(highDecision, {
     mode: 'auto-budget',
     budgetRemaining: { builds: 0, tokens: 100000 },
   });
-  assert.equal(exhausted.action, 'propose');
-  assert.match(exhausted.reason, /budget is exhausted/);
+  assert.equal(legacyBuildsIgnored.action, 'auto_build');
+
+  // Auto-budget with exhausted daily token limit falls back to propose (drop vs queue_next_day)
+  const exhaustedDrop = evaluateBranchPrediction(highDecision, {
+    mode: 'auto-budget',
+    budgetRemaining: { tokens: 0 },
+    tokenLimitOverflow: 'drop',
+  });
+  assert.equal(exhaustedDrop.action, 'propose');
+  assert.equal(exhaustedDrop.autoEligible, true);
+  assert.equal(exhaustedDrop.deferredByTokenLimit, true);
+  assert.match(exhaustedDrop.reason, /daily token limit is reached.*dropped/i);
+
+  const exhaustedQueue = evaluateBranchPrediction(highDecision, {
+    mode: 'auto-budget',
+    budgetRemaining: { tokens: 0 },
+    tokenLimitOverflow: 'queue_next_day',
+  });
+  assert.equal(exhaustedQueue.action, 'propose');
+  assert.equal(exhaustedQueue.autoEligible, true);
+  assert.equal(exhaustedQueue.deferredByTokenLimit, true);
+  assert.match(exhaustedQueue.reason, /daily token limit is reached.*next day/i);
 
   // Low observed hit rate throttles auto-build after minResolvedForThrottle (5)
   const poorStats = { adopted: 1, steered: 0, discarded: 4, flushedRed: 1 };

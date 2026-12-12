@@ -300,23 +300,37 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     });
     assert.equal(badMode.status, 400);
 
-    // POST /api/budget (including dailyIdeatorCalls and scanCooldownMinutes)
+    // POST /api/budget (including dailyTokenEstimateCap, tokenLimitOverflow, dailyIdeatorCalls, scanCooldownMinutes; legacy dailySpeculativeBuilds ignored)
     const budRes = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
       headers: authHeaders,
       body: JSON.stringify({
         dailySpeculativeBuilds: 4,
+        dailyTokenEstimateCap: 650000,
+        tokenLimitOverflow: 'queue_next_day',
         dailyIdeatorCalls: 18,
         scanCooldownMinutes: 20,
         maxDiffLines: 180,
       }),
     }).then((r) => r.json());
     assert.equal(budRes.ok, true);
-    assert.equal(budRes.budget.buildsCap, 4);
+    assert.equal(budRes.budget.buildsCap, null);
+    assert.equal(budRes.budget.buildsRemaining, null);
+    assert.equal(budRes.budget.tokensCap, 650000);
+    assert.equal(budRes.budget.tokenLimitOverflow, 'queue_next_day');
     assert.equal(budRes.budget.ideatorCallsCap, 18);
     assert.equal(budRes.budget.scanCooldownMinutes, 20);
     assert.equal(budRes.budget.maxDiffLines, 180);
     assert.equal(budRes.view.policy.scanCooldownMinutes, 20);
+    assert.equal(budRes.view.policy.dailyTokenEstimateCap, 650000);
+    assert.equal(budRes.view.policy.tokenLimitOverflow, 'queue_next_day');
+
+    const badOverflowBud = await fetch(`${baseUrl}/api/budget`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ tokenLimitOverflow: 'explode' }),
+    });
+    assert.equal(badOverflowBud.status, 400);
 
     const badIdeatorBud = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
@@ -358,7 +372,9 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.equal(code, 0);
     const parsedCli = JSON.parse(cliOut);
     assert.equal(parsedCli.mode, 'auto-budget');
-    assert.equal(parsedCli.budget.buildsCap, 4);
+    assert.equal(parsedCli.budget.buildsCap, null);
+    assert.equal(parsedCli.budget.tokensCap, 650000);
+    assert.equal(parsedCli.budget.tokenLimitOverflow, 'queue_next_day');
 
     // GET / serves clean offline UI HTML with injected CSRF meta tag
     const html = await fetch(`${baseUrl}/`).then((r) => r.text());
@@ -385,6 +401,13 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /\/api\/state/);
     assert.match(html, /id="cap-ideator"/);
     assert.match(html, /id="cap-interval"/);
+    assert.match(html, /id="cap-tokens"/);
+    assert.doesNotMatch(html, /id="cap-builds"/);
+    assert.match(html, /id="overflow-drop"/);
+    assert.match(html, /id="overflow-queue-next-day"/);
+    assert.match(html, /aria-describedby="overflow-policy-help"/);
+    assert.match(html, /When token limit is hit/);
+    assert.match(html, /Queue for tomorrow/);
     assert.match(html, /id="prefs-setup-card"/);
     assert.match(html, /id="taste-panel"/);
     assert.match(html, /id="prefs-summary"/);

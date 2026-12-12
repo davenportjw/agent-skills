@@ -48,6 +48,7 @@ import {
   listLiveGitBranches,
   makeCandidate,
   parseTranscriptFile,
+  readConversationTokenUsage,
   readNonDefaultGitBranchFast,
   resolvePrimaryRepoRoot,
   scanBrainActivity,
@@ -71,6 +72,7 @@ import {
   buildFeedbackSummary,
   buildViewPayload,
   clearProposalsInState,
+  dropAutoQueuedBuildsForTokenLimit,
   evaluateBacklogGraph,
   forgetTasteMemoryRule,
   getBudgetSnapshot,
@@ -78,10 +80,12 @@ import {
   isRepoIgnored,
   loadConfig,
   markProposalsStale,
+  nextDayKey,
   normalizeBacklogConfig,
   normalizeBacklogState,
   normalizePreferences,
   normalizeTasteMemory,
+  normalizeTokenLimitOverflow,
   rateProposalInState,
   readJsonSafe,
   readState,
@@ -1204,13 +1208,14 @@ export function setSpeculativeMode(mode, options = {}) {
  */
 export function updateSpeculativeBudget(patch = {}, options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
   const sanitized = {};
+  // Legacy `dailySpeculativeBuilds` is intentionally ignored (retired in favor of unified daily token limit).
   const numericFields = [
     ['dailyDecisionCalls', 0, 5000],
     ['dailyIdeatorCalls', 0, 500],
-    ['dailySpeculativeBuilds', 0, 100],
     ['maxConcurrentBuilds', 1, 16],
-    ['dailyTokenEstimateCap', 0, 10_000_000],
+    ['dailyTokenEstimateCap', 0, 50_000_000],
     ['maxDiffLines', 10, 5000],
   ];
   for (const [key, min, max] of numericFields) {
@@ -1221,6 +1226,19 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
       }
       sanitized[key] = Math.round(n);
     }
+  }
+  if (
+    patch.tokenLimitOverflow !== undefined &&
+    patch.tokenLimitOverflow !== null &&
+    patch.tokenLimitOverflow !== ''
+  ) {
+    const rawOverflow = String(patch.tokenLimitOverflow).trim().toLowerCase();
+    if (rawOverflow !== 'drop' && rawOverflow !== 'queue_next_day') {
+      throw new Error(
+        `Invalid budget value for tokenLimitOverflow: ${patch.tokenLimitOverflow} (expected "drop" or "queue_next_day")`,
+      );
+    }
+    sanitized.tokenLimitOverflow = rawOverflow;
   }
   if (typeof patch.builderModel === 'string' && patch.builderModel.trim()) {
     sanitized.builderModel = patch.builderModel.trim();
@@ -1261,14 +1279,28 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     },
     userConfigPath,
   );
-  const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
-  const saved = writeState(state, statePath);
+  const loaded = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  let nextState = loaded.state;
+  const config = loaded.config;
+  let droppedCount = 0;
+  const curBudget = getBudgetSnapshot(nextState, config, { now });
+  if (curBudget.tokenLimitReached && curBudget.tokenLimitOverflow === 'drop') {
+    const dropRes = dropAutoQueuedBuildsForTokenLimit(
+      nextState,
+      'Daily token limit reached; overflow policy set to drop (auto-queued builds returned to inbox).',
+      now,
+    );
+    nextState = dropRes.state;
+    droppedCount = dropRes.droppedCount;
+  }
+  const saved = writeState(nextState, statePath);
   return {
     ok: true,
-    budget: getBudgetSnapshot(saved, config),
+    droppedCount,
+    budget: getBudgetSnapshot(saved, config, { now }),
     state: saved,
     config,
-    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
   };
 }
 
@@ -1997,16 +2029,28 @@ export function enqueueSpeculativeBuild(proposalId, options = {}) {
   }
 
   const priority = options.priority === 'auto' ? 'auto' : 'manual';
-  const nowIso = (options.now || new Date()).toISOString();
-  const budget = getBudgetSnapshot(state, config);
-  const defaultReason =
-    budget.concurrentSlotsRemaining <= 0
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const budget = getBudgetSnapshot(state, config, { now });
+
+  if (priority === 'auto' && budget.tokenLimitReached && budget.tokenLimitOverflow === 'drop') {
+    return {
+      ok: false,
+      code: 'TOKEN_LIMIT_DROPPED',
+      dropped: true,
+      error:
+        'Daily token limit reached and overflow policy is set to drop; auto-build skipped (proposal kept in inbox).',
+    };
+  }
+
+  const forNextDay = Boolean(
+    options.forNextDay || proposal.queue?.forNextDay || budget.tokenLimitReached,
+  );
+  const defaultReason = budget.tokenLimitReached
+    ? `Daily token limit reached; queued to start automatically tomorrow (${nextDayKey(now)}).`
+    : budget.concurrentSlotsRemaining <= 0
       ? `All ${budget.maxConcurrentBuilds} concurrent build slots in use; queued to start next.`
-      : budget.buildsRemaining <= 0
-        ? `Daily build cap reached (${budget.buildsUsed}/${budget.buildsCap}); queued for next reset.`
-        : budget.tokensRemaining <= 0
-          ? 'Daily token cap reached; queued for next reset.'
-          : 'Queued for speculative build.';
+      : 'Queued for speculative build.';
   const reason = (
     typeof options.reason === 'string' && options.reason.trim() ? options.reason.trim() : defaultReason
   ).slice(0, 200);
@@ -2020,17 +2064,23 @@ export function enqueueSpeculativeBuild(proposalId, options = {}) {
         ok: true,
         queued: true,
         alreadyQueued: true,
+        forNextDay: Boolean(proposal.queue?.forNextDay),
         queuePosition: pos,
         queueReason: proposal.queue?.reason || reason,
         proposal,
         state,
-        view: buildViewPayload(state, config, options.env, authOpts(options)),
+        view: buildViewPayload(state, config, options.env, { ...authOpts(options), now }),
       };
     }
   }
 
+  const nextGate = proposal.gate ? { ...proposal.gate } : undefined;
+  if (nextGate && priority === 'manual') {
+    delete nextGate.droppedByTokenLimit;
+  }
   const updatedProposal = {
     ...proposal,
+    ...(nextGate ? { gate: nextGate } : {}),
     status: 'queued',
     updatedAt: nowIso,
     queue: {
@@ -2038,6 +2088,7 @@ export function enqueueSpeculativeBuild(proposalId, options = {}) {
       queuedAt: nowIso,
       order: nextQueueOrder(state.proposals),
       reason,
+      forNextDay,
     },
   };
   const nextProposals = [...state.proposals];
@@ -2049,11 +2100,12 @@ export function enqueueSpeculativeBuild(proposalId, options = {}) {
     ok: true,
     queued: true,
     alreadyQueued: false,
+    forNextDay,
     queuePosition,
     queueReason: reason,
     proposal: updatedProposal,
     state: saved,
-    view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
   };
 }
 
@@ -2179,14 +2231,50 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       };
     }
 
-    const budget = getBudgetSnapshot(state, config);
+    const now = options.now instanceof Date ? options.now : new Date();
+    const budget = getBudgetSnapshot(state, config, { now });
+    const queuePriority = options.queuePriority === 'auto' ? 'auto' : 'manual';
+    if (!options.force && budget.tokenLimitReached) {
+      if (queuePriority === 'auto' && budget.tokenLimitOverflow === 'drop') {
+        return {
+          early: {
+            ok: false,
+            code: 'TOKEN_LIMIT_DROPPED',
+            dropped: true,
+            error: `Daily token limit reached (${budget.tokensUsed}/${budget.tokensCap}); overflow policy is drop (proposal kept in inbox).`,
+          },
+        };
+      }
+      const reason =
+        budget.runningBuilds > 0
+          ? `Daily token limit reached; finishing ${budget.runningBuilds} in-flight build${budget.runningBuilds === 1 ? '' : 's'} — queued for tomorrow (${nextDayKey(now)}).`
+          : `Daily token limit reached; queued to start automatically tomorrow (${nextDayKey(now)}).`;
+      if (options.enqueueIfBusy === true) {
+        return {
+          early: enqueueSpeculativeBuild(proposalId, {
+            ...options,
+            priority: queuePriority,
+            forNextDay: true,
+            reason,
+          }),
+        };
+      }
+      return {
+        early: {
+          ok: false,
+          code: 'BUDGET_EXHAUSTED',
+          tokenLimitReached: true,
+          error: `Daily token limit reached (${budget.tokensUsed}/${budget.tokensCap}).`,
+        },
+      };
+    }
     if (!options.force && budget.concurrentSlotsRemaining <= 0) {
       const reason = `All ${budget.maxConcurrentBuilds} concurrent build slots in use (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running).`;
       if (options.enqueueIfBusy === true) {
         return {
           early: enqueueSpeculativeBuild(proposalId, {
             ...options,
-            priority: options.queuePriority || 'manual',
+            priority: queuePriority,
             reason,
           }),
         };
@@ -2196,28 +2284,6 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
           ok: false,
           code: 'CONCURRENCY_LIMIT',
           error: `${reason} Queue the idea or verify/discard an active build first.`,
-        },
-      };
-    }
-    if (!options.force && (budget.buildsRemaining <= 0 || budget.tokensRemaining <= 0)) {
-      const reason =
-        budget.buildsRemaining <= 0
-          ? `Daily speculative build budget exhausted (${budget.buildsUsed}/${budget.buildsCap} builds used).`
-          : 'Daily speculation token budget exhausted.';
-      if (options.enqueueIfBusy === true) {
-        return {
-          early: enqueueSpeculativeBuild(proposalId, {
-            ...options,
-            priority: options.queuePriority || 'manual',
-            reason,
-          }),
-        };
-      }
-      return {
-        early: {
-          ok: false,
-          code: 'BUDGET_EXHAUSTED',
-          error: reason,
         },
       };
     }
@@ -2254,8 +2320,14 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
     const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
     const nowIso = (options.now || new Date()).toISOString();
 
+    const nextGate = proposal.gate ? { ...proposal.gate } : undefined;
+    if (nextGate) {
+      delete nextGate.droppedByTokenLimit;
+      delete nextGate.deferredByTokenLimit;
+    }
     const reservedProposal = {
       ...proposal,
+      ...(nextGate ? { gate: nextGate } : {}),
       status: 'building',
       updatedAt: nowIso,
       build: {
@@ -2270,6 +2342,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
         conversationId: '',
         handoffCommand,
         launchedAt: nowIso,
+        promptTokensEstimate: approxBuildPromptTokens,
         tokensUsed: Number(proposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
       },
     };
@@ -2957,8 +3030,77 @@ function stampProposalThreadCursors(candidate, threads = [], now = new Date()) {
 }
 
 /**
+ * Monotonically synchronizes real uncached builder transcript tokens (`input_tokens + output_tokens`)
+ * onto a proposal's `build` record and adds ONLY the positive delta to `dailyUsage.buildTokensUsed`,
+ * `dailyUsage.tokensUsed`, and `stats.lifetimeTokensUsed`.
+ */
+export function syncBuildTranscriptTokens(state, proposalId, options = {}) {
+  const idx = Array.isArray(state?.proposals)
+    ? state.proposals.findIndex((p) => p.id === proposalId)
+    : -1;
+  if (idx === -1) return { state, changed: false, delta: 0, proposal: null };
+  const proposal = state.proposals[idx];
+  const build = proposal?.build;
+  const convId = build?.conversationId;
+  if (!build || !convId) return { state, changed: false, delta: 0, proposal };
+
+  const usage = readConversationTokenUsage(convId, options);
+  if (!usage) return { state, changed: false, delta: 0, proposal };
+
+  const prevAccounted = Math.max(0, Math.round(Number(build.tokensUsed || 0)));
+  const promptBaseline = Math.max(0, Math.round(Number(build.promptTokensEstimate || 0)));
+  const nextBuildTokens = Math.max(prevAccounted, promptBaseline, usage.totalTokens);
+  const delta = Math.max(0, nextBuildTokens - prevAccounted);
+
+  const prevInput = Number(build.transcriptInputTokens ?? -1);
+  const prevOutput = Number(build.transcriptOutputTokens ?? -1);
+  const prevCache = Number(build.transcriptCacheReadTokens ?? -1);
+  const metaChanged =
+    delta > 0 ||
+    prevInput !== usage.inputTokens ||
+    prevOutput !== usage.outputTokens ||
+    prevCache !== usage.cacheReadTokens;
+  if (!metaChanged) {
+    return { state, changed: false, delta: 0, proposal };
+  }
+
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const updatedProposal = {
+    ...proposal,
+    build: {
+      ...build,
+      tokensUsed: nextBuildTokens,
+      transcriptInputTokens: usage.inputTokens,
+      transcriptOutputTokens: usage.outputTokens,
+      transcriptCacheReadTokens: usage.cacheReadTokens,
+      tokensSyncedAt: nowIso,
+    },
+  };
+  const nextProposals = [...state.proposals];
+  nextProposals[idx] = updatedProposal;
+  const nextState = {
+    ...state,
+    proposals: nextProposals,
+    ...(delta > 0
+      ? {
+          dailyUsage: {
+            ...state.dailyUsage,
+            buildTokensUsed: Number(state.dailyUsage.buildTokensUsed || 0) + delta,
+            tokensUsed: Number(state.dailyUsage.tokensUsed || 0) + delta,
+          },
+          stats: {
+            ...state.stats,
+            lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + delta,
+          },
+        }
+      : {}),
+  };
+  return { state: nextState, changed: true, delta, proposal: updatedProposal };
+}
+
+/**
  * Launches queued proposals in priority order (manual FIFO first, then auto-budget overflow)
- * while both concurrent build slots and daily build/token caps allow.
+ * while both concurrent build slots and the daily token limit allow.
  * Serialized per `statePath` so concurrent drains (HTTP, auto-verify poll, scan) never double-launch.
  */
 export async function drainBuildQueue(options = {}) {
@@ -2967,20 +3109,47 @@ export async function drainBuildQueue(options = {}) {
     const launched = [];
     const skipped = [];
     const attempted = new Set();
+    let droppedCount = 0;
 
     while (true) {
+      const now = options.now instanceof Date ? options.now : new Date();
       const { state, config } = loadSyncedStateAndConfig({
         statePath,
         userConfigPath,
         defaultsPath,
-        now: options.now,
+        now,
       });
-      const budget = getBudgetSnapshot(state, config);
-      if (
-        budget.concurrentSlotsRemaining <= 0 ||
-        budget.buildsRemaining <= 0 ||
-        budget.tokensRemaining <= 0
-      ) {
+      const budget = getBudgetSnapshot(state, config, { now });
+      if (budget.tokenLimitReached) {
+        if (budget.tokenLimitOverflow === 'drop') {
+          await withStateMutationLock(statePath, () => {
+            const latest = loadSyncedStateAndConfig({
+              statePath,
+              userConfigPath,
+              defaultsPath,
+              now,
+            });
+            const dropRes = dropAutoQueuedBuildsForTokenLimit(
+              latest.state,
+              'Daily token limit reached; auto-queued build dropped back to inbox.',
+              now,
+            );
+            if (dropRes.droppedCount > 0) {
+              writeState(dropRes.state, statePath);
+              droppedCount += dropRes.droppedCount;
+              for (const id of dropRes.droppedIds) {
+                skipped.push({
+                  id,
+                  reason: 'Daily token limit reached; auto-queued build dropped back to inbox.',
+                  droppedByTokenLimit: true,
+                });
+              }
+            }
+          });
+        }
+        break;
+      }
+      if (budget.concurrentSlotsRemaining <= 0) {
         break;
       }
 
@@ -2993,7 +3162,7 @@ export async function drainBuildQueue(options = {}) {
 
       // Drop auto-queued items whose rating turned negative or repo became ignored.
       if (next.queue?.priority === 'auto' && (next.rating === 'down' || isRepoIgnored(next, ignoreRepos))) {
-        unqueueSpeculativeBuild(next.id, { statePath, userConfigPath, defaultsPath, now: options.now, env: options.env });
+        unqueueSpeculativeBuild(next.id, { statePath, userConfigPath, defaultsPath, now, env: options.env });
         skipped.push({ id: next.id, reason: 'Unqueued auto-build candidate (rating or ignored repo).' });
         continue;
       }
@@ -3002,7 +3171,7 @@ export async function drainBuildQueue(options = {}) {
       // Manual queue approvals (`priority !== 'auto'`) are NEVER blocked.
       if (next.queue?.priority === 'auto') {
         const threads = collectActiveThreads(state, config, {
-          now: options.now,
+          now,
           snapshot: options.snapshot,
           transcripts: options.transcripts,
           brainActivity: options.brainActivity,
@@ -3010,7 +3179,7 @@ export async function drainBuildQueue(options = {}) {
           brainDirs: options.brainDirs,
           scanBrain: options.scanBrain,
         });
-        const match = matchProposalToActiveThread(next, threads, { config, now: options.now });
+        const match = matchProposalToActiveThread(next, threads, { config, now });
         const hold = match.blocked
           ? match
           : await checkProposalThreadsLiveRunState(next, threads, options);
@@ -3020,13 +3189,13 @@ export async function drainBuildQueue(options = {}) {
               statePath,
               userConfigPath,
               defaultsPath,
-              now: options.now,
+              now,
             });
             const idx = latest.state.proposals.findIndex(
               (p) => p.id === next.id && p.status === 'queued',
             );
             if (idx !== -1) {
-              const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+              const nowIso = now.toISOString();
               const nextProposals = [...latest.state.proposals];
               const updated = {
                 ...nextProposals[idx],
@@ -3060,9 +3229,15 @@ export async function drainBuildQueue(options = {}) {
         defaultsPath,
         force: false,
         enqueueIfBusy: false,
+        queuePriority: next.queue?.priority === 'auto' ? 'auto' : 'manual',
+        now,
       });
       if (res.ok) {
         launched.push(res);
+        continue;
+      }
+      if (res.code === 'TOKEN_LIMIT_DROPPED') {
+        // Loop once so the top-of-loop tokenLimitReached handler cleans up auto-queued items and breaks.
         continue;
       }
       if (res.code === 'BUDGET_EXHAUSTED' || res.code === 'CONCURRENCY_LIMIT') {
@@ -3071,7 +3246,7 @@ export async function drainBuildQueue(options = {}) {
 
       // Persist launch error on the stuck queued item so subsequent queued items can proceed.
       await withStateMutationLock(statePath, () => {
-        const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+        const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
         const stuckIdx = latest.state.proposals.findIndex((p) => p.id === next.id && p.status === 'queued');
         if (stuckIdx !== -1) {
           const updated = [...latest.state.proposals];
@@ -3088,20 +3263,22 @@ export async function drainBuildQueue(options = {}) {
       skipped.push({ id: next.id, code: res.code, error: res.error || 'Launch failed' });
     }
 
+    const finalNow = options.now instanceof Date ? options.now : new Date();
     const final = loadSyncedStateAndConfig({
       statePath,
       userConfigPath,
       defaultsPath,
-      now: options.now,
+      now: finalNow,
     });
     return {
       ok: true,
       launchedCount: launched.length,
+      droppedCount,
       launched,
       skipped,
       state: final.state,
       config: final.config,
-      view: buildViewPayload(final.state, final.config, options.env, authOpts(options)),
+      view: buildViewPayload(final.state, final.config, options.env, { ...authOpts(options), now: finalNow }),
     };
   });
 }
@@ -3113,17 +3290,47 @@ export async function drainBuildQueue(options = {}) {
  */
 export async function pollActiveBuildsAndDrain(options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
-  const { state, config } = loadSyncedStateAndConfig({
+  const now = options.now instanceof Date ? options.now : new Date();
+  let { state, config } = loadSyncedStateAndConfig({
     statePath,
     userConfigPath,
     defaultsPath,
-    now: options.now,
+    now,
   });
-  const now = options.now instanceof Date ? options.now : new Date();
   const nowMs = now.getTime();
   const minAgeMs = Math.max(0, Number(options.minAgeMs ?? 15_000));
   const activeVerifications = options.activeVerifications instanceof Set ? options.activeVerifications : null;
 
+  let checkedCount = 0;
+  let changed = false;
+  const verified = [];
+
+  // 1. Live monotonic sync of builder transcript tokens for ALL in-flight builds
+  //    (BEFORE checking RUN_STATE_IDLE or draining queue).
+  const buildingWithConv = state.proposals.filter(
+    (p) => p.status === 'building' && p.build?.conversationId,
+  );
+  if (buildingWithConv.length > 0) {
+    await withStateMutationLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+      let curState = latest.state;
+      let anySynced = false;
+      for (const prop of buildingWithConv) {
+        const syncRes = syncBuildTranscriptTokens(curState, prop.id, { ...options, now });
+        if (syncRes.changed) {
+          curState = syncRes.state;
+          anySynced = true;
+        }
+      }
+      if (anySynced) {
+        writeState(curState, statePath);
+        state = curState;
+        changed = true;
+      }
+    });
+  }
+
+  // 2. ALWAYS check and auto-verify idle in-flight builds — even if daily token limit is reached.
   const dispatchedBuilding = state.proposals.filter(
     (p) =>
       p.status === 'building' &&
@@ -3131,10 +3338,6 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       p.build?.conversationId &&
       p.build?.worktreePath,
   );
-
-  let checkedCount = 0;
-  let changed = false;
-  const verified = [];
 
   for (const prop of dispatchedBuilding) {
     if (activeVerifications?.has(prop.id)) continue;
@@ -3218,6 +3421,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
   }
 
   let drained = [];
+  let droppedAutoCount = 0;
   if (options.drain !== false) {
     const drainRes = await drainBuildQueue({
       ...options,
@@ -3227,7 +3431,12 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       now,
     });
     drained = drainRes.launched;
-    if (drained.length > 0 || (drainRes.skipped || []).some((s) => s.heldByActiveThread)) {
+    droppedAutoCount = Number(drainRes.droppedCount || 0);
+    if (
+      drained.length > 0 ||
+      droppedAutoCount > 0 ||
+      (drainRes.skipped || []).some((s) => s.heldByActiveThread)
+    ) {
       changed = true;
     }
   }
@@ -3314,7 +3523,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           ) {
             continue;
           }
-          const curBudget = getBudgetSnapshot(latest.state, latest.config);
+          const curBudget = getBudgetSnapshot(latest.state, latest.config, { now });
           const reEval = liveProp.decision
             ? evaluateBranchPrediction(liveProp.decision, {
                 mode: 'auto-budget',
@@ -3324,20 +3533,29 @@ export async function pollActiveBuildsAndDrain(options = {}) {
                 userRating: liveProp.rating || null,
                 ideaSize: normalizeIdeaSize(liveProp.ideaSize) || '',
                 budgetRemaining: {
-                  builds: curBudget.buildsRemaining,
                   tokens: curBudget.tokensRemaining,
                 },
+                tokenLimitOverflow: curBudget.tokenLimitOverflow,
               })
-            : liveProp.gate?.autoEligible === true &&
-                curBudget.buildsRemaining > 0 &&
-                curBudget.tokensRemaining > 0
-              ? {
-                  ...(liveProp.gate || {}),
-                  action: 'auto_build',
-                  reason: 'Thread settled quietly; promoted to auto-build.',
-                }
+            : liveProp.gate?.autoEligible === true
+              ? curBudget.tokensRemaining > 0
+                ? {
+                    ...(liveProp.gate || {}),
+                    action: 'auto_build',
+                    reason: 'Thread settled quietly; promoted to auto-build.',
+                  }
+                : {
+                    ...(liveProp.gate || {}),
+                    action: 'propose',
+                    autoEligible: true,
+                    deferredByTokenLimit: true,
+                    reason:
+                      curBudget.tokenLimitOverflow === 'queue_next_day'
+                        ? 'Thread settled quietly, but daily token limit is reached; queued for next day.'
+                        : 'Thread settled quietly, but daily token limit is reached; overflow dropped (kept in inbox).',
+                  }
               : null;
-          if (!reEval || reEval.action !== 'auto_build') {
+          if (!reEval || (reEval.action !== 'auto_build' && !reEval.deferredByTokenLimit)) {
             continue;
           }
 
@@ -3352,6 +3570,9 @@ export async function pollActiveBuildsAndDrain(options = {}) {
               delete cleanedGate.threadContinued;
               delete cleanedGate.heldThreadIds;
               delete cleanedGate.heldMatchType;
+              if (reEval.deferredByTokenLimit && curBudget.tokenLimitOverflow === 'drop') {
+                cleanedGate.droppedByTokenLimit = true;
+              }
               const nextProposals = [...fresh.state.proposals];
               nextProposals[idx] = {
                 ...nextProposals[idx],
@@ -3361,6 +3582,31 @@ export async function pollActiveBuildsAndDrain(options = {}) {
               writeState({ ...fresh.state, proposals: nextProposals }, statePath);
             }
           });
+
+          if (reEval.deferredByTokenLimit) {
+            changed = true;
+            if (curBudget.tokenLimitOverflow === 'queue_next_day') {
+              const existingAutoQueued = latest.state.proposals.filter(
+                (p) => p.status === 'queued' && p.queue?.priority === 'auto',
+              ).length;
+              if (existingAutoQueued < MAX_AUTO_QUEUED_BUILDS) {
+                const enq = enqueueSpeculativeBuild(prop.id, {
+                  statePath,
+                  userConfigPath,
+                  defaultsPath,
+                  priority: 'auto',
+                  forNextDay: true,
+                  reason: `Thread settled quietly; daily token limit reached — queued for tomorrow (${nextDayKey(now)}).`,
+                  env: options.env,
+                  now,
+                });
+                if (enq.ok) {
+                  promoted.push(enq);
+                }
+              }
+            }
+            continue;
+          }
 
           if (curBudget.concurrentSlotsRemaining > 0) {
             const launch = await launchSpeculativeBuild(prop.id, {
@@ -3409,11 +3655,12 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     checkedCount,
     verified,
     drained,
+    droppedCount: droppedAutoCount,
     promoted,
     changed,
     state: final.state,
     config: final.config,
-    view: buildViewPayload(final.state, final.config, options.env, authOpts(options)),
+    view: buildViewPayload(final.state, final.config, options.env, { ...authOpts(options), now }),
   };
 }
 
@@ -3545,14 +3792,21 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     env: options.env,
   });
 
+  const synced = syncBuildTranscriptTokens(state, proposalId, options);
+  const syncedState = synced.state;
+  const syncedProp = synced.proposal || proposal;
+  const syncedBuild = syncedProp.build || build;
+  if (verification.outcome === 'empty_diff' && synced.changed) {
+    writeState(syncedState, statePath);
+  }
   return finalizeProposalVerification(
-    state,
+    syncedState,
     config,
     statePath,
     proposalId,
     idx,
-    proposal,
-    build,
+    syncedProp,
+    syncedBuild,
     verification,
     options,
   );
@@ -3630,14 +3884,21 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
       error: `Proposal "${proposalId}" is already ${freshProp.status}.`,
     };
   }
+  const synced = syncBuildTranscriptTokens(fresh.state, proposalId, options);
+  const syncedState = synced.state;
+  const syncedProp = synced.proposal || freshProp;
+  const syncedBuild = syncedProp.build || build;
+  if (verification.outcome === 'empty_diff' && synced.changed) {
+    writeState(syncedState, fresh.statePath);
+  }
   return finalizeProposalVerification(
-    fresh.state,
+    syncedState,
     fresh.config,
     fresh.statePath,
     proposalId,
     freshIdx,
-    freshProp,
-    freshProp.build || build,
+    syncedProp,
+    syncedBuild,
     verification,
     options,
   );
@@ -3667,7 +3928,8 @@ export function adoptProposal(proposalId, options = {}) {
       error: `Proposal "${proposalId}" must be built and verified as a ready branch before adopting.`,
     };
   }
-  let { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'adopted', {
+  const synced = syncBuildTranscriptTokens(state, proposalId, options);
+  let { state: nextState, proposal } = resolveProposalOutcome(synced.state, proposalId, 'adopted', {
     reason: options.reason || '',
     tokensUsed: options.tokensUsed,
   });
@@ -3725,7 +3987,8 @@ export function discardProposal(proposalId, options = {}) {
     cleanedWorktree = res.removed;
   }
 
-  const { state: nextState, proposal } = resolveProposalOutcome(state, proposalId, 'discarded', {
+  const synced = syncBuildTranscriptTokens(state, proposalId, options);
+  const { state: nextState, proposal } = resolveProposalOutcome(synced.state, proposalId, 'discarded', {
     reason: options.reason || '',
     tokensUsed: options.tokensUsed,
   });
@@ -3916,11 +4179,11 @@ export async function runSpeculativeScan(options = {}) {
   }
 
   let historySummary = buildFeedbackSummary(state, config);
-  const initialBudget = getBudgetSnapshot(state, config);
+  const initialBudget = getBudgetSnapshot(state, config, { now });
   let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
   let ideatorCallsRemaining = initialBudget.ideatorCallsRemaining;
   let tokensRemaining = initialBudget.tokensRemaining;
-  const buildsRemaining = initialBudget.buildsRemaining;
+  const tokenLimitOverflow = initialBudget.tokenLimitOverflow;
 
   let deltaIdeatorCalls = 0;
   let deltaIdeatorTokens = 0;
@@ -4501,7 +4764,7 @@ export async function runSpeculativeScan(options = {}) {
     // Backfill existing unscored `proposed` items once budget is available so proposals
     // previously held due to a daily cap or auth error self-heal automatically.
     // Never backfill items that already have a valid decision or permanent api_error.
-    if (decisionCallsRemaining > 0) {
+    if (decisionCallsRemaining > 0 && tokensRemaining > 0) {
       const unscoredExisting = state.proposals.filter(
         (p) =>
           p.status === 'proposed' &&
@@ -4600,6 +4863,16 @@ export async function runSpeculativeScan(options = {}) {
       decision = existing.decision;
       decisionStatus = 'scored';
       reusedScoreCount += 1;
+    } else if (tokensRemaining <= 0) {
+      if (existing && existing.decision && existing.decisionStatus === 'scored') {
+        decision = existing.decision;
+        decisionStatus = 'scored';
+        reusedScoreCount += 1;
+      } else {
+        decisionStatus = 'budget_exhausted';
+        decisionError = `Daily token limit reached (${initialBudget.tokensUsed + deltaTokensUsed}/${initialBudget.tokensCap}); new candidate held as unscored proposal until tomorrow's reset.`;
+        if (!firstError) firstError = decisionError;
+      }
     } else if (decisionCallsRemaining <= 0) {
       if (existing && existing.decision && existing.decisionStatus === 'scored') {
         decision = existing.decision;
@@ -4694,7 +4967,8 @@ export async function runSpeculativeScan(options = {}) {
       stats: state.stats,
       userRating: existing?.rating || null,
       ideaSize: normalizeIdeaSize(candidate.ideaSize) || normalizeIdeaSize(existing?.ideaSize) || '',
-      budgetRemaining: { builds: buildsRemaining, tokens: tokensRemaining },
+      budgetRemaining: { tokens: tokensRemaining },
+      tokenLimitOverflow,
       activeThreadHold,
     });
 
@@ -4942,10 +5216,10 @@ export async function runSpeculativeScan(options = {}) {
   }
 
   if (effectiveMode === 'auto-budget' && options.autoBuild !== false) {
-    let curBudget = getBudgetSnapshot(state, latest.config);
-    let remainingDaily = curBudget.buildsRemaining;
+    const curBudget = getBudgetSnapshot(state, latest.config, { now });
     let remainingSlots = curBudget.concurrentSlotsRemaining;
     let remainingTokens = curBudget.tokensRemaining;
+    const overflowPolicy = curBudget.tokenLimitOverflow;
     let existingAutoQueued = state.proposals.filter(
       (p) => p.status === 'queued' && p.queue?.priority === 'auto',
     ).length;
@@ -4955,13 +5229,21 @@ export async function runSpeculativeScan(options = {}) {
         p.status === 'proposed' &&
         p.rating !== 'down' &&
         !isRepoIgnored(p, latestIgnoreRepos) &&
-        p.gate?.action === 'auto_build' &&
+        (p.gate?.action === 'auto_build' ||
+          (p.gate?.autoEligible === true &&
+            p.gate?.deferredByTokenLimit === true &&
+            !p.gate?.droppedByTokenLimit)) &&
+        !p.gate?.heldByActiveThread &&
         !p.gate?.threadContinued &&
         p.repoPath,
     );
     let heldAnyInLoop = false;
+    let droppedAutoMidScan = false;
     for (const proposal of eligible) {
-      if (remainingDaily <= 0 || remainingTokens <= 0) break;
+      if (remainingTokens <= 0) {
+        if (overflowPolicy !== 'queue_next_day') break;
+        if (existingAutoQueued >= MAX_AUTO_QUEUED_BUILDS) break;
+      }
 
       const threadMatch = matchProposalToActiveThread(proposal, freshThreads, {
         config: latest.config,
@@ -5004,6 +5286,26 @@ export async function runSpeculativeScan(options = {}) {
         continue;
       }
 
+      if (remainingTokens <= 0) {
+        if (overflowPolicy === 'queue_next_day' && existingAutoQueued < MAX_AUTO_QUEUED_BUILDS) {
+          const enq = enqueueSpeculativeBuild(proposal.id, {
+            statePath,
+            userConfigPath,
+            defaultsPath: options.defaultsPath,
+            priority: 'auto',
+            forNextDay: true,
+            reason: `Daily token limit reached; auto-queued to start tomorrow (${nextDayKey(now)}).`,
+            env: options.env,
+            now,
+          });
+          if (enq.ok) {
+            autoQueued.push(enq);
+            existingAutoQueued += 1;
+          }
+        }
+        continue;
+      }
+
       if (remainingSlots > 0) {
         const launch = await launchSpeculativeBuild(proposal.id, {
           statePath,
@@ -5012,15 +5314,33 @@ export async function runSpeculativeScan(options = {}) {
           dispatchConversation: options.dispatchConversation,
           fetchImpl: options.fetchImpl,
           readKeychainImpl: options.readKeychainImpl,
+          queuePriority: 'auto',
           env: options.env,
           now,
         });
         if (launch.ok) {
           autoBuilt.push(launch);
-          remainingDaily -= 1;
           remainingSlots -= 1;
-          const nextBudget = getBudgetSnapshot(launch.state, latest.config);
+          const nextBudget = getBudgetSnapshot(launch.state, latest.config, { now });
           remainingTokens = nextBudget.tokensRemaining;
+        } else if (launch.code === 'BUDGET_EXHAUSTED' || launch.code === 'TOKEN_LIMIT_DROPPED') {
+          remainingTokens = 0;
+          if (overflowPolicy === 'queue_next_day' && existingAutoQueued < MAX_AUTO_QUEUED_BUILDS) {
+            const enq = enqueueSpeculativeBuild(proposal.id, {
+              statePath,
+              userConfigPath,
+              defaultsPath: options.defaultsPath,
+              priority: 'auto',
+              forNextDay: true,
+              reason: `Daily token limit reached; auto-queued to start tomorrow (${nextDayKey(now)}).`,
+              env: options.env,
+              now,
+            });
+            if (enq.ok) {
+              autoQueued.push(enq);
+              existingAutoQueued += 1;
+            }
+          }
         }
       } else if (existingAutoQueued < MAX_AUTO_QUEUED_BUILDS) {
         const enq = enqueueSpeculativeBuild(proposal.id, {
@@ -5038,7 +5358,26 @@ export async function runSpeculativeScan(options = {}) {
         }
       }
     }
-    if (autoBuilt.length > 0 || autoQueued.length > 0 || heldAnyInLoop) {
+    if (remainingTokens <= 0 && overflowPolicy === 'drop') {
+      await withStateMutationLock(statePath, () => {
+        const curLoaded = loadSyncedStateAndConfig({
+          statePath,
+          userConfigPath,
+          defaultsPath: options.defaultsPath,
+          now,
+        });
+        const dropRes = dropAutoQueuedBuildsForTokenLimit(
+          curLoaded.state,
+          'Daily token limit reached; auto-queued build dropped back to inbox.',
+          now,
+        );
+        if (dropRes.droppedCount > 0) {
+          writeState(dropRes.state, statePath);
+          droppedAutoMidScan = true;
+        }
+      });
+    }
+    if (autoBuilt.length > 0 || autoQueued.length > 0 || heldAnyInLoop || droppedAutoMidScan) {
       state = readState(statePath, now);
     }
   }

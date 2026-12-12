@@ -414,6 +414,123 @@ export function parseTranscriptFile(transcriptPath) {
   };
 }
 
+/**
+ * Reads uncached token usage (`input_tokens + output_tokens`) for a single conversation's
+ * transcript (including speculative builder sessions — does NOT skip `SELF_SESSION_RE`).
+ * `cache_read_tokens` is returned as diagnostic metadata only and EXCLUDED from `totalTokens`
+ * so prompt caching does not blow the user's daily token cap.
+ */
+export function readConversationTokenUsage(conversationId, options = {}) {
+  const id = String(conversationId || '').trim();
+  if (
+    !id ||
+    id.length > 160 ||
+    id.includes('/') ||
+    id.includes('\\') ||
+    id.includes('..') ||
+    id.includes('\0') ||
+    /\s/.test(id)
+  ) {
+    return null;
+  }
+
+  if (typeof options.readConversationTokens === 'function') {
+    let custom;
+    try {
+      custom = options.readConversationTokens(id, options);
+    } catch {
+      return null;
+    }
+    if (!custom || typeof custom !== 'object') return null;
+    const inputTokens = Math.max(0, Math.round(Number(custom.inputTokens ?? custom.input ?? 0) || 0));
+    const outputTokens = Math.max(0, Math.round(Number(custom.outputTokens ?? custom.output ?? 0) || 0));
+    const cacheReadTokens = Math.max(
+      0,
+      Math.round(Number(custom.cacheReadTokens ?? custom.cacheRead ?? 0) || 0),
+    );
+    const hasExplicitTotal =
+      custom.totalTokens !== undefined &&
+      custom.totalTokens !== null &&
+      Number.isFinite(Number(custom.totalTokens));
+    const totalTokens = hasExplicitTotal
+      ? Math.max(0, Math.round(Number(custom.totalTokens)))
+      : Math.round(inputTokens + outputTokens);
+    return {
+      conversationId: id,
+      transcriptPath: typeof custom.transcriptPath === 'string' ? custom.transcriptPath : '',
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      totalTokens,
+      steps: Math.max(0, Math.round(Number(custom.steps ?? 0) || 0)),
+    };
+  }
+
+  const brainDirs = resolveBrainDirs(options);
+  let foundPath = '';
+  for (const brainDir of brainDirs) {
+    const logsDir = path.join(brainDir, id, '.system_generated', 'logs');
+    const primary = path.join(logsDir, 'transcript.jsonl');
+    if (fs.existsSync(primary)) {
+      foundPath = primary;
+      break;
+    }
+    const fallback = path.join(logsDir, 'transcript_full.jsonl');
+    if (fs.existsSync(fallback)) {
+      foundPath = fallback;
+      break;
+    }
+  }
+  if (!foundPath) return null;
+
+  let raw;
+  try {
+    raw = fs.readFileSync(foundPath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let steps = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.trim()) continue;
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      // Skip partial or malformed JSONL lines while a builder session is actively writing
+      continue;
+    }
+    if (!step || typeof step !== 'object') continue;
+    steps += 1;
+    if (typeof step.input_tokens === 'number' && Number.isFinite(step.input_tokens) && step.input_tokens > 0) {
+      inputTokens += step.input_tokens;
+    }
+    if (typeof step.output_tokens === 'number' && Number.isFinite(step.output_tokens) && step.output_tokens > 0) {
+      outputTokens += step.output_tokens;
+    }
+    if (
+      typeof step.cache_read_tokens === 'number' &&
+      Number.isFinite(step.cache_read_tokens) &&
+      step.cache_read_tokens > 0
+    ) {
+      cacheReadTokens += step.cache_read_tokens;
+    }
+  }
+
+  return {
+    conversationId: id,
+    transcriptPath: foundPath,
+    inputTokens: Math.round(inputTokens),
+    outputTokens: Math.round(outputTokens),
+    cacheReadTokens: Math.round(cacheReadTokens),
+    totalTokens: Math.round(inputTokens + outputTokens),
+    steps,
+  };
+}
+
 function inferConversationId(transcriptPath) {
   const parts = path.resolve(transcriptPath).split(path.sep);
   const sysIdx = parts.lastIndexOf('.system_generated');

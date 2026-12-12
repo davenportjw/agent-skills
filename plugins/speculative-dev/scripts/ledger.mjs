@@ -557,8 +557,26 @@ export function evaluateBacklogGraph(items = []) {
   };
 }
 
+export function normalizeTokenLimitOverflow(raw) {
+  const v = String(raw ?? '').trim().toLowerCase();
+  return v === 'queue_next_day' ? 'queue_next_day' : 'drop';
+}
+
 export function todayKey(now = new Date()) {
-  return now.toISOString().slice(0, 10);
+  const d = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function nextDayKey(now = new Date()) {
+  const d =
+    now instanceof Date && Number.isFinite(now.getTime())
+      ? new Date(now.getTime())
+      : new Date();
+  d.setDate(d.getDate() + 1);
+  return todayKey(d);
 }
 
 export function readJsonSafe(filePath) {
@@ -763,7 +781,6 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const usage = state.dailyUsage || {};
   const decisionCap = Number(cap.dailyDecisionCalls ?? 200);
   const ideatorCap = Number(cap.dailyIdeatorCalls ?? 24);
-  const buildCap = Number(cap.dailySpeculativeBuilds ?? 8);
   const maxConcurrentRaw = Number(cap.maxConcurrentBuilds ?? 2);
   const maxConcurrentBuilds = Number.isFinite(maxConcurrentRaw)
     ? Math.max(1, Math.min(16, Math.round(maxConcurrentRaw)))
@@ -772,7 +789,9 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const runningBuilds = proposals.filter((p) => p.status === 'building').length;
   const queuedBuilds = proposals.filter((p) => p.status === 'queued').length;
   const concurrentSlotsRemaining = Math.max(0, maxConcurrentBuilds - runningBuilds);
-  const tokenCap = Number(cap.dailyTokenEstimateCap ?? 400000);
+  const tokenCapRaw = Number(cap.dailyTokenEstimateCap ?? 400000);
+  const tokenCap = Number.isFinite(tokenCapRaw) ? Math.max(0, Math.round(tokenCapRaw)) : 400000;
+  const tokenLimitOverflow = normalizeTokenLimitOverflow(cap.tokenLimitOverflow);
   const scanCooldownMinutes = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15));
   const threadQuietMinutes = Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5));
   const tokensUsed = Number(usage.tokensUsed || 0);
@@ -785,8 +804,10 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     tokensUsed,
     Number(state.stats?.lifetimeTokensUsed || 0),
   ) + inFlightTokensApprox;
+  const tokensRemaining = Math.max(0, tokenCap - tokensUsed);
+  const tokenLimitReached = tokensRemaining <= 0;
   return {
-    date: usage.date || todayKey(),
+    date: usage.date || todayKey(liveOverride.now || new Date()),
     decisionCallsUsed: Number(usage.decisionCalls || 0),
     decisionCallsCap: decisionCap,
     decisionCallsRemaining: Math.max(0, decisionCap - Number(usage.decisionCalls || 0)),
@@ -794,8 +815,8 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     ideatorCallsCap: ideatorCap,
     ideatorCallsRemaining: Math.max(0, ideatorCap - Number(usage.ideatorCalls || 0)),
     buildsUsed: Number(usage.speculativeBuilds || 0),
-    buildsCap: buildCap,
-    buildsRemaining: Math.max(0, buildCap - Number(usage.speculativeBuilds || 0)),
+    buildsCap: null,
+    buildsRemaining: null,
     maxConcurrentBuilds,
     runningBuilds,
     queuedBuilds,
@@ -808,7 +829,9 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     tokensApproxTotal,
     lifetimeTokensUsed,
     tokensCap: tokenCap,
-    tokensRemaining: Math.max(0, tokenCap - tokensUsed),
+    tokensRemaining,
+    tokenLimitOverflow,
+    tokenLimitReached,
     tokensAdopted: Number(usage.tokensAdopted || 0),
     tokensWasted: Number(usage.tokensWasted || 0),
     maxDiffLines: Number(cap.maxDiffLines ?? 250),
@@ -1199,6 +1222,48 @@ export function getOrderedBuildQueue(proposals = []) {
   return (Array.isArray(proposals) ? proposals : [])
     .filter((p) => p && p.status === 'queued')
     .sort(compareQueuedProposals);
+}
+
+/**
+ * Unqueues `auto`-priority queued builds back to `proposed` (NEVER discarding them and
+ * NEVER touching `manual`-priority queued items) when the daily token limit is reached
+ * under `tokenLimitOverflow === 'drop'`.
+ */
+export function dropAutoQueuedBuildsForTokenLimit(state, reason = '', now = new Date()) {
+  const proposals = Array.isArray(state?.proposals) ? state.proposals : [];
+  const nowIso = (now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date()).toISOString();
+  const dropReason = (
+    typeof reason === 'string' && reason.trim()
+      ? reason.trim()
+      : 'Daily token limit reached; auto-queued build dropped back to inbox.'
+  ).slice(0, 220);
+  const droppedIds = [];
+  let changed = false;
+  const nextProposals = proposals.map((p) => {
+    if (!p || p.status !== 'queued' || p.queue?.priority !== 'auto') return p;
+    changed = true;
+    droppedIds.push(p.id);
+    const updated = {
+      ...p,
+      status: 'proposed',
+      updatedAt: nowIso,
+      gate: {
+        ...(p.gate || {}),
+        action: 'propose',
+        autoEligible: Boolean(p.gate?.autoEligible ?? true),
+        deferredByTokenLimit: true,
+        droppedByTokenLimit: true,
+        reason: dropReason,
+      },
+    };
+    delete updated.queue;
+    return updated;
+  });
+  return {
+    state: changed ? { ...state, proposals: nextProposals } : state,
+    droppedIds,
+    droppedCount: droppedIds.length,
+  };
 }
 
 export function upsertProposals(state, scoredCandidates, options = {}) {
@@ -2346,8 +2411,10 @@ export function buildFeedbackSummary(state, config = {}) {
 }
 
 export function buildViewPayload(state, config, env = process.env, options = {}) {
+  const nowForView = options.now instanceof Date ? options.now : new Date();
   const budget = getBudgetSnapshot(state, config, {
     inFlightTokensApprox: options.inFlightTokensApprox ?? options.ambient?.inFlightTokensApprox ?? 0,
+    now: nowForView,
   });
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
   const auth = resolveDecisionsAuth(config.decisions || {}, env, options);
@@ -2449,13 +2516,13 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const queueWaitingReason =
     orderedQueue.length === 0
       ? ''
-      : budget.concurrentSlotsRemaining <= 0
-        ? `Waiting for a free build slot (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running)`
-        : budget.buildsRemaining <= 0
-          ? `Daily build cap reached (${budget.buildsUsed}/${budget.buildsCap}); queued for next reset`
-          : budget.tokensRemaining <= 0
-            ? 'Daily token cap reached; queued for next reset'
-            : 'Ready to launch next queued build';
+      : budget.tokenLimitReached
+        ? budget.runningBuilds > 0
+          ? `Daily token limit reached; finishing ${budget.runningBuilds} in-flight build${budget.runningBuilds === 1 ? '' : 's'} — queued work waits until tomorrow (${nextDayKey(nowForView)})`
+          : `Daily token limit reached; queued work starts automatically tomorrow (${nextDayKey(nowForView)})`
+        : budget.concurrentSlotsRemaining <= 0
+          ? `Waiting for a free build slot (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running)`
+          : 'Ready to launch next queued build';
   const allStaleProposals = state.proposals
     .filter((p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos))
     .map(sanitizeProposalForView);
@@ -2484,7 +2551,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     Number(state.lastScanSessionsCount || 0),
     linkedSessionIds.size,
   );
-  const nowMsForView = (options.now instanceof Date ? options.now : new Date()).getTime();
+  const nowMsForView = nowForView.getTime();
   const activeThreadStaleMinutes = Math.max(
     1,
     Number(config.harvester?.activeThreadStaleMinutes ?? 10),
@@ -2503,6 +2570,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
     maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
     maxConcurrentBuilds: budget.maxConcurrentBuilds,
+    dailyTokenEstimateCap: budget.tokensCap,
+    tokenLimitOverflow: budget.tokenLimitOverflow,
     scanCooldownMinutes: Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15)),
     threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),
     activeThreadStaleMinutes,
@@ -2630,7 +2699,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       queued: orderedQueue.length,
       manualQueued: manualQueuedCount,
       autoQueued: autoQueuedCount,
-      dailyRemaining: budget.buildsRemaining,
+      tokensRemaining: budget.tokensRemaining,
+      tokenLimitReached: budget.tokenLimitReached,
+      tokenLimitOverflow: budget.tokenLimitOverflow,
       waitingReason: queueWaitingReason,
       items: orderedQueue.map((p, i) => ({
         id: p.id,
@@ -2641,6 +2712,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
         queuedAt: p.queue?.queuedAt || p.updatedAt || null,
         reason: p.queue?.reason || '',
         lastError: p.queue?.lastError || '',
+        forNextDay: Boolean(p.queue?.forNextDay),
       })),
     },
     activeProposals,

@@ -762,6 +762,11 @@
       color: var(--ui-accent);
     }
 
+    .tokens-inline[data-capped="true"] {
+      color: var(--ui-err);
+      font-weight: 600;
+    }
+
     .token-meter {
       display: flex;
       flex-direction: column;
@@ -1045,6 +1050,63 @@
     .field input:focus-visible {
       outline: 3px solid var(--ui-focus);
       outline-offset: 1px;
+    }
+
+    .overflow-fieldset {
+      grid-column: 1 / -1;
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      padding: 8px 10px 10px;
+      margin: 2px 0 0;
+      min-inline-size: 0;
+    }
+
+    .overflow-fieldset legend {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ui-muted);
+      padding-inline: 4px;
+    }
+
+    .overflow-options {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      margin-block-start: 4px;
+    }
+
+    .overflow-option {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-block-size: 28px;
+    }
+
+    .overflow-option input[type="radio"] {
+      accent-color: var(--ui-accent);
+      inline-size: 16px;
+      block-size: 16px;
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .overflow-option input[type="radio"]:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 2px;
+    }
+
+    .overflow-option label {
+      font-size: 12px;
+      color: var(--ui-fg);
+      cursor: pointer;
+      padding-block: 4px;
+    }
+
+    .overflow-help {
+      margin: 6px 0 0;
+      font-size: 11px;
+      color: var(--ui-muted);
+      line-height: 1.4;
     }
 
     .empty-state {
@@ -2419,7 +2481,7 @@
       <div class="summary-bar">
         <span id="mode-summary">Propose only: reviews ideas before touching code</span>
         <span class="mono">
-          <span id="budget-inline">0/2 running · 0/8 builds · 0/200 decisions · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">~0/400k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+          <span id="budget-inline">0/2 running · 0 builds today · 0/200 decisions · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">~0/400k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
         </span>
       </div>
 
@@ -2690,34 +2752,44 @@
           </div>
           <div class="kv-grid" id="calibration-grid"></div>
           <form id="budget-form" class="budget-form">
-            <label class="field">
+            <label class="field" for="cap-concurrent">
               Max concurrent
               <input id="cap-concurrent" name="maxConcurrentBuilds" type="number" min="1" max="16" required>
             </label>
-            <label class="field">
-              Daily builds
-              <input id="cap-builds" name="dailySpeculativeBuilds" type="number" min="0" max="100" required>
+            <label class="field" for="cap-tokens">
+              Daily token limit
+              <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="50000000" step="10000" required>
             </label>
-            <label class="field">
+            <label class="field" for="cap-decisions">
               Decision calls
               <input id="cap-decisions" name="dailyDecisionCalls" type="number" min="0" max="5000" required>
             </label>
-            <label class="field">
+            <label class="field" for="cap-ideator">
               Ideation calls
               <input id="cap-ideator" name="dailyIdeatorCalls" type="number" min="0" max="500" required>
             </label>
-            <label class="field">
-              Token cap
-              <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="10000000" step="1000" required>
-            </label>
-            <label class="field">
+            <label class="field" for="cap-interval">
               Scan interval (min)
               <input id="cap-interval" name="scanCooldownMinutes" type="number" min="0" max="180" required>
             </label>
-            <label class="field">
+            <label class="field" for="cap-diff">
               Max diff lines
               <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
             </label>
+            <fieldset class="overflow-fieldset">
+              <legend>When token limit is hit</legend>
+              <div class="overflow-options">
+                <div class="overflow-option">
+                  <input id="overflow-drop" name="tokenLimitOverflow" type="radio" value="drop" aria-describedby="overflow-policy-help" checked>
+                  <label for="overflow-drop">Drop overflow</label>
+                </div>
+                <div class="overflow-option">
+                  <input id="overflow-queue-next-day" name="tokenLimitOverflow" type="radio" value="queue_next_day" aria-describedby="overflow-policy-help">
+                  <label for="overflow-queue-next-day">Queue for next day</label>
+                </div>
+              </div>
+              <p id="overflow-policy-help" class="overflow-help">In-flight builds always finish. Manual clicks can still queue for tomorrow.</p>
+            </fieldset>
             <button id="btn-save-budget" type="submit">Save budget</button>
           </form>
           <div id="resolved-section" hidden>
@@ -2878,7 +2950,7 @@
                 <span class="pill queued">Queued</span>
                 <span id="hiw-count-queued" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Waiting for one of <span id="hiw-max-concurrent">2</span> concurrent build slots or daily build budget. Manual approvals run first (FIFO) ahead of Auto-budget overflow, and start automatically as running builders finish.</p>
+              <p class="hiw-tier-desc">Waiting for one of <span id="hiw-max-concurrent">2</span> concurrent build slots or tomorrow's daily token reset. In-flight builds always finish even after the token limit is hit; overflow either drops back to the inbox or queues for next day based on your Budget setting. Manual approvals run first (FIFO) ahead of Auto-budget overflow.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
@@ -2888,7 +2960,7 @@
               <p class="hiw-tier-desc">Ideas waiting for review in the active inbox (everything stops here in <strong>Propose only</strong> mode).</p>
               <ul class="hiw-tier-rules">
                 <li><strong>Propose floor:</strong> calibrated P(adopt) &ge; <span id="hiw-min-propose">45%</span> and lane not skip.</li>
-                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within daily caps, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
+                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
               </ul>
             </div>
             <div class="hiw-tier-row">
@@ -3383,6 +3455,7 @@
 
     for (const input of budgetForm.querySelectorAll('input')) {
       input.addEventListener('input', () => { budgetDirty = true; });
+      input.addEventListener('change', () => { budgetDirty = true; });
     }
     for (const input of prefsForm.querySelectorAll('input')) {
       input.addEventListener('input', () => {
@@ -4070,8 +4143,14 @@
       if (proposal.status === 'queued' && proposal.queue?.priority === 'auto') {
         metaItems.push('auto-queued');
       }
+      if (proposal.status === 'queued' && proposal.queue?.forNextDay) {
+        metaItems.push('next day');
+      }
       if (proposal.status === 'proposed' && proposal.gate?.heldByActiveThread) {
         metaItems.push(proposal.gate.threadContinued ? 'thread continued' : 'waiting for thread');
+      }
+      if (proposal.status === 'proposed' && proposal.gate?.droppedByTokenLimit) {
+        metaItems.push('token limit reached');
       }
       if (pVal !== null) metaItems.push(`P(adopt) ${formatPct(pVal)}`);
       if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
@@ -4088,17 +4167,15 @@
       const slotsRemaining = Number(
         b.concurrentSlotsRemaining ?? Number(b.maxConcurrentBuilds ?? 2) - Number(b.runningBuilds ?? 0),
       );
-      const willQueue =
-        slotsRemaining <= 0 ||
-        Number(b.buildsRemaining ?? 1) <= 0 ||
-        Number(b.tokensRemaining ?? 1) <= 0;
+      const tokenLimitReached = Boolean(b.tokenLimitReached) || Number(b.tokensRemaining ?? 1) <= 0;
+      const willQueue = slotsRemaining <= 0 || tokenLimitReached;
 
       const actionButtons = [];
       if (proposal.status === 'proposed') {
         const btnBuild = el('button', {
           className: 'primary',
           type: 'button',
-          textContent: willQueue ? 'Queue build' : 'Build branch',
+          textContent: tokenLimitReached ? 'Queue for tomorrow' : willQueue ? 'Queue build' : 'Build branch',
         });
         btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
         actionButtons.push(btnBuild);
@@ -4991,20 +5068,28 @@
       const queuedBuilds = Number(b.queuedBuilds ?? view.counts?.queued ?? 0);
       const queuePart = queuedBuilds > 0 ? ` · ${queuedBuilds} queued` : '';
       budgetInline.textContent =
-        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0}/${b.buildsCap ?? 8} builds${queuePart} · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
+        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} builds today${queuePart} · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
 
       const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
       const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
       const tokCap = Number(b.tokensCap ?? 400000);
-      const tokPct = tokCap > 0 ? Math.min(100, Math.round((tokTotal / tokCap) * 100)) : 0;
+      const tokenLimitReached = Boolean(b.tokenLimitReached) || Number(b.tokensRemaining ?? (tokCap - tokTotal)) <= 0;
+      const tokPct = tokCap > 0 ? Math.min(100, Math.round((tokTotal / tokCap) * 100)) : tokenLimitReached ? 100 : 0;
       const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
-      tokensInline.textContent = `${formatTokensApprox(tokTotal)}/${formatTokensApprox(tokCap)} tok${liveSuffix}`;
+      const cappedInlineSuffix = tokenLimitReached ? ' · limit' : '';
+      tokensInline.textContent = `${formatTokensApprox(tokTotal)}/${formatTokensApprox(tokCap)} tok${liveSuffix}${cappedInlineSuffix}`;
       tokensInline.dataset.live = inFlightTok > 0 ? 'true' : 'false';
-      tokensInline.title = `Approximate speculation tokens today: Ideation ${formatTokensApprox(b.ideatorTokensUsed)}, Scoring ${formatTokensApprox(b.decisionTokensUsed)}, Builds ${formatTokensApprox(b.buildTokensUsed)}, Lifetime ${formatTokensApprox(b.lifetimeTokensUsed)}`;
+      tokensInline.dataset.capped = tokenLimitReached ? 'true' : 'false';
+      tokensInline.title = `Approximate speculation tokens today: Ideation ${formatTokensApprox(b.ideatorTokensUsed)}, Scoring ${formatTokensApprox(b.decisionTokensUsed)}, Builds ${formatTokensApprox(b.buildTokensUsed)}, Lifetime ${formatTokensApprox(b.lifetimeTokensUsed)} · On limit: ${b.tokenLimitOverflow === 'queue_next_day' ? 'Queue for next day' : 'Drop overflow'}`;
 
-      tokenMeterVal.textContent = `${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)} tok (${tokPct}%)${liveSuffix}`;
+      const cappedMeterNote = tokenLimitReached
+        ? runningBuilds > 0
+          ? ` · Limit reached (finishing ${runningBuilds} in-flight)`
+          : ' · Limit reached'
+        : '';
+      tokenMeterVal.textContent = `${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)} tok (${tokPct}%)${liveSuffix}${cappedMeterNote}`;
       tokenBarFill.style.width = `${tokPct}%`;
-      if (tokPct >= 95) tokenBarFill.dataset.level = 'err';
+      if (tokenLimitReached || tokPct >= 95) tokenBarFill.dataset.level = 'err';
       else if (tokPct >= 75) tokenBarFill.dataset.level = 'warn';
       else delete tokenBarFill.dataset.level;
       tokenMeterBreakdown.textContent =
@@ -5079,10 +5164,12 @@
           queueBanner.hidden = false;
           queueBannerTitle.textContent = `Build queue: ${qCount} waiting · ${q.running ?? runningBuilds}/${q.maxConcurrent ?? maxConcurrent} running`;
           queueBannerSub.textContent = q.waitingReason || '';
+          const queueTokenCapped =
+            Boolean(q.tokenLimitReached) ||
+            Number(q.tokensRemaining ?? b.tokensRemaining ?? 1) <= 0;
           const canDrainNow =
             Number(q.slotsRemaining ?? 0) > 0 &&
-            Number(q.dailyRemaining ?? 0) > 0 &&
-            Number(b.tokensRemaining ?? 1) > 0;
+            !queueTokenCapped;
           btnDrainQueue.disabled = !canDrainNow;
           btnDrainQueue.title = canDrainNow
             ? 'Start the next queued build now'
@@ -5190,12 +5277,16 @@
 
       if (!budgetDirty) {
         document.getElementById('cap-concurrent').value = b.maxConcurrentBuilds ?? 2;
-        document.getElementById('cap-builds').value = b.buildsCap ?? 8;
         document.getElementById('cap-decisions').value = b.decisionCallsCap ?? 200;
         document.getElementById('cap-ideator').value = b.ideatorCallsCap ?? 24;
         document.getElementById('cap-tokens').value = b.tokensCap ?? 400000;
         document.getElementById('cap-interval').value = b.scanCooldownMinutes ?? 15;
         document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
+        const overflowVal = b.tokenLimitOverflow === 'queue_next_day' ? 'queue_next_day' : 'drop';
+        const radioDrop = document.getElementById('overflow-drop');
+        const radioQueue = document.getElementById('overflow-queue-next-day');
+        if (radioDrop) radioDrop.checked = overflowVal === 'drop';
+        if (radioQueue) radioQueue.checked = overflowVal === 'queue_next_day';
       }
 
       resolvedList.replaceChildren();
@@ -5323,11 +5414,19 @@
         if (res.view) renderView(res.view);
         if (action === 'build') {
           if (res.queued) {
-            showFeedback(
-              res.alreadyQueued
-                ? `Already queued #${res.queuePosition ?? 1}`
-                : `Queued #${res.queuePosition ?? 1} (starts when a build slot opens)`,
-            );
+            if (res.forNextDay) {
+              showFeedback(
+                res.alreadyQueued
+                  ? `Already queued #${res.queuePosition ?? 1} for tomorrow`
+                  : `Queued #${res.queuePosition ?? 1} for tomorrow (starts on daily token reset)`,
+              );
+            } else {
+              showFeedback(
+                res.alreadyQueued
+                  ? `Already queued #${res.queuePosition ?? 1}`
+                  : `Queued #${res.queuePosition ?? 1} (starts when a build slot opens)`,
+              );
+            }
           } else {
             showFeedback(
               res.dispatchStatus === 'dispatched'
@@ -5888,22 +5987,26 @@
       const btn = document.getElementById('btn-save-budget');
       btn.disabled = true;
       try {
+        const overflowChecked = budgetForm.querySelector('input[name="tokenLimitOverflow"]:checked');
         const res = await postJson('/api/budget', {
           maxConcurrentBuilds: Number(document.getElementById('cap-concurrent').value),
-          dailySpeculativeBuilds: Number(document.getElementById('cap-builds').value),
           dailyDecisionCalls: Number(document.getElementById('cap-decisions').value),
           dailyIdeatorCalls: Number(document.getElementById('cap-ideator').value),
           dailyTokenEstimateCap: Number(document.getElementById('cap-tokens').value),
+          tokenLimitOverflow: overflowChecked ? overflowChecked.value : 'drop',
           scanCooldownMinutes: Number(document.getElementById('cap-interval').value),
           maxDiffLines: Number(document.getElementById('cap-diff').value),
         });
         budgetDirty = false;
         if (res.view) renderView(res.view);
-        const drainSuffix =
-          res.drainedCount > 0
-            ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
-            : '';
-        showFeedback(`Budget limits saved${drainSuffix}`);
+        const notes = [];
+        if (res.drainedCount > 0) {
+          notes.push(`Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`);
+        }
+        if (res.droppedCount > 0) {
+          notes.push(`Dropped ${res.droppedCount} auto-queued build${res.droppedCount === 1 ? '' : 's'} back to inbox`);
+        }
+        showFeedback(`Budget limits saved${notes.length > 0 ? ` · ${notes.join(' · ')}` : ''}`);
       } catch (err) {
         showFeedback(err.message || 'Failed to save budget', true);
       } finally {

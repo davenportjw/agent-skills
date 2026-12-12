@@ -8,9 +8,9 @@
  *   auth [status|set|clear]                        Inspect, save, verify, or remove Keychain key
  *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-1
  *   mode [propose|auto-budget]                     Show or change operating mode
- *   budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timer
- *          [--decisions N] [--ideator N] [--tokens N]
- *          [--max-diff N] [--interval M] [--no-drain]
+ *   budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]
+ *          [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--no-drain]
+ *                                                 Show or update daily token limit, overflow policy & concurrency
  *   build <id> [--force] [--no-queue]              Create isolated worktree or enqueue when busy
  *              [--no-dispatch]
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
@@ -232,7 +232,7 @@ function printStatus(view, { groupByBranch = false } = {}) {
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds ${b.buildsUsed}/${b.buildsCap} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)} (${tokBreakdown}), scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
+    `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${tokBreakdown}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, max diff ${b.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale`,
   ];
   if (queuedCount > 0 && view.buildQueue?.waitingReason) {
@@ -281,7 +281,7 @@ function printStatus(view, { groupByBranch = false } = {}) {
         const sizeTag = `[${inferIdeaSize(p)}]`;
         const statusLabel =
           p.status === 'queued'
-            ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}`
+            ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}${p.queue?.forNextDay ? ' tomorrow' : ''}`
             : p.status;
         lines.push(`${indent}${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${ctxBranch}${branch}  ${p.title}`);
         const proposedLine = formatProposedLineCli(p);
@@ -425,8 +425,9 @@ function usageText() {
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
-    '  budget [--builds N] [--concurrent N]           Show or update daily caps, concurrency & scan timer',
-    '         [--decisions N] [--ideator N] [--tokens N] [--max-diff N] [--interval M] [--thread-quiet M] [--no-drain]',
+    '  budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
+    '         [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--thread-quiet M] [--no-drain]',
+    '                                                 Show or update daily token limit, overflow policy & concurrency',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
@@ -808,11 +809,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
   if (command === 'budget') {
     const patch = {};
-    if (flags.builds !== undefined) patch.dailySpeculativeBuilds = flags.builds;
+    // Legacy `--builds` flag is ignored gracefully (daily build count cap replaced by daily token limit).
     if (flags.concurrent !== undefined) patch.maxConcurrentBuilds = flags.concurrent;
     if (flags.decisions !== undefined) patch.dailyDecisionCalls = flags.decisions;
     if (flags.ideator !== undefined) patch.dailyIdeatorCalls = flags.ideator;
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
+    const rawOverflow = flags.overflow !== undefined ? flags.overflow : flags['on-limit'];
+    if (rawOverflow !== undefined) patch.tokenLimitOverflow = rawOverflow;
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
     if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
     if (flags['thread-quiet'] !== undefined) patch.threadQuietMinutes = flags['thread-quiet'];
@@ -825,7 +828,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds: ${b.buildsUsed}/${b.buildsCap} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Interval: ${b.scanCooldownMinutes ?? 15}m | Max diff: ${b.maxDiffLines} lines`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -833,6 +836,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     try {
       const res = updateSpeculativeBudget(patch, runnerOpts);
       let drainedCount = 0;
+      let droppedCount = res.droppedCount || 0;
       let latestBudget = res.budget;
       if (!flags['no-drain']) {
         const drain = await drainBuildQueue({
@@ -840,20 +844,21 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           dispatchConversation: flags['no-dispatch'] ? false : undefined,
         });
         drainedCount = drain.launchedCount;
-        if (drainedCount > 0 && drain.view?.budget) {
+        droppedCount += drain.droppedCount || 0;
+        if ((drainedCount > 0 || (drain.droppedCount || 0) > 0) && drain.view?.budget) {
           latestBudget = drain.view.budget;
         }
       }
       if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
       if (!flags.quiet) {
-        const drainNote =
-          drainedCount > 0
-            ? ` (started ${drainedCount} queued build${drainedCount === 1 ? '' : 's'})`
-            : '';
+        const notes = [];
+        if (drainedCount > 0) notes.push(`started ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}`);
+        if (droppedCount > 0) notes.push(`dropped ${droppedCount} auto-queued build${droppedCount === 1 ? '' : 's'}`);
+        const extraNote = notes.length > 0 ? ` (${notes.join(', ')})` : '';
         out(
           flags.json
-            ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount }, null, 2)
-            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, builds=${latestBudget.buildsCap}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, tokens=${latestBudget.tokensCap}, interval=${latestBudget.scanCooldownMinutes}m, maxDiffLines=${latestBudget.maxDiffLines}${drainNote}`,
+            ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount, droppedCount }, null, 2)
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, tokens=${latestBudget.tokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, maxDiffLines=${latestBudget.maxDiffLines}${extraNote}`,
         );
       }
       return 0;
@@ -914,6 +919,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
       if (res.queued) {
+        const nextDayTag = res.forNextDay ? ' [tomorrow]' : '';
         out(
           flags.json
             ? JSON.stringify(
@@ -921,6 +927,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                   ok: true,
                   queued: true,
                   alreadyQueued: Boolean(res.alreadyQueued),
+                  forNextDay: Boolean(res.forNextDay),
                   queuePosition: res.queuePosition,
                   queueReason: res.queueReason,
                   proposalId: res.proposal.id,
@@ -928,7 +935,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 null,
                 2,
               )
-            : `Queued #${res.queuePosition}: ${res.proposal.id} (${res.proposal.title})${res.queueReason ? `\nReason: ${res.queueReason}` : ''}`,
+            : `Queued #${res.queuePosition}${nextDayTag}: ${res.proposal.id} (${res.proposal.title})${res.queueReason ? `\nReason: ${res.queueReason}` : ''}`,
         );
       } else {
         out(
@@ -986,7 +993,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         queued: 0,
         manualQueued: 0,
         autoQueued: 0,
-        dailyRemaining: 0,
+        tokensRemaining: 0,
+        tokenLimitReached: false,
+        tokenLimitOverflow: 'drop',
         waitingReason: '',
         items: [],
       };
@@ -994,8 +1003,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         if (flags.json) {
           out(JSON.stringify(q, null, 2));
         } else {
+          const tokenStatus = q.tokenLimitReached
+            ? 'token limit reached'
+            : `${formatTokensApprox(q.tokensRemaining ?? 0)} tokens remaining`;
           const lines = [
-            `Build Queue (${q.queued} waiting · ${q.running}/${q.maxConcurrent} running · ${q.dailyRemaining} daily builds remaining)`,
+            `Build Queue (${q.queued} waiting · ${q.running}/${q.maxConcurrent} running · ${tokenStatus} · overflow: ${q.tokenLimitOverflow || 'drop'})`,
           ];
           if (q.waitingReason) lines.push(`  Status: ${q.waitingReason}`);
           if (!q.items?.length) {
@@ -1003,12 +1015,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           } else {
             for (const item of q.items) {
               const repoTag = item.repoName ? ` (${item.repoName})` : '';
+              const nextDayTag = item.forNextDay ? ' [tomorrow]' : '';
               const detail = item.lastError
                 ? ` — last error: ${item.lastError}`
                 : item.reason
                   ? ` — ${item.reason}`
                   : '';
-              lines.push(`  #${item.position} [${item.priority}] ${item.id}${repoTag}  ${item.title}${detail}`);
+              lines.push(`  #${item.position} [${item.priority}]${nextDayTag} ${item.id}${repoTag}  ${item.title}${detail}`);
             }
           }
           out(lines.join('\n'));
@@ -1033,6 +1046,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       }
       if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
       if (!flags.quiet) {
+        const nextDayTag = res.forNextDay ? ' [tomorrow]' : '';
         out(
           flags.json
             ? JSON.stringify(
@@ -1040,6 +1054,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                   ok: true,
                   queued: true,
                   alreadyQueued: Boolean(res.alreadyQueued),
+                  forNextDay: Boolean(res.forNextDay),
                   queuePosition: res.queuePosition,
                   queueReason: res.queueReason,
                   proposalId: res.proposal.id,
@@ -1047,7 +1062,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 null,
                 2,
               )
-            : `Queued #${res.queuePosition}: ${res.proposal.id} (${res.proposal.title}).`,
+            : `Queued #${res.queuePosition}${nextDayTag}: ${res.proposal.id} (${res.proposal.title}).`,
         );
       }
       return 0;

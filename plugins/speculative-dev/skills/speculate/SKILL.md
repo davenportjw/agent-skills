@@ -56,7 +56,7 @@ Include this pill when presenting inbox results so the user can open the Right A
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
 4. **Build, Queue & Silent-Flush verify**:
-   `maxConcurrentBuilds` (default `2`) caps parallel worktree builds separately from `dailySpeculativeBuilds` (default `8`). Approving a build when slots or daily cap are full queues it (`manual` FIFO ahead of `auto-budget` overflow); the daemon polls dispatched builders, auto-verifies via Silent Flush on idle, and drains the next queued build automatically (manual `verify`, `adopt`, `discard`, or raising caps also drains).
+   `maxConcurrentBuilds` (default `2`) caps parallel worktree builds while a unified daily token limit (`dailyTokenEstimateCap`, default `400000`, synced from real uncached builder transcript `input_tokens + output_tokens`) gates scans, scoring, and new builds. When the daily token limit is hit, in-flight builds always finish and auto-verify; overflow follows `tokenLimitOverflow` (`drop` default drops auto-queued overflow back to inbox while preserving manual queue items, or `queue_next_day` queues eligible auto-builds for tomorrow's reset; manual approvals can still explicitly queue for tomorrow). The daemon polls dispatched builders, auto-verifies via Silent Flush on idle, and drains queued builds automatically as slots open or the local date rolls over.
    ```bash
    # Create isolated worktree (<repo>/.worktrees/spec-<slug>) or enqueue if slots are full
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs build <id>
@@ -94,8 +94,8 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth c
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Tune concurrency, daily safety caps, ambient scan timer & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --builds 8 --decisions 200 --ideator 24 --tokens 400000 --interval 15 --thread-quiet 5 --max-diff 250
+# Tune concurrency, daily token limit, overflow policy (drop | queue_next_day), ambient scan timer & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --tokens 400000 --overflow drop --decisions 200 --ideator 24 --interval 15 --thread-quiet 5 --max-diff 250
 
 # Manage setup preferences and auto-distilled Taste Memory rules
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs prefs show

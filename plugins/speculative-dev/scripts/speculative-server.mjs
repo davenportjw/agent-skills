@@ -36,6 +36,7 @@ import {
   loadConfig,
   readJsonSafe,
   readState,
+  todayKey,
 } from './ledger.mjs';
 import {
   addBacklogItem,
@@ -312,10 +313,14 @@ export function createSpeculativeServer(options = {}) {
     return { ...view, budget, ambient: buildAmbientSnapshot(view, config) };
   }
 
-  let lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+  function computeDiskSig() {
+    return `${todayKey()}:${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+  }
+
+  let lastDiskSig = computeDiskSig();
 
   function broadcast(view = getFreshView()) {
-    lastDiskSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+    lastDiskSig = computeDiskSig();
     const enriched = withAmbient(view);
     const frame = `data: ${JSON.stringify(enriched)}\n\n`;
     for (const res of sseClients) {
@@ -330,7 +335,7 @@ export function createSpeculativeServer(options = {}) {
 
   let debounceTimer = null;
   function checkExternalChange() {
-    const nextSig = `${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+    const nextSig = computeDiskSig();
     if (nextSig !== lastDiskSig) {
       lastDiskSig = nextSig;
       if (sseClients.size > 0) {
@@ -381,6 +386,7 @@ export function createSpeculativeServer(options = {}) {
     ideator: options.ideator,
     brainDir: options.brainDir,
     brainDirs: options.brainDirs,
+    readConversationTokens: options.readConversationTokens,
     readKeychainImpl: options.readKeychainImpl,
     execFileSyncImpl: options.execFileSyncImpl,
     platform: options.platform,
@@ -494,7 +500,7 @@ export function createSpeculativeServer(options = {}) {
     if (!auth.apiKey) return false;
     const state = readState(statePath);
     const budget = getBudgetSnapshot(state, config);
-    if (budget.decisionCallsRemaining <= 0) return false;
+    if (budget.decisionCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;
 
     if (ambientInFlight) {
       const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
@@ -639,9 +645,10 @@ export function createSpeculativeServer(options = {}) {
     void pollBuildsOnce();
   }
 
-  async function pollBuildsOnce() {
+  async function pollBuildsOnce(pollOpts = {}) {
     if (closed || buildPollInFlight) return null;
-    const state = readState(statePath);
+    const pollNow = pollOpts?.now instanceof Date ? pollOpts.now : undefined;
+    const state = readState(statePath, pollNow || new Date());
     const userRaw = readJsonSafe(userConfigPath);
     const effectiveMode =
       userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')
@@ -650,7 +657,7 @@ export function createSpeculativeServer(options = {}) {
     const hasRelevant = state.proposals.some(
       (p) =>
         p.status === 'queued' ||
-        (p.status === 'building' && p.build?.dispatchStatus === 'dispatched' && p.build?.conversationId) ||
+        (p.status === 'building' && p.build?.conversationId) ||
         (effectiveMode === 'auto-budget' &&
           p.status === 'proposed' &&
           p.gate?.heldByActiveThread === true &&
@@ -661,13 +668,14 @@ export function createSpeculativeServer(options = {}) {
     try {
       const res = await pollActiveBuildsAndDrain({
         ...runnerOpts,
+        ...(pollNow ? { now: pollNow } : {}),
         activeVerifications,
         dispatchConversation: options.dispatchConversation,
         minAgeMs: options.buildPollMinAgeMs,
       });
       if (res.changed && !closed) {
         log(
-          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length} promoted=${res.promoted?.length || 0}`,
+          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length} dropped=${res.droppedCount || 0} promoted=${res.promoted?.length || 0}`,
         );
         broadcast(res.view);
       }
@@ -1024,11 +1032,14 @@ export function createSpeculativeServer(options = {}) {
             ...runnerOpts,
             dispatchConversation: options.dispatchConversation,
           });
-          const view = broadcast(drain.launchedCount > 0 ? drain.view : result.view);
+          const view = broadcast(
+            drain.launchedCount > 0 || (drain.droppedCount || 0) > 0 ? drain.view : result.view,
+          );
           sendJson(res, 200, {
             ok: true,
             budget: view.budget || result.budget,
             drainedCount: drain.launchedCount,
+            droppedCount: (result.droppedCount || 0) + (drain.droppedCount || 0),
             view,
           });
         } catch (err) {
@@ -1470,6 +1481,7 @@ export function createSpeculativeServer(options = {}) {
             ok: true,
             queued: Boolean(result.queued),
             alreadyQueued: Boolean(result.alreadyQueued),
+            forNextDay: Boolean(result.forNextDay ?? result.proposal?.queue?.forNextDay),
             queuePosition: result.queuePosition ?? null,
             queueReason: result.queueReason || '',
             proposal: result.proposal,
@@ -1504,6 +1516,7 @@ export function createSpeculativeServer(options = {}) {
             ok: true,
             queued: true,
             alreadyQueued: Boolean(result.alreadyQueued),
+            forNextDay: Boolean(result.forNextDay ?? result.proposal?.queue?.forNextDay),
             queuePosition: result.queuePosition,
             queueReason: result.queueReason,
             proposal: result.proposal,

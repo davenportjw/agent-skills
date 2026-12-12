@@ -221,7 +221,7 @@ test('runSpeculativeScan enforces propose vs auto-budget mode, daily caps, fail-
     saveUserConfig(
       {
         decisions: { baseUrl: stub.url },
-        budget: { dailySpeculativeBuilds: 1, dailyDecisionCalls: 2, dailyTokenEstimateCap: 50000 },
+        budget: { dailyDecisionCalls: 2, dailyTokenEstimateCap: 50000, tokenLimitOverflow: 'drop' },
       },
       cfg.userConfigPath,
     );
@@ -264,13 +264,19 @@ test('runSpeculativeScan enforces propose vs auto-budget mode, daily caps, fail-
     assert.equal(propScan.state.dailyUsage.decisionCalls, 2);
     assert.equal(propScan.state.dailyUsage.speculativeBuilds, 0);
 
-    // 3. Switch to auto-budget: builds only up to dailySpeculativeBuilds cap (1)
+    // 3. Switch to auto-budget: set tight daily token limit so build #1 launches and hits the cap,
+    //    blocking build #2 under default `drop` overflow policy.
     setSpeculativeMode('auto-budget', cfg);
-    // Bump decision call cap so scan can re-evaluate
-    saveUserConfig({ budget: { dailyDecisionCalls: 10, dailySpeculativeBuilds: 1 } }, cfg.userConfigPath);
+    const usedSoFar = readState(cfg.statePath).dailyUsage.tokensUsed;
+    // Allow scoring + 1 build prompt (~300 tokens), then cap is exhausted after build #1 launches
+    saveUserConfig(
+      { budget: { dailyDecisionCalls: 10, dailyTokenEstimateCap: usedSoFar + 200, tokenLimitOverflow: 'drop' } },
+      cfg.userConfigPath,
+    );
     const autoScan = await runSpeculativeScan({
       ...cfg,
       candidates: [c1, c2],
+      reuseExistingScores: true,
       env: { GEMINI_API_KEY: 'test-key' },
       dispatchConversation: false,
     });
@@ -280,7 +286,7 @@ test('runSpeculativeScan enforces propose vs auto-budget mode, daily caps, fail-
     assert.equal(builtProp.build.dispatchStatus, 'worktree_ready');
     assert.ok(fs.existsSync(path.join(builtProp.build.worktreePath, '.speculative-brief.md')));
 
-    // Attempting a second non-forced build hits BUDGET_EXHAUSTED
+    // Attempting a second non-forced build hits BUDGET_EXHAUSTED (daily token limit reached)
     const otherProp = autoScan.state.proposals.find((p) => p.status === 'proposed');
     assert.ok(otherProp);
     const blocked = await launchSpeculativeBuild(otherProp.id, { ...cfg, force: false });
@@ -2023,7 +2029,7 @@ test('Silent Flush batches >6 new test files and fails closed on unexecutable te
   }
 });
 
-test('Build queue separates maxConcurrentBuilds (2) from dailySpeculativeBuilds (8), supports promote/unqueue, and protects queued proposals across rescans', async () => {
+test('Build queue enforces maxConcurrentBuilds (2) with unified daily token limit, supports promote/unqueue, and protects queued proposals across rescans', async () => {
   const repo = makeTempGitRepo();
   const cfg = makeTempConfigPaths();
   const emptyBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-queue-brain-'));
@@ -2051,10 +2057,13 @@ test('Build queue separates maxConcurrentBuilds (2) from dailySpeculativeBuilds 
     writeState(st, cfg.statePath);
 
     const baseOpts = { ...cfg, env: {}, dispatchConversation: false };
-    // Defaults: maxConcurrentBuilds=2, dailySpeculativeBuilds=8
+    // Defaults: maxConcurrentBuilds=2, buildsCap=null (retired), dailyTokenEstimateCap=400000
     const initView = buildViewPayload(readState(cfg.statePath), loadConfig(cfg), {});
     assert.equal(initView.budget.maxConcurrentBuilds, 2);
-    assert.equal(initView.budget.buildsCap, 8);
+    assert.equal(initView.budget.buildsCap, null);
+    assert.equal(initView.budget.buildsRemaining, null);
+    assert.equal(initView.budget.tokensCap, 400000);
+    assert.equal(initView.budget.tokenLimitOverflow, 'drop');
     assert.equal(initView.budget.concurrentSlotsRemaining, 2);
 
     // 1st and 2nd builds launch immediately
@@ -2068,7 +2077,8 @@ test('Build queue separates maxConcurrentBuilds (2) from dailySpeculativeBuilds 
     assert.equal(b2.queued, false);
     assert.equal(b2.view.budget.runningBuilds, 2);
     assert.equal(b2.view.budget.concurrentSlotsRemaining, 0);
-    assert.equal(b2.view.budget.buildsRemaining, 6);
+    assert.equal(b2.view.budget.buildsUsed, 2);
+    assert.equal(b2.view.budget.buildsRemaining, null);
 
     // 3rd build with enqueueIfBusy:false fails with CONCURRENCY_LIMIT
     const b3Fail = await launchSpeculativeBuild('spec_q0000003', { ...baseOpts, enqueueIfBusy: false });
