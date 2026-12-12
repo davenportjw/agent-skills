@@ -486,7 +486,7 @@ test('6. pollActiveBuildsAndDrain protects active background tasks, index.lock, 
     assert.equal(fs.existsSync(launched.worktreePath), true, 'Worktree must NOT be deleted while background task runs');
     const afterBg = pollBg.state.proposals.find((p) => p.id === 'spec_bg000001');
     assert.equal(afterBg.status, 'building');
-    assert.equal(afterBg.build.builderRunState, 'RUN_STATE_WAITING_TASK');
+    assert.equal(afterBg.build.builderRunState, 'RUN_STATE_IDLE');
     assert.equal(afterBg.build.autoVerifyDeferredReason, 'background_task_running');
 
     // Background task finishes and builder cleans up temp .import mutation
@@ -611,5 +611,250 @@ test('7. resolveSafeTestCommand synthesizes targeted test command from targetFil
     assert.match(prompt, /merges cleanly into `main`/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('8. Real <convId>/task-N background task IDs track concurrent/sequential tasks independently and match tasks/task-N.log', () => {
+  const repo = makeTempGitRepo();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-real-taskid-brain-'));
+  const convId = '64dac865-aaaa-4bbb-8ccc-111111111111';
+  const logsDir = path.join(brainDir, convId, '.system_generated', 'logs');
+  const tasksDir = path.join(brainDir, convId, '.system_generated', 'tasks');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.mkdirSync(tasksDir, { recursive: true });
+
+  try {
+    const wt = createSpeculativeWorktree(repo, 'real-task-id-guard');
+    const t0 = new Date('2026-12-12T20:00:00.000Z');
+    const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          timestamp: new Date(t0.getTime() + 1000).toISOString(),
+          content: `Tool is running as a background task with task id: ${convId}/task-105`,
+        }),
+        JSON.stringify({
+          timestamp: new Date(t0.getTime() + 2000).toISOString(),
+          content: `[Message] timestamp=2026-12-12T20:00:02.000Z sender=${convId}/task-105 Task id "${convId}/task-105" finished`,
+        }),
+        JSON.stringify({
+          timestamp: new Date(t0.getTime() + 3000).toISOString(),
+          content: `Tool is running as a background task with task id: ${convId}/task-187`,
+        }),
+      ].join('\n') + '\n',
+    );
+    const taskLogPath = path.join(tasksDir, 'task-187.log');
+    fs.writeFileSync(taskLogPath, 'running vitest...\n');
+    const recentLogDate = new Date(t0.getTime() + 18 * 60_000);
+    fs.utimesSync(taskLogPath, recentLogDate, recentLogDate);
+
+    // Even 20 minutes after start, matching tasks/task-187.log mtime keeps task-187 active!
+    const active = inspectBuilderTranscriptActivity(convId, wt.worktreePath, {
+      brainDir,
+      now: new Date(t0.getTime() + 20 * 60_000),
+      idleSettleMs: 0,
+    });
+    assert.equal(active.busy, true);
+    assert.equal(active.reason, 'background_task_running');
+    assert.deepEqual(active.activeTaskIds, [`${convId}/task-187`]);
+
+    // Once task-187 completes, guard reports idle
+    fs.appendFileSync(
+      transcriptPath,
+      JSON.stringify({
+        timestamp: new Date(t0.getTime() + 21 * 60_000).toISOString(),
+        content: `[Message] timestamp=2026-12-12T20:21:00.000Z sender=${convId}/task-187 Task id "${convId}/task-187" finished`,
+      }) + '\n',
+    );
+    const done = inspectBuilderTranscriptActivity(convId, wt.worktreePath, {
+      brainDir,
+      now: new Date(t0.getTime() + 22 * 60_000),
+      idleSettleMs: 0,
+    });
+    assert.equal(done.busy, false);
+    assert.deepEqual(done.activeTaskIds, []);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('9. Replaying original incident (Flow B & Flow C): restores builder-dirtied .import before diff cap and refuses to auto-commit .env secrets while preserving worktree', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    // Flow B: 1-line fix + 300 lines of builder-dirtied .import sidecar noise BEFORE verify
+    const st = readState(cfg.statePath);
+    st.proposals.push(
+      {
+        id: 'spec_flowb001',
+        fingerprint: 'fp-flowb-1',
+        slug: 'flow-b-import-noise',
+        title: 'Guard null input in add',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        files: ['index.js'],
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_flowc001',
+        fingerprint: 'fp-flowc-1',
+        slug: 'flow-c-secret-guard',
+        title: 'Format add helper',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        files: ['index.js'],
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+    );
+    writeState(st, cfg.statePath);
+
+    const buildB = await launchSpeculativeBuild('spec_flowb001', {
+      ...cfg,
+      force: true,
+      dispatchConversation: false,
+    });
+    fs.writeFileSync(path.join(buildB.worktreePath, 'index.js'), 'export const add = (a, b) => (a || 0) + (b || 0);\n');
+    const hugeImportNoise = Array.from({ length: 300 }, (_, i) => `param_${i}=${i}`).join('\n') + '\n';
+    fs.writeFileSync(path.join(buildB.worktreePath, 'sprite.png.import'), hugeImportNoise);
+
+    const verB = flushWorktreeForProposal('spec_flowb001', {
+      ...cfg,
+      maxDiffLines: 250,
+      testCommand: 'node -e "process.exit(0)"',
+    });
+    assert.equal(verB.ok, true, `Expected .import noise to be restored before diff cap, got: ${verB.verification?.reason}`);
+    assert.equal(verB.outcome, 'ready_branch');
+    assert.equal(verB.verification.diffLines, 2);
+    assert.equal(fs.existsSync(buildB.worktreePath), true);
+    assert.equal(
+      runGit(buildB.worktreePath, ['diff', '--name-only', `${buildB.proposal.build.baseCommit}..HEAD`]),
+      'index.js',
+    );
+
+    // Flow C: 1-line fix + 3-line .import change + untracked .env secret -> fail closed WITHOUT committing or deleting!
+    const buildC = await launchSpeculativeBuild('spec_flowc001', {
+      ...cfg,
+      force: true,
+      dispatchConversation: false,
+    });
+    fs.writeFileSync(path.join(buildC.worktreePath, 'index.js'), 'export const add = (a, b) => Number(a) + Number(b);\n');
+    fs.appendFileSync(path.join(buildC.worktreePath, 'sprite.png.import'), 'dirty=1\ndirty=2\ndirty=3\n');
+    fs.writeFileSync(path.join(buildC.worktreePath, '.env'), 'API_TOKEN=sk-live-probe1234567890\n');
+
+    const verC = flushWorktreeForProposal('spec_flowc001', {
+      ...cfg,
+      maxDiffLines: 250,
+      testCommand: 'node -e "process.exit(0)"',
+    });
+    assert.equal(verC.ok, false);
+    assert.equal(verC.outcome, 'needs_attention');
+    assert.equal(verC.verification.flushed, false);
+    assert.match(verC.verification.reason, /\.env/);
+    assert.equal(fs.existsSync(buildC.worktreePath), true, 'Worktree must be preserved when sensitive untracked file blocks auto-commit');
+    assert.equal(runGit(buildC.worktreePath, ['rev-list', '--count', `${buildC.proposal.build.baseCommit}..HEAD`]), '0');
+    assert.equal(runGit(buildC.worktreePath, ['ls-files', '--', '.env']), '');
+    // .import sidecar was still restored
+    assert.equal(
+      fs.readFileSync(path.join(buildC.worktreePath, 'sprite.png.import'), 'utf8'),
+      'remap/importer="texture"\nvalid=true\n',
+    );
+
+    // Removing .env allows clean verify to commit ONLY index.js
+    fs.rmSync(path.join(buildC.worktreePath, '.env'));
+    const verC2 = flushWorktreeForProposal('spec_flowc001', {
+      ...cfg,
+      maxDiffLines: 250,
+      testCommand: 'node -e "process.exit(0)"',
+    });
+    assert.equal(verC2.ok, true);
+    assert.equal(verC2.outcome, 'ready_branch');
+    assert.equal(
+      runGit(buildC.worktreePath, ['diff', '--name-only', `${buildC.proposal.build.baseCommit}..HEAD`]),
+      'index.js',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('10. Flow D/E & docstring polish: dirty primary warns on adopt, already-merged deleted worktree adopts cleanly, and Python RST ======= heading is not flagged as conflict marker', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    // Python file with RST underline ======= passes conflict marker check cleanly
+    const wtPy = createSpeculativeWorktree(repo, 'python-rst-docstring');
+    fs.writeFileSync(
+      path.join(wtPy.worktreePath, 'helper.py'),
+      '"""\nSummary\n=======\nReturns 1.\n"""\ndef one():\n    return 1\n',
+    );
+    const pyRes = verifyAndGateWorktree(wtPy.worktreePath, {
+      maxDiffLines: 50,
+      testCommand: 'node -e "process.exit(0)"',
+      repoRoot: repo,
+      branch: wtPy.branch,
+      baseBranch: 'main',
+      baseCommit: wtPy.baseCommit,
+    });
+    assert.equal(pyRes.ok, true, `Python RST ======= should not be flagged as conflict marker: ${pyRes.reason}`);
+
+    // Flow D: dirty primary checkout overlapping branch file emits mergeWarning on adopt
+    const st = readState(cfg.statePath);
+    st.proposals.push(
+      {
+        id: 'spec_flowd001',
+        fingerprint: 'fp-flowd-1',
+        slug: 'flow-d-dirty-primary',
+        title: 'Update index helper',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_flowe001',
+        fingerprint: 'fp-flowe-1',
+        slug: 'flow-e-already-merged',
+        title: 'Add standalone util',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+    );
+    writeState(st, cfg.statePath);
+
+    const buildD = await launchSpeculativeBuild('spec_flowd001', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(buildD.worktreePath, 'index.js'), 'export const add = (a, b) => a + b + 1;\n');
+    const verD = flushWorktreeForProposal('spec_flowd001', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(verD.ok, true);
+
+    // Dirty index.js in primary checkout
+    fs.writeFileSync(path.join(repo, 'index.js'), 'export const add = (a, b) => a + b + 2;\n');
+    const adoptD = adoptProposal('spec_flowd001', cfg);
+    assert.equal(adoptD.ok, true);
+    assert.match(adoptD.mergeWarning || '', /Primary checkout has uncommitted changes.*index\.js/);
+    runGit(repo, ['checkout', '--', 'index.js']);
+
+    // Flow E: user merges spec branch into main and removes worktree -> adopt recognizes alreadyMerged cleanly
+    const buildE = await launchSpeculativeBuild('spec_flowe001', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(buildE.worktreePath, 'util.js'), 'export const util = () => true;\n');
+    const verE = flushWorktreeForProposal('spec_flowe001', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(verE.ok, true);
+    runGit(repo, ['merge', '--no-ff', '-m', 'merge flow E', buildE.branch]);
+    runGit(repo, ['worktree', 'remove', '--force', buildE.worktreePath]);
+    runGit(repo, ['branch', '-d', buildE.branch]);
+
+    const adoptE = adoptProposal('spec_flowe001', cfg);
+    assert.equal(adoptE.ok, true, `Already-merged deleted worktree should adopt cleanly, got: ${adoptE.error}`);
+    assert.equal(adoptE.alreadyMerged, true);
+    assert.equal(adoptE.mergeCommand, '');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

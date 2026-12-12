@@ -4779,10 +4779,22 @@
           lines.push(`Dispatch note: ${proposal.build.dispatchError}`);
         }
         if (proposal.build.autoVerifyDeferredReason) {
-          lines.push(`Auto-verify waiting: ${proposal.build.autoVerifyDeferredReason}`);
+          const deferredLabels = {
+            background_task_running: 'Waiting for builder background task',
+            background_task_active: 'Waiting for builder background task',
+            git_index_locked: 'Waiting for git operation to finish',
+            idle_settle_grace: 'Waiting for builder to settle',
+            uncommitted_settle_grace: 'Waiting for builder to finish committing',
+          };
+          lines.push(
+            `Auto-verify: ${deferredLabels[proposal.build.autoVerifyDeferredReason] || 'Waiting for builder to finish'}.`,
+          );
         }
         if (proposal.build.autoVerifyStatus === 'empty_diff') {
           lines.push('Auto-verify: builder finished with no changes yet.');
+        }
+        if (proposal.build.autoVerifyStatus === 'needs_attention') {
+          lines.push(`Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`);
         }
         wrap.append(el('pre', { className: 'evidence-box', textContent: lines.join('\n') }));
       }
@@ -6878,9 +6890,9 @@
               : '';
           if (res.ok) {
             showFeedback(`Verified green (${res.verification?.diffLines ?? 0} lines)${drainSuffix}`);
-          } else if (res.outcome === 'empty_diff') {
+          } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
             showFeedback(
-              res.verification?.reason || 'No changes in branch yet. Edit files before verifying.',
+              res.verification?.reason || 'Branch needs review before verifying.',
               true,
             );
           } else {
@@ -6895,8 +6907,9 @@
               ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
               : '';
           const mergeHint = res.mergeCommand ? ` · Merge: ${res.mergeCommand}` : '';
+          const warnHint = res.mergeWarning ? ` · ${res.mergeWarning}` : '';
           showFeedback(
-            `${res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted'}${mergeHint}${drainSuffix}`,
+            `${res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted'}${mergeHint}${warnHint}${drainSuffix}`,
           );
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');

@@ -475,7 +475,7 @@ function usageText() {
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
     '  verify <id> [--test-cmd "..."] [--max-diff N] [--no-drain]',
     '                                                 Run Silent Flush verification gate & drain queue',
-    '  adopt <id> [--reason "..."] [--no-drain]       Adopt proposal, log calibration win & drain queue',
+    '  adopt <id> [--reason "..."] [--force] [--no-drain] Adopt proposal, log calibration win & drain queue',
     '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
     '  rate <id> <up|down|clear> [--note "..."]       Rate proposal to tune ideation & decision scoring',
     '  prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (repos, focus, avoids)',
@@ -1499,10 +1499,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           : '';
       const mr = res.mergeReadiness || null;
       const mergeMetaLine =
-        mr?.clean && mr.headCommit
-          ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
-          : '';
+        mr?.alreadyMerged
+          ? `\nStatus: ${mr.reason || 'Already merged into base branch'}`
+          : mr?.clean && mr.headCommit
+            ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
+            : '';
       const mergeCmdLine = res.mergeCommand ? `\nMerge: ${res.mergeCommand}` : '';
+      const mergeWarnLine = res.mergeWarning ? `\nWarning: ${res.mergeWarning}` : '';
       out(
         flags.json
           ? JSON.stringify(
@@ -1513,13 +1516,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 worktreePath: res.worktreePath,
                 nextCommand: res.nextCommand,
                 mergeCommand: res.mergeCommand || '',
+                alreadyMerged: Boolean(res.alreadyMerged),
+                ...(res.mergeWarning ? { mergeWarning: res.mergeWarning } : {}),
                 mergeReadiness: mr,
                 drainedCount,
               },
               null,
               2,
             )
-          : `Adopted ${res.proposal.id}: ${res.proposal.title}${mergeMetaLine}${mergeCmdLine}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
+          : `Adopted ${res.proposal.id}: ${res.proposal.title}${mergeMetaLine}${mergeCmdLine}${mergeWarnLine}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
       );
     }
     return 0;

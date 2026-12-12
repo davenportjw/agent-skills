@@ -517,12 +517,94 @@ function normalizeRelRepoPath(filePath) {
     .replace(/^\/+/, '');
 }
 
+const GENERATED_SIDECAR_FILE_RE =
+  /(?:\.import|\.tsbuildinfo|\.pyc|\.pyo)$/i;
+
+const SECRET_FILE_BASENAME_RE =
+  /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.secrets(?:\..+)?|credentials\.json|service[-_]?account[^/]*\.json|secrets\.(?:ya?ml|json|toml)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?)$/i;
+
+const SECRET_FILE_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore)$/i;
+
+const SAFE_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template|schema|defaults?)$/i;
+
+const SAFE_REPO_DOTFILE_RE =
+  /^(?:\.gitignore|\.gitattributes|\.gitmodules|\.editorconfig|\.nvmrc|\.node-version|\.python-version|\.tool-versions|\.eslintrc(?:\..+)?|\.prettierrc(?:\..+)?|\.prettierignore|\.eslintignore|\.stylelintrc(?:\..+)?|\.browserslistrc|\.dockerignore|\.npmignore|\.github\/.+|\.vscode\/.+)$/i;
+
+const INLINE_SECRET_CONTENT_RE =
+  /(?:-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|\bsk-(?:live|proj|test)-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{35}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bAKIA[0-9A-Z]{16}\b|(?:^|\n)\s*(?:API_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AWS_SECRET_ACCESS_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*['"]?[A-Za-z0-9_/+=-]{8,})/i;
+
+function isGeneratedSidecarFile(filePath) {
+  const rel = normalizeRelRepoPath(filePath);
+  if (!rel) return false;
+  return GENERATED_SIDECAR_FILE_RE.test(rel);
+}
+
+function isSecretOrSensitiveFile(filePath) {
+  const rel = normalizeRelRepoPath(filePath);
+  if (!rel) return false;
+  const base = path.basename(rel);
+  if (SAFE_ENV_TEMPLATE_RE.test(base)) return false;
+  if (SECRET_FILE_BASENAME_RE.test(base)) return true;
+  if (SECRET_FILE_EXT_RE.test(base)) return true;
+  return false;
+}
+
+function isUnexpectedUntrackedDotfile(filePath) {
+  const rel = normalizeRelRepoPath(filePath);
+  if (!rel || rel === BRIEF_FILENAME) return false;
+  if (SAFE_REPO_DOTFILE_RE.test(rel)) return false;
+  return rel.split('/').some((seg) => seg.startsWith('.') && seg.length > 1);
+}
+
+function fileContainsLikelySecret(worktreePath, relPath) {
+  if (!isPathStrictlyInside(worktreePath, relPath)) return false;
+  const abs = path.resolve(worktreePath, relPath);
+  try {
+    const stat = fs.statSync(abs);
+    if (!stat.isFile() || stat.size === 0 || stat.size > 512 * 1024) return false;
+    const buf = fs.readFileSync(abs);
+    if (buf.includes(0)) return false;
+    return INLINE_SECRET_CONTENT_RE.test(buf.toString('utf8'));
+  } catch {
+    return false;
+  }
+}
+
 function isDisallowedSpecFile(filePath) {
   const rel = normalizeRelRepoPath(filePath);
   if (!rel) return false;
   if (rel === BRIEF_FILENAME || rel.endsWith(`/${BRIEF_FILENAME}`)) return true;
   if (rel === '.worktrees' || rel.startsWith('.worktrees/')) return true;
+  if (isSecretOrSensitiveFile(rel)) return true;
   return isEphemeralRepoFile(rel);
+}
+
+function restoreOutOfScopeGeneratedSidecars(worktreePath, targetFiles = []) {
+  const targetSet = new Set(
+    (Array.isArray(targetFiles) ? targetFiles : []).map((f) => normalizeRelRepoPath(f)).filter(Boolean),
+  );
+  const snap = snapshotWorktreeDirtyState(worktreePath);
+  if (!snap.ok || snap.trackedPaths.size === 0) return [];
+  const toRestore = [];
+  for (const rel of snap.trackedPaths) {
+    const norm = normalizeRelRepoPath(rel);
+    if (!norm || targetSet.has(norm)) continue;
+    if (isGeneratedSidecarFile(norm)) {
+      toRestore.push(rel);
+    }
+  }
+  const restored = [];
+  for (let i = 0; i < toRestore.length; i += 50) {
+    const chunk = toRestore.slice(i, i + 50);
+    const res = runGitSpawn(worktreePath, ['checkout', 'HEAD', '--', ...chunk]);
+    if (res.status === 0) {
+      restored.push(...chunk);
+    } else {
+      const fb = runGitSpawn(worktreePath, ['checkout', '--', ...chunk]);
+      if (fb.status === 0) restored.push(...chunk);
+    }
+  }
+  return restored;
 }
 
 function detectInProgressGitOp(worktreePath) {
@@ -666,37 +748,14 @@ function cleanupTestSideEffects(worktreePath, preSnapshot) {
 
 function hasAddedConflictMarkersInUnifiedDiff(diffText) {
   if (!diffText) return false;
-  let currentFile = '';
-  let fileHasOpenOrClose = false;
-  let fileHasMid = false;
-  const isProseFile = (f) => /\.(?:md|markdown|rst|txt)$/i.test(f || '');
-
-  const flushFile = () => {
-    if (fileHasOpenOrClose) return true;
-    if (fileHasMid && !isProseFile(currentFile)) return true;
-    return false;
-  };
-
   for (const line of String(diffText).split(/\r?\n/)) {
-    if (line.startsWith('diff --git ')) {
-      if (flushFile()) return true;
-      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      currentFile = m ? m[2] : '';
-      fileHasOpenOrClose = false;
-      fileHasMid = false;
-      continue;
-    }
     if (!line.startsWith('+') || line.startsWith('+++')) continue;
     const body = line.slice(1);
     if (/^<{7}(?:\s|$)/.test(body) || /^>{7}(?:\s|$)/.test(body)) {
-      fileHasOpenOrClose = true;
       return true;
     }
-    if (/^={7}$/.test(body)) {
-      fileHasMid = true;
-    }
   }
-  return flushFile();
+  return false;
 }
 
 function countCommittedDiffLines(worktreePath, diffRange) {
@@ -1204,6 +1263,12 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
 
   const baseCommit = String(options.baseCommit || '').trim();
   const baseBranch = String(options.baseBranch || '').trim().replace(/^refs\/heads\//, '');
+  const targetFiles = Array.isArray(options.targetFiles) ? options.targetFiles : [];
+
+  // Restore out-of-scope tracked generated sidecar files (e.g. Godot *.import dirtied by builder's
+  // own test run) BEFORE measuring diffLines so a 1-line fix is never flushed by sidecar noise.
+  restoreOutOfScopeGeneratedSidecars(worktreePath, targetFiles);
+
   const diffLines = countChangedLines(worktreePath, baseCommit);
   if (diffLines === 0 && options.allowEmptyDiff !== true) {
     return {
@@ -1256,17 +1321,19 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
       testTimeoutMs,
       diffLines,
       preSnapshot,
+      targetFiles,
     },
   };
 }
 
 function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
-  const { repoRoot, branch, baseBranch, baseCommit, maxDiffLines, testCommands, diffLines, preSnapshot } = ctx;
+  const { repoRoot, branch, baseBranch, baseCommit, maxDiffLines, testCommands, diffLines, preSnapshot, targetFiles } = ctx;
   const { testExitCode, testOutput } = testMeta;
 
   if (testCommands.length > 0) {
     cleanupTestSideEffects(worktreePath, preSnapshot);
   }
+  restoreOutOfScopeGeneratedSidecars(worktreePath, targetFiles);
 
   let snap = snapshotWorktreeDirtyState(worktreePath);
   if (snap.unmergedPaths.size > 0) {
@@ -1326,22 +1393,83 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
       });
     }
 
-    if (snap.allEntries.length > 0) {
+    // Fail closed WITHOUT deleting the worktree if untracked sensitive/secret files or unexpected
+    // dotfiles are present so secrets are never auto-committed and legitimate work is preserved.
+    const sensitiveUntracked = [];
+    for (const rel of snap.untrackedPaths) {
+      if (
+        isSecretOrSensitiveFile(rel) ||
+        isUnexpectedUntrackedDotfile(rel) ||
+        fileContainsLikelySecret(worktreePath, rel)
+      ) {
+        sensitiveUntracked.push(rel);
+      }
+    }
+    if (sensitiveUntracked.length > 0) {
+      const sample = sensitiveUntracked.slice(0, 4).join(', ');
+      const reason = `Refused to auto-commit sensitive or unexpected untracked file(s) (${sample}); worktree preserved for review.`;
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        reason,
+        diffLines,
+        maxDiffLines,
+        testExitCode,
+        testOutput,
+        flushed: false,
+        mergeReadiness: {
+          clean: false,
+          workingTreeClean: false,
+          commitsAhead: 0,
+          headCommit: '',
+          branch,
+          baseBranch,
+          baseTip: '',
+          committedDiffLines: 0,
+          mergeable: null,
+          conflictFiles: [],
+          disallowedFiles: sensitiveUntracked,
+          hasConflictMarkers: false,
+          inProgressGitOp: '',
+          autoCommitted: false,
+          reason,
+        },
+      };
+    }
+
+    // Stage only vetted paths (explicitly excluding .speculative-brief.md, ephemeral files,
+    // sensitive files, and out-of-scope generated sidecars) instead of blind `git add -A`.
+    const pathsToStage = [];
+    const seenStage = new Set();
+    for (const entry of snap.allEntries) {
+      for (const p of [entry.path, entry.origPath]) {
+        const cleanP = String(p || '').trim();
+        if (!cleanP || seenStage.has(cleanP)) continue;
+        if (cleanP === BRIEF_FILENAME || isDisallowedSpecFile(cleanP)) continue;
+        seenStage.add(cleanP);
+        pathsToStage.push(cleanP);
+      }
+    }
+
+    if (pathsToStage.length > 0) {
       try {
         ensureWorktreesExcluded(resolveGitCommonDir(worktreePath));
       } catch {
         // best-effort
       }
-      const addRes = runGitSpawn(worktreePath, ['add', '-A']);
-      if (addRes.status !== 0) {
-        const errText = `${addRes.stderr || ''}\n${addRes.stdout || ''}`.trim().slice(0, 200);
-        return flushWorktreeResult(repoRoot, worktreePath, branch, {
-          reason: `Failed to stage speculative changes for clean commit${errText ? ` (${errText})` : ''}; flushed worktree.`,
-          diffLines,
-          maxDiffLines,
-          testExitCode,
-          testOutput,
-        });
+      for (let i = 0; i < pathsToStage.length; i += 50) {
+        const chunk = pathsToStage.slice(i, i + 50);
+        const addRes = runGitSpawn(worktreePath, ['add', '-A', '--', ...chunk]);
+        if (addRes.status !== 0) {
+          const errText = `${addRes.stderr || ''}\n${addRes.stdout || ''}`.trim().slice(0, 200);
+          return flushWorktreeResult(repoRoot, worktreePath, branch, {
+            reason: `Failed to stage speculative changes for clean commit${errText ? ` (${errText})` : ''}; flushed worktree.`,
+            diffLines,
+            maxDiffLines,
+            testExitCode,
+            testOutput,
+          });
+        }
       }
       // Defensive unstage of .speculative-brief.md even if already excluded
       runGitSpawn(worktreePath, ['reset', '-q', '--', BRIEF_FILENAME]);
@@ -3932,18 +4060,33 @@ function parseTranscriptStepTimestampMs(step, rawLine = '') {
   return 0;
 }
 
+const TRANSCRIPT_ACTIVITY_CACHE = new Map();
+
+function normalizeCapturedTaskId(rawId) {
+  return String(rawId || '')
+    .trim()
+    .replace(/[.,;:!?)\]"'`]+$/g, '');
+}
+
+function taskIdLeaf(taskId) {
+  const clean = normalizeCapturedTaskId(taskId);
+  const slashIdx = clean.lastIndexOf('/');
+  return slashIdx >= 0 ? clean.slice(slashIdx + 1) : clean;
+}
+
 function findMatchingTaskLogMtimeMs(tasksDir, taskId) {
   if (!tasksDir || !taskId || !fs.existsSync(tasksDir)) return 0;
   try {
-    const direct = path.join(tasksDir, `${taskId}.log`);
+    const leaf = path.basename(taskIdLeaf(taskId));
+    if (!leaf || leaf === '.' || leaf === '..') return 0;
+    const direct = path.join(tasksDir, `${leaf}.log`);
     if (fs.existsSync(direct)) {
       return fs.statSync(direct).mtimeMs || 0;
     }
-    const shortId = taskId.length >= 6 ? taskId.slice(0, 8) : taskId;
     let maxMtime = 0;
     for (const name of fs.readdirSync(tasksDir)) {
       if (!name.endsWith('.log')) continue;
-      if (name.includes(taskId) || (shortId.length >= 6 && name.includes(shortId))) {
+      if (name === `${leaf}.log` || name.includes(leaf)) {
         const st = fs.statSync(path.join(tasksDir, name));
         if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
       }
@@ -3952,6 +4095,83 @@ function findMatchingTaskLogMtimeMs(tasksDir, taskId) {
   } catch {
     return 0;
   }
+}
+
+function parseTranscriptBackgroundTasksCached(transcriptPath) {
+  const stat = fs.statSync(transcriptPath);
+  const cacheKey = `${transcriptPath}:${stat.mtimeMs}:${stat.size}`;
+  const cached = TRANSCRIPT_ACTIVITY_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const transcriptMtimeMs = stat.mtimeMs || Date.now();
+  const raw = fs.readFileSync(transcriptPath, 'utf8');
+  const startedTasks = new Map();
+  const completedTasks = new Set();
+
+  const markCompleted = (rawId) => {
+    const clean = normalizeCapturedTaskId(rawId);
+    if (!clean) return;
+    completedTasks.add(clean);
+    const leaf = taskIdLeaf(clean);
+    if (leaf && leaf !== clean) {
+      // Only mark leaf when the completion matches an existing started task's exact leaf
+      for (const startedId of startedTasks.keys()) {
+        if (taskIdLeaf(startedId) === leaf && (startedId === clean || clean === leaf)) {
+          completedTasks.add(startedId);
+        }
+      }
+    }
+  };
+
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.trim()) continue;
+    let step = null;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      // still scan raw line text for task lifecycle markers
+    }
+    const text = step ? JSON.stringify(step) : line;
+    const stepMs = parseTranscriptStepTimestampMs(step, line) || transcriptMtimeMs;
+
+    for (const m of text.matchAll(/Tool is running as a background task with task id:\s*([a-zA-Z0-9._/-]+)/gi)) {
+      const taskId = normalizeCapturedTaskId(m[1]);
+      if (taskId) {
+        startedTasks.set(taskId, { startedMs: stepMs });
+      }
+    }
+
+    // Sender notifications mean the background task finished unless it's explicitly a "still running" alert
+    const isStillRunningAlert =
+      /\bstill running\b/i.test(text) && !/\b(?:finished|completed|exited|terminated|killed)\b/i.test(text);
+    if (!isStillRunningAlert) {
+      for (const m of text.matchAll(/\bsender=([a-zA-Z0-9._/-]+)/gi)) {
+        const senderId = normalizeCapturedTaskId(m[1]);
+        if (senderId && startedTasks.has(senderId)) {
+          completedTasks.add(senderId);
+        }
+      }
+    }
+
+    for (const m of text.matchAll(
+      /Task id \\?["']?([a-zA-Z0-9._/-]+)\\?["']?\s+(?:finished|completed|exited|terminated|killed|failed)/gi,
+    )) {
+      markCompleted(m[1]);
+    }
+    for (const m of text.matchAll(
+      /(?:Killed|Terminated)\s+(?:background\s+)?task(?:\s+id)?\s*\\?["']?([a-zA-Z0-9._/-]+)\\?["']?/gi,
+    )) {
+      markCompleted(m[1]);
+    }
+  }
+
+  const parsed = { startedTasks, completedTasks };
+  if (TRANSCRIPT_ACTIVITY_CACHE.size >= 64) {
+    const oldestKey = TRANSCRIPT_ACTIVITY_CACHE.keys().next().value;
+    if (oldestKey) TRANSCRIPT_ACTIVITY_CACHE.delete(oldestKey);
+  }
+  TRANSCRIPT_ACTIVITY_CACHE.set(cacheKey, parsed);
+  return parsed;
 }
 
 /**
@@ -4018,48 +4238,7 @@ export function inspectBuilderTranscriptActivity(conversationId, worktreePath, o
   const tasksDir = path.join(convDir, '.system_generated', 'tasks');
   if (transcriptPath) {
     try {
-      const transcriptMtimeMs = fs.statSync(transcriptPath).mtimeMs || nowMs;
-      const raw = fs.readFileSync(transcriptPath, 'utf8');
-      const startedTasks = new Map();
-      const completedTasks = new Set();
-
-      for (const line of raw.split(/\r?\n/)) {
-        if (!line || !line.trim()) continue;
-        let step = null;
-        try {
-          step = JSON.parse(line);
-        } catch {
-          // still scan raw line text for task lifecycle markers
-        }
-        const text = step ? JSON.stringify(step) : line;
-        const stepMs = parseTranscriptStepTimestampMs(step, line) || transcriptMtimeMs;
-
-        for (const m of text.matchAll(/Tool is running as a background task with task id:\s*([a-zA-Z0-9._-]+)/gi)) {
-          const taskId = m[1];
-          if (taskId) {
-            startedTasks.set(taskId, { startedMs: stepMs });
-          }
-        }
-
-        // Sender notifications mean the background task finished unless it's explicitly a "still running" alert
-        const isStillRunningAlert = /\bstill running\b/i.test(text) && !/\b(?:finished|completed|exited|terminated|killed)\b/i.test(text);
-        if (!isStillRunningAlert) {
-          for (const m of text.matchAll(/\bsender=([a-zA-Z0-9._-]+)/gi)) {
-            const senderId = m[1];
-            if (senderId && startedTasks.has(senderId)) {
-              completedTasks.add(senderId);
-            }
-          }
-        }
-
-        for (const m of text.matchAll(/Task id \\?["']?([a-zA-Z0-9._-]+)\\?["']?\s+(?:finished|completed|exited|terminated|killed|failed)/gi)) {
-          if (m[1]) completedTasks.add(m[1]);
-        }
-        for (const m of text.matchAll(/(?:Killed|Terminated)\s+(?:background\s+)?task(?:\s+id)?\s*\\?["']?([a-zA-Z0-9._-]+)\\?["']?/gi)) {
-          if (m[1]) completedTasks.add(m[1]);
-        }
-      }
-
+      const { startedTasks, completedTasks } = parseTranscriptBackgroundTasksCached(transcriptPath);
       const activeTaskIds = [];
       for (const [taskId, info] of startedTasks.entries()) {
         if (completedTasks.has(taskId)) continue;
@@ -4218,7 +4397,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         { ...options, now, idleSettleMs },
       );
       if (activity.busy) {
-        persistBuilderDeferredState(prop.id, 'RUN_STATE_WAITING_TASK', activity.reason);
+        persistBuilderDeferredState(prop.id, convStatus.runState, activity.reason);
         continue;
       }
 
@@ -4239,7 +4418,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       }
 
       if (
-        prop.build.autoVerifyStatus === 'empty_diff' &&
+        (prop.build.autoVerifyStatus === 'empty_diff' || prop.build.autoVerifyStatus === 'needs_attention') &&
         convStatus.updateTime &&
         prop.build.autoVerifyEmptyUpdateTime === convStatus.updateTime
       ) {
@@ -4267,7 +4446,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           diffLines: verRes.verification?.diffLines ?? 0,
           reason: verRes.verification?.reason || '',
         });
-      } else if (verRes.outcome === 'empty_diff') {
+      } else if (verRes.outcome === 'empty_diff' || verRes.outcome === 'needs_attention') {
         const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
         const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
         if (idx !== -1) {
@@ -4278,8 +4457,14 @@ export async function pollActiveBuildsAndDrain(options = {}) {
               ...(nextProposals[idx].build || {}),
               builderRunState: convStatus.runState,
               autoVerifyDeferredReason: '',
-              autoVerifyStatus: 'empty_diff',
+              autoVerifyStatus: verRes.outcome,
               autoVerifyEmptyUpdateTime: convStatus.updateTime || now.toISOString(),
+              ...(verRes.outcome === 'needs_attention'
+                ? {
+                    verifyReason: verRes.verification?.reason || '',
+                    mergeReadiness: verRes.verification?.mergeReadiness || null,
+                  }
+                : {}),
             },
           };
           writeState({ ...fresh.state, proposals: nextProposals }, statePath);
@@ -4560,6 +4745,31 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       view: buildViewPayload(state, config, options.env, authOpts(options)),
     };
   }
+  if (verification.outcome === 'needs_attention') {
+    const nowIso = (options.now || new Date()).toISOString();
+    const updated = {
+      ...proposal,
+      updatedAt: nowIso,
+      build: {
+        ...build,
+        autoVerifyStatus: 'needs_attention',
+        autoVerifyDeferredReason: '',
+        verifyReason: verification.reason,
+        ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
+      },
+    };
+    const nextProposals = [...state.proposals];
+    nextProposals[idx] = updated;
+    const saved = writeState({ ...state, proposals: nextProposals }, statePath);
+    return {
+      ok: false,
+      outcome: 'needs_attention',
+      verification,
+      proposal: updated,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  }
 
   if (verification.ok) {
     const nowIso = (options.now || new Date()).toISOString();
@@ -4678,6 +4888,7 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     repoRoot: build.repoRoot || proposal.repoPath,
     branch: build.branch,
     commitTitle: proposal.title,
+    targetFiles: Array.isArray(proposal.files) ? proposal.files : [],
     autoCommit: options.autoCommit,
     testTimeoutMs: options.testTimeoutMs,
     allowEmptyDiff: options.allowEmptyDiff,
@@ -4759,6 +4970,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     repoRoot: build.repoRoot || proposal.repoPath,
     branch: build.branch,
     commitTitle: proposal.title,
+    targetFiles: Array.isArray(proposal.files) ? proposal.files : [],
     autoCommit: options.autoCommit,
     testTimeoutMs: options.testTimeoutMs,
     allowEmptyDiff: options.allowEmptyDiff,
@@ -4826,24 +5038,87 @@ export function adoptProposal(proposalId, options = {}) {
   }
 
   let liveMergeReadiness = existing.build?.mergeReadiness || null;
+  let alreadyMerged = false;
+  let mergeWarning = '';
+  const adoptRepoRoot = existing.build?.repoRoot || existing.repoPath || '';
   if (
     options.force !== true &&
     existing.build?.worktreePath &&
     isSpeculativeWorktreePath(existing.build.worktreePath)
   ) {
-    liveMergeReadiness = inspectWorktreeMergeReadiness(existing.build.worktreePath, {
-      repoRoot: existing.build.repoRoot || existing.repoPath,
-      branch: existing.build.branch,
-      baseBranch: existing.build.baseBranch,
-      baseCommit: existing.build.baseCommit,
-    });
-    if (!liveMergeReadiness.clean) {
-      return {
-        ok: false,
-        code: 'NOT_CLEAN_TO_MERGE',
-        error: `Branch "${existing.build.branch || proposalId}" is not clean to merge: ${liveMergeReadiness.reason}`,
-        mergeReadiness: liveMergeReadiness,
-      };
+    if (!fs.existsSync(existing.build.worktreePath)) {
+      // If the user already merged the branch and deleted the worktree, treat the commit
+      // being an ancestor of the base branch in repoRoot as cleanly merged rather than blocking.
+      const recordedHead = String(existing.build?.mergeReadiness?.headCommit || '').trim();
+      const baseRefName = String(existing.build?.baseBranch || '').trim().replace(/^refs\/heads\//, '');
+      const targetRef =
+        baseRefName && adoptRepoRoot && branchExists(adoptRepoRoot, baseRefName)
+          ? `refs/heads/${baseRefName}`
+          : 'HEAD';
+      const candidateRef =
+        recordedHead ||
+        (existing.build?.branch && adoptRepoRoot && branchExists(adoptRepoRoot, existing.build.branch)
+          ? `refs/heads/${existing.build.branch}`
+          : '');
+      if (adoptRepoRoot && fs.existsSync(adoptRepoRoot) && candidateRef) {
+        const anc = runGitSpawn(adoptRepoRoot, ['merge-base', '--is-ancestor', candidateRef, targetRef]);
+        if (anc.status === 0) {
+          alreadyMerged = true;
+          liveMergeReadiness = {
+            ...(liveMergeReadiness || {}),
+            clean: true,
+            alreadyMerged: true,
+            workingTreeClean: true,
+            mergeable: true,
+            reason: `Already merged into ${baseRefName || 'current branch'}`,
+          };
+        }
+      }
+    }
+    if (!alreadyMerged) {
+      liveMergeReadiness = inspectWorktreeMergeReadiness(existing.build.worktreePath, {
+        repoRoot: adoptRepoRoot,
+        branch: existing.build.branch,
+        baseBranch: existing.build.baseBranch,
+        baseCommit: existing.build.baseCommit,
+      });
+      if (!liveMergeReadiness.clean) {
+        return {
+          ok: false,
+          code: 'NOT_CLEAN_TO_MERGE',
+          error: `Branch "${existing.build.branch || proposalId}" is not clean to merge: ${liveMergeReadiness.reason}`,
+          mergeReadiness: liveMergeReadiness,
+        };
+      }
+    }
+  }
+
+  // Warn (non-blocking) if primary checkout has uncommitted edits overlapping the branch's files.
+  if (
+    !alreadyMerged &&
+    adoptRepoRoot &&
+    fs.existsSync(adoptRepoRoot) &&
+    existing.build?.baseCommit &&
+    liveMergeReadiness?.headCommit
+  ) {
+    const primarySnap = snapshotWorktreeDirtyState(adoptRepoRoot);
+    if (primarySnap.ok && primarySnap.allEntries.length > 0) {
+      const primaryDirty = new Set(primarySnap.allEntries.map((e) => normalizeRelRepoPath(e.path)).filter(Boolean));
+      const branchDiff = runGitSpawn(adoptRepoRoot, [
+        'diff',
+        '--name-only',
+        '-z',
+        `${existing.build.baseCommit}..${liveMergeReadiness.headCommit}`,
+      ]);
+      if (branchDiff.status === 0 && branchDiff.stdout) {
+        const overlapping = String(branchDiff.stdout)
+          .split('\0')
+          .map((p) => normalizeRelRepoPath(p))
+          .filter((p) => p && primaryDirty.has(p));
+        if (overlapping.length > 0) {
+          mergeWarning = `Primary checkout has uncommitted changes in overlapping file(s): ${overlapping.slice(0, 4).join(', ')}. Commit or stash them before running git merge.`;
+        }
+      }
     }
   }
 
@@ -4876,11 +5151,11 @@ export function adoptProposal(proposalId, options = {}) {
   const branch = proposal.build?.branch || '';
   const worktreePath = proposal.build?.worktreePath || '';
   const mergeCommand =
-    repoRoot && branch
+    !alreadyMerged && repoRoot && branch
       ? `cd ${shellQuote(repoRoot)} && git merge --no-ff ${shellQuote(branch)}`
       : '';
   let nextCommand = '';
-  if (worktreePath && branch) {
+  if (!alreadyMerged && worktreePath && branch) {
     nextCommand = `cd ${shellQuote(worktreePath)} && git status`;
   } else if (proposal.repoPath) {
     nextCommand = `cd ${shellQuote(proposal.repoPath)}`;
@@ -4892,6 +5167,8 @@ export function adoptProposal(proposalId, options = {}) {
     worktreePath,
     nextCommand,
     mergeCommand,
+    alreadyMerged,
+    ...(mergeWarning ? { mergeWarning } : {}),
     mergeReadiness: liveMergeReadiness,
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),

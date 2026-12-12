@@ -2044,6 +2044,8 @@ export function createSpeculativeServer(options = {}) {
             worktreePath: result.worktreePath,
             nextCommand: result.nextCommand,
             mergeCommand: result.mergeCommand || '',
+            alreadyMerged: Boolean(result.alreadyMerged),
+            ...(result.mergeWarning ? { mergeWarning: result.mergeWarning } : {}),
             mergeReadiness: result.mergeReadiness || null,
             drainedCount: drain.launchedCount,
             view,
