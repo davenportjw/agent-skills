@@ -410,6 +410,22 @@
       display: none;
     }
 
+    .ui-update-banner {
+      position: sticky;
+      top: 8px;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+    }
+
+    .ui-update-banner[hidden] {
+      display: none;
+    }
+
     .setup-card {
       gap: 8px;
     }
@@ -2852,6 +2868,10 @@
     </nav>
 
     <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
+    <div id="ui-update-banner" class="notice info ui-update-banner" role="status" aria-live="polite" hidden>
+      <span id="ui-update-banner-text"></span>
+      <button id="btn-reload-ui-now" class="compact-btn" type="button" hidden>Reload now</button>
+    </div>
 
     <div id="inbox-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-inbox">
       <div class="summary-bar">
@@ -3465,6 +3485,9 @@
     const btnCheckKey = document.getElementById('btn-check-key');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
+    const uiUpdateBanner = document.getElementById('ui-update-banner');
+    const uiUpdateBannerText = document.getElementById('ui-update-banner-text');
+    const btnReloadUiNow = document.getElementById('btn-reload-ui-now');
     const prefsSetupCard = document.getElementById('prefs-setup-card');
     const btnOpenPrefsSetup = document.getElementById('btn-open-prefs-setup');
     const btnSkipPrefsSetup = document.getElementById('btn-skip-prefs-setup');
@@ -3555,12 +3578,16 @@
     let uiReloadBlockedNoticeFor = '';
     try {
       const prevReload = window.sessionStorage?.getItem('speculative_reloaded_ui_hash') || '';
+      const prevFrom = window.sessionStorage?.getItem('speculative_reloaded_from_sig') || '';
+      const currentSig = `${loadedUiHash}:${loadedServerBootId}`;
       if (
         prevReload &&
         (prevReload === loadedUiHash ||
-          (loadedServerBootId && prevReload === `${loadedUiHash || 'ui'}-${loadedServerBootId}`))
+          (loadedServerBootId && prevReload === `${loadedUiHash || 'ui'}-${loadedServerBootId}`) ||
+          (prevFrom && currentSig !== ':' && currentSig !== prevFrom))
       ) {
         window.sessionStorage.removeItem('speculative_reloaded_ui_hash');
+        window.sessionStorage.removeItem('speculative_reloaded_from_sig');
       }
     } catch {
       // ignore sandboxed sessionStorage restrictions
@@ -3949,7 +3976,67 @@
       }, 6500);
     }
 
-    function maybeAutoReloadForUiHash(incomingHash, incomingBootId = '') {
+    function showUiUpdateBanner(text, { showReloadButton = false } = {}) {
+      if (!uiUpdateBanner || !uiUpdateBannerText) {
+        showFeedback(text);
+        return;
+      }
+      uiUpdateBannerText.textContent = text;
+      if (btnReloadUiNow) btnReloadUiNow.hidden = !showReloadButton;
+      uiUpdateBanner.hidden = false;
+    }
+
+    function hideUiUpdateBanner() {
+      if (!uiUpdateBanner) return;
+      uiUpdateBanner.hidden = true;
+      if (uiUpdateBannerText) uiUpdateBannerText.textContent = '';
+      if (btnReloadUiNow) btnReloadUiNow.hidden = true;
+    }
+
+    function hasUnsavedFormEdits() {
+      if (budgetDirty || prefsDirty) return true;
+      const activeEl = document.activeElement;
+      if (memoryAddForm && !memoryAddForm.hidden) {
+        if (
+          memoryRuleText?.value.trim() ||
+          memoryRuleRepo?.value.trim() ||
+          (activeEl && memoryAddForm.contains(activeEl))
+        ) {
+          return true;
+        }
+      }
+      if (projectPathInput?.value.trim()) return true;
+      if (backlogAddForm && !backlogAddForm.hidden) {
+        if (
+          backlogItemTitle?.value.trim() ||
+          backlogItemNotes?.value.trim() ||
+          (activeEl && backlogAddForm.contains(activeEl))
+        ) {
+          return true;
+        }
+      }
+      if (discardDialog?.open || clearProposalsDialog?.open) return true;
+      for (const draft of discardFeedbackDrafts.values()) {
+        if (draft && (String(draft.reasonId || '').trim() || String(draft.note || '').trim())) {
+          return true;
+        }
+      }
+      if (discardBlocksSection && !discardBlocksSection.hidden) {
+        if (
+          activeEl &&
+          activeEl.matches?.('input[name="note"]') &&
+          discardBlocksSection.contains(activeEl)
+        ) {
+          return true;
+        }
+        for (const noteEl of discardBlocksSection.querySelectorAll('input[name="note"]')) {
+          if (noteEl.value.trim()) return true;
+        }
+      }
+      return false;
+    }
+
+    function maybeAutoReloadForUiHash(incomingHash, incomingBootId = '', { force = false } = {}) {
       const nextHash = typeof incomingHash === 'string' ? incomingHash.trim() : '';
       const nextBoot = typeof incomingBootId === 'string' ? incomingBootId.trim() : '';
       if (!loadedUiHash && nextHash) {
@@ -3963,16 +4050,18 @@
       if (!uiHashChanged && !serverBootChanged) {
         pendingUiReloadHash = '';
         pendingServerBootId = '';
+        uiReloadDeferredNoticeFor = '';
+        hideUiUpdateBanner();
         return false;
       }
       if (uiReloadTriggered) return true;
       const reloadToken = uiHashChanged ? nextHash : `${nextHash || loadedUiHash || 'ui'}-${nextBoot}`;
-      if (budgetDirty || prefsDirty) {
+      if (!force && hasUnsavedFormEdits()) {
         pendingUiReloadHash = nextHash;
         pendingServerBootId = nextBoot;
         if (uiReloadDeferredNoticeFor !== reloadToken) {
           uiReloadDeferredNoticeFor = reloadToken;
-          showFeedback('UI update ready — save your changes to reload');
+          showUiUpdateBanner('UI update ready — save your changes to reload', { showReloadButton: true });
         }
         return false;
       }
@@ -3993,15 +4082,22 @@
       if (alreadyAttemptedUrl || alreadyAttemptedStorage) {
         if (uiReloadBlockedNoticeFor !== reloadToken) {
           uiReloadBlockedNoticeFor = reloadToken;
-          showFeedback('Updated UI is available — reopen or reload the pane to apply.');
+          showUiUpdateBanner('Updated UI is available — reopen or reload the pane to apply.', {
+            showReloadButton: false,
+          });
         }
         return false;
       }
       uiReloadTriggered = true;
       pendingUiReloadHash = '';
       pendingServerBootId = '';
+      hideUiUpdateBanner();
       try {
         window.sessionStorage?.setItem('speculative_reloaded_ui_hash', reloadToken);
+        window.sessionStorage?.setItem(
+          'speculative_reloaded_from_sig',
+          `${loadedUiHash}:${loadedServerBootId}`,
+        );
       } catch {
         // ignore sandboxed sessionStorage restrictions
       }
@@ -4021,9 +4117,24 @@
     }
 
     function flushPendingUiReload() {
-      if (!budgetDirty && !prefsDirty && (pendingUiReloadHash || pendingServerBootId)) {
+      if (!hasUnsavedFormEdits() && (pendingUiReloadHash || pendingServerBootId)) {
         maybeAutoReloadForUiHash(pendingUiReloadHash, pendingServerBootId);
       }
+    }
+
+    if (btnReloadUiNow) {
+      btnReloadUiNow.addEventListener('click', () => {
+        const targetHash = pendingUiReloadHash || currentView?.ambient?.uiHash || '';
+        const targetBoot = pendingServerBootId || currentView?.ambient?.serverBootId || '';
+        maybeAutoReloadForUiHash(targetHash, targetBoot, { force: true });
+      });
+    }
+
+    for (const formEl of [memoryAddForm, projectRegisterForm, backlogAddForm, discardBlocksSection]) {
+      if (!formEl) continue;
+      formEl.addEventListener('focusout', () => {
+        setTimeout(flushPendingUiReload, 0);
+      });
     }
 
     function formatPct(value) {
@@ -4151,7 +4262,23 @@
       return fetchFn(url, { ...options, headers });
     }
 
-    async function postJson(url, body = {}) {
+    async function refreshCsrfToken() {
+      try {
+        const res = await sidecarFetch(`/?_csrf_refresh=${Date.now()}`, { method: 'GET', cache: 'no-store' });
+        if (!res.ok) return '';
+        const html = await res.text();
+        const match = html.match(/<meta\s+name="speculative-csrf"\s+content="([^"<>]{8,256})"/i);
+        const nextToken = match ? match[1].trim() : '';
+        if (!nextToken || nextToken === '__SPECULATIVE_CSRF_TOKEN__') return '';
+        const csrfMeta = document.querySelector('meta[name="speculative-csrf"]');
+        if (csrfMeta) csrfMeta.setAttribute('content', nextToken);
+        return nextToken;
+      } catch {
+        return '';
+      }
+    }
+
+    async function postJson(url, body = {}, _retried = false) {
       const csrfMeta = document.querySelector('meta[name="speculative-csrf"]');
       const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
       const headers = {
@@ -4165,7 +4292,18 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = new Error(data.error || `Request failed (${res.status})`);
+        const isCsrfError = res.status === 403 && /csrf/i.test(String(data.error || ''));
+        if (isCsrfError && !_retried) {
+          const refreshed = await refreshCsrfToken();
+          if (refreshed && refreshed !== csrfToken) {
+            return postJson(url, body, true);
+          }
+        }
+        const err = new Error(
+          isCsrfError
+            ? 'Sidecar restarted and refreshed its session. Copy your unsaved changes, then reload the pane.'
+            : data.error || `Request failed (${res.status})`,
+        );
         err.status = res.status;
         err.code = data.code || '';
         if (data && data.view) err.view = data.view;
@@ -5155,6 +5293,7 @@
             other.setAttribute('aria-pressed', String(draft.reasonId === oid));
           }
           if (draft.reasonId) syncErrorUi('');
+          else flushPendingUiReload();
         });
         chipButtons.push(chipBtn);
         chipGroup.append(chipBtn);
@@ -5225,11 +5364,14 @@
             discardFeedbackDrafts.delete(draftKey);
           }
           if (res.view) renderView(res.view);
-          if (isBatch) {
-            const count = Array.isArray(res.updatedItems) ? res.updatedItems.length : pendingCount;
-            showFeedback(`Saved feedback for ${count} discarded idea${count === 1 ? '' : 's'}`);
-          } else {
-            showFeedback(`Saved feedback for ${itemTitle || 'discarded idea'}`);
+          flushPendingUiReload();
+          if (!uiReloadTriggered) {
+            if (isBatch) {
+              const count = Array.isArray(res.updatedItems) ? res.updatedItems.length : pendingCount;
+              showFeedback(`Saved feedback for ${count} discarded idea${count === 1 ? '' : 's'}`);
+            } else {
+              showFeedback(`Saved feedback for ${itemTitle || 'discarded idea'}`);
+            }
           }
         } catch (err) {
           if (err?.status === 409 || err?.view) {
@@ -5282,7 +5424,10 @@
           );
           clearBlockDiscardDrafts(block.id);
           if (res.view) renderView(res.view);
-          showFeedback('Skipped feedback for discarded block (undo anytime in Settings → Recent outcomes)');
+          flushPendingUiReload();
+          if (!uiReloadTriggered) {
+            showFeedback('Skipped feedback for discarded block (undo anytime in Settings → Recent outcomes)');
+          }
         } catch (err) {
           if (err?.status === 409 || err?.view) {
             clearBlockDiscardDrafts(block.id);
@@ -5673,6 +5818,8 @@
       }
       if (memoryAddOpen && focusInput) {
         memoryRuleText.focus();
+      } else if (!memoryAddOpen) {
+        flushPendingUiReload();
       }
     }
 
@@ -6770,10 +6917,17 @@
       discardDialog.close();
     });
 
+    discardDialog.addEventListener('close', () => {
+      if (!pendingDiscardId) {
+        flushPendingUiReload();
+      }
+    });
+
     discardForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       discardDialog.close();
       await submitDiscard();
+      flushPendingUiReload();
     });
 
     async function executeClearAllProposals() {
@@ -6827,6 +6981,7 @@
       if (choice === 'confirm') {
         await executeClearAllProposals();
       }
+      flushPendingUiReload();
     });
 
     btnClearProposals.addEventListener('click', openClearProposalsDialog);
@@ -7216,7 +7371,10 @@
         memoryRuleRepo.value = '';
         setMemoryAddOpen(false);
         if (res.view) renderView(res.view);
-        showFeedback('Added pinned taste rule');
+        flushPendingUiReload();
+        if (!uiReloadTriggered) {
+          showFeedback('Added pinned taste rule');
+        }
         if (btnToggleAddRule && !btnToggleAddRule.disabled) btnToggleAddRule.focus();
       } catch (err) {
         showFeedback(err.message || 'Failed to add rule', true);
@@ -7243,8 +7401,11 @@
         const res = await postJson('/api/projects/register', { repoPath });
         projectPathInput.value = '';
         if (res.view) renderView(res.view);
-        showFeedback(`Watching ${res.repo?.name || repoPath}`);
-        loadDiscoveredRepos(true);
+        flushPendingUiReload();
+        if (!uiReloadTriggered) {
+          showFeedback(`Watching ${res.repo?.name || repoPath}`);
+          loadDiscoveredRepos(true);
+        }
       } catch (err) {
         showFeedback(err.message || 'Failed to watch repository', true);
       } finally {
@@ -7274,7 +7435,10 @@
         if (backlogItemNotes) backlogItemNotes.value = '';
         backlogAddDepends.value = '';
         if (res.view) renderView(res.view);
-        showFeedback(`Added backlog item to ${res.repo?.name || 'project'}`);
+        flushPendingUiReload();
+        if (!uiReloadTriggered) {
+          showFeedback(`Added backlog item to ${res.repo?.name || 'project'}`);
+        }
       } catch (err) {
         showFeedback(err.message || 'Failed to add backlog item', true);
       } finally {

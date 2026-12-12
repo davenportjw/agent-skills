@@ -128,11 +128,11 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 
 ## HTTP & SSE API (`127.0.0.1:4778`)
 
-- `GET /` — Right Auxiliary Pane Inbox UI (includes the in-pane **How it works** pipeline tab)
+- `GET /` — Right Auxiliary Pane Inbox UI (includes `data-ui-hash` / `data-server-boot` and strong anti-cache headers so the mounted sidecar auto-reloads on `ui/index.html` edits or restarts, deferring while any form has unsaved edits)
 - `GET /how-it-works` — Opens the visual **How it works** HTML pane directly (live ingest, fan-out, judging/consolidation, tiering, and feedback loop)
 - `GET /healthz` — Service health & bound port
-- `GET /api/state` — Full inbox, budget, and calibration view
-- `GET /api/events` — Server-Sent Events stream synced with disk state
+- `GET /api/state` — Full inbox, budget, calibration, and `ambient` (`uiHash`, `serverBootId`) view with ETag invalidation on UI edits or restarts
+- `GET /api/events` — Server-Sent Events stream synced with disk state and live `ui/index.html` changes
 - `POST /api/mode` — `{ "mode": "propose" | "auto-budget" }`
 - `POST /api/budget` — Update daily token limit, overflow policy, concurrency, and timers (`dailyTokenEstimateCap`, `tokenLimitOverflow`, `maxConcurrentBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `scanCooldownMinutes`, `validityCheckMinutes`, `maxDiffLines`)
 - `POST /api/preferences` — Save or skip 3-question setup preferences (`impactFocus`, `avoidWork`, `focusRepos`, `ignoreRepos`, `customGuidance`)

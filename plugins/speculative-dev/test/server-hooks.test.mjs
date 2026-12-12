@@ -3701,15 +3701,22 @@ test('Sidecar UI auto-reload: uiHash injection, anti-cache headers, live disk-wa
     assert.equal(proxiedRes.status, 200);
     assert.match(proxiedRes.body, new RegExp(`data-ui-hash="${hash1}"`));
 
-    // Verify HTML client contract for auto-reload, loop prevention, dirty-form deferral, and cache busting
+    // Verify HTML client contract for auto-reload, loop prevention, generic dirty-form deferral, CSRF refresh, and cache busting
     const uiBody = proxiedRes.body;
     assert.match(uiBody, /document\.documentElement\.dataset\.uiHash/);
     assert.match(uiBody, /pendingUiReloadHash/);
+    assert.match(uiBody, /hasUnsavedFormEdits/);
+    assert.match(uiBody, /discardFeedbackDrafts\.values\(\)/);
     assert.match(uiBody, /maybeAutoReloadForUiHash/);
+    assert.match(uiBody, /refreshCsrfToken/);
+    assert.match(uiBody, /id="ui-update-banner"/);
+    assert.match(uiBody, /id="btn-reload-ui-now"/);
     assert.match(uiBody, /speculative_reloaded_ui_hash/);
+    assert.match(uiBody, /speculative_reloaded_from_sig/);
     assert.match(uiBody, /alreadyAttemptedUrl/);
     assert.match(uiBody, /UI update ready — save your changes to reload/);
     assert.match(uiBody, /Updated UI is available — reopen or reload the pane to apply\./);
+    assert.match(uiBody, /Sidecar restarted and refreshed its session/);
     assert.match(uiBody, /nextUrl\.searchParams\.set\('ui',\s*reloadToken\)/);
     assert.match(uiBody, /window\.location\.replace\(nextUrl\.toString\(\)\)/);
     assert.match(uiBody, /stopPolling\(\)/);
@@ -3804,8 +3811,10 @@ test('Sidecar UI auto-reload: uiHash injection, anti-cache headers, live disk-wa
     assert.match(htmlV3, new RegExp(`data-server-boot="${boot2}"`));
     assert.match(htmlV3, /<!-- ui-hot-reload-v3-after-restart -->/);
 
-    // 4. Restarting server with UNCHANGED HTML still rotates serverBootId and invalidates ETag so stale CSRF reloads
+    // 4. Restarting server with UNCHANGED HTML still rotates serverBootId and invalidates ETag so stale CSRF reloads,
+    //    and fetching fresh GET / provides the updated CSRF meta token so saving dirty forms succeeds before reload
     const etag3 = restartedStateResp.headers.get('etag');
+    const oldCsrfToken = srv.csrfToken;
     await srv.close();
     srv = createSpeculativeServer({
       ...paths,
@@ -3822,6 +3831,27 @@ test('Sidecar UI auto-reload: uiHash injection, anti-cache headers, live disk-wa
     const sameHtmlState = await sameHtmlStateResp.json();
     assert.equal(sameHtmlState.ambient?.uiHash, hash3);
     assert.notEqual(sameHtmlState.ambient?.serverBootId, boot2);
+
+    // Old CSRF fails 403, refreshing from GET / yields new CSRF and retry POST /api/preferences succeeds 200
+    const stalePost = await fetch(`${restartedSameHtmlUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': oldCsrfToken },
+      body: JSON.stringify({ configured: true, customGuidance: 'Keep edits across restart' }),
+    });
+    assert.equal(stalePost.status, 403);
+
+    const refreshedHtml = await fetch(`${restartedSameHtmlUrl}/`).then((r) => r.text());
+    const csrfMatch = refreshedHtml.match(/<meta\s+name="speculative-csrf"\s+content="([^"<>]+)"/i);
+    assert.ok(csrfMatch && csrfMatch[1] && csrfMatch[1] !== oldCsrfToken);
+    const retriedPost = await fetch(`${restartedSameHtmlUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrfMatch[1] },
+      body: JSON.stringify({ configured: true, customGuidance: 'Keep edits across restart' }),
+    });
+    assert.equal(retriedPost.status, 200);
+    const retriedJson = await retriedPost.json();
+    assert.equal(retriedJson.preferences?.customGuidance, 'Keep edits across restart');
+    assert.equal(retriedJson.view?.ambient?.serverBootId, srv.serverBootId);
   } finally {
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });
