@@ -495,7 +495,8 @@ export function createSpeculativeServer(options = {}) {
     defaultsPath,
     env,
     fetchImpl: options.fetchImpl,
-    ideatorFetchImpl: options.ideatorFetchImpl,
+    agyExecImpl: options.agyExecImpl,
+    existsSyncImpl: options.existsSyncImpl,
     ideator: options.ideator,
     brainDir: options.brainDir,
     brainDirs: options.brainDirs,
@@ -703,12 +704,6 @@ export function createSpeculativeServer(options = {}) {
     if (!hasEligibleValidityItems(state, config)) return false;
 
     if (!force) {
-      const auth = resolveDecisionsAuth(
-        config.decisions || {},
-        env,
-        hasAuthOpts ? authOpts : undefined,
-      );
-      if (!auth.apiKey) return false;
       const budget = getBudgetSnapshot(state, config);
       if (budget.ideatorCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;
     }

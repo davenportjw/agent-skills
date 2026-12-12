@@ -3748,6 +3748,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     droppedRemembered: Object.keys(state.droppedFingerprints || {}).length,
     ideator: {
       enabled: config.ideator?.enabled !== false,
+      runtime: config.ideator?.runtime || 'agy',
+      model: config.ideator?.model || 'gemini-4-hydrogen',
       lastAt: state.lastIdeatorAt || null,
       lastStatus: state.lastIdeatorStatus || 'idle',
       lastError: state.lastIdeatorError || '',

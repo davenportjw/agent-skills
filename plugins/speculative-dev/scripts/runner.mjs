@@ -1471,13 +1471,9 @@ export async function refreshTasteMemory(options = {}) {
     },
     {
       ideatorConfig: config.ideator,
-      decisionsConfig: config.decisions,
       env: options.env,
-      fetchImpl: options.fetchImpl,
-      ideatorFetchImpl: options.ideatorFetchImpl,
-      readKeychainImpl: options.readKeychainImpl,
-      execFileSyncImpl: options.execFileSyncImpl,
-      platform: options.platform,
+      agyExecImpl: options.agyExecImpl,
+      existsSyncImpl: options.existsSyncImpl,
       maxNewRules,
       onProgress: options.onProgress,
     },
@@ -1790,13 +1786,9 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
     },
     {
       ideatorConfig: config.ideator,
-      decisionsConfig: config.decisions,
       env: options.env,
-      fetchImpl: options.fetchImpl,
-      ideatorFetchImpl: options.ideatorFetchImpl,
-      readKeychainImpl: options.readKeychainImpl,
-      execFileSyncImpl: options.execFileSyncImpl,
-      platform: options.platform,
+      agyExecImpl: options.agyExecImpl,
+      existsSyncImpl: options.existsSyncImpl,
       maxItems: Math.min(12, Number(config.backlog?.maxItemsPerRepo ?? 18)),
       onProgress: options.onProgress,
     },
@@ -4250,7 +4242,7 @@ export async function runSpeculativeScan(options = {}) {
   const ignoreRepoSet = new Set(prefs.ignoreRepos.map((r) => r.toLowerCase()));
   const ideatorAllowedByCaller =
     options.ideator === true ||
-    typeof options.ideatorFetchImpl === 'function' ||
+    typeof options.agyExecImpl === 'function' ||
     (options.ideator !== false && typeof options.fetchImpl !== 'function');
   const ideatorEnabled = config.ideator?.enabled !== false && ideatorAllowedByCaller;
 
@@ -4290,13 +4282,9 @@ export async function runSpeculativeScan(options = {}) {
       },
       {
         ideatorConfig: config.ideator,
-        decisionsConfig: config.decisions,
         env: options.env,
-        fetchImpl: options.fetchImpl,
-        ideatorFetchImpl: options.ideatorFetchImpl,
-        readKeychainImpl: options.readKeychainImpl,
-        execFileSyncImpl: options.execFileSyncImpl,
-        platform: options.platform,
+        agyExecImpl: options.agyExecImpl,
+        existsSyncImpl: options.existsSyncImpl,
         maxNewRules: Math.max(1, maxMemoryRules - pinnedRules.length),
         onProgress: reportProgress,
       },
@@ -4498,13 +4486,9 @@ export async function runSpeculativeScan(options = {}) {
         ]);
         const ideaRes = await generateCreativeCandidates(snapshot, {
           ideatorConfig: config.ideator,
-          decisionsConfig: config.decisions,
           env: options.env,
-          fetchImpl: options.fetchImpl,
-          ideatorFetchImpl: options.ideatorFetchImpl,
-          readKeychainImpl: options.readKeychainImpl,
-          execFileSyncImpl: options.execFileSyncImpl,
-          platform: options.platform,
+          agyExecImpl: options.agyExecImpl,
+          existsSyncImpl: options.existsSyncImpl,
           maxIdeas: config.ideator?.maxIdeasPerScan ?? 4,
           maxDiffLines: config.budget?.maxDiffLines ?? 250,
           existingTitles,
@@ -4677,13 +4661,9 @@ export async function runSpeculativeScan(options = {}) {
             },
             {
               ideatorConfig: config.ideator,
-              decisionsConfig: config.decisions,
               env: options.env,
-              fetchImpl: options.fetchImpl,
-              ideatorFetchImpl: options.ideatorFetchImpl,
-              readKeychainImpl: options.readKeychainImpl,
-              execFileSyncImpl: options.execFileSyncImpl,
-              platform: options.platform,
+              agyExecImpl: options.agyExecImpl,
+              existsSyncImpl: options.existsSyncImpl,
               maxItems: Math.min(12, backlogCfg.maxItemsPerRepo),
               onProgress: (evt) =>
                 reportProgress({
@@ -5932,13 +5912,9 @@ async function runValidityCheckInner(options = {}) {
           },
           {
             ideatorConfig: config.ideator,
-            decisionsConfig: config.decisions,
             env: options.env,
-            fetchImpl: options.fetchImpl,
-            ideatorFetchImpl: options.ideatorFetchImpl,
-            readKeychainImpl: options.readKeychainImpl,
-            execFileSyncImpl: options.execFileSyncImpl,
-            platform: options.platform,
+            agyExecImpl: options.agyExecImpl,
+            existsSyncImpl: options.existsSyncImpl,
             thinkingLevel: options.thinkingLevel ?? 'low',
             now,
             onProgress: ({ approxTokens } = {}) => {

@@ -93,6 +93,25 @@ test('parseTranscriptFile parses user/assistant turns, strips tags, and skips su
       ].join('\n') + '\n',
     );
     assert.equal(parseTranscriptFile(subagentTx), null);
+
+    // Internal headless agy --print LLM transcript ([speculative-dev:internal-llm]) is skipped
+    const internalLlmTx = path.join(dir, 'internal-llm-transcript.jsonl');
+    fs.writeFileSync(
+      internalLlmTx,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          content: '[speculative-dev:internal-llm]\n\nDo NOT call any tools.\n\n## Task\nAudit backlog.',
+          created_at: '2026-12-10T10:02:00Z',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          content: '{"invalidItems":[]}',
+          created_at: '2026-12-10T10:02:02Z',
+        }),
+      ].join('\n') + '\n',
+    );
+    assert.equal(parseTranscriptFile(internalLlmTx), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

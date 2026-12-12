@@ -605,37 +605,29 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
 
     let ideatorCalls = 0;
     let decisionCalls = 0;
-    const ideatorFetchImpl = async () => {
+    const agyExecImpl = async () => {
       ideatorCalls += 1;
-      const body = {
-        model: 'gemini-4-hydrogen',
-        steps: [
-          {
-            type: 'model_output',
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  ideas: [
-                    {
-                      title: 'Add fuzz tests for add helper overflow boundaries',
-                      repoName,
-                      angle: 'cross_session_pattern',
-                      rationale: 'Both sess-1111 and sess-2222 probed edge-case arithmetic in add.mjs.',
-                      implementationSketch: 'Add property-style test cases for NaN, Infinity, and MAX_SAFE_INTEGER.',
-                      files: ['add.mjs'],
-                      linkedSessionIds: ['sess-111', 'sess-222'],
-                      branchContext: 'main',
-                    },
-                  ],
-                }),
-              },
-            ],
-          },
-        ],
-        usage: { total_input_tokens: 320, total_output_tokens: 90 },
+      return {
+        conversation_id: 'agy-scan-1',
+        status: 'SUCCESS',
+        model: 'gemini-4-hydrogen-medium',
+        structured_output: {
+          ideas: [
+            {
+              title: 'Add fuzz tests for add helper overflow boundaries',
+              repoName,
+              angle: 'cross_session_pattern',
+              impactSummary: 'Both sess-1111 and sess-2222 probed edge-case arithmetic in add.mjs.',
+              technicalNotes: 'Add property-style test cases for NaN, Infinity, and MAX_SAFE_INTEGER.',
+              files: ['add.mjs'],
+              linkedSessionIds: ['sess-111', 'sess-222'],
+              branchContext: 'main',
+            },
+          ],
+          staleReviews: [],
+        },
+        usage: { input_tokens: 320, cache_read_tokens: 0, output_tokens: 90 },
       };
-      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
     };
     const decisionsFetchImpl = async () => {
       decisionCalls += 1;
@@ -663,7 +655,7 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
       brainDir,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetchImpl,
-      ideatorFetchImpl,
+      agyExecImpl,
     });
     assert.equal(first.ok, true);
     assert.equal(ideatorCalls, 1);
@@ -687,7 +679,7 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
       reuseExistingScores: true,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetchImpl,
-      ideatorFetchImpl,
+      agyExecImpl,
     });
     assert.equal(second.ok, true);
     assert.equal(ideatorCalls, 1, 'Unchanged contextHash should skip redundant ideator API call');
@@ -835,45 +827,32 @@ test('Fan-out & reduce flags stale ideas via ideator, deleted branch sweep, and 
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetchImpl,
       onProgress: (evt) => progressLog.push(evt),
-      ideatorFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            steps: [
-              {
-                type: 'model_output',
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      ideas: [
-                        {
-                          title: 'Add comprehensive add.mjs edge-case test suite',
-                          repoName,
-                          angle: 'creative_leverage',
-                          impactSummary:
-                            'Replaces the narrow smoke check with coverage for overflow, NaN, and negative numbers so arithmetic regressions surface immediately during local runs.',
-                          technicalNotes:
-                            'Extend test.mjs with boundary cases covering NaN, Infinity, negative operands, and MAX_SAFE_INTEGER.',
-                          files: ['add.mjs'],
-                          branchContext: 'main',
-                        },
-                      ],
-                      staleReviews: [
-                        {
-                          proposalId: propA.id,
-                          reason: 'Superseded by the broader edge-case test suite proposal.',
-                          supersededByTitle: 'Add comprehensive add.mjs edge-case test suite',
-                        },
-                      ],
-                    }),
-                  },
-                ],
-              },
-            ],
-            usage: { total_input_tokens: 400, total_output_tokens: 140 },
-          }),
+      agyExecImpl: async () => ({
+        conversation_id: 'agy-reduce-1',
+        status: 'SUCCESS',
+        structured_output: {
+          ideas: [
+            {
+              title: 'Add comprehensive add.mjs edge-case test suite',
+              repoName,
+              angle: 'creative_leverage',
+              impactSummary:
+                'Replaces the narrow smoke check with coverage for overflow, NaN, and negative numbers so arithmetic regressions surface immediately during local runs.',
+              technicalNotes:
+                'Extend test.mjs with boundary cases covering NaN, Infinity, negative operands, and MAX_SAFE_INTEGER.',
+              files: ['add.mjs'],
+              branchContext: 'main',
+            },
+          ],
+          staleReviews: [
+            {
+              proposalId: propA.id,
+              reason: 'Superseded by the broader edge-case test suite proposal.',
+              supersededByTitle: 'Add comprehensive add.mjs edge-case test suite',
+            },
+          ],
+        },
+        usage: { input_tokens: 400, cache_read_tokens: 0, output_tokens: 140 },
       }),
     });
 
@@ -912,29 +891,16 @@ test('Fan-out & reduce flags stale ideas via ideator, deleted branch sweep, and 
       forceIdeate: true,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetchImpl,
-      ideatorFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            steps: [
-              {
-                type: 'model_output',
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      ideas: [],
-                      staleReviews: [
-                        { proposalId: propA.id, reason: 'Try staling again right after restore.' },
-                      ],
-                    }),
-                  },
-                ],
-              },
-            ],
-            usage: { total_input_tokens: 200, total_output_tokens: 40 },
-          }),
+      agyExecImpl: async () => ({
+        conversation_id: 'agy-reduce-2',
+        status: 'SUCCESS',
+        structured_output: {
+          ideas: [],
+          staleReviews: [
+            { proposalId: propA.id, reason: 'Try staling again right after restore.' },
+          ],
+        },
+        usage: { input_tokens: 200, cache_read_tokens: 0, output_tokens: 40 },
       }),
     });
     assert.equal(
@@ -1107,38 +1073,29 @@ test('Thumbs up/down ratings toggle cleanly, settle without double-counting, ref
       return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
     };
 
-    const ideatorFetch = async (_url, init) => {
+    const ideatorAgyExec = async (req) => {
       ideatorCalls += 1;
-      capturedIdeatorPrompts.push(JSON.parse(init.body));
-      const body = {
-        steps: [
-          {
-            type: 'model_output',
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  ideas: [
-                    {
-                      title: `Add boundary test pass ${ideatorCalls}`,
-                      repoName,
-                      angle: 'branch_momentum',
-                      impactSummary:
-                        'Protects core arithmetic helpers from silent overflow bugs before they ship to users, ensuring every boundary case is verified automatically.',
-                      technicalNotes: 'Add node:test boundary cases for add.mjs.',
-                      files: ['add.mjs'],
-                      branchContext: 'main',
-                    },
-                  ],
-                  staleReviews: [],
-                }),
-              },
-            ],
-          },
-        ],
-        usage: { total_input_tokens: 300, total_output_tokens: 100 },
+      capturedIdeatorPrompts.push(req);
+      return {
+        conversation_id: `agy-rate-${ideatorCalls}`,
+        status: 'SUCCESS',
+        structured_output: {
+          ideas: [
+            {
+              title: `Add boundary test pass ${ideatorCalls}`,
+              repoName,
+              angle: 'branch_momentum',
+              impactSummary:
+                'Protects core arithmetic helpers from silent overflow bugs before they ship to users, ensuring every boundary case is verified automatically.',
+              technicalNotes: 'Add node:test boundary cases for add.mjs.',
+              files: ['add.mjs'],
+              branchContext: 'main',
+            },
+          ],
+          staleReviews: [],
+        },
+        usage: { input_tokens: 300, cache_read_tokens: 0, output_tokens: 100 },
       };
-      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
     };
 
     // 1. Seed initial scan
@@ -1148,7 +1105,7 @@ test('Thumbs up/down ratings toggle cleanly, settle without double-counting, ref
       brainDir,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: ideatorFetch,
+      agyExecImpl: ideatorAgyExec,
     });
     assert.equal(ideatorCalls, 1);
     const prop = first.view.activeProposals[0];
@@ -1189,11 +1146,11 @@ test('Thumbs up/down ratings toggle cleanly, settle without double-counting, ref
       dispatchConversation: false,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: ideatorFetch,
+      agyExecImpl: ideatorAgyExec,
     });
     assert.equal(ideatorCalls, 2, 'New rating should invalidate ideator contextHash and trigger taste-aware synthesis');
-    assert.match(capturedIdeatorPrompts[1].input, /Developer Taste & Ratings/);
-    assert.match(capturedIdeatorPrompts[1].input, /Skip this one/);
+    assert.match(capturedIdeatorPrompts[1].prompt, /Developer Taste & Ratings/);
+    assert.match(capturedIdeatorPrompts[1].prompt, /Skip this one/);
     assert.ok(
       capturedDecisionPrompts.some((p) => p.input.some((b) => /thumbs_down=1/.test(b.text))),
       'Decisions API request should include rating feedback block',
@@ -1380,68 +1337,41 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
     let distillCalls = 0;
     let ideatePrompts = [];
     let decisionPrompts = [];
-    const multiIdeatorFetch = async (_url, init) => {
-      const parsed = JSON.parse(init.body);
-      if (parsed.response_format?.schema?.properties?.rules) {
+    const multiIdeatorAgyExec = async (req) => {
+      if (req.schema?.properties?.rules) {
         distillCalls += 1;
         return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              steps: [
-                {
-                  type: 'model_output',
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify({
-                        rules: [
-                          { kind: 'prefer', repo: repoAName, text: 'Favor boundary tests on arithmetic helpers.' },
-                          { kind: 'avoid', repo: '', text: 'Skip minor README typo proposals.' },
-                        ],
-                      }),
-                    },
-                  ],
-                },
-              ],
-              usage: { total_input_tokens: 280, total_output_tokens: 60 },
-            }),
+          conversation_id: `agy-distill-${distillCalls}`,
+          status: 'SUCCESS',
+          structured_output: {
+            rules: [
+              { kind: 'prefer', repo: repoAName, text: 'Favor boundary tests on arithmetic helpers.' },
+              { kind: 'avoid', repo: '', text: 'Skip minor README typo proposals.' },
+            ],
+          },
+          usage: { input_tokens: 280, cache_read_tokens: 0, output_tokens: 60 },
         };
       }
-      ideatePrompts.push(parsed.input);
+      ideatePrompts.push(req.prompt);
       return {
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            steps: [
-              {
-                type: 'model_output',
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      ideas: [
-                        {
-                          title: 'Add overflow test for add helper',
-                          repoName: repoAName,
-                          angle: 'branch_momentum',
-                          impactSummary:
-                            'Prevents silent arithmetic bugs on large numbers by guarding edge cases before merge, keeping core helpers dependable.',
-                          technicalNotes: 'Add unit tests in test.mjs for add.mjs.',
-                          files: ['add.mjs'],
-                          branchContext: 'main',
-                        },
-                      ],
-                      staleReviews: [],
-                    }),
-                  },
-                ],
-              },
-            ],
-            usage: { total_input_tokens: 400, total_output_tokens: 120 },
-          }),
+        conversation_id: 'agy-ideate-taste',
+        status: 'SUCCESS',
+        structured_output: {
+          ideas: [
+            {
+              title: 'Add overflow test for add helper',
+              repoName: repoAName,
+              angle: 'branch_momentum',
+              impactSummary:
+                'Prevents silent arithmetic bugs on large numbers by guarding edge cases before merge, keeping core helpers dependable.',
+              technicalNotes: 'Add unit tests in test.mjs for add.mjs.',
+              files: ['add.mjs'],
+              branchContext: 'main',
+            },
+          ],
+          staleReviews: [],
+        },
+        usage: { input_tokens: 400, cache_read_tokens: 0, output_tokens: 120 },
       };
     };
     const decisionsFetch = async (_url, init) => {
@@ -1469,7 +1399,7 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
       brainDir,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: multiIdeatorFetch,
+      agyExecImpl: multiIdeatorAgyExec,
     });
     assert.equal(distillCalls, 1, 'Auto-distillation should trigger once signalsSinceDistill >= autoDistillEvery');
     assert.equal(scan.view.tasteMemory.rules.length, 3, 'Pinned rule + 2 distilled auto rules should all be present');
@@ -1485,11 +1415,11 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
       'Same scan Decisions prompt must use freshly distilled rules',
     );
 
-    // 5. On-demand refreshTasteMemory also preserves pinned rules and charges token usage
+    // 5. On-demand refreshTasteMemory also preserves pinned rules and charges token usage (works with ZERO Gemini API key)
     const manualRefresh = await refreshTasteMemory({
       ...cfg,
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: multiIdeatorFetch,
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: multiIdeatorAgyExec,
     });
     assert.equal(manualRefresh.ok, true);
     assert.equal(distillCalls, 2);
@@ -1537,13 +1467,12 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
     stBackoff.tasteMemory.lastDistillAttemptAt = null;
     writeState(stBackoff, cfg.statePath);
     let failDistillCalls = 0;
-    const failingDistillFetch = async (_url, init) => {
-      const parsed = JSON.parse(init.body);
-      if (parsed.response_format?.schema?.properties?.rules) {
+    const failingDistillAgyExec = async (req) => {
+      if (req.schema?.properties?.rules) {
         failDistillCalls += 1;
-        return { ok: false, status: 500, text: async () => JSON.stringify({ error: { message: 'boom' } }) };
+        return { exitCode: 1, stdout: '', stderr: 'boom' };
       }
-      return multiIdeatorFetch(_url, init);
+      return multiIdeatorAgyExec(req);
     };
     const t0 = new Date('2026-12-10T12:00:00Z');
     await runSpeculativeScan({
@@ -1553,7 +1482,7 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
       now: t0,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: failingDistillFetch,
+      agyExecImpl: failingDistillAgyExec,
     });
     assert.equal(failDistillCalls, 1);
     const t15 = new Date('2026-12-10T12:15:00Z');
@@ -1564,7 +1493,7 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
       now: t15,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: failingDistillFetch,
+      agyExecImpl: failingDistillAgyExec,
     });
     assert.equal(failDistillCalls, 1, 'Auto-distill error should back off for 60m instead of burning ideation calls every 15m');
 
@@ -1588,8 +1517,8 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
     let shouldNotCallDistill = 0;
     const fullDistill = await refreshTasteMemory({
       ...cfg,
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: async () => {
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async () => {
         shouldNotCallDistill += 1;
         throw new Error('Should not call ideator when all memory slots are pinned');
       },
@@ -1671,54 +1600,46 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
     assert.equal(manual.ok, true);
 
     let extractCalls = 0;
-    const backlogFetch = async (_url, init) => {
-      const parsed = JSON.parse(init.body);
-      if (parsed.response_format?.schema?.properties?.items) {
+    const backlogAgyExec = async (req) => {
+      if (req.schema?.properties?.items) {
         extractCalls += 1;
         return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              outputs: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    items: [
-                      {
-                        key: 'phase1-target-bay',
-                        title: 'Ship Phase 1 Target Bay',
-                        summary: 'Promotes the target bay prototype to kiosk-ready and unblocks Phase 2.',
-                        technicalNotes: 'Run rater checks against docs/STATUS.md targets.',
-                        sourceDoc: 'docs/STATUS.md',
-                        files: ['docs/STATUS.md'],
-                        dependsOn: [],
-                        priority: 1,
-                        status: 'todo',
-                      },
-                      {
-                        key: 'phase2-nerf-coop',
-                        title: 'Ship Phase 2 Nerf Co-Op',
-                        summary: 'Adds asymmetric Nerf multiplayer modes after Phase 1 lands.',
-                        technicalNotes: 'Implement multi-track vision after target bay.',
-                        sourceDoc: 'docs/STATUS.md',
-                        files: ['docs/STATUS.md'],
-                        dependsOn: ['phase1-target-bay'],
-                        priority: 2,
-                        status: 'todo',
-                      },
-                    ],
-                  }),
-                },
-              ],
-              usage: { input_tokens: 320, output_tokens: 90 },
-            }),
+          conversation_id: `agy-backlog-${extractCalls}`,
+          status: 'SUCCESS',
+          structured_output: {
+            items: [
+              {
+                key: 'phase1-target-bay',
+                title: 'Ship Phase 1 Target Bay',
+                summary: 'Promotes the target bay prototype to kiosk-ready and unblocks Phase 2.',
+                technicalNotes: 'Run rater checks against docs/STATUS.md targets.',
+                sourceDoc: 'docs/STATUS.md',
+                files: ['docs/STATUS.md'],
+                dependsOn: [],
+                priority: 1,
+                status: 'todo',
+              },
+              {
+                key: 'phase2-nerf-coop',
+                title: 'Ship Phase 2 Nerf Co-Op',
+                summary: 'Adds asymmetric Nerf multiplayer modes after Phase 1 lands.',
+                technicalNotes: 'Implement multi-track vision after target bay.',
+                sourceDoc: 'docs/STATUS.md',
+                files: ['docs/STATUS.md'],
+                dependsOn: ['phase1-target-bay'],
+                priority: 2,
+                status: 'todo',
+              },
+            ],
+          },
+          usage: { input_tokens: 320, cache_read_tokens: 0, output_tokens: 90 },
         };
       }
       return {
-        ok: true,
-        status: 200,
-        text: async () => JSON.stringify({ outputs: [{ type: 'text', text: JSON.stringify({ ideas: [], staleReviews: [] }) }] }),
+        conversation_id: 'agy-empty-ideas',
+        status: 'SUCCESS',
+        structured_output: { ideas: [], staleReviews: [] },
+        usage: { input_tokens: 50, output_tokens: 10 },
       };
     };
 
@@ -1748,7 +1669,7 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
       brainDir: emptyBrain,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: backlogFetch,
+      agyExecImpl: backlogAgyExec,
     });
     assert.equal(extractCalls, 1, 'First scan should extract dependency register from docs/STATUS.md');
     assert.ok(scan1.backlogCount >= 1);
@@ -1776,7 +1697,7 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
       reuseExistingScores: true,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: backlogFetch,
+      agyExecImpl: backlogAgyExec,
     });
     assert.equal(extractCalls, 1, 'Unchanged docs and HEAD must hit sourceHash cache');
 
@@ -1784,11 +1705,11 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
     const failSync = await syncRepoBacklog(quietRepo, {
       ...cfg,
       force: true,
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: async () => ({
-        ok: false,
-        status: 500,
-        text: async () => JSON.stringify({ error: { message: 'transient error' } }),
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'transient error',
       }),
     });
     assert.equal(failSync.ok, false);
@@ -1809,12 +1730,12 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
     const p2AfterDone = doneRes.view.backlog.registeredRepos[0].items.find((i) => i.key === 'phase2-nerf-coop');
     assert.equal(p2AfterDone.effectiveStatus, 'ready', 'Completing Phase 1 must immediately unblock Phase 2');
 
-    // Force doc re-sync preserves user-marked `done` status on Phase 1!
+    // Force doc re-sync preserves user-marked `done` status on Phase 1 (and needs zero Gemini API key)!
     const resync = await syncRepoBacklog(quietRepo, {
       ...cfg,
       force: true,
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: backlogFetch,
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: backlogAgyExec,
     });
     assert.equal(resync.ok, true);
     assert.equal(
@@ -1829,7 +1750,7 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
       reuseExistingScores: true,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: decisionsFetch,
-      ideatorFetchImpl: backlogFetch,
+      agyExecImpl: backlogAgyExec,
     });
     assert.ok(
       scan3.view.activeProposals.some((p) => p.backlogKey === 'phase2-nerf-coop'),
@@ -1858,11 +1779,11 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
     registerBacklogRepo(quietRepo, cfg);
     const partialRes = await syncRepoBacklog(quietRepo, {
       ...cfg,
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: async () => ({
-        ok: false,
-        status: 503,
-        text: async () => JSON.stringify({ error: { message: 'overloaded' } }),
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'overloaded',
       }),
     });
     assert.equal(partialRes.ok, true);

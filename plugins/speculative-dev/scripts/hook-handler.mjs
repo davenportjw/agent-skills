@@ -330,14 +330,12 @@ function hasPendingValidityAuditItems(state, config) {
   return false;
 }
 
-function shouldSpawnBackgroundValidityCheck(state, config, env, nowMs, options = {}) {
+function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, _options = {}) {
   if (config.harvester?.validityCheckEnabled === false) return false;
   const rawMin = Number(config.harvester?.validityCheckMinutes ?? 10);
   const intervalMin = Number.isFinite(rawMin) ? Math.max(0, Math.min(180, Math.round(rawMin))) : 10;
   if (intervalMin <= 0) return false;
   if (!hasPendingValidityAuditItems(state, config)) return false;
-  const auth = resolveDecisionsAuth(config.decisions, env, options);
-  if (!auth.apiKey) return false;
   const lastValidityMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;
   if (Number.isFinite(lastValidityMs) && lastValidityMs > 0 && nowMs - lastValidityMs < intervalMin * 60_000) {
     return false;

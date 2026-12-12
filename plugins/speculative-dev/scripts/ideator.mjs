@@ -2,25 +2,31 @@
  * Creative Branch-Aware & Cross-Session Speculative Ideator
  * =========================================================
  *
- * Uses Gemini Interactions API (`gemini-4-hydrogen` with strict JSON Schema
- * structured output, `store: false`, zero external npm dependencies) to
- * synthesize grounded, creative speculative branch proposals by looking across:
+ * Uses headless Antigravity CLI (`agy --print` with `gemini-4-hydrogen-medium` /
+ * `gemini-4-hydrogen-low`, `--json-schema`, `--disable-slash-commands`, and
+ * headless hook guards — zero external npm dependencies, using Antigravity auth
+ * instead of the Gemini API key) to synthesize grounded, creative speculative
+ * branch proposals by looking across:
  *   1. Active git branches, worktrees, branch diffs, and untested changed files
  *   2. Multiple recent IDE & CLI coding sessions and cross-session themes
  *   3. Past adopt/discard calibration history (avoiding already-rejected noise)
  *
  * Every synthesized idea is grounded to a real repository from the snapshot and
- * still passed through `gemini-decision-1` (`decisions-client.mjs`) for
- * calibrated P(adopt) / review-tax gating before entering the inbox.
+ * still passed through `gemini-decision-1` (`decisions-client.mjs`, the only
+ * module using the Gemini API key) for calibrated P(adopt) / review-tax gating
+ * before entering the inbox.
  */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   IDEA_SIZE_CATALOG,
-  formatUnconfiguredDecisionsError,
   inferIdeaSize,
   normalizeIdeaSize,
-  resolveDecisionsAuth,
 } from './decisions-client.mjs';
 import {
+  SAFE_CONVERSATION_ID_RE,
   hasSubstantiveTechnicalNotes,
   isEphemeralRepoFile,
   isNonBuildableGitAction,
@@ -38,10 +44,17 @@ import {
 const IMPACT_LABEL_BY_ID = new Map(IMPACT_FOCUS_OPTIONS.map((o) => [o.id, o.label]));
 const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label]));
 
+export const DEFAULT_IDEATOR_RUNTIME = 'agy';
 export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
-export const DEFAULT_IDEATOR_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-export const DEFAULT_API_REVISION = '2026-05-20';
+export const DEFAULT_IDEATOR_TIMEOUT_MS = 60000;
+export const INTERNAL_LLM_MARKER = '[speculative-dev:internal-llm]';
 export const IDEATOR_PROMPT_VERSION = 'v3-whats-new-notes';
+const MAX_AGY_PROMPT_CHARS = 200000;
+const MAX_AGY_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_AGY_STDERR_BYTES = 256 * 1024;
+const VALID_AGY_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+const NO_TOOL_DIRECTIVE =
+  'Do NOT call any tools, read files, inspect the workspace, or run commands. Answer ONLY from the structured context below and return strictly valid JSON matching the required JSON schema.';
 export const VALID_ANGLES = new Set([
   'branch_momentum',
   'cross_session_pattern',
@@ -183,12 +196,701 @@ export function scrubSecrets(text) {
   return out;
 }
 
-function redactSecret(text, secret) {
-  let out = scrubSecrets(text);
-  if (secret && secret.length >= 4) {
-    out = out.split(secret).join('[REDACTED]');
+export function resolveAgyModelSlug(model = DEFAULT_IDEATOR_MODEL, thinkingLevel = 'medium') {
+  const rawModel = String(model || DEFAULT_IDEATOR_MODEL).trim() || DEFAULT_IDEATOR_MODEL;
+  if (rawModel === 'gemini-4-hydrogen') {
+    const rawEffort = String(thinkingLevel || 'medium').trim().toLowerCase();
+    const effort = VALID_AGY_EFFORTS.has(rawEffort) ? rawEffort : 'medium';
+    return `gemini-4-hydrogen-${effort}`;
   }
+  return rawModel;
+}
+
+function expandHomeDir(filePath, env = process.env) {
+  const raw = String(filePath || '').trim();
+  if (!raw) return '';
+  if (raw === '~') return env?.HOME || os.homedir();
+  if (raw.startsWith('~/')) {
+    return path.join(env?.HOME || os.homedir(), raw.slice(2));
+  }
+  return raw;
+}
+
+export function resolveAgyBinary(ideatorConfig = {}, env = process.env, options = {}) {
+  const e = env || {};
+  const customExists = typeof options.existsSyncImpl === 'function';
+  const existsFn = customExists ? options.existsSyncImpl : fs.existsSync;
+
+  const isUsableBinary = (candidate) => {
+    const p = String(candidate || '').trim();
+    if (!p || p.includes('\0')) return false;
+    try {
+      if (!existsFn(p)) return false;
+      if (customExists) return true;
+      const st = fs.statSync(p);
+      if (!st.isFile()) return false;
+      fs.accessSync(p, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const explicitCandidates = [
+    e.SPECULATIVE_DEV_AGY_BIN,
+    e.AGY_BIN,
+    ideatorConfig?.agyPath,
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+
+  for (const explicit of explicitCandidates) {
+    const expanded = expandHomeDir(explicit, e);
+    if (expanded.includes('/') || expanded.includes('\\')) {
+      return isUsableBinary(expanded) ? expanded : '';
+    }
+    const pathEntries = String(e.PATH || '')
+      .split(path.delimiter)
+      .map((dir) => dir.trim())
+      .filter(Boolean);
+    for (const dir of pathEntries) {
+      const candidate = path.join(dir, expanded);
+      if (isUsableBinary(candidate)) return candidate;
+    }
+    return '';
+  }
+
+  const pathEntries = String(e.PATH || '')
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter(Boolean);
+  for (const dir of pathEntries) {
+    const candidate = path.join(dir, 'agy');
+    if (isUsableBinary(candidate)) return candidate;
+  }
+
+  if (String(e.SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK || '').trim() !== '1') {
+    const homeDir = e.HOME || os.homedir();
+    const fallbacks = [
+      path.join(homeDir, '.local', 'bin', 'agy'),
+      '/opt/homebrew/bin/agy',
+      '/usr/local/bin/agy',
+    ];
+    for (const fb of fallbacks) {
+      if (isUsableBinary(fb)) return fb;
+    }
+  }
+
+  return '';
+}
+
+export function formatUnconfiguredAgyError() {
+  return 'Antigravity CLI (agy) not found. Install and sign in to Antigravity CLI (agy), or set SPECULATIVE_DEV_AGY_BIN, to run ideation, taste distillation, backlog sync, and validity checks (Gemini API key is only used for gemini-decision-1 scoring).';
+}
+
+export function buildAgyChildEnv(env = process.env) {
+  const out = { ...(env || {}) };
+  delete out.GEMINI_API_KEY;
+  delete out.GOOGLE_API_KEY;
+  delete out.SPECULATIVE_DEV_API_KEY;
+  out.AGY_HEADLESS = '1';
+  out.ANTIGRAVITY_HEADLESS = '1';
+  out.SPECULATIVE_DEV_DISABLE = '1';
+  out.SPECULATIVE_DEV_HEADLESS = '1';
+  out.THINKING_ARCADE_HEADLESS = '1';
+  out.THINKING_ARCADE_DISABLE = '1';
+  out.THINKING_ARCADE_DISPLAY_MODE = 'off';
+  out.THINKING_ARCADE_FLAGS = 'display_mode=off';
   return out;
+}
+
+export function buildAgyPromptText(systemInstruction, input) {
+  const parts = [INTERNAL_LLM_MARKER, NO_TOOL_DIRECTIVE];
+  const sys = String(systemInstruction || '').trim();
+  const body = String(input || '').trim();
+  if (sys) {
+    parts.push(`## System Instructions\n${sys}`);
+  }
+  if (body) {
+    parts.push(body);
+  }
+  const scrubbed = scrubSecrets(parts.join('\n\n'));
+  if (scrubbed.length > MAX_AGY_PROMPT_CHARS) {
+    return scrubbed.slice(0, MAX_AGY_PROMPT_CHARS);
+  }
+  return scrubbed;
+}
+
+export function parseAgyEnvelope(rawStdout) {
+  const trimmed = String(rawStdout || '').trim();
+  if (!trimmed) {
+    throw new Error('Malformed agy output: empty stdout');
+  }
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct;
+    }
+  } catch {
+    // fall through to line scanning
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsedLine = JSON.parse(line);
+      if (parsedLine && typeof parsedLine === 'object' && !Array.isArray(parsedLine)) {
+        return parsedLine;
+      }
+    } catch {
+      try {
+        const parsedTail = JSON.parse(lines.slice(i).join('\n'));
+        if (parsedTail && typeof parsedTail === 'object' && !Array.isArray(parsedTail)) {
+          return parsedTail;
+        }
+      } catch {
+        // continue scanning backwards
+      }
+    }
+  }
+
+  throw new Error(`Malformed agy output: no JSON envelope found (${scrubSecrets(trimmed).slice(0, 160)})`);
+}
+
+function normalizeTokenUsage(rawUsage) {
+  const u = rawUsage && typeof rawUsage === 'object' ? rawUsage : {};
+  const rawInput = Math.max(
+    0,
+    Number(u.total_input_tokens ?? u.totalInputTokens ?? u.input_tokens ?? u.inputTokens ?? 0) || 0,
+  );
+  const rawOutput = Math.max(
+    0,
+    Number(u.total_output_tokens ?? u.totalOutputTokens ?? u.output_tokens ?? u.outputTokens ?? 0) || 0,
+  );
+  const cacheRead = Math.max(0, Number(u.cache_read_tokens ?? u.cacheReadTokens ?? 0) || 0);
+  const inputTokens = Math.max(0, rawInput >= cacheRead ? rawInput - cacheRead : rawInput);
+  return {
+    inputTokens,
+    outputTokens: rawOutput,
+  };
+}
+
+function parseJsonObjectFromModelText(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct;
+    }
+  } catch {
+    // continue
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsedLine = JSON.parse(line);
+      if (parsedLine && typeof parsedLine === 'object' && !Array.isArray(parsedLine)) {
+        return parsedLine;
+      }
+    } catch {
+      try {
+        const parsedTail = JSON.parse(lines.slice(i).join('\n'));
+        if (parsedTail && typeof parsedTail === 'object' && !Array.isArray(parsedTail)) {
+          return parsedTail;
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  const fenceMatches = Array.from(trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi));
+  for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
+    const inner = String(fenceMatches[i][1] || '').trim();
+    if (!inner) continue;
+    try {
+      const parsedFence = JSON.parse(inner);
+      if (parsedFence && typeof parsedFence === 'object' && !Array.isArray(parsedFence)) {
+        return parsedFence;
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const sliced = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
+        return sliced;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return null;
+}
+
+function extractStructuredPayload(body, label) {
+  if (!body || typeof body !== 'object') {
+    throw new Error(`Malformed ${label} response: empty body`);
+  }
+
+  if (body.structured_output && typeof body.structured_output === 'object' && !Array.isArray(body.structured_output)) {
+    return {
+      parsed: body.structured_output,
+      rawText: JSON.stringify(body.structured_output),
+    };
+  }
+
+  let rawText = '';
+  if (typeof body.response === 'string' && body.response.trim()) {
+    rawText = body.response;
+  }
+  if (!rawText && Array.isArray(body.steps)) {
+    const modelSteps = body.steps.filter((s) => s && (!s.type || s.type === 'model_output') && Array.isArray(s.content));
+    for (let i = modelSteps.length - 1; i >= 0; i -= 1) {
+      const joined = modelSteps[i].content
+        .filter((c) => c && (!c.type || c.type === 'text') && typeof c.text === 'string')
+        .map((c) => c.text)
+        .join('');
+      if (joined.trim()) {
+        rawText = joined;
+        break;
+      }
+    }
+  }
+  if (!rawText && Array.isArray(body.outputs)) {
+    rawText = body.outputs
+      .filter((o) => o && (!o.type || o.type === 'text') && typeof o.text === 'string')
+      .map((o) => o.text)
+      .join('');
+  }
+  if (!rawText && typeof body.output_text === 'string') {
+    rawText = body.output_text;
+  }
+
+  if (!rawText.trim()) {
+    throw new Error(`Malformed ${label} response: missing text output`);
+  }
+
+  const parsed = parseJsonObjectFromModelText(rawText);
+  if (!parsed) {
+    throw new Error(
+      `Malformed ${label} response: output was not valid JSON (${scrubSecrets(rawText).slice(0, 120)})`,
+    );
+  }
+  return { parsed, rawText: rawText.trim() };
+}
+
+function cleanupEphemeralAgyConversation(agyBin, conversationId, childEnv) {
+  const convId = String(conversationId || '').trim();
+  if (!agyBin || !convId || !SAFE_CONVERSATION_ID_RE.test(convId)) return;
+  const removeLeftoverCliBrainDir = () => {
+    try {
+      const homeDir = childEnv?.HOME || os.homedir();
+      if (!homeDir) return;
+      const cliBrainRoot = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain');
+      const target = path.join(cliBrainRoot, convId);
+      if (path.dirname(target) !== cliBrainRoot) return;
+      const st = fs.lstatSync(target);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+    } catch {
+      // already absent or unreadable
+    }
+  };
+  try {
+    const cleaner = spawn(agyBin, ['conversations', 'clean', '--yes', convId], {
+      cwd: os.tmpdir(),
+      env: childEnv,
+      stdio: 'ignore',
+    });
+    const killTimer = setTimeout(() => {
+      try {
+        cleaner.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }, 8000);
+    killTimer.unref?.();
+    cleaner.on('close', () => {
+      clearTimeout(killTimer);
+      removeLeftoverCliBrainDir();
+    });
+    cleaner.on('error', () => {
+      clearTimeout(killTimer);
+      removeLeftoverCliBrainDir();
+    });
+    cleaner.unref?.();
+  } catch {
+    removeLeftoverCliBrainDir();
+  }
+}
+
+function classifyAgyFailureStatus(message) {
+  if (/(?:not authenticated|unauthenticated|unauthorized|sign in|log ?in|auth(?:entication)? (?:error|failed|required)|401|403)/i.test(message)) {
+    return 'auth_error';
+  }
+  return 'cli_error';
+}
+
+async function runAgyStructuredPrompt({
+  label,
+  model,
+  thinkingLevel,
+  systemInstruction,
+  input,
+  schema,
+  timeoutMs = DEFAULT_IDEATOR_TIMEOUT_MS,
+  ideatorConfig = {},
+  env = process.env,
+  options = {},
+}) {
+  const modelSlug = resolveAgyModelSlug(model, thinkingLevel);
+  const promptText = buildAgyPromptText(systemInstruction, input);
+  const estimatedInputTokens = estimateTokensFromText(promptText);
+  const childEnv = buildAgyChildEnv(env);
+  const effectiveTimeoutMs = Math.max(1000, Number(timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS);
+  const timeoutSec = Math.max(5, Math.ceil(effectiveTimeoutMs / 1000));
+  const started = Date.now();
+
+  if (typeof options.agyExecImpl === 'function') {
+    const bin = resolveAgyBinary(ideatorConfig, env, options) || 'agy';
+    const args = [
+      '--model',
+      modelSlug,
+      '--disable-slash-commands',
+      '--output-format',
+      'json',
+      '--json-schema',
+      '<schema.json>',
+      '--print-timeout',
+      `${timeoutSec}s`,
+      '--print',
+      promptText,
+    ];
+    try {
+      const res = await options.agyExecImpl({
+        bin,
+        model: modelSlug,
+        args,
+        prompt: promptText,
+        schema,
+        env: childEnv,
+        timeoutMs: effectiveTimeoutMs,
+        label,
+      });
+      if (!res || typeof res !== 'object') {
+        return {
+          ok: false,
+          status: 'cli_error',
+          error: `${label} failed: empty response from agy`,
+          modelSlug,
+          estimatedInputTokens,
+          latencyMs: Math.round(Date.now() - started),
+        };
+      }
+      if (res.timedOut) {
+        return {
+          ok: false,
+          status: 'timeout',
+          error: `${label} timed out after ${effectiveTimeoutMs}ms`,
+          modelSlug,
+          estimatedInputTokens,
+          latencyMs: Math.round(Date.now() - started),
+        };
+      }
+      const isRawExecShape =
+        typeof res.stdout === 'string' ||
+        typeof res.stderr === 'string' ||
+        typeof res.exitCode === 'number';
+      if (isRawExecShape) {
+        const exitCode = Number(res.exitCode ?? 0);
+        const stdout = String(res.stdout || '');
+        const stderr = String(res.stderr || '');
+        if (exitCode !== 0) {
+          const detail = scrubSecrets((stderr || stdout || `exit code ${exitCode}`).trim()).slice(0, 240);
+          return {
+            ok: false,
+            status: classifyAgyFailureStatus(detail),
+            error: `${label} failed (agy exit ${exitCode}): ${detail}`,
+            modelSlug,
+            estimatedInputTokens,
+            latencyMs: Math.round(Date.now() - started),
+          };
+        }
+        const envelope = parseAgyEnvelope(stdout);
+        if (envelope.status && String(envelope.status).toUpperCase() !== 'SUCCESS') {
+          const detail = scrubSecrets(
+            String(envelope.error || envelope.message || envelope.response || envelope.status),
+          ).slice(0, 240);
+          return {
+            ok: false,
+            status: classifyAgyFailureStatus(detail),
+            error: `${label} failed (${envelope.status}): ${detail}`,
+            modelSlug,
+            estimatedInputTokens,
+            latencyMs: Math.round(Date.now() - started),
+          };
+        }
+        return {
+          ok: true,
+          envelope,
+          modelSlug,
+          estimatedInputTokens,
+          latencyMs: Math.round(Date.now() - started),
+        };
+      }
+      if (res.status && String(res.status).toUpperCase() !== 'SUCCESS') {
+        const detail = scrubSecrets(
+          String(res.error || res.message || res.response || res.status),
+        ).slice(0, 240);
+        return {
+          ok: false,
+          status: classifyAgyFailureStatus(detail),
+          error: `${label} failed (${res.status}): ${detail}`,
+          modelSlug,
+          estimatedInputTokens,
+          latencyMs: Math.round(Date.now() - started),
+        };
+      }
+      return {
+        ok: true,
+        envelope: res,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    } catch (err) {
+      const isAbort = err?.name === 'AbortError' || err?.code === 'ETIMEDOUT';
+      const detail = scrubSecrets(err?.message || String(err)).slice(0, 240);
+      return {
+        ok: false,
+        status: isAbort ? 'timeout' : classifyAgyFailureStatus(detail),
+        error: isAbort
+          ? `${label} timed out after ${effectiveTimeoutMs}ms`
+          : `${label} failed: ${detail}`,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    }
+  }
+
+  const agyBin = resolveAgyBinary(ideatorConfig, env, options);
+  if (!agyBin) {
+    return {
+      ok: false,
+      status: 'unconfigured',
+      error: formatUnconfiguredAgyError(),
+      modelSlug,
+      estimatedInputTokens,
+      latencyMs: 0,
+    };
+  }
+
+  let tmpDir = '';
+  try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-dev-agy-'));
+    const schemaFile = path.join(tmpDir, 'schema.json');
+    fs.writeFileSync(schemaFile, JSON.stringify(schema || {}), 'utf8');
+    const args = [
+      '--model',
+      modelSlug,
+      '--disable-slash-commands',
+      '--output-format',
+      'json',
+      '--json-schema',
+      schemaFile,
+      '--print-timeout',
+      `${timeoutSec}s`,
+      '--print',
+      promptText,
+    ];
+
+    const execResult = await new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      let settled = false;
+      let killTimer = null;
+
+      const child = spawn(agyBin, args, {
+        cwd: tmpDir,
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+        resolve(payload);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 2000);
+        killTimer.unref?.();
+      }, effectiveTimeoutMs);
+      timeoutTimer.unref?.();
+
+      child.stdout?.on('data', (chunk) => {
+        if (stdout.length < MAX_AGY_STDOUT_BYTES) {
+          stdout += chunk.toString('utf8');
+        }
+      });
+      child.stderr?.on('data', (chunk) => {
+        if (stderr.length < MAX_AGY_STDERR_BYTES) {
+          stderr += chunk.toString('utf8');
+        }
+      });
+      child.on('error', (err) => {
+        finish({ spawnError: err, exitCode: null, stdout, stderr, timedOut });
+      });
+      child.on('close', (code, signal) => {
+        finish({ spawnError: null, exitCode: code, signal, stdout, stderr, timedOut });
+      });
+    });
+
+    if (execResult.spawnError) {
+      if (execResult.spawnError.code === 'ENOENT') {
+        return {
+          ok: false,
+          status: 'unconfigured',
+          error: formatUnconfiguredAgyError(),
+          modelSlug,
+          estimatedInputTokens,
+          latencyMs: Math.round(Date.now() - started),
+        };
+      }
+      const detail = scrubSecrets(execResult.spawnError.message || String(execResult.spawnError)).slice(0, 240);
+      return {
+        ok: false,
+        status: 'cli_error',
+        error: `${label} failed to launch agy: ${detail}`,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    }
+
+    if (execResult.timedOut) {
+      try {
+        const partial = parseAgyEnvelope(execResult.stdout);
+        if (partial?.conversation_id) {
+          cleanupEphemeralAgyConversation(agyBin, partial.conversation_id, childEnv);
+        }
+      } catch {
+        // ignore partial parse failure
+      }
+      return {
+        ok: false,
+        status: 'timeout',
+        error: `${label} timed out after ${effectiveTimeoutMs}ms`,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    }
+
+    let envelope = null;
+    let parseErr = null;
+    try {
+      envelope = parseAgyEnvelope(execResult.stdout);
+    } catch (err) {
+      parseErr = err;
+    }
+
+    if (envelope?.conversation_id) {
+      cleanupEphemeralAgyConversation(agyBin, envelope.conversation_id, childEnv);
+    }
+
+    if (execResult.exitCode !== 0) {
+      const detail = scrubSecrets(
+        String(
+          envelope?.error ||
+            envelope?.message ||
+            execResult.stderr ||
+            execResult.stdout ||
+            `exit code ${execResult.exitCode}`,
+        ).trim(),
+      ).slice(0, 240);
+      return {
+        ok: false,
+        status: classifyAgyFailureStatus(detail),
+        error: `${label} failed (agy exit ${execResult.exitCode}): ${detail}`,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    }
+
+    if (parseErr || !envelope) {
+      return {
+        ok: false,
+        status: 'cli_error',
+        error: `${label} failed: ${scrubSecrets(parseErr?.message || 'Malformed agy JSON envelope').slice(0, 240)}`,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    }
+
+    if (envelope.status && String(envelope.status).toUpperCase() !== 'SUCCESS') {
+      const detail = scrubSecrets(
+        String(envelope.error || envelope.message || envelope.response || envelope.status),
+      ).slice(0, 240);
+      return {
+        ok: false,
+        status: classifyAgyFailureStatus(detail),
+        error: `${label} failed (${envelope.status}): ${detail}`,
+        modelSlug,
+        estimatedInputTokens,
+        latencyMs: Math.round(Date.now() - started),
+      };
+    }
+
+    return {
+      ok: true,
+      envelope,
+      modelSlug,
+      estimatedInputTokens,
+      latencyMs: Math.round(Date.now() - started),
+    };
+  } finally {
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
+  }
 }
 
 function truncateAtWord(text, maxLen) {
@@ -566,18 +1268,19 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
 }
 
 /**
- * Builds the exact `POST /v1beta/interactions` request payload.
+ * Builds the structured ideator prompt & schema descriptor for headless `agy --print`.
  */
 export function buildIdeatorRequest(snapshot, options = {}) {
   const model = options.model || DEFAULT_IDEATOR_MODEL;
   const thinkingLevel = String(options.thinkingLevel || 'medium').trim().toLowerCase();
   const input = buildIdeatorPrompt(snapshot, options);
   return {
+    runtime: DEFAULT_IDEATOR_RUNTIME,
     model,
+    modelSlug: resolveAgyModelSlug(model, thinkingLevel),
     system_instruction:
       'You are an opinionated, constructively adversarial Principal Engineer and Product Strategist running ambient ideation for an active developer. Do NOT act like a timid assistant pitching tiny test chores or incremental polish. Challenge unexamined assumptions, expose blind spots and architectural ceilings, and pitch genuinely interesting larger-scope features (L/XL) and orthogonal capabilities the developer has not considered yet—while staying grounded in their real repositories, branches, and sessions. Return strictly valid JSON matching the schema.',
     input,
-    store: false,
     ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
     response_format: {
       type: 'text',
@@ -588,61 +1291,21 @@ export function buildIdeatorRequest(snapshot, options = {}) {
 }
 
 /**
- * Extracts and validates the JSON payload + token usage from a Gemini Interactions response.
+ * Extracts and validates the JSON payload + uncached token usage from an `agy --print`
+ * envelope (or legacy `{ steps, outputs, output_text }` shape).
  */
-export function parseIdeatorResponse(body) {
-  if (!body || typeof body !== 'object') {
-    throw new Error('Malformed Gemini Ideator response: empty body');
-  }
-  let rawText = '';
-  if (Array.isArray(body.steps)) {
-    const modelSteps = body.steps.filter((s) => s && s.type === 'model_output' && Array.isArray(s.content));
-    const lastStep = modelSteps[modelSteps.length - 1];
-    if (lastStep) {
-      rawText = lastStep.content
-        .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-        .map((c) => c.text)
-        .join('');
-    }
-  }
-  if (!rawText && Array.isArray(body.outputs)) {
-    rawText = body.outputs
-      .filter((o) => o && o.type === 'text' && typeof o.text === 'string')
-      .map((o) => o.text)
-      .join('');
-  }
-  if (!rawText && typeof body.output_text === 'string') {
-    rawText = body.output_text;
-  }
-  if (!rawText.trim()) {
-    throw new Error('Malformed Gemini Ideator response: missing text output');
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    throw new Error('Malformed Gemini Ideator response: output was not valid JSON');
-  }
+export function parseIdeatorResponse(body, options = {}) {
+  const { parsed, rawText } = extractStructuredPayload(body, 'Gemini Ideator');
   if (!parsed || !Array.isArray(parsed.ideas)) {
     throw new Error('Malformed Gemini Ideator response: missing ideas array');
   }
 
-  const usage = {
-    inputTokens: Number(
-      body.usage?.total_input_tokens ?? body.usage?.totalInputTokens ?? body.usage?.input_tokens ?? 0,
-    ),
-    outputTokens: Number(
-      body.usage?.total_output_tokens ?? body.usage?.totalOutputTokens ?? body.usage?.output_tokens ?? 0,
-    ),
-  };
-
   return {
-    model: body.model || DEFAULT_IDEATOR_MODEL,
+    model: body.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
     ideas: parsed.ideas,
     staleReviews: Array.isArray(parsed.staleReviews) ? parsed.staleReviews : [],
     rawText,
-    usage,
+    usage: normalizeTokenUsage(body.usage),
   };
 }
 
@@ -867,11 +1530,10 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
 
 /**
  * Generates grounded creative & cross-session speculative branch candidates using
- * the Gemini Interactions API (`gemini-4-hydrogen`). Fails closed without fabricating ideas.
+ * headless `agy --print` (`gemini-4-hydrogen-*`). Fails closed without fabricating ideas.
  */
 export async function generateCreativeCandidates(snapshot, options = {}) {
   const ideatorConfig = options.ideatorConfig || {};
-  const decisionsConfig = options.decisionsConfig || {};
   const env = options.env || process.env;
 
   if (ideatorConfig.enabled === false) {
@@ -894,36 +1556,10 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
     };
   }
 
-  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
-  if (!auth.apiKey) {
-    return {
-      ok: false,
-      status: 'unconfigured',
-      error: formatUnconfiguredDecisionsError(auth.keychainService),
-      ideas: [],
-      staleReviews: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
-  if (typeof fetchFn !== 'function') {
-    return {
-      ok: false,
-      status: 'error',
-      error: 'Global fetch is unavailable in this Node runtime.',
-      ideas: [],
-      staleReviews: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const baseUrl =
-    String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
   const model =
     String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
   const maxIdeas = Number(options.maxIdeas ?? ideatorConfig.maxIdeasPerScan ?? 4);
-  const timeoutMs = Number(ideatorConfig.timeoutMs) || 45000;
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS;
   const thinkingLevel =
     options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'medium';
 
@@ -938,7 +1574,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
     historySummary: options.historySummary,
   });
   const estimatedInputTokens = estimateTokensFromText(
-    `${payload.system_instruction}\n${payload.input}`,
+    buildAgyPromptText(payload.system_instruction, payload.input),
   );
   if (typeof options.onProgress === 'function') {
     try {
@@ -948,45 +1584,31 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const started = Date.now();
+  const runRes = await runAgyStructuredPrompt({
+    label: 'Gemini Ideator',
+    model,
+    thinkingLevel,
+    systemInstruction: payload.system_instruction,
+    input: payload.input,
+    schema: IDEATOR_RESPONSE_SCHEMA,
+    timeoutMs,
+    ideatorConfig,
+    env,
+    options,
+  });
+  if (!runRes.ok) {
+    return {
+      ok: false,
+      status: runRes.status,
+      error: runRes.error,
+      ideas: [],
+      staleReviews: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
 
   try {
-    const res = await fetchFn(baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': auth.apiKey,
-        'Api-Revision': DEFAULT_API_REVISION,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    let parsedBody = null;
-    try {
-      parsedBody = text ? JSON.parse(text) : null;
-    } catch {
-      parsedBody = null;
-    }
-    if (!res.ok) {
-      const msg = redactSecret(
-        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
-        auth.apiKey,
-      );
-      return {
-        ok: false,
-        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
-        httpStatus: res.status,
-        error: `Gemini Ideator failed (${res.status}): ${msg}`,
-        ideas: [],
-        staleReviews: [],
-        usage: { inputTokens: 0, outputTokens: 0 },
-      };
-    }
-
-    const decoded = parseIdeatorResponse(parsedBody);
+    const decoded = parseIdeatorResponse(runRes.envelope, { defaultModel: runRes.modelSlug });
     const ideas = groundIdeatorCandidates(decoded.ideas, snapshot, {
       excludeFingerprints: options.excludeFingerprints,
       maxIdeas,
@@ -998,7 +1620,7 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
         ? decoded.usage
         : {
-            inputTokens: estimatedInputTokens,
+            inputTokens: runRes.estimatedInputTokens || estimatedInputTokens,
             outputTokens: estimateTokensFromText(decoded.rawText),
             estimated: true,
           };
@@ -1006,25 +1628,20 @@ export async function generateCreativeCandidates(snapshot, options = {}) {
       ok: true,
       status: 'ok',
       model: decoded.model,
-      latencyMs: Math.round(Date.now() - started),
+      latencyMs: runRes.latencyMs,
       ideas,
       staleReviews,
       usage,
     };
   } catch (err) {
-    const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
-      status: isAbort ? 'timeout' : 'network_error',
-      error: isAbort
-        ? `Gemini Ideator timed out after ${timeoutMs}ms`
-        : `Gemini Ideator request failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
+      status: 'cli_error',
+      error: `Gemini Ideator response parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`,
       ideas: [],
       staleReviews: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1059,8 +1676,8 @@ export const TASTE_DISTILL_SCHEMA = {
 };
 
 /**
- * Builds a compact, secret-scrubbed Interactions API payload to distill developer
- * ratings, adopt/discard history, and setup preferences into durable taste rules.
+ * Builds a compact, secret-scrubbed prompt & schema descriptor for headless `agy --print`
+ * to distill developer ratings, adopt/discard history, and setup preferences into durable taste rules.
  */
 export function buildTasteDistillRequest(context = {}, options = {}) {
   const model = options.model || DEFAULT_IDEATOR_MODEL;
@@ -1147,11 +1764,12 @@ export function buildTasteDistillRequest(context = {}, options = {}) {
   );
 
   return {
+    runtime: DEFAULT_IDEATOR_RUNTIME,
     model,
+    modelSlug: resolveAgyModelSlug(model, thinkingLevel),
     system_instruction:
       'You distill coding-agent feedback history into a compact, actionable taste profile. Return strictly valid JSON matching the schema.',
     input: blocks.join('\n\n'),
-    store: false,
     ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
     response_format: {
       type: 'text',
@@ -1161,49 +1779,13 @@ export function buildTasteDistillRequest(context = {}, options = {}) {
   };
 }
 
-export function parseTasteDistillResponse(body) {
-  if (!body || typeof body !== 'object') {
-    throw new Error('Malformed Taste Memory response: empty body');
-  }
-  let rawText = '';
-  if (Array.isArray(body.steps)) {
-    for (let i = body.steps.length - 1; i >= 0; i -= 1) {
-      const step = body.steps[i];
-      if (!step || (step.type && step.type !== 'model_output')) continue;
-      if (Array.isArray(step.content)) {
-        const joined = step.content
-          .filter((p) => p && typeof p.text === 'string')
-          .map((p) => p.text)
-          .join('');
-        if (joined.trim()) {
-          rawText = joined.trim();
-          break;
-        }
-      }
-    }
-  }
-  if (!rawText && Array.isArray(body.outputs)) {
-    rawText = body.outputs
-      .filter((o) => o && typeof o.text === 'string')
-      .map((o) => o.text)
-      .join('')
-      .trim();
-  }
-  if (!rawText) {
-    throw new Error('Malformed Taste Memory response: missing text output');
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    throw new Error(`Malformed Taste Memory response: output is not valid JSON (${rawText.slice(0, 120)})`);
-  }
+export function parseTasteDistillResponse(body, options = {}) {
+  const { parsed, rawText } = extractStructuredPayload(body, 'Taste Memory');
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.rules)) {
     throw new Error('Malformed Taste Memory response: missing rules array');
   }
-  const usage = body.usage || {};
   return {
-    model: body.model || DEFAULT_IDEATOR_MODEL,
+    model: body.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
     rawText,
     rules: parsed.rules
       .filter((r) => r && typeof r.text === 'string' && r.text.trim().length >= 6)
@@ -1213,21 +1795,17 @@ export function parseTasteDistillResponse(body) {
         repo: typeof r.repo === 'string' ? r.repo.trim().slice(0, 80) : '',
         text: scrubSecrets(String(r.text).replace(/\s*[—–]\s*/g, ', ').replace(/\s+/g, ' ').trim()).slice(0, 180),
       })),
-    usage: {
-      inputTokens: Number(usage.total_input_tokens ?? usage.input_tokens ?? usage.totalInputTokens ?? 0),
-      outputTokens: Number(usage.total_output_tokens ?? usage.output_tokens ?? usage.totalOutputTokens ?? 0),
-    },
+    usage: normalizeTokenUsage(body.usage),
   };
 }
 
 /**
- * Runs a compact Interactions API pass (`gemini-4-hydrogen`, `store: false`) to
+ * Runs a compact headless `agy --print` pass (`gemini-4-hydrogen-low`) to
  * distill developer ratings, outcomes, and setup preferences into durable taste rules.
  * Fails closed cleanly without fabricating rules.
  */
 export async function distillTasteMemory(context = {}, options = {}) {
   const ideatorConfig = options.ideatorConfig || {};
-  const decisionsConfig = options.decisionsConfig || {};
   const env = options.env || process.env;
 
   if (ideatorConfig.enabled === false) {
@@ -1251,38 +1829,17 @@ export async function distillTasteMemory(context = {}, options = {}) {
     };
   }
 
-  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
-  if (!auth.apiKey) {
-    return {
-      ok: false,
-      status: 'unconfigured',
-      error: formatUnconfiguredDecisionsError(auth.keychainService),
-      rules: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
-  if (typeof fetchFn !== 'function') {
-    return {
-      ok: false,
-      status: 'error',
-      error: 'Global fetch is unavailable in this Node runtime.',
-      rules: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const baseUrl = String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
   const model = String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
-  const timeoutMs = Number(ideatorConfig.timeoutMs) || 35000;
-  const thinkingLevel = options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'low';
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS;
+  const thinkingLevel = options.thinkingLevel ?? 'low';
   const payload = buildTasteDistillRequest(context, {
     model,
     thinkingLevel,
     maxNewRules: options.maxNewRules ?? 6,
   });
-  const estimatedInputTokens = estimateTokensFromText(`${payload.system_instruction}\n${payload.input}`);
+  const estimatedInputTokens = estimateTokensFromText(
+    buildAgyPromptText(payload.system_instruction, payload.input),
+  );
   if (typeof options.onProgress === 'function') {
     try {
       options.onProgress({ phase: 'distilling', approxTokens: estimatedInputTokens });
@@ -1291,46 +1848,35 @@ export async function distillTasteMemory(context = {}, options = {}) {
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const started = Date.now();
+  const runRes = await runAgyStructuredPrompt({
+    label: 'Taste memory distillation',
+    model,
+    thinkingLevel,
+    systemInstruction: payload.system_instruction,
+    input: payload.input,
+    schema: TASTE_DISTILL_SCHEMA,
+    timeoutMs,
+    ideatorConfig,
+    env,
+    options,
+  });
+  if (!runRes.ok) {
+    return {
+      ok: false,
+      status: runRes.status,
+      error: runRes.error,
+      rules: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
   try {
-    const res = await fetchFn(baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': auth.apiKey,
-        'Api-Revision': DEFAULT_API_REVISION,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    let parsedBody = null;
-    try {
-      parsedBody = text ? JSON.parse(text) : null;
-    } catch {
-      parsedBody = null;
-    }
-    if (!res.ok) {
-      const msg = redactSecret(
-        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
-        auth.apiKey,
-      );
-      return {
-        ok: false,
-        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
-        error: `Taste memory distillation failed (${res.status}): ${msg}`,
-        rules: [],
-        usage: { inputTokens: 0, outputTokens: 0 },
-      };
-    }
-    const decoded = parseTasteDistillResponse(parsedBody);
+    const decoded = parseTasteDistillResponse(runRes.envelope, { defaultModel: runRes.modelSlug });
     const usage =
       decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
         ? decoded.usage
         : {
-            inputTokens: estimatedInputTokens,
+            inputTokens: runRes.estimatedInputTokens || estimatedInputTokens,
             outputTokens: estimateTokensFromText(decoded.rawText),
             estimated: true,
           };
@@ -1338,23 +1884,18 @@ export async function distillTasteMemory(context = {}, options = {}) {
       ok: true,
       status: 'ok',
       model: decoded.model,
-      latencyMs: Math.round(Date.now() - started),
+      latencyMs: runRes.latencyMs,
       rules: decoded.rules,
       usage,
     };
   } catch (err) {
-    const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
-      status: isAbort ? 'timeout' : 'network_error',
-      error: isAbort
-        ? `Taste memory distillation timed out after ${timeoutMs}ms`
-        : `Taste memory distillation failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
+      status: 'cli_error',
+      error: `Taste memory distillation parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`,
       rules: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1435,8 +1976,8 @@ Rules:
 8. Return strictly valid JSON matching the schema.`;
 
 /**
- * Formats the Interactions API request to synthesize a dependency-ordered backlog
- * register from a repository's roadmap/status docs and git context.
+ * Formats the prompt & schema descriptor for headless `agy --print` to synthesize
+ * a dependency-ordered backlog register from a repository's roadmap/status docs and git context.
  */
 export function buildBacklogExtractRequest(context = {}, options = {}) {
   const model = options.model || DEFAULT_IDEATOR_MODEL;
@@ -1572,7 +2113,9 @@ export function buildBacklogExtractRequest(context = {}, options = {}) {
   );
 
   return {
+    runtime: DEFAULT_IDEATOR_RUNTIME,
     model,
+    modelSlug: resolveAgyModelSlug(model, thinkingLevel),
     system_instruction: BACKLOG_EXTRACT_SYSTEM_INSTRUCTION,
     input: sections.join('\n\n'),
     generation_config: {
@@ -1583,45 +2126,11 @@ export function buildBacklogExtractRequest(context = {}, options = {}) {
       mime_type: 'application/json',
       schema: BACKLOG_EXTRACT_SCHEMA,
     },
-    store: false,
   };
 }
 
 export function parseBacklogExtractResponse(body, options = {}) {
-  if (!body || typeof body !== 'object') {
-    throw new Error('Malformed Backlog response: body is not an object');
-  }
-  let rawText = '';
-  if (Array.isArray(body.steps)) {
-    for (let i = body.steps.length - 1; i >= 0; i -= 1) {
-      const step = body.steps[i];
-      if (step && step.type === 'model_output' && Array.isArray(step.content)) {
-        const joined = step.content
-          .filter((c) => c && typeof c.text === 'string')
-          .map((c) => c.text)
-          .join('');
-        if (joined.trim()) {
-          rawText = joined.trim();
-          break;
-        }
-      }
-    }
-  }
-  if (!rawText && Array.isArray(body.outputs)) {
-    rawText = body.outputs
-      .filter((o) => o && typeof o.text === 'string')
-      .map((o) => o.text)
-      .join('')
-      .trim();
-  }
-  if (!rawText) {
-    throw new Error('Backlog extraction response contained no text output');
-  }
-  const cleanJson = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  const parsed = JSON.parse(cleanJson);
+  const { parsed, rawText } = extractStructuredPayload(body, 'Backlog extraction');
   const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
   const items = [];
   const seenKeys = new Set();
@@ -1691,24 +2200,20 @@ export function parseBacklogExtractResponse(body, options = {}) {
   for (const it of items) {
     it.dependsOn = it.dependsOn.filter((d) => validDepKeys.has(d));
   }
-  const usageObj = body.usage || {};
-  const usage = {
-    inputTokens: Number(usageObj.total_input_tokens ?? usageObj.input_tokens ?? usageObj.totalInputTokens ?? 0),
-    outputTokens: Number(usageObj.total_output_tokens ?? usageObj.output_tokens ?? usageObj.totalOutputTokens ?? 0),
-  };
+  const usage = normalizeTokenUsage(body.usage);
   return {
     items,
     rawText,
-    model: body?.model || DEFAULT_IDEATOR_MODEL,
+    model: body?.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
     usage,
   };
 }
 
 /**
  * Extracts a structured dependency-ordered backlog from a repository's roadmap/status
- * docs and git context via `gemini-4-hydrogen` (`store: false`).
+ * docs and git context via headless `agy --print` (`gemini-4-hydrogen-low`).
  * If `.speculative/backlog.json` is the ONLY planning artifact and no LLM docs exist,
- * returns manifest items deterministically with zero API tokens spent!
+ * returns manifest items deterministically with zero tokens spent!
  */
 export async function extractRepoBacklog(context = {}, options = {}) {
   const docs = context.roadmapDocs || {};
@@ -1756,7 +2261,6 @@ export async function extractRepoBacklog(context = {}, options = {}) {
   });
 
   const ideatorConfig = options.ideatorConfig || {};
-  const decisionsConfig = options.decisionsConfig || {};
   const env = options.env || process.env;
 
   if (ideatorConfig.enabled === false) {
@@ -1770,40 +2274,17 @@ export async function extractRepoBacklog(context = {}, options = {}) {
     };
   }
 
-  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
-  if (!auth.apiKey) {
-    if (hasManifest) return manifestFallback('Gemini API key not configured; loaded items from .speculative/backlog.json.');
-    return {
-      ok: false,
-      status: 'unconfigured',
-      error: formatUnconfiguredDecisionsError(auth.keychainService),
-      items: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
-  if (typeof fetchFn !== 'function') {
-    if (hasManifest) return manifestFallback('Global fetch unavailable; loaded items from .speculative/backlog.json.');
-    return {
-      ok: false,
-      status: 'error',
-      error: 'Global fetch is unavailable in this Node runtime.',
-      items: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const baseUrl = String(env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL).trim();
   const model = String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
-  const timeoutMs = Number(ideatorConfig.timeoutMs) || 35000;
-  const thinkingLevel = options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'low';
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS;
+  const thinkingLevel = options.thinkingLevel ?? 'low';
   const payload = buildBacklogExtractRequest(context, {
     model,
     thinkingLevel,
     maxItems: options.maxItems ?? 10,
   });
-  const estimatedInputTokens = estimateTokensFromText(`${payload.system_instruction}\n${payload.input}`);
+  const estimatedInputTokens = estimateTokensFromText(
+    buildAgyPromptText(payload.system_instruction, payload.input),
+  );
   if (typeof options.onProgress === 'function') {
     try {
       options.onProgress({ phase: 'syncing_backlog', approxTokens: estimatedInputTokens });
@@ -1812,46 +2293,44 @@ export async function extractRepoBacklog(context = {}, options = {}) {
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const started = Date.now();
+  const runRes = await runAgyStructuredPrompt({
+    label: 'Backlog extraction',
+    model,
+    thinkingLevel,
+    systemInstruction: payload.system_instruction,
+    input: payload.input,
+    schema: BACKLOG_EXTRACT_SCHEMA,
+    timeoutMs,
+    ideatorConfig,
+    env,
+    options,
+  });
+  if (!runRes.ok) {
+    if (hasManifest) {
+      const warn =
+        runRes.status === 'unconfigured'
+          ? 'Antigravity CLI (agy) not found; loaded items from .speculative/backlog.json.'
+          : `${runRes.error}; loaded items from .speculative/backlog.json.`;
+      return manifestFallback(warn);
+    }
+    return {
+      ok: false,
+      status: runRes.status,
+      error: runRes.error,
+      items: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
   try {
-    const res = await fetchFn(baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': auth.apiKey,
-        'Api-Revision': DEFAULT_API_REVISION,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    let parsedBody = null;
-    try {
-      parsedBody = text ? JSON.parse(text) : null;
-    } catch {
-      parsedBody = null;
-    }
-    if (!res.ok) {
-      const msg = redactSecret(
-        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
-        auth.apiKey,
-      );
-      if (hasManifest) return manifestFallback(`Doc scan failed (${res.status}); loaded items from .speculative/backlog.json.`);
-      return {
-        ok: false,
-        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
-        error: `Backlog extraction failed (${res.status}): ${msg}`,
-        items: [],
-        usage: { inputTokens: 0, outputTokens: 0 },
-      };
-    }
     const knownKeys = [
       ...(Array.isArray(context.existingItems) ? context.existingItems.map((i) => i.key) : []),
       ...(hasManifest ? docs.manifestItems.map((i) => i.key) : []),
     ].filter(Boolean);
-    const decoded = parseBacklogExtractResponse(parsedBody, { knownKeys });
+    const decoded = parseBacklogExtractResponse(runRes.envelope, {
+      knownKeys,
+      defaultModel: runRes.modelSlug,
+    });
     // Explicit .speculative/backlog.json manifest fields (dependsOn, status, priority) win for matching keys
     const manifestByKey = new Map();
     if (hasManifest) {
@@ -1913,7 +2392,7 @@ export async function extractRepoBacklog(context = {}, options = {}) {
       decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
         ? decoded.usage
         : {
-            inputTokens: estimatedInputTokens,
+            inputTokens: runRes.estimatedInputTokens || estimatedInputTokens,
             outputTokens: estimateTokensFromText(decoded.rawText),
             estimated: true,
           };
@@ -1921,25 +2400,20 @@ export async function extractRepoBacklog(context = {}, options = {}) {
       ok: true,
       status: 'ok',
       model: decoded.model,
-      latencyMs: Math.round(Date.now() - started),
+      latencyMs: runRes.latencyMs,
       items: mergedItems,
       usage,
     };
   } catch (err) {
-    const isAbort = err?.name === 'AbortError';
-    const errMsg = isAbort
-      ? `Backlog extraction timed out after ${timeoutMs}ms`
-      : `Backlog extraction failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`;
+    const errMsg = `Backlog extraction parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`;
     if (hasManifest) return manifestFallback(`${errMsg}; loaded items from .speculative/backlog.json.`);
     return {
       ok: false,
-      status: isAbort ? 'timeout' : 'network_error',
+      status: 'cli_error',
       error: errMsg,
       items: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -2116,19 +2590,20 @@ export function buildValidityCheckPrompt(context = {}, _options = {}) {
 }
 
 /**
- * Builds the `POST /v1beta/interactions` request payload for a fast, low-thinking
- * backlog validity audit (`gemini-4-hydrogen`, `store: false`).
+ * Builds the prompt & schema descriptor for a fast, low-thinking backlog validity
+ * audit via headless `agy --print` (`gemini-4-hydrogen-low`).
  */
 export function buildValidityCheckRequest(context = {}, options = {}) {
   const model = options.model || DEFAULT_IDEATOR_MODEL;
   const thinkingLevel = String(options.thinkingLevel || 'low').trim().toLowerCase();
   const input = buildValidityCheckPrompt(context, options);
   return {
+    runtime: DEFAULT_IDEATOR_RUNTIME,
     model,
+    modelSlug: resolveAgyModelSlug(model, thinkingLevel),
     system_instruction:
       'You are a rigorous engineering backlog auditor. Compare pending speculative proposals and project backlog items against live repository commits, WIP files, branches, and recent coding sessions. Flag ONLY items that are clearly already implemented, superseded, targeting deleted branches, made obsolete by a direction change, duplicate, or non-buildable. Return strictly valid JSON matching the schema.',
     input,
-    store: false,
     ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
     response_format: {
       type: 'text',
@@ -2139,61 +2614,20 @@ export function buildValidityCheckRequest(context = {}, options = {}) {
 }
 
 /**
- * Extracts and validates the JSON payload + token usage from a validity-check
- * Gemini Interactions API response.
+ * Extracts and validates the JSON payload + uncached token usage from a validity-check
+ * `agy --print` envelope (or legacy `{ steps, outputs, output_text }` shape).
  */
-export function parseValidityCheckResponse(body) {
-  if (!body || typeof body !== 'object') {
-    throw new Error('Malformed Validity Check response: empty body');
-  }
-  let rawText = '';
-  if (Array.isArray(body.steps)) {
-    const modelSteps = body.steps.filter((s) => s && s.type === 'model_output' && Array.isArray(s.content));
-    const lastStep = modelSteps[modelSteps.length - 1];
-    if (lastStep) {
-      rawText = lastStep.content
-        .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-        .map((c) => c.text)
-        .join('');
-    }
-  }
-  if (!rawText && Array.isArray(body.outputs)) {
-    rawText = body.outputs
-      .filter((o) => o && o.type === 'text' && typeof o.text === 'string')
-      .map((o) => o.text)
-      .join('');
-  }
-  if (!rawText && typeof body.output_text === 'string') {
-    rawText = body.output_text;
-  }
-  if (!rawText.trim()) {
-    throw new Error('Malformed Validity Check response: missing text output');
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    throw new Error('Malformed Validity Check response: output was not valid JSON');
-  }
+export function parseValidityCheckResponse(body, options = {}) {
+  const { parsed, rawText } = extractStructuredPayload(body, 'Validity Check');
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.invalidItems)) {
     throw new Error('Malformed Validity Check response: missing invalidItems array');
   }
 
-  const usage = {
-    inputTokens: Number(
-      body.usage?.total_input_tokens ?? body.usage?.totalInputTokens ?? body.usage?.input_tokens ?? 0,
-    ),
-    outputTokens: Number(
-      body.usage?.total_output_tokens ?? body.usage?.totalOutputTokens ?? body.usage?.output_tokens ?? 0,
-    ),
-  };
-
   return {
-    model: body.model || DEFAULT_IDEATOR_MODEL,
+    model: body.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
     invalidItems: parsed.invalidItems,
     rawText,
-    usage,
+    usage: normalizeTokenUsage(body.usage),
   };
 }
 
@@ -2299,13 +2733,12 @@ export function groundValidityCheckResults(
 }
 
 /**
- * Runs a lightweight live Interactions API validity audit (`gemini-4-hydrogen`,
- * `thinking_level: 'low'`, `store: false`) over eligible Inbox proposals and
- * watched-repo backlog items. Fails closed cleanly without fabricating results.
+ * Runs a lightweight live headless `agy --print` validity audit
+ * (`gemini-4-hydrogen-low`) over eligible Inbox proposals and watched-repo
+ * backlog items. Fails closed cleanly without fabricating results.
  */
 export async function evaluateBacklogValidity(context = {}, options = {}) {
   const ideatorConfig = options.ideatorConfig || {};
-  const decisionsConfig = options.decisionsConfig || {};
   const env = options.env || process.env;
 
   if (ideatorConfig.enabled === false) {
@@ -2328,35 +2761,10 @@ export async function evaluateBacklogValidity(context = {}, options = {}) {
     };
   }
 
-  const auth = resolveDecisionsAuth(decisionsConfig, env, options);
-  if (!auth.apiKey) {
-    return {
-      ok: false,
-      status: 'unconfigured',
-      error: formatUnconfiguredDecisionsError(auth.keychainService),
-      invalidItems: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const fetchFn = options.ideatorFetchImpl || options.fetchImpl || globalThis.fetch;
-  if (typeof fetchFn !== 'function') {
-    return {
-      ok: false,
-      status: 'error',
-      error: 'Global fetch is unavailable in this Node runtime.',
-      invalidItems: [],
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
-
-  const baseUrl = String(
-    env.SPECULATIVE_DEV_IDEATOR_URL || ideatorConfig.baseUrl || DEFAULT_IDEATOR_URL,
-  ).trim();
   const model = String(
     env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL,
   ).trim();
-  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || 35000;
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS;
   const thinkingLevel = options.thinkingLevel ?? 'low';
 
   const payload = buildValidityCheckRequest(context, {
@@ -2364,7 +2772,7 @@ export async function evaluateBacklogValidity(context = {}, options = {}) {
     thinkingLevel,
   });
   const estimatedInputTokens = estimateTokensFromText(
-    `${payload.system_instruction}\n${payload.input}`,
+    buildAgyPromptText(payload.system_instruction, payload.input),
   );
   if (typeof options.onProgress === 'function') {
     try {
@@ -2374,44 +2782,30 @@ export async function evaluateBacklogValidity(context = {}, options = {}) {
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const started = Date.now();
+  const runRes = await runAgyStructuredPrompt({
+    label: 'Backlog validity check',
+    model,
+    thinkingLevel,
+    systemInstruction: payload.system_instruction,
+    input: payload.input,
+    schema: VALIDITY_CHECK_SCHEMA,
+    timeoutMs,
+    ideatorConfig,
+    env,
+    options,
+  });
+  if (!runRes.ok) {
+    return {
+      ok: false,
+      status: runRes.status,
+      error: runRes.error,
+      invalidItems: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
 
   try {
-    const res = await fetchFn(baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': auth.apiKey,
-        'Api-Revision': DEFAULT_API_REVISION,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    let parsedBody = null;
-    try {
-      parsedBody = text ? JSON.parse(text) : null;
-    } catch {
-      parsedBody = null;
-    }
-    if (!res.ok) {
-      const msg = redactSecret(
-        parsedBody?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
-        auth.apiKey,
-      );
-      return {
-        ok: false,
-        status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
-        httpStatus: res.status,
-        error: `Backlog validity check failed (${res.status}): ${msg}`,
-        invalidItems: [],
-        usage: { inputTokens: 0, outputTokens: 0 },
-      };
-    }
-
-    const decoded = parseValidityCheckResponse(parsedBody);
+    const decoded = parseValidityCheckResponse(runRes.envelope, { defaultModel: runRes.modelSlug });
     const invalidItems = groundValidityCheckResults(decoded, proposals, backlogItems, {
       now: options.now,
     });
@@ -2419,7 +2813,7 @@ export async function evaluateBacklogValidity(context = {}, options = {}) {
       decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
         ? decoded.usage
         : {
-            inputTokens: estimatedInputTokens,
+            inputTokens: runRes.estimatedInputTokens || estimatedInputTokens,
             outputTokens: estimateTokensFromText(decoded.rawText),
             estimated: true,
           };
@@ -2427,22 +2821,17 @@ export async function evaluateBacklogValidity(context = {}, options = {}) {
       ok: true,
       status: 'ok',
       model: decoded.model,
-      latencyMs: Math.round(Date.now() - started),
+      latencyMs: runRes.latencyMs,
       invalidItems,
       usage,
     };
   } catch (err) {
-    const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
-      status: isAbort ? 'timeout' : 'network_error',
-      error: isAbort
-        ? `Backlog validity check timed out after ${timeoutMs}ms`
-        : `Backlog validity check failed: ${redactSecret(err?.message || String(err), auth.apiKey)}`,
+      status: 'cli_error',
+      error: `Backlog validity check parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`,
       invalidItems: [],
       usage: { inputTokens: 0, outputTokens: 0 },
     };
-  } finally {
-    clearTimeout(timer);
   }
 }

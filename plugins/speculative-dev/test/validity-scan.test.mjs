@@ -71,22 +71,16 @@ function makeProposal(id, overrides = {}) {
   };
 }
 
-function makeMockInteractionsResponse(invalidItems, usage = { total_input_tokens: 320, total_output_tokens: 90 }) {
+function makeMockAgyValidityEnvelope(
+  invalidItems,
+  usage = { input_tokens: 320, cache_read_tokens: 0, output_tokens: 90 },
+) {
   return {
-    ok: true,
-    status: 200,
-    async text() {
-      return JSON.stringify({
-        model: 'gemini-4-hydrogen',
-        steps: [
-          {
-            type: 'model_output',
-            content: [{ type: 'text', text: JSON.stringify({ invalidItems }) }],
-          },
-        ],
-        usage,
-      });
-    },
+    conversation_id: 'agy-validity-mock-1',
+    status: 'SUCCESS',
+    model: 'gemini-4-hydrogen-low',
+    structured_output: { invalidItems },
+    usage,
   };
 }
 
@@ -200,8 +194,9 @@ test('validity prompt, request schema, parser, secret scrubbing, and grounding c
     {},
   );
 
+  assert.equal(req.runtime, 'agy');
   assert.equal(req.model, 'gemini-4-hydrogen');
-  assert.equal(req.store, false);
+  assert.equal(req.modelSlug, 'gemini-4-hydrogen-low');
   assert.equal(req.generation_config?.thinking_level, 'low');
   assert.deepEqual(req.response_format?.schema, VALIDITY_CHECK_SCHEMA);
   assert.ok(req.input.includes('[spec_0032]'), 'Prompt must include all >25 proposals');
@@ -402,20 +397,19 @@ test('runValidityCheck runs deterministic sweeps (0 LLM), LLM invalidation into 
   writeState(initial, statePath);
 
   let llmCalls = 0;
-  const mockFetch = async (_url, init) => {
+  const mockAgyExec = async (req) => {
     llmCalls += 1;
-    const body = JSON.parse(init.body);
-    assert.equal(body.store, false);
-    assert.equal(body.generation_config.thinking_level, 'low');
+    assert.equal(req.model, 'gemini-4-hydrogen-low');
+    assert.equal(req.env.GEMINI_API_KEY, undefined);
     // Deterministic items shouldn't be sent to LLM; building/queued/ready shouldn't be sent either
-    assert.ok(!body.input.includes('[spec_dead_br]'));
-    assert.ok(!body.input.includes('[spec_ui_link]'));
-    assert.ok(!body.input.includes('[spec_building]'));
-    assert.ok(!body.input.includes('[spec_queued]'));
-    assert.ok(!body.input.includes('[spec_ready]'));
-    assert.ok(body.input.includes('[spec_llm_done]'));
-    assert.ok(body.input.includes('[blk_shipped_1]'));
-    return makeMockInteractionsResponse([
+    assert.ok(!req.prompt.includes('[spec_dead_br]'));
+    assert.ok(!req.prompt.includes('[spec_ui_link]'));
+    assert.ok(!req.prompt.includes('[spec_building]'));
+    assert.ok(!req.prompt.includes('[spec_queued]'));
+    assert.ok(!req.prompt.includes('[spec_ready]'));
+    assert.ok(req.prompt.includes('[spec_llm_done]'));
+    assert.ok(req.prompt.includes('[blk_shipped_1]'));
+    return makeMockAgyValidityEnvelope([
       {
         itemId: 'spec_llm_done',
         kind: 'proposal',
@@ -440,12 +434,13 @@ test('runValidityCheck runs deterministic sweeps (0 LLM), LLM invalidation into 
     ]);
   };
 
-  const env = { GEMINI_API_KEY: 'test-validity-key-1234567890' };
+  // Runs with ZERO Gemini API key configured!
+  const env = { GEMINI_NO_KEYRING: '1' };
   const res1 = await runValidityCheck({
     statePath,
     userConfigPath: configPath,
     env,
-    fetchImpl: mockFetch,
+    agyExecImpl: mockAgyExec,
     sessions: [],
     now: new Date('2026-04-10T10:15:00.000Z'),
   });
@@ -483,7 +478,7 @@ test('runValidityCheck runs deterministic sweeps (0 LLM), LLM invalidation into 
     statePath,
     userConfigPath: configPath,
     env,
-    fetchImpl: mockFetch,
+    agyExecImpl: mockAgyExec,
     sessions: [],
     now: new Date('2026-04-10T10:25:00.000Z'),
   });
@@ -502,10 +497,10 @@ test('runValidityCheck runs deterministic sweeps (0 LLM), LLM invalidation into 
     statePath,
     userConfigPath: configPath,
     env,
-    fetchImpl: async (_url, init) => {
+    agyExecImpl: async (req) => {
       llmCalls += 1;
-      seenCommitPrompt = JSON.parse(init.body).input;
-      return makeMockInteractionsResponse([]);
+      seenCommitPrompt = req.prompt;
+      return makeMockAgyValidityEnvelope([]);
     },
     sessions: [],
     now: new Date('2026-04-10T10:35:00.000Z'),
@@ -535,11 +530,10 @@ test('runValidityCheck runs deterministic sweeps (0 LLM), LLM invalidation into 
     env,
     force: true,
     sessions: [],
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(init.body);
-      const matches = body.input.match(/\[spec_c_\d+\]/g) || [];
+    agyExecImpl: async (req) => {
+      const matches = req.prompt.match(/\[spec_c_\d+\]/g) || [];
       chunkCounts.push(matches.length);
-      return makeMockInteractionsResponse([]);
+      return makeMockAgyValidityEnvelope([]);
     },
   });
   assert.equal(resChunk.ok, true);
@@ -805,7 +799,7 @@ test('HTTP server validity-check & discard-block routes enforce CSRF, support bu
   ];
   writeState(st, statePath);
 
-  let validityFetchCalls = 0;
+  let validityAgyCalls = 0;
   const srv = createSpeculativeServer({
     statePath,
     userConfigPath: configPath,
@@ -813,10 +807,11 @@ test('HTTP server validity-check & discard-block routes enforce CSRF, support bu
     ambient: true,
     ambientPollIntervalMs: 60_000,
     ambientStartupDelayMs: 60_000,
-    env: { GEMINI_API_KEY: 'test-server-key-1234567890' },
-    fetchImpl: async () => {
-      validityFetchCalls += 1;
-      return makeMockInteractionsResponse([
+    // Intentionally NO Gemini API key: validity checks run via agy --print while ambient scans still require Decisions auth
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: async () => {
+      validityAgyCalls += 1;
+      return makeMockAgyValidityEnvelope([
         {
           itemId: 'spec_srv_1',
           kind: 'proposal',
@@ -876,7 +871,12 @@ test('HTTP server validity-check & discard-block routes enforce CSRF, support bu
     assert.equal(enableBudget.json.view.policy.validityCheckMinutes, 12);
     assert.equal(enableBudget.json.view.validityCheck.enabled, true);
 
-    // 3. Manual POST /api/validity-check creates discard block
+    // 3. Manual POST /api/validity-check creates discard block (with zero Gemini API key!)
+    assert.equal(
+      srv.triggerAmbientScan({ reason: 'test', force: true }),
+      false,
+      'Ambient scan must still require Gemini Decisions API key',
+    );
     const runRes = await httpRequest(port, '/api/validity-check', {
       method: 'POST',
       headers: csrf,
@@ -885,7 +885,7 @@ test('HTTP server validity-check & discard-block routes enforce CSRF, support bu
     assert.equal(runRes.status, 200);
     assert.equal(runRes.json.ok, true);
     assert.equal(runRes.json.discardedCount, 2);
-    assert.equal(validityFetchCalls, 1);
+    assert.equal(validityAgyCalls, 1);
     const blockId = runRes.json.block.id;
     assert.equal(runRes.json.view.discardBlocks.length, 1);
     assert.equal(runRes.json.view.counts.pendingFeedbackItems, 2);
@@ -958,7 +958,7 @@ test('hooks emit SessionStart pending-feedback notice, pass triggerValidityCheck
   initGitRepo(repoDir, 'main');
   const statePath = path.join(tmp, 'state.json');
   const configPath = path.join(tmp, 'config.json');
-  const env = { GEMINI_API_KEY: 'test-cli-key-1234567890' };
+  const env = { GEMINI_NO_KEYRING: '1' };
 
   // Seed state with 2 proposals
   const seed = emptyState(new Date('2026-04-10T09:00:00.000Z'));
@@ -966,12 +966,12 @@ test('hooks emit SessionStart pending-feedback notice, pass triggerValidityCheck
     makeProposal('spec_cli_1', { repoName: 'cli-repo', repoPath: repoDir, title: 'Add JSONL exporter' }),
     makeProposal('spec_cli_2', { repoName: 'cli-repo', repoPath: repoDir, title: 'Add webhook retries' }),
   ];
-  // Set lastScanAt 11 minutes ago: inside 15m scan cooldown (so full scan does NOT spawn),
-  // yet past 10m validity cadence (so validity-check --quiet DOES spawn!)
+  // Set lastScanAt 11 minutes ago (and NO Gemini API key): full scan does NOT spawn,
+  // yet validity-check --quiet DOES spawn without requiring a Gemini API key!
   seed.lastScanAt = '2026-04-10T09:49:00.000Z';
   writeState(seed, statePath);
 
-  // 1. Stop hook without running daemon spawns validity-check --quiet when scan is in cooldown
+  // 1. Stop hook without running daemon spawns validity-check --quiet with zero Gemini API key (while ambient scan stays off)
   const spawnedArgs = [];
   const stopRes = await handleHookEvent(
     'stop',
@@ -1020,12 +1020,12 @@ test('hooks emit SessionStart pending-feedback notice, pass triggerValidityCheck
   assert.equal(bRes.code, 0);
   assert.equal(JSON.parse(bRes.stdout).budget.validityCheckMinutes, 7);
 
-  // 3. CLI validity-check --force --json discards BOTH proposals (leaving 0 active proposals!)
+  // 3. CLI validity-check --force --json discards BOTH proposals (leaving 0 active proposals!) without Gemini API key
   const vcRes = await run(
     ['validity-check', '--force', '--json', '--state', statePath, '--config', configPath],
     {
-      fetchImpl: async () =>
-        makeMockInteractionsResponse([
+      agyExecImpl: async () =>
+        makeMockAgyValidityEnvelope([
           {
             itemId: 'spec_cli_1',
             kind: 'proposal',
@@ -1121,13 +1121,16 @@ test('hooks emit SessionStart pending-feedback notice, pass triggerValidityCheck
   // Test updateSpeculativeBudget directly with invalid boolean
   assert.throws(() => updateSpeculativeBudget({ validityCheckEnabled: 'yes' }, { statePath, userConfigPath: configPath }));
 
-  // Test evaluateBacklogValidity fails closed without key
-  const noKeyRes = await evaluateBacklogValidity(
+  // Test evaluateBacklogValidity fails closed when agy binary is unavailable
+  const noAgyRes = await evaluateBacklogValidity(
     { proposals: [makeProposal('spec_x')], backlogItems: [] },
-    { env: {}, decisionsConfig: { useKeychain: false } },
+    {
+      env: { PATH: '', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1', GEMINI_NO_KEYRING: '1' },
+      existsSyncImpl: () => false,
+    },
   );
-  assert.equal(noKeyRes.ok, false);
-  assert.equal(noKeyRes.status, 'unconfigured');
+  assert.equal(noAgyRes.ok, false);
+  assert.equal(noAgyRes.status, 'unconfigured');
 });
 
 test('Stage B UI contract & end-to-end HTTP flow: served HTML exposes validity trigger, grouped discard block, cadence input, IME-safe submit, and draft preservation', async () => {
@@ -1154,9 +1157,9 @@ test('Stage B UI contract & end-to-end HTTP flow: served HTML exposes validity t
     ambient: true,
     ambientPollIntervalMs: 60_000,
     ambientStartupDelayMs: 60_000,
-    env: { GEMINI_API_KEY: 'test-ui-flow-key-1234567890' },
-    fetchImpl: async () =>
-      makeMockInteractionsResponse([
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: async () =>
+      makeMockAgyValidityEnvelope([
         {
           itemId: 'spec_ui_1',
           kind: 'proposal',
@@ -1340,10 +1343,11 @@ test('Fix 1: validity cadence is independent of lastScanAt/decisionCalls and res
     ambient: true,
     ambientPollIntervalMs: 60_000,
     ambientStartupDelayMs: 60_000,
-    env: { GEMINI_API_KEY: 'test-cadence-key-1234567890' },
-    fetchImpl: async () => {
+    // Also proves automatic cadence triggerValidityCheck runs with ZERO Gemini API key!
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: async () => {
       fetchCalls += 1;
-      return makeMockInteractionsResponse([]);
+      return makeMockAgyValidityEnvelope([]);
     },
   });
 
@@ -1449,13 +1453,13 @@ test('Fix 2: concurrent POST /api/validity-check and direct runValidityCheck coa
     fetchStartedResolve = r;
   });
 
-  const delayedFetch = async () => {
+  const delayedAgyExec = async () => {
     fetchCalls += 1;
     fetchStartedResolve?.();
     await new Promise((resolve) => {
       releaseFetch = resolve;
     });
-    return makeMockInteractionsResponse([
+    return makeMockAgyValidityEnvelope([
       {
         itemId: 'spec_coal_1',
         kind: 'proposal',
@@ -1473,8 +1477,8 @@ test('Fix 2: concurrent POST /api/validity-check and direct runValidityCheck coa
     ambient: true,
     ambientPollIntervalMs: 60_000,
     ambientStartupDelayMs: 60_000,
-    env: { GEMINI_API_KEY: 'test-coalesce-key-1234567890' },
-    fetchImpl: delayedFetch,
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: delayedAgyExec,
   });
 
   await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
@@ -1534,19 +1538,19 @@ test('Fix 2: concurrent POST /api/validity-check and direct runValidityCheck coa
   const directStarted = new Promise((r) => {
     directStartedResolve = r;
   });
-  const directFetch = async () => {
+  const directAgyExec = async () => {
     directCalls += 1;
     directStartedResolve?.();
     await new Promise((resolve) => {
       releaseDirect = resolve;
     });
-    return makeMockInteractionsResponse([]);
+    return makeMockAgyValidityEnvelope([]);
   };
   const p1 = runValidityCheck({
     statePath,
     userConfigPath: configPath,
-    env: { GEMINI_API_KEY: 'test-coalesce-key-1234567890' },
-    fetchImpl: directFetch,
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: directAgyExec,
     sessions: [],
     force: true,
   });
@@ -1554,8 +1558,8 @@ test('Fix 2: concurrent POST /api/validity-check and direct runValidityCheck coa
   const p2 = runValidityCheck({
     statePath,
     userConfigPath: configPath,
-    env: { GEMINI_API_KEY: 'test-coalesce-key-1234567890' },
-    fetchImpl: directFetch,
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: directAgyExec,
     sessions: [],
     force: true,
   });
@@ -1919,11 +1923,11 @@ test('Round 2 Polish: POST /api/validity-check returns checking=false, 409 confl
     ambient: true,
     ambientPollIntervalMs: 60_000,
     ambientStartupDelayMs: 60_000,
-    env,
-    fetchImpl: async () => {
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: async () => {
       validityPass += 1;
       if (validityPass === 1) {
-        return makeMockInteractionsResponse([
+        return makeMockAgyValidityEnvelope([
           {
             itemId: 'spec_p1',
             kind: 'proposal',
@@ -1940,7 +1944,7 @@ test('Round 2 Polish: POST /api/validity-check returns checking=false, 409 confl
           },
         ]);
       }
-      return makeMockInteractionsResponse([
+      return makeMockAgyValidityEnvelope([
         {
           itemId: 'spec_p3',
           kind: 'proposal',

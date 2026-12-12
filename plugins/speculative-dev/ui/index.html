@@ -2886,7 +2886,7 @@
           <h2 id="setup-card-title" class="card-title">Connect Gemini API key</h2>
         </div>
         <p class="setup-desc" id="setup-card-desc">
-          Run this in your terminal to save a key to OS Keychain without pasting secrets into chat. Auto-build stays paused until connected.
+          Used only for <code>gemini-decision-1</code> scoring (ideation, taste memory, backlog sync, and validity checks run through Antigravity CLI). Run this in your terminal to save a key to OS Keychain without pasting secrets into chat. Auto-build stays paused until connected.
         </p>
         <pre class="setup-cmd-box"><code id="setup-command">node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify</code></pre>
         <div class="actions">
@@ -3300,6 +3300,7 @@
           </div>
           <ul class="hiw-bullets">
             <li><strong>Plain-English impact first:</strong> Every card leads with an easy-to-read ~50-word value statement (what improves and why now), with files, branch grounding, and verification steps tucked under <strong>Technical notes &amp; scoring</strong>.</li>
+            <li><strong>Antigravity CLI runtime:</strong> Ideation, taste-memory distillation, planning-doc backlog sync, and validity audits run headlessly through Antigravity CLI using your Antigravity auth (no Gemini API key needed for synthesis).</li>
             <li><strong>Strict grounding:</strong> Every idea is validated against live repos and live git branches; git/ops commands (push, merge, deploy) are filtered out and overlapping fingerprints are deduplicated.</li>
           </ul>
         </article>
@@ -3317,7 +3318,7 @@
             <span id="hiw-judge-pill" class="pill mono">0/200 decisions · Prior 50%</span>
           </div>
           <ul class="hiw-bullets">
-            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save budget.</li>
+            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored with your Gemini API key (the only step that uses the API key) on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save budget.</li>
             <li><strong>Calibration &amp; re-ranking:</strong> Raw P(adopt) blends with your Beta-Binomial empirical prior (from past Adopted/Discarded/Flushed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
             <li><strong>Reduce &amp; consolidation:</strong> Active proposals are audited against new commits, live branches, and each other. Shipped work, deleted branches, overlapping duplicates, and low re-scores move to <strong>Stale ideas to review</strong> (never silently deleted) where you can <strong>Restore</strong> (24-hour grace) or <strong>Dismiss</strong>.</li>
             <li><strong>Periodic quick validity scan:</strong> Every <span id="hiw-validity-min">10</span> minutes during active development (or on demand via <strong>Check validity</strong>), a lightweight audit checks all active Inbox proposals and watched-project backlog items against live commits and branches, auto-discarding no-longer-valid items into a grouped <strong>Discarded · No longer valid</strong> feedback block where you can <strong>Restore</strong> (24-hour grace) or tag why they weren't implemented.</li>
@@ -6288,7 +6289,7 @@
             repo.lastStatus === 'partial'
               ? 'Loaded manifest items; markdown doc scan failed. Click Sync docs to retry.'
               : repo.lastStatus === 'unconfigured'
-                ? 'Connect a Gemini API key to scan markdown planning docs.'
+                ? 'Install/sign in to Antigravity CLI (agy) to scan markdown planning docs.'
                 : repo.lastStatus === 'no_docs'
                   ? 'No planning docs found yet. Add manual items below or create docs/STATUS.md.'
                   : 'Could not read planning docs. Click Sync docs to retry.';

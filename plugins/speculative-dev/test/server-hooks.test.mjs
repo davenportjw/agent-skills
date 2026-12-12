@@ -2350,31 +2350,18 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     assert.equal(unpinRes.ok, true);
     assert.equal(unpinRes.rule.pinned, false);
 
-    // POST /api/memory/distill with mock ideator returns refreshed rules and charges tokens
+    // POST /api/memory/distill with mock agyExecImpl returns refreshed rules and charges tokens (with ZERO Gemini API key)
     const distillSrv = createSpeculativeServer({
       ...paths,
       port: 0,
-      env: { GEMINI_API_KEY: 'live-tok-key' },
-      ideatorFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            steps: [
-              {
-                type: 'model_output',
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      rules: [{ kind: 'avoid', repo: '', text: 'Avoid cosmetic formatting churn.' }],
-                    }),
-                  },
-                ],
-              },
-            ],
-            usage: { total_input_tokens: 210, total_output_tokens: 40 },
-          }),
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async () => ({
+        conversation_id: 'agy-distill-http',
+        status: 'SUCCESS',
+        structured_output: {
+          rules: [{ kind: 'avoid', repo: '', text: 'Avoid cosmetic formatting churn.' }],
+        },
+        usage: { input_tokens: 210, cache_read_tokens: 0, output_tokens: 40 },
       }),
     });
     await new Promise((r) => distillSrv.server.listen(0, '127.0.0.1', r));

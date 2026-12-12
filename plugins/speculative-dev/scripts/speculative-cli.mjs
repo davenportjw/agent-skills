@@ -497,7 +497,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     userConfigPath,
     env,
     fetchImpl: io.fetchImpl,
-    ideatorFetchImpl: io.ideatorFetchImpl,
+    agyExecImpl: io.agyExecImpl,
+    existsSyncImpl: io.existsSyncImpl,
     readKeychainImpl: io.readKeychainImpl,
   };
 

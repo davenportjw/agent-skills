@@ -1,21 +1,33 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_API_REVISION,
   DEFAULT_IDEATOR_MODEL,
+  DEFAULT_IDEATOR_RUNTIME,
+  DEFAULT_IDEATOR_TIMEOUT_MS,
+  INTERNAL_LLM_MARKER,
+  buildAgyChildEnv,
+  buildAgyPromptText,
   buildBacklogExtractRequest,
   buildIdeatorPrompt,
   buildIdeatorRequest,
   buildTasteDistillRequest,
   distillTasteMemory,
   estimateTokensFromText,
+  evaluateBacklogValidity,
   extractRepoBacklog,
+  formatUnconfiguredAgyError,
   generateCreativeCandidates,
   groundIdeatorCandidates,
   groundStaleReviews,
+  parseAgyEnvelope,
   parseBacklogExtractResponse,
   parseIdeatorResponse,
   parseTasteDistillResponse,
+  resolveAgyBinary,
+  resolveAgyModelSlug,
   scrubSecrets,
 } from '../scripts/ideator.mjs';
 
@@ -86,7 +98,7 @@ function makeSampleSnapshot() {
   };
 }
 
-test('buildIdeatorRequest formats Interactions API payload with branch topology, cross-session themes, and schema', () => {
+test('buildIdeatorRequest formats agy --print descriptor with branch topology, cross-session themes, and schema', () => {
   const snap = makeSampleSnapshot();
   const req = buildIdeatorRequest(snap, {
     existingTitles: ['Existing proposal'],
@@ -98,8 +110,9 @@ test('buildIdeatorRequest formats Interactions API payload with branch topology,
     },
   });
 
+  assert.equal(req.runtime, DEFAULT_IDEATOR_RUNTIME);
   assert.equal(req.model, DEFAULT_IDEATOR_MODEL);
-  assert.equal(req.store, false);
+  assert.equal(req.modelSlug, 'gemini-4-hydrogen-medium');
   assert.deepEqual(req.generation_config, { thinking_level: 'medium' });
   assert.equal(req.response_format.type, 'text');
   assert.equal(req.response_format.mime_type, 'application/json');
@@ -116,7 +129,47 @@ test('buildIdeatorRequest formats Interactions API payload with branch topology,
   assert.match(req.input, /Add comments \(Too noisy\)/);
 });
 
-test('parseIdeatorResponse supports Interactions steps and outputs shapes and rejects malformed JSON', () => {
+test('parseIdeatorResponse supports agy structured_output, response fallback, uncached token subtraction, and legacy shapes', () => {
+  const agyResp = parseIdeatorResponse({
+    conversation_id: '11111111-1111-4111-8111-111111111111',
+    status: 'SUCCESS',
+    model: 'gemini-4-hydrogen-medium',
+    structured_output: {
+      ideas: [
+        {
+          title: 'Add 304 ETag regression tests for polling',
+          repoName: 'repo-alpha',
+          angle: 'branch_momentum',
+          impactSummary: 'Guards polling cache headers.',
+          technicalNotes: "What's new: add 304 ETag test.",
+        },
+      ],
+      staleReviews: [],
+    },
+    usage: { input_tokens: 900, cache_read_tokens: 250, output_tokens: 180 },
+  });
+  assert.equal(agyResp.ideas.length, 1);
+  assert.equal(agyResp.usage.inputTokens, 650, 'Uncached input tokens must subtract cache_read_tokens');
+  assert.equal(agyResp.usage.outputTokens, 180);
+
+  // Fallback to fenced JSON in `response` when structured_output is absent
+  const fencedResp = parseIdeatorResponse({
+    status: 'SUCCESS',
+    response: 'Here is the structured payload:\n```json\n{"ideas":[{"title":"Fenced fallback"}],"staleReviews":[]}\n```',
+    usage: { input_tokens: 300, cache_read_tokens: 500, output_tokens: 40 },
+  });
+  assert.equal(fencedResp.ideas.length, 1);
+  assert.equal(fencedResp.usage.inputTokens, 300, 'Should not underflow when cache_read_tokens exceeds input_tokens');
+
+  // Fallback to trailing JSON object after prose in `response`
+  const trailingResp = parseIdeatorResponse({
+    status: 'SUCCESS',
+    response: 'Done analyzing context.\n{"ideas":[],"staleReviews":[]}',
+    usage: { input_tokens: 120, output_tokens: 20 },
+  });
+  assert.deepEqual(trailingResp.ideas, []);
+
+  // Legacy shapes remain parseable
   const stepsResp = parseIdeatorResponse({
     model: 'gemini-4-hydrogen',
     status: 'completed',
@@ -156,7 +209,7 @@ test('parseIdeatorResponse supports Interactions steps and outputs shapes and re
 
   assert.throws(() => parseIdeatorResponse({ steps: [] }), /missing text output/);
   assert.throws(
-    () => parseIdeatorResponse({ outputs: [{ type: 'text', text: '{bad json' }] }),
+    () => parseIdeatorResponse({ response: '{bad json' }),
     /not valid JSON/,
   );
 });
@@ -247,72 +300,75 @@ test('groundIdeatorCandidates validates repos/sessions, filters git-ops, and res
   assert.equal(excluded.length, 0);
 });
 
-test('generateCreativeCandidates sends Api-Revision header, fails closed without key, and redacts secrets on errors', async () => {
+test('generateCreativeCandidates runs via agy --print with zero Gemini API key, fails closed without agy, and redacts secrets on errors', async () => {
   const snap = makeSampleSnapshot();
 
-  // Unconfigured fails closed
+  // Unconfigured fails closed when agy binary is unavailable
   const unconf = await generateCreativeCandidates(snap, {
-    env: { GEMINI_NO_KEYRING: '1' },
+    env: { PATH: '', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1', GEMINI_NO_KEYRING: '1' },
+    existsSyncImpl: () => false,
   });
   assert.equal(unconf.ok, false);
   assert.equal(unconf.status, 'unconfigured');
+  assert.equal(unconf.error, formatUnconfiguredAgyError());
   assert.deepEqual(unconf.ideas, []);
 
-  // Secret is redacted on HTTP error
+  // Secret is redacted on agy CLI auth error
   const secret = 'AIzaSyIdeatorSuperSecretKey999';
   const errRes = await generateCreativeCandidates(snap, {
-    env: { GEMINI_API_KEY: secret },
-    ideatorFetchImpl: async () => ({
-      ok: false,
-      status: 401,
-      text: async () => JSON.stringify({ error: { message: `Invalid key ${secret}` } }),
-    }),
+    env: { GEMINI_API_KEY: secret, GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: async (req) => {
+      assert.equal(req.env.GEMINI_API_KEY, undefined, 'Child env must strip GEMINI_API_KEY');
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Not authenticated: leaked ${secret}`,
+      };
+    },
   });
   assert.equal(errRes.ok, false);
   assert.equal(errRes.status, 'auth_error');
   assert.equal(errRes.error.includes(secret), false);
   assert.match(errRes.error, /\[REDACTED\]/);
 
-  // Happy path verifies wire headers and grounded candidates
-  let capturedHeaders = null;
+  // Happy path succeeds with ZERO Gemini API key, passes headless flags + internal marker, and subtracts cache_read_tokens
+  let capturedReq = null;
   const okRes = await generateCreativeCandidates(snap, {
-    env: { GEMINI_API_KEY: secret },
-    ideatorFetchImpl: async (_url, init) => {
-      capturedHeaders = init.headers;
-      const body = {
-        model: 'gemini-4-hydrogen',
-        steps: [
-          {
-            type: 'model_output',
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  ideas: [
-                    {
-                      title: 'Add BFCache resume test for polling loop',
-                      repoName: 'repo-alpha',
-                      angle: 'creative_leverage',
-                      rationale: 'Ensures pageshow resumes background polling cleanly.',
-                      implementationSketch: 'Dispatch pagehide then persisted pageshow in UI test.',
-                      files: ['ui/index.html'],
-                      linkedSessionIds: ['aaaa1111'],
-                      branchContext: 'feat/etag-polling',
-                    },
-                  ],
-                }),
-              },
-            ],
-          },
-        ],
-        usage: { total_input_tokens: 450, total_output_tokens: 95 },
+    env: { GEMINI_NO_KEYRING: '1' },
+    agyExecImpl: async (req) => {
+      capturedReq = req;
+      return {
+        conversation_id: '22222222-2222-4222-8222-222222222222',
+        status: 'SUCCESS',
+        model: 'gemini-4-hydrogen-medium',
+        structured_output: {
+          ideas: [
+            {
+              title: 'Add BFCache resume test for polling loop',
+              repoName: 'repo-alpha',
+              angle: 'creative_leverage',
+              impactSummary: 'Ensures pageshow resumes background polling cleanly without stalling.',
+              technicalNotes: "What's new: dispatch pagehide then persisted pageshow in UI test.",
+              files: ['ui/index.html'],
+              linkedSessionIds: ['aaaa1111'],
+              branchContext: 'feat/etag-polling',
+            },
+          ],
+          staleReviews: [],
+        },
+        usage: { input_tokens: 650, cache_read_tokens: 200, output_tokens: 95 },
       };
-      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
     },
   });
   assert.equal(okRes.ok, true);
-  assert.equal(capturedHeaders['Api-Revision'], DEFAULT_API_REVISION);
-  assert.equal(capturedHeaders['x-goog-api-key'], secret);
+  assert.equal(capturedReq.model, 'gemini-4-hydrogen-medium');
+  assert.ok(capturedReq.args.includes('--disable-slash-commands'));
+  assert.ok(capturedReq.args.includes('--json-schema'));
+  assert.ok(capturedReq.args.includes('--print'));
+  assert.ok(capturedReq.prompt.startsWith(INTERNAL_LLM_MARKER));
+  assert.equal(capturedReq.env.AGY_HEADLESS, '1');
+  assert.equal(capturedReq.env.SPECULATIVE_DEV_DISABLE, '1');
+  assert.equal(capturedReq.env.GEMINI_API_KEY, undefined);
   assert.equal(okRes.ideas.length, 1);
   assert.equal(okRes.ideas[0].angle, 'creative_leverage');
   assert.equal(okRes.usage.inputTokens, 450);
@@ -374,53 +430,40 @@ test('ideator fan-out impactSummary/technicalNotes, reduce staleReviews groundin
   assert.match(groundedStale[0].reason, /Superseded/);
   assert.equal(groundedStale[0].supersededByTitle, 'Add reconnect backoff regression test suite');
 
-  // generateCreativeCandidates emits onProgress before fetch and falls back to estimated tokens when usage is omitted
+  // generateCreativeCandidates emits onProgress before agy exec and falls back to estimated tokens when usage is omitted
   const progressEvents = [];
   const res = await generateCreativeCandidates(snap, {
-    env: { GEMINI_API_KEY: 'test-key-reduce' },
+    env: { GEMINI_NO_KEYRING: '1' },
     activeProposals,
     now,
     onProgress: (evt) => progressEvents.push(evt),
-    ideatorFetchImpl: async () => ({
-      ok: true,
-      status: 200,
-      text: async () =>
-        JSON.stringify({
-          steps: [
-            {
-              type: 'model_output',
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    ideas: [
-                      {
-                        title: 'Add reconnect backoff regression test suite',
-                        repoName: 'repo-alpha',
-                        angle: 'cross_session_pattern',
-                        impactSummary:
-                          'Prevents the inbox pane from freezing or hammering the daemon after a restart. Right now reconnect backoff changes have no automated guard, so a subtle timer bug could lock users out silently. Adding a focused test protects both live polling and recovery.',
-                        technicalNotes:
-                          'Add a node:test case in scripts/server.mjs tests covering 503 backoff and 304 recovery on feat/etag-polling.',
-                        files: ['scripts/server.mjs', 'ui/index.html'],
-                        linkedSessionIds: ['aaaa1111', 'bbbb2222'],
-                        branchContext: 'feat/etag-polling',
-                      },
-                    ],
-                    staleReviews: [
-                      {
-                        proposalId: 'spec_old11111',
-                        reason: 'Superseded by the broader reconnect backoff test proposal.',
-                        supersededByTitle: 'Add reconnect backoff regression test suite',
-                      },
-                    ],
-                  }),
-                },
-              ],
-            },
-          ],
-          // Omit usage to verify approximate token fallback
-        }),
+    agyExecImpl: async () => ({
+      conversation_id: '33333333-3333-4333-8333-333333333333',
+      status: 'SUCCESS',
+      structured_output: {
+        ideas: [
+          {
+            title: 'Add reconnect backoff regression test suite',
+            repoName: 'repo-alpha',
+            angle: 'cross_session_pattern',
+            impactSummary:
+              'Prevents the inbox pane from freezing or hammering the daemon after a restart. Right now reconnect backoff changes have no automated guard, so a subtle timer bug could lock users out silently. Adding a focused test protects both live polling and recovery.',
+            technicalNotes:
+              'Add a node:test case in scripts/server.mjs tests covering 503 backoff and 304 recovery on feat/etag-polling.',
+            files: ['scripts/server.mjs', 'ui/index.html'],
+            linkedSessionIds: ['aaaa1111', 'bbbb2222'],
+            branchContext: 'feat/etag-polling',
+          },
+        ],
+        staleReviews: [
+          {
+            proposalId: 'spec_old11111',
+            reason: 'Superseded by the broader reconnect backoff test proposal.',
+            supersededByTitle: 'Add reconnect backoff regression test suite',
+          },
+        ],
+      },
+      // Omit usage to verify approximate token fallback
     }),
   });
   assert.equal(res.ok, true);
@@ -498,17 +541,17 @@ test('Preferences and Taste Memory rules inject into ideator prompt and distillT
   assert.equal(ideatorReq.input.includes('AIzaSyIdeatorPrefLeak1234567890'), false);
 
   // Distill fails closed with no signals
-  const noSig = await distillTasteMemory({ ratings: [], history: [], preferences: {} }, { env: { GEMINI_API_KEY: 'k' } });
+  const noSig = await distillTasteMemory({ ratings: [], history: [], preferences: {} }, { env: { GEMINI_NO_KEYRING: '1' } });
   assert.equal(noSig.ok, false);
   assert.equal(noSig.status, 'no_signals');
 
-  // Distill fails closed without API key
-  const noKey = await distillTasteMemory(
+  // Distill fails closed when agy binary is unavailable
+  const noAgy = await distillTasteMemory(
     { ratings: [{ rating: 'up', title: 'Add ETag test' }], history: [], preferences: {} },
-    { env: { GEMINI_NO_KEYRING: '1' } },
+    { env: { PATH: '', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1', GEMINI_NO_KEYRING: '1' }, existsSyncImpl: () => false },
   );
-  assert.equal(noKey.ok, false);
-  assert.equal(noKey.status, 'unconfigured');
+  assert.equal(noAgy.ok, false);
+  assert.equal(noAgy.status, 'unconfigured');
 
   // Distill request & response parsing + secret redaction
   const distillReq = buildTasteDistillRequest({
@@ -517,32 +560,25 @@ test('Preferences and Taste Memory rules inject into ideator prompt and distillT
     ratings: [{ rating: 'up', title: 'Add ETag test', repoName: 'repo-alpha', angle: 'branch_momentum' }],
     history: [{ outcome: 'discarded', title: 'Update README', repoName: 'repo-alpha', reason: 'Noise' }],
   });
-  assert.equal(distillReq.store, false);
+  assert.equal(distillReq.runtime, DEFAULT_IDEATOR_RUNTIME);
+  assert.equal(distillReq.modelSlug, 'gemini-4-hydrogen-low');
   assert.match(distillReq.input, /Existing Pinned Rules/);
   assert.match(distillReq.input, /Keep unit tests fast/);
 
   const parsed = parseTasteDistillResponse({
-    steps: [
-      {
-        type: 'model_output',
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              rules: [
-                { kind: 'prefer', repo: 'repo-alpha', text: 'Prioritize ETag and polling edge-case tests.' },
-                { kind: 'avoid', repo: '', text: 'Avoid routine documentation edits — keep focused.' },
-              ],
-            }),
-          },
-        ],
-      },
-    ],
-    usage: { total_input_tokens: 420, total_output_tokens: 75 },
+    status: 'SUCCESS',
+    structured_output: {
+      rules: [
+        { kind: 'prefer', repo: 'repo-alpha', text: 'Prioritize ETag and polling edge-case tests.' },
+        { kind: 'avoid', repo: '', text: 'Avoid routine documentation edits — keep focused.' },
+      ],
+    },
+    usage: { input_tokens: 420, cache_read_tokens: 0, output_tokens: 75 },
   });
   assert.equal(parsed.rules.length, 2);
   assert.equal(parsed.rules[1].text.includes('—'), false, 'Em-dashes should be normalized out of rules');
 
+  let distillModel = '';
   const liveRes = await distillTasteMemory(
     {
       preferences: { impactFocus: ['edge_case_tests'] },
@@ -551,28 +587,24 @@ test('Preferences and Taste Memory rules inject into ideator prompt and distillT
       history: [],
     },
     {
-      env: { GEMINI_API_KEY: 'AIzaSyDistillKey999999999999999999' },
-      ideatorFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            outputs: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  rules: [
-                    { kind: 'prefer', repo: 'repo-alpha', text: 'Favor regression tests on active branches.' },
-                  ],
-                }),
-              },
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async (req) => {
+        distillModel = req.model;
+        return {
+          conversation_id: '44444444-4444-4444-8444-444444444444',
+          status: 'SUCCESS',
+          structured_output: {
+            rules: [
+              { kind: 'prefer', repo: 'repo-alpha', text: 'Favor regression tests on active branches.' },
             ],
-            usage: { input_tokens: 310, output_tokens: 55 },
-          }),
-      }),
+          },
+          usage: { input_tokens: 410, cache_read_tokens: 100, output_tokens: 55 },
+        };
+      },
     },
   );
   assert.equal(liveRes.ok, true);
+  assert.equal(distillModel, 'gemini-4-hydrogen-low');
   assert.equal(liveRes.rules.length, 1);
   assert.equal(liveRes.usage.inputTokens, 310);
   assert.equal(liveRes.usage.outputTokens, 55);
@@ -582,12 +614,12 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
   // 1. Fails cleanly with no docs or manifest
   const noDocs = await extractRepoBacklog(
     { repoContext: { repoName: 'empty-repo' }, roadmapDocs: { files: [], manifestItems: [] } },
-    { env: { GEMINI_API_KEY: 'k' } },
+    { env: { GEMINI_NO_KEYRING: '1' } },
   );
   assert.equal(noDocs.ok, false);
   assert.equal(noDocs.status, 'no_docs');
 
-  // 2. Manifest-only deterministic fast path spends 0 LLM tokens and needs no API key
+  // 2. Manifest-only deterministic fast path spends 0 LLM tokens and needs no agy or API key
   const manifestRes = await extractRepoBacklog(
     {
       repoContext: { repoName: 'manifest-repo' },
@@ -596,20 +628,20 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
         manifestItems: [{ key: 'step-1', title: 'Build core API', dependsOn: [], priority: 1, status: 'todo' }],
       },
     },
-    { env: { GEMINI_NO_KEYRING: '1' } },
+    { env: { PATH: '', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1', GEMINI_NO_KEYRING: '1' }, existsSyncImpl: () => false },
   );
   assert.equal(manifestRes.ok, true);
   assert.equal(manifestRes.model, 'manifest');
   assert.equal(manifestRes.items.length, 1);
   assert.equal(manifestRes.usage.inputTokens, 0);
 
-  // 3. Fails closed without API key when markdown docs require LLM extraction
+  // 3. Fails closed when agy binary is unavailable and markdown docs require LLM extraction
   const unconf = await extractRepoBacklog(
     {
       repoContext: { repoName: 'turflight' },
       roadmapDocs: { files: [{ relPath: 'docs/STATUS.md', excerpt: 'Wave 3 pending' }], manifestItems: [] },
     },
-    { env: { GEMINI_NO_KEYRING: '1' } },
+    { env: { PATH: '', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1', GEMINI_NO_KEYRING: '1' }, existsSyncImpl: () => false },
   );
   assert.equal(unconf.ok, false);
   assert.equal(unconf.status, 'unconfigured');
@@ -638,7 +670,8 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
     preferences: { impactFocus: ['edge_case_tests'], avoidWork: ['docs_copy'] },
     tasteRules: [{ kind: 'prefer', text: 'Keep gameplay PRs focused and verifiable.' }],
   });
-  assert.equal(req.store, false);
+  assert.equal(req.runtime, DEFAULT_IDEATOR_RUNTIME);
+  assert.equal(req.modelSlug, 'gemini-4-hydrogen-low');
   assert.equal(req.response_format.type, 'text');
   assert.equal(req.response_format.mime_type, 'application/json');
   assert.ok(req.response_format.schema?.properties?.items);
@@ -654,7 +687,7 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
   assert.match(req.input, /## Recent Sibling Repo Milestones/);
   assert.match(req.input, /davenporter-site/);
 
-  // 4c. When both manifest and docs succeed, explicit manifest dependsOn/priority win for matching keys
+  // 4c. When both manifest and docs succeed (with ZERO Gemini API key), explicit manifest dependsOn/priority win for matching keys
   const mergeWinRes = await extractRepoBacklog(
     {
       repoContext: { repoName: 'hybrid-repo' },
@@ -666,25 +699,19 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
       },
     },
     {
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            outputs: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  items: [
-                    { key: 'dangling-item', title: 'Dangling task', summary: 'LLM version', dependsOn: [], priority: 3, status: 'todo' },
-                  ],
-                }),
-              },
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async (execReq) => {
+        assert.equal(execReq.model, 'gemini-4-hydrogen-low');
+        return {
+          status: 'SUCCESS',
+          structured_output: {
+            items: [
+              { key: 'dangling-item', title: 'Dangling task', summary: 'LLM version', dependsOn: [], priority: 3, status: 'todo' },
             ],
-            usage: { input_tokens: 100, output_tokens: 40 },
-          }),
-      }),
+          },
+          usage: { input_tokens: 100, output_tokens: 40 },
+        };
+      },
     },
   );
   assert.equal(mergeWinRes.ok, true);
@@ -706,33 +733,24 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
       },
     },
     {
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            outputs: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  items: [
-                    {
-                      key: 'ast-daemon-tests',
-                      title: 'Add unit tests for startSidecarDaemon',
-                      summary: 'Cover daemon startup and recovery.',
-                      technicalNotes: 'Test startSidecarDaemon (fanIn=2, riskScore=202).',
-                      sourceDoc: '',
-                      files: ['plugins/ast-graph/src/daemon.ts'],
-                      dependsOn: [],
-                      priority: 2,
-                      status: 'todo',
-                    },
-                  ],
-                }),
-              },
-            ],
-          }),
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async () => ({
+        status: 'SUCCESS',
+        structured_output: {
+          items: [
+            {
+              key: 'ast-daemon-tests',
+              title: 'Add unit tests for startSidecarDaemon',
+              summary: 'Cover daemon startup and recovery.',
+              technicalNotes: 'Test startSidecarDaemon (fanIn=2, riskScore=202).',
+              sourceDoc: '',
+              files: ['plugins/ast-graph/src/daemon.ts'],
+              dependsOn: [],
+              priority: 2,
+              status: 'todo',
+            },
+          ],
+        },
       }),
     },
   );
@@ -740,7 +758,7 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
   assert.equal(astSourceRes.items[0].source, 'ast');
   assert.equal(astSourceRes.items[0].sourceDoc, 'ast-graph');
 
-  // 4b. When both markdown docs AND manifest exist and LLM fails, falls back to manifest_fallback cleanly
+  // 4b. When both markdown docs AND manifest exist and agy fails, falls back to manifest_fallback cleanly
   const fallbackRes = await extractRepoBacklog(
     {
       repoContext: { repoName: 'hybrid-repo' },
@@ -750,11 +768,11 @@ test('extractRepoBacklog builds scrubbed prompts, handles manifest-only fast pat
       },
     },
     {
-      env: { GEMINI_API_KEY: 'test-key' },
-      ideatorFetchImpl: async () => ({
-        ok: false,
-        status: 500,
-        text: async () => JSON.stringify({ error: { message: 'boom' } }),
+      env: { GEMINI_NO_KEYRING: '1' },
+      agyExecImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'boom',
       }),
     },
   );
@@ -1034,4 +1052,232 @@ test('ideator grounds full session metadata for single/multi-session ideas and p
   assert.equal(codeOnly.linkedSessionIds, undefined);
   assert.equal(codeOnly.linkedSessions, undefined);
   assert.equal(codeOnly.branchContext, 'feat/sync');
+});
+
+test('buildAgyChildEnv strips Gemini API keys and sets all headless anti-recursion guards', () => {
+  const child = buildAgyChildEnv({
+    HOME: '/Users/dev',
+    PATH: '/usr/local/bin',
+    GEMINI_API_KEY: 'AIzaSySecret1',
+    GOOGLE_API_KEY: 'AIzaSySecret2',
+    SPECULATIVE_DEV_API_KEY: 'AIzaSySecret3',
+    CUSTOM_FLAG: 'keep-me',
+  });
+  assert.equal(child.GEMINI_API_KEY, undefined);
+  assert.equal(child.GOOGLE_API_KEY, undefined);
+  assert.equal(child.SPECULATIVE_DEV_API_KEY, undefined);
+  assert.equal(child.HOME, '/Users/dev');
+  assert.equal(child.PATH, '/usr/local/bin');
+  assert.equal(child.CUSTOM_FLAG, 'keep-me');
+  assert.equal(child.AGY_HEADLESS, '1');
+  assert.equal(child.ANTIGRAVITY_HEADLESS, '1');
+  assert.equal(child.SPECULATIVE_DEV_DISABLE, '1');
+  assert.equal(child.SPECULATIVE_DEV_HEADLESS, '1');
+  assert.equal(child.THINKING_ARCADE_HEADLESS, '1');
+  assert.equal(child.THINKING_ARCADE_DISABLE, '1');
+  assert.equal(child.THINKING_ARCADE_DISPLAY_MODE, 'off');
+  assert.equal(child.THINKING_ARCADE_FLAGS, 'display_mode=off');
+});
+
+test('resolveAgyModelSlug, resolveAgyBinary precedence, buildAgyPromptText, and parseAgyEnvelope', () => {
+  assert.equal(DEFAULT_IDEATOR_TIMEOUT_MS, 60000);
+  // Model slug mapping
+  assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'low'), 'gemini-4-hydrogen-low');
+  assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'medium'), 'gemini-4-hydrogen-medium');
+  assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'high'), 'gemini-4-hydrogen-high');
+  assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'xhigh'), 'gemini-4-hydrogen-xhigh');
+  assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'bogus'), 'gemini-4-hydrogen-medium');
+  assert.equal(resolveAgyModelSlug('gemini-4-hydrogen-low', 'high'), 'gemini-4-hydrogen-low');
+  assert.equal(resolveAgyModelSlug('claude-opus-4-6', 'low'), 'claude-opus-4-6');
+
+  // Binary resolution precedence: SPECULATIVE_DEV_AGY_BIN > AGY_BIN > ideatorConfig.agyPath > PATH > fallbacks
+  const existing = new Set([
+    '/custom/spec-agy',
+    '/custom/env-agy',
+    '/custom/cfg-agy',
+    '/path/bin/agy',
+    '/Users/tester/.local/bin/agy',
+    '/opt/homebrew/bin/agy',
+  ]);
+  const existsSyncImpl = (p) => existing.has(p);
+
+  assert.equal(
+    resolveAgyBinary(
+      { agyPath: '/custom/cfg-agy' },
+      { SPECULATIVE_DEV_AGY_BIN: '/custom/spec-agy', AGY_BIN: '/custom/env-agy', PATH: '/path/bin', HOME: '/Users/tester' },
+      { existsSyncImpl },
+    ),
+    '/custom/spec-agy',
+  );
+  assert.equal(
+    resolveAgyBinary(
+      { agyPath: '/custom/cfg-agy' },
+      { AGY_BIN: '/custom/env-agy', PATH: '/path/bin', HOME: '/Users/tester' },
+      { existsSyncImpl },
+    ),
+    '/custom/env-agy',
+  );
+  assert.equal(
+    resolveAgyBinary(
+      { agyPath: '/custom/cfg-agy' },
+      { PATH: '/path/bin', HOME: '/Users/tester' },
+      { existsSyncImpl },
+    ),
+    '/custom/cfg-agy',
+  );
+  assert.equal(
+    resolveAgyBinary({}, { PATH: '/path/bin', HOME: '/Users/tester' }, { existsSyncImpl }),
+    '/path/bin/agy',
+  );
+  assert.equal(
+    resolveAgyBinary({}, { PATH: '', HOME: '/Users/tester' }, { existsSyncImpl }),
+    '/Users/tester/.local/bin/agy',
+  );
+  assert.equal(
+    resolveAgyBinary(
+      {},
+      { PATH: '', HOME: '/Users/tester', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1' },
+      { existsSyncImpl },
+    ),
+    '',
+  );
+
+  // buildAgyPromptText prepends internal marker and scrubs secrets
+  const prompt = buildAgyPromptText('System rule', 'Secret AIzaSyLeakPrompt1234567890123456');
+  assert.ok(prompt.startsWith(INTERNAL_LLM_MARKER));
+  assert.ok(!prompt.includes('AIzaSyLeakPrompt'));
+  assert.match(prompt, /\[REDACTED\]/);
+
+  // parseAgyEnvelope handles direct JSON, progress lines + trailing single-line JSON, and multi-line trailing JSON
+  const direct = parseAgyEnvelope('{"status":"SUCCESS","conversation_id":"c1","structured_output":{"ok":true}}');
+  assert.equal(direct.status, 'SUCCESS');
+  assert.equal(direct.conversation_id, 'c1');
+
+  const withProgress = parseAgyEnvelope(
+    'Booting headless session...\nApplying schema...\n{"status":"SUCCESS","conversation_id":"c2","usage":{"input_tokens":50}}',
+  );
+  assert.equal(withProgress.conversation_id, 'c2');
+  assert.equal(withProgress.usage.input_tokens, 50);
+
+  const withPrettyTail = parseAgyEnvelope(
+    'Progress line 1\nProgress line 2\n{\n  "status": "SUCCESS",\n  "conversation_id": "c3",\n  "structured_output": { "invalidItems": [] }\n}\n',
+  );
+  assert.equal(withPrettyTail.conversation_id, 'c3');
+  assert.deepEqual(withPrettyTail.structured_output, { invalidItems: [] });
+
+  assert.throws(() => parseAgyEnvelope(''), /empty stdout/);
+  assert.throws(
+    () => parseAgyEnvelope('not json AIzaSySecretEnvelopeLeak1234567890'),
+    (err) => !err.message.includes('AIzaSySecretEnvelopeLeak') && /\[REDACTED\]/.test(err.message),
+  );
+});
+
+test('all 4 ideator async functions succeed without Gemini API key and fail closed when agy is unavailable', async () => {
+  const noKeyEnv = { GEMINI_NO_KEYRING: '1' };
+  const noAgyEnv = { PATH: '', SPECULATIVE_DEV_NO_AGY_PATH_FALLBACK: '1', GEMINI_NO_KEYRING: '1' };
+  const noExists = () => false;
+  const snap = makeSampleSnapshot();
+
+  // 1. generateCreativeCandidates
+  const gFail = await generateCreativeCandidates(snap, { env: noAgyEnv, existsSyncImpl: noExists });
+  assert.equal(gFail.ok, false);
+  assert.equal(gFail.status, 'unconfigured');
+  const gOk = await generateCreativeCandidates(snap, {
+    env: noKeyEnv,
+    agyExecImpl: async () => ({
+      status: 'SUCCESS',
+      structured_output: { ideas: [], staleReviews: [] },
+      usage: { input_tokens: 150, cache_read_tokens: 50, output_tokens: 20 },
+    }),
+  });
+  assert.equal(gOk.ok, true);
+  assert.equal(gOk.usage.inputTokens, 100);
+
+  // 2. distillTasteMemory
+  const tasteCtx = { ratings: [{ rating: 'up', title: 'Add regression tests' }], history: [], preferences: {} };
+  const tFail = await distillTasteMemory(tasteCtx, { env: noAgyEnv, existsSyncImpl: noExists });
+  assert.equal(tFail.ok, false);
+  assert.equal(tFail.status, 'unconfigured');
+  const tOk = await distillTasteMemory(tasteCtx, {
+    env: noKeyEnv,
+    agyExecImpl: async () => ({
+      status: 'SUCCESS',
+      structured_output: { rules: [{ kind: 'prefer', repo: '', text: 'Favor fast regression tests.' }] },
+      usage: { input_tokens: 180, cache_read_tokens: 30, output_tokens: 25 },
+    }),
+  });
+  assert.equal(tOk.ok, true);
+  assert.equal(tOk.usage.inputTokens, 150);
+
+  // 3. extractRepoBacklog
+  const backlogCtx = {
+    repoContext: { repoName: 'repo-alpha' },
+    roadmapDocs: { files: [{ relPath: 'docs/STATUS.md', excerpt: 'Ship feature X' }], manifestItems: [] },
+  };
+  const bFail = await extractRepoBacklog(backlogCtx, { env: noAgyEnv, existsSyncImpl: noExists });
+  assert.equal(bFail.ok, false);
+  assert.equal(bFail.status, 'unconfigured');
+  const bOk = await extractRepoBacklog(backlogCtx, {
+    env: noKeyEnv,
+    agyExecImpl: async () => ({
+      status: 'SUCCESS',
+      structured_output: {
+        items: [
+          {
+            key: 'ship-x',
+            title: 'Ship feature X',
+            summary: 'Delivers feature X.',
+            technicalNotes: "What's new: implement X in src/x.mjs.",
+            dependsOn: [],
+            priority: 1,
+            status: 'todo',
+          },
+        ],
+      },
+      usage: { input_tokens: 220, cache_read_tokens: 20, output_tokens: 45 },
+    }),
+  });
+  assert.equal(bOk.ok, true);
+  assert.equal(bOk.usage.inputTokens, 200);
+
+  // 4. evaluateBacklogValidity
+  const valCtx = {
+    proposals: [{ id: 'spec_v1', title: 'Add health check', repoName: 'repo-alpha', repoPath: '/tmp/repo-alpha', status: 'proposed' }],
+    backlogItems: [],
+  };
+  const vFail = await evaluateBacklogValidity(valCtx, { env: noAgyEnv, existsSyncImpl: noExists });
+  assert.equal(vFail.ok, false);
+  assert.equal(vFail.status, 'unconfigured');
+  const vOk = await evaluateBacklogValidity(valCtx, {
+    env: noKeyEnv,
+    agyExecImpl: async () => ({
+      status: 'SUCCESS',
+      structured_output: { invalidItems: [] },
+      usage: { input_tokens: 160, cache_read_tokens: 60, output_tokens: 15 },
+    }),
+  });
+  assert.equal(vOk.ok, true);
+  assert.equal(vOk.usage.inputTokens, 100);
+});
+
+test('static invariant: only decisions-client.mjs references Interactions API or x-goog-api-key', () => {
+  const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../scripts');
+  const mjsFiles = fs.readdirSync(scriptsDir).filter((f) => f.endsWith('.mjs'));
+  assert.ok(mjsFiles.includes('decisions-client.mjs'));
+  assert.ok(mjsFiles.includes('ideator.mjs'));
+
+  for (const file of mjsFiles) {
+    if (file === 'decisions-client.mjs') continue;
+    const content = fs.readFileSync(path.join(scriptsDir, file), 'utf8');
+    assert.equal(
+      content.includes('generativelanguage.googleapis.com/v1beta/interactions'),
+      false,
+      `${file} must not reference generativelanguage.googleapis.com/v1beta/interactions`,
+    );
+    assert.equal(
+      content.includes('x-goog-api-key'),
+      false,
+      `${file} must not reference x-goog-api-key`,
+    );
+  }
 });
