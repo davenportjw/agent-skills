@@ -3546,6 +3546,25 @@
     let feedbackTimer = null;
     let budgetDirty = false;
     let prefsDirty = false;
+    let loadedUiHash = (document.documentElement.dataset.uiHash || '').trim();
+    let loadedServerBootId = (document.documentElement.dataset.serverBoot || '').trim();
+    let pendingUiReloadHash = '';
+    let pendingServerBootId = '';
+    let uiReloadTriggered = false;
+    let uiReloadDeferredNoticeFor = '';
+    let uiReloadBlockedNoticeFor = '';
+    try {
+      const prevReload = window.sessionStorage?.getItem('speculative_reloaded_ui_hash') || '';
+      if (
+        prevReload &&
+        (prevReload === loadedUiHash ||
+          (loadedServerBootId && prevReload === `${loadedUiHash || 'ui'}-${loadedServerBootId}`))
+      ) {
+        window.sessionStorage.removeItem('speculative_reloaded_ui_hash');
+      }
+    } catch {
+      // ignore sandboxed sessionStorage restrictions
+    }
     let prefsEditing = false;
     let memoryAddOpen = false;
     let memoryDistilling = false;
@@ -3928,6 +3947,83 @@
       feedbackTimer = setTimeout(() => {
         feedbackBanner.hidden = true;
       }, 6500);
+    }
+
+    function maybeAutoReloadForUiHash(incomingHash, incomingBootId = '') {
+      const nextHash = typeof incomingHash === 'string' ? incomingHash.trim() : '';
+      const nextBoot = typeof incomingBootId === 'string' ? incomingBootId.trim() : '';
+      if (!loadedUiHash && nextHash) {
+        loadedUiHash = nextHash;
+      }
+      if (!loadedServerBootId && nextBoot) {
+        loadedServerBootId = nextBoot;
+      }
+      const uiHashChanged = Boolean(nextHash && loadedUiHash && nextHash !== loadedUiHash);
+      const serverBootChanged = Boolean(nextBoot && loadedServerBootId && nextBoot !== loadedServerBootId);
+      if (!uiHashChanged && !serverBootChanged) {
+        pendingUiReloadHash = '';
+        pendingServerBootId = '';
+        return false;
+      }
+      if (uiReloadTriggered) return true;
+      const reloadToken = uiHashChanged ? nextHash : `${nextHash || loadedUiHash || 'ui'}-${nextBoot}`;
+      if (budgetDirty || prefsDirty) {
+        pendingUiReloadHash = nextHash;
+        pendingServerBootId = nextBoot;
+        if (uiReloadDeferredNoticeFor !== reloadToken) {
+          uiReloadDeferredNoticeFor = reloadToken;
+          showFeedback('UI update ready — save your changes to reload');
+        }
+        return false;
+      }
+      const alreadyAttemptedUrl = (() => {
+        try {
+          return new URL(window.location.href).searchParams.get('ui') === reloadToken;
+        } catch {
+          return false;
+        }
+      })();
+      const alreadyAttemptedStorage = (() => {
+        try {
+          return window.sessionStorage?.getItem('speculative_reloaded_ui_hash') === reloadToken;
+        } catch {
+          return false;
+        }
+      })();
+      if (alreadyAttemptedUrl || alreadyAttemptedStorage) {
+        if (uiReloadBlockedNoticeFor !== reloadToken) {
+          uiReloadBlockedNoticeFor = reloadToken;
+          showFeedback('Updated UI is available — reopen or reload the pane to apply.');
+        }
+        return false;
+      }
+      uiReloadTriggered = true;
+      pendingUiReloadHash = '';
+      pendingServerBootId = '';
+      try {
+        window.sessionStorage?.setItem('speculative_reloaded_ui_hash', reloadToken);
+      } catch {
+        // ignore sandboxed sessionStorage restrictions
+      }
+      stopPolling();
+      if (/^https?:$/.test(window.location.protocol)) {
+        try {
+          const nextUrl = new URL(window.location.href);
+          nextUrl.searchParams.set('ui', reloadToken);
+          window.location.replace(nextUrl.toString());
+          return true;
+        } catch {
+          // fall through to reload()
+        }
+      }
+      window.location.reload();
+      return true;
+    }
+
+    function flushPendingUiReload() {
+      if (!budgetDirty && !prefsDirty && (pendingUiReloadHash || pendingServerBootId)) {
+        maybeAutoReloadForUiHash(pendingUiReloadHash, pendingServerBootId);
+      }
     }
 
     function formatPct(value) {
@@ -6097,6 +6193,9 @@
     function renderView(view) {
       if (!view) return;
       currentView = view;
+      if (maybeAutoReloadForUiHash(view?.ambient?.uiHash, view?.ambient?.serverBootId)) {
+        return;
+      }
       updateSyncStatus(true, view);
 
       const isAuto = view.mode === 'auto-budget';
@@ -7002,7 +7101,9 @@
       btnCancelPrefs.addEventListener('click', () => {
         prefsDirty = false;
         prefsEditing = false;
+        updatePrefsDirtyUi();
         if (currentView) renderTasteAndMemory(currentView);
+        flushPendingUiReload();
         if (btnEditPrefs && !btnEditPrefs.hidden) btnEditPrefs.focus();
       });
     }
@@ -7061,8 +7162,12 @@
         });
         prefsDirty = false;
         prefsEditing = false;
+        updatePrefsDirtyUi();
         if (res.view) renderView(res.view);
-        showFeedback('Preferences saved. Next scan will use your focus and avoids.');
+        flushPendingUiReload();
+        if (!uiReloadTriggered) {
+          showFeedback('Preferences saved. Next scan will use your focus and avoids.');
+        }
         if (btnEditPrefs && !btnEditPrefs.hidden) btnEditPrefs.focus();
       } catch (err) {
         showFeedback(err.message || 'Failed to save preferences', true);
@@ -7195,6 +7300,7 @@
         });
         budgetDirty = false;
         if (res.view) renderView(res.view);
+        flushPendingUiReload();
         const notes = [];
         if (res.drainedCount > 0) {
           notes.push(`Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`);
@@ -7202,7 +7308,9 @@
         if (res.droppedCount > 0) {
           notes.push(`Dropped ${res.droppedCount} auto-queued build${res.droppedCount === 1 ? '' : 's'} back to inbox`);
         }
-        showFeedback(`Budget limits saved${notes.length > 0 ? ` · ${notes.join(' · ')}` : ''}`);
+        if (!uiReloadTriggered) {
+          showFeedback(`Budget limits saved${notes.length > 0 ? ` · ${notes.join(' · ')}` : ''}`);
+        }
       } catch (err) {
         showFeedback(err.message || 'Failed to save budget', true);
       } finally {

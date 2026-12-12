@@ -201,10 +201,38 @@ export function createSpeculativeServer(options = {}) {
   const statePath = options.statePath || DEFAULT_STATE_PATH;
   const userConfigPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
   const defaultsPath = options.defaultsPath;
+  const uiIndexPath = options.uiIndexPath || UI_INDEX_PATH;
   const env = options.env || process.env;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const csrfToken = options.csrfToken || crypto.randomBytes(24).toString('hex');
+  const serverBootId =
+    typeof options.serverBootId === 'string' && options.serverBootId.trim()
+      ? options.serverBootId.trim()
+      : crypto.randomBytes(6).toString('hex');
   const sidecarUiToken = String(options.sidecarUiToken ?? env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '').trim();
+
+  let cachedUiStatKey = '';
+  let cachedUiHash = '';
+  function computeUiHashFromBuffer(buf) {
+    return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+  }
+  function getUiHash() {
+    try {
+      const st = fs.statSync(uiIndexPath);
+      const statKey = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+      if (statKey === cachedUiStatKey && cachedUiHash) {
+        return cachedUiHash;
+      }
+      const buf = fs.readFileSync(uiIndexPath);
+      cachedUiStatKey = statKey;
+      cachedUiHash = computeUiHashFromBuffer(buf);
+      return cachedUiHash;
+    } catch {
+      cachedUiStatKey = '';
+      cachedUiHash = '';
+      return '';
+    }
+  }
   const sseClients = new Set();
   const activeVerifications = new Set();
   const authOpts = {};
@@ -322,6 +350,8 @@ export function createSpeculativeServer(options = {}) {
       nextScanEligibleAt,
       validityCheckMinutes: validityIntervalMin,
       nextValidityCheckAt,
+      uiHash: getUiHash(),
+      serverBootId,
     };
   }
 
@@ -367,7 +397,7 @@ export function createSpeculativeServer(options = {}) {
   }
 
   function computeDiskSig() {
-    return `${todayKey()}:${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}`;
+    return `${todayKey()}:${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}:${getUiHash()}`;
   }
 
   let lastDiskSig = computeDiskSig();
@@ -397,22 +427,52 @@ export function createSpeculativeServer(options = {}) {
     }
   }
 
+  function scheduleExternalCheck() {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(checkExternalChange, 40);
+    debounceTimer.unref?.();
+  }
+
   let fsWatcher = null;
+  let uiFsWatcher = null;
+  const stateWatchDir = path.dirname(statePath);
+  const uiWatchDir = path.dirname(uiIndexPath);
+  const sameUiWatchDir = path.resolve(stateWatchDir) === path.resolve(uiWatchDir);
+  const uiBase = path.basename(uiIndexPath);
+
   try {
-    const watchDir = path.dirname(statePath);
-    if (fs.existsSync(watchDir)) {
+    if (fs.existsSync(stateWatchDir)) {
       const stateBase = path.basename(statePath);
       const configBase = path.basename(userConfigPath);
-      fsWatcher = fs.watch(watchDir, (_eventType, filename) => {
-        if (filename && filename !== stateBase && filename !== configBase) return;
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(checkExternalChange, 40);
-        debounceTimer.unref?.();
+      fsWatcher = fs.watch(stateWatchDir, (_eventType, filename) => {
+        if (
+          filename &&
+          filename !== stateBase &&
+          filename !== configBase &&
+          !(sameUiWatchDir && filename === uiBase)
+        ) {
+          return;
+        }
+        scheduleExternalCheck();
       });
       fsWatcher.on?.('error', () => {});
     }
   } catch {
     fsWatcher = null;
+  }
+
+  if (!sameUiWatchDir) {
+    try {
+      if (fs.existsSync(uiWatchDir)) {
+        uiFsWatcher = fs.watch(uiWatchDir, (_eventType, filename) => {
+          if (filename && filename !== uiBase) return;
+          scheduleExternalCheck();
+        });
+        uiFsWatcher.on?.('error', () => {});
+      }
+    } catch {
+      uiFsWatcher = null;
+    }
   }
 
   const statTimer = setInterval(checkExternalChange, 500);
@@ -2109,14 +2169,24 @@ export function createSpeculativeServer(options = {}) {
           pathname === '/how-it-works/' ||
           pathname === '/how-it-works.html')
       ) {
-        const rawHtml = fs.readFileSync(UI_INDEX_PATH, 'utf8');
-        const html = rawHtml.replace(
-          '__SPECULATIVE_CSRF_TOKEN__',
-          csrfToken,
-        );
+        const rawBuf = fs.readFileSync(uiIndexPath);
+        const uiHash = computeUiHashFromBuffer(rawBuf);
+        const rawHtml = rawBuf.toString('utf8');
+        let html = rawHtml.replace('__SPECULATIVE_CSRF_TOKEN__', () => csrfToken);
+        const htmlAttrs = [];
+        if (uiHash && !/<html\b[^>]*\bdata-ui-hash=/i.test(html)) {
+          htmlAttrs.push(`data-ui-hash="${uiHash}"`);
+        }
+        if (serverBootId && !/<html\b[^>]*\bdata-server-boot=/i.test(html)) {
+          htmlAttrs.push(`data-server-boot="${serverBootId}"`);
+        }
+        if (htmlAttrs.length > 0) {
+          html = html.replace(/<html\b/i, `<html ${htmlAttrs.join(' ')}`);
+        }
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
           'X-Content-Type-Options': 'nosniff',
         });
         res.end(req.method === 'HEAD' ? undefined : html);
@@ -2150,6 +2220,11 @@ export function createSpeculativeServer(options = {}) {
     } catch {
       // ignore
     }
+    try {
+      uiFsWatcher?.close?.();
+    } catch {
+      // ignore
+    }
     for (const client of sseClients) {
       try {
         client.end();
@@ -2165,6 +2240,8 @@ export function createSpeculativeServer(options = {}) {
   return {
     server,
     csrfToken,
+    serverBootId,
+    getUiHash,
     requestHandler,
     broadcast,
     getView: getFreshView,

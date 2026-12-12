@@ -376,11 +376,19 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.equal(parsedCli.budget.tokensCap, 650000);
     assert.equal(parsedCli.budget.tokenLimitOverflow, 'queue_next_day');
 
-    // GET / serves clean offline UI HTML with injected CSRF meta tag
-    const html = await fetch(`${baseUrl}/`).then((r) => r.text());
+    // GET / serves clean offline UI HTML with injected CSRF meta tag, data-ui-hash, and strong anti-cache headers
+    const htmlResp = await fetch(`${baseUrl}/`);
+    assert.equal(htmlResp.headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
+    assert.equal(htmlResp.headers.get('pragma'), 'no-cache');
+    const html = await htmlResp.text();
+    const expectedUiHash = srv.getUiHash();
+    assert.match(expectedUiHash, /^[a-f0-9]{12}$/);
     assert.equal(
       html,
-      fs.readFileSync(UI_INDEX_PATH, 'utf8').replace('__SPECULATIVE_CSRF_TOKEN__', srv.csrfToken),
+      fs
+        .readFileSync(UI_INDEX_PATH, 'utf8')
+        .replace('__SPECULATIVE_CSRF_TOKEN__', srv.csrfToken)
+        .replace(/<html\b/i, `<html data-ui-hash="${expectedUiHash}" data-server-boot="${srv.serverBootId}"`),
     );
     assert.match(html, /<meta name="color-scheme" content="light dark">/);
     assert.match(html, new RegExp(`<meta name="speculative-csrf" content="${srv.csrfToken}">`));
@@ -3618,5 +3626,205 @@ test('CLI status --branch filters proposals by branchContext and groups multi-br
     assert.match(errTxt, /Missing value for --branch/);
   } finally {
     fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar UI auto-reload: uiHash injection, anti-cache headers, live disk-watch SSE & ETag invalidation, restart detection, and HTML contract', async () => {
+  const paths = makeTempPaths();
+  const uiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ui-hot-reload-'));
+  const tempUiPath = path.join(uiDir, 'index.html');
+  const originalUi = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+  fs.writeFileSync(tempUiPath, originalUi, 'utf8');
+
+  const sidecarToken = 'sidecar-ui-reload-token-77aa88bb';
+  let srv = createSpeculativeServer({
+    ...paths,
+    uiIndexPath: tempUiPath,
+    port: 0,
+    env: {
+      GEMINI_NO_KEYRING: '1',
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: sidecarToken,
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const port = srv.server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. GET / injects data-ui-hash matching /api/state ambient.uiHash + anti-cache headers
+    const stateResp1 = await fetch(`${baseUrl}/api/state`);
+    assert.equal(stateResp1.status, 200);
+    assert.equal(stateResp1.headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
+    const etag1 = stateResp1.headers.get('etag');
+    const cleanEtag1 = String(etag1 || '').replace(/^W\//, '').replace(/^"|"$/g, '');
+    const state1 = await stateResp1.json();
+    const hash1 = state1.ambient?.uiHash;
+    const boot1 = state1.ambient?.serverBootId;
+    assert.match(String(hash1 || ''), /^[a-f0-9]{12}$/);
+    assert.match(String(boot1 || ''), /^[a-f0-9]{12}$/);
+
+    // Verify 304 & ?etag unchanged before any edit
+    const notMod = await fetch(`${baseUrl}/api/state`, { headers: { 'If-None-Match': etag1 } });
+    assert.equal(notMod.status, 304);
+    const unchangedPoll = await fetch(`${baseUrl}/api/state?etag=${encodeURIComponent(cleanEtag1)}`).then((r) => r.json());
+    assert.equal(unchangedPoll.unchanged, true);
+
+    for (const route of ['/', '/index.html', '/settings', '/how-it-works']) {
+      const resp = await fetch(`${baseUrl}${route}`);
+      assert.equal(resp.status, 200, `GET ${route} should succeed`);
+      assert.equal(resp.headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
+      assert.equal(resp.headers.get('pragma'), 'no-cache');
+      const body = await resp.text();
+      assert.match(body, new RegExp(`<html\\s+data-ui-hash="${hash1}"\\s+data-server-boot="${boot1}"`));
+      assert.equal((body.match(/data-ui-hash="/g) || []).length, 1);
+    }
+
+    // Query params ?ui=<hash>&token=<tok> work over proxied non-loopback hosts
+    const proxiedRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: `/?token=${encodeURIComponent(sidecarToken)}&ui=${encodeURIComponent(hash1)}`,
+          method: 'GET',
+          headers: { Host: 'remote-gateway.internal:8443' },
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c.toString('utf8'); });
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(proxiedRes.status, 200);
+    assert.match(proxiedRes.body, new RegExp(`data-ui-hash="${hash1}"`));
+
+    // Verify HTML client contract for auto-reload, loop prevention, dirty-form deferral, and cache busting
+    const uiBody = proxiedRes.body;
+    assert.match(uiBody, /document\.documentElement\.dataset\.uiHash/);
+    assert.match(uiBody, /pendingUiReloadHash/);
+    assert.match(uiBody, /maybeAutoReloadForUiHash/);
+    assert.match(uiBody, /speculative_reloaded_ui_hash/);
+    assert.match(uiBody, /alreadyAttemptedUrl/);
+    assert.match(uiBody, /UI update ready — save your changes to reload/);
+    assert.match(uiBody, /Updated UI is available — reopen or reload the pane to apply\./);
+    assert.match(uiBody, /nextUrl\.searchParams\.set\('ui',\s*reloadToken\)/);
+    assert.match(uiBody, /window\.location\.replace\(nextUrl\.toString\(\)\)/);
+    assert.match(uiBody, /stopPolling\(\)/);
+
+    // 2. Editing temp ui/index.html broadcasts a new ambient.uiHash over SSE and invalidates ETag (no stale 304)
+    const sseFrames = [];
+    const sseUpdatePromise = new Promise((resolve, reject) => {
+      const req = http.get(`${baseUrl}/api/events`, (res) => {
+        assert.equal(res.statusCode, 200);
+        let buf = '';
+        res.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const parts = buf.split('\n\n');
+          buf = parts.pop();
+          for (const frame of parts) {
+            if (!frame.startsWith('data: ')) continue;
+            const parsed = JSON.parse(frame.slice(6));
+            sseFrames.push(parsed);
+            if (parsed.ambient?.uiHash && parsed.ambient.uiHash !== hash1) {
+              req.destroy();
+              resolve(parsed);
+              return;
+            }
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (sseFrames.some((f) => f.ambient?.uiHash && f.ambient.uiHash !== hash1)) resolve(sseFrames[sseFrames.length - 1]);
+        else reject(err);
+      });
+      setTimeout(() => {
+        req.destroy();
+        resolve(null);
+      }, 3000);
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const editedUiV2 = `${originalUi}\n<!-- ui-hot-reload-v2 -->\n`;
+    fs.writeFileSync(tempUiPath, editedUiV2, 'utf8');
+
+    const updatedSse = await sseUpdatePromise;
+    assert.ok(updatedSse, 'Expected SSE frame after editing temp ui/index.html');
+    const hash2 = updatedSse.ambient?.uiHash;
+    assert.match(String(hash2 || ''), /^[a-f0-9]{12}$/);
+    assert.notEqual(hash2, hash1);
+
+    // Old If-None-Match ETag MUST NOT return stale 304 after uiHash change
+    const stateAfterEdit = await fetch(`${baseUrl}/api/state`, { headers: { 'If-None-Match': etag1 } });
+    assert.equal(stateAfterEdit.status, 200);
+    const etag2 = stateAfterEdit.headers.get('etag');
+    assert.notEqual(etag2, etag1);
+    const state2 = await stateAfterEdit.json();
+    assert.equal(state2.ambient?.uiHash, hash2);
+
+    // Old ?etag= poll MUST return full view instead of { unchanged: true }
+    const pollAfterEdit = await fetch(`${baseUrl}/api/state?etag=${encodeURIComponent(cleanEtag1)}`).then((r) => r.json());
+    assert.notEqual(pollAfterEdit.unchanged, true);
+    assert.equal(pollAfterEdit.ambient?.uiHash, hash2);
+
+    // GET / now serves the updated HTML with the new data-ui-hash
+    const htmlV2 = await fetch(`${baseUrl}/`).then((r) => r.text());
+    assert.match(htmlV2, new RegExp(`data-ui-hash="${hash2}"`));
+    assert.match(htmlV2, /<!-- ui-hot-reload-v2 -->/);
+
+    // 3. Restarting server with modified HTML produces a new uiHash & serverBootId on reconnect
+    await srv.close();
+    const editedUiV3 = `${originalUi}\n<!-- ui-hot-reload-v3-after-restart -->\n`;
+    fs.writeFileSync(tempUiPath, editedUiV3, 'utf8');
+
+    srv = createSpeculativeServer({
+      ...paths,
+      uiIndexPath: tempUiPath,
+      port: 0,
+      env: { GEMINI_NO_KEYRING: '1' },
+    });
+    await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+    const restartedUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+    const restartedStateResp = await fetch(`${restartedUrl}/api/state`, {
+      headers: { 'If-None-Match': etag2 },
+    });
+    assert.equal(restartedStateResp.status, 200);
+    const restartedState = await restartedStateResp.json();
+    const hash3 = restartedState.ambient?.uiHash;
+    const boot2 = restartedState.ambient?.serverBootId;
+    assert.match(String(hash3 || ''), /^[a-f0-9]{12}$/);
+    assert.notEqual(hash3, hash2);
+    assert.notEqual(boot2, boot1);
+
+    const htmlV3 = await fetch(`${restartedUrl}/`).then((r) => r.text());
+    assert.match(htmlV3, new RegExp(`data-ui-hash="${hash3}"`));
+    assert.match(htmlV3, new RegExp(`data-server-boot="${boot2}"`));
+    assert.match(htmlV3, /<!-- ui-hot-reload-v3-after-restart -->/);
+
+    // 4. Restarting server with UNCHANGED HTML still rotates serverBootId and invalidates ETag so stale CSRF reloads
+    const etag3 = restartedStateResp.headers.get('etag');
+    await srv.close();
+    srv = createSpeculativeServer({
+      ...paths,
+      uiIndexPath: tempUiPath,
+      port: 0,
+      env: { GEMINI_NO_KEYRING: '1' },
+    });
+    await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+    const restartedSameHtmlUrl = `http://127.0.0.1:${srv.server.address().port}`;
+    const sameHtmlStateResp = await fetch(`${restartedSameHtmlUrl}/api/state`, {
+      headers: { 'If-None-Match': etag3 },
+    });
+    assert.equal(sameHtmlStateResp.status, 200);
+    const sameHtmlState = await sameHtmlStateResp.json();
+    assert.equal(sameHtmlState.ambient?.uiHash, hash3);
+    assert.notEqual(sameHtmlState.ambient?.serverBootId, boot2);
+  } finally {
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(uiDir, { recursive: true, force: true });
   }
 });
