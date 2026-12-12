@@ -1820,6 +1820,10 @@
       outline-offset: 1px;
     }
 
+    .branch-filter-bar { flex-wrap: wrap; margin-top: 6px; }
+    .branch-group { display: flex; flex-direction: column; gap: 8px; }
+    .branch-group-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px; font-size: 11.5px; font-weight: 600; color: var(--ui-muted); }
+
     button.compact-btn {
       padding: 3px 9px;
       min-block-size: 26px;
@@ -2046,6 +2050,7 @@
             <button id="btn-clear-proposals" class="danger compact-btn" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
           </div>
         </div>
+        <div id="branch-filter-bar" class="size-filter-bar branch-filter-bar" role="group" aria-label="Filter proposals by branch context" hidden></div>
         <div id="proposals-list" class="list" style="margin-top: 8px;"></div>
       </section>
 
@@ -2451,6 +2456,7 @@
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const proposalsHeading = document.getElementById('proposals-heading');
     const sizeFilterBar = document.getElementById('size-filter-bar');
+    const branchFilterBar = document.getElementById('branch-filter-bar');
     const btnClearProposals = document.getElementById('btn-clear-proposals');
     const btnClearProposalsSettings = document.getElementById('btn-clear-proposals-settings');
     const settingsProposalsPill = document.getElementById('settings-proposals-pill');
@@ -2583,6 +2589,20 @@
         // ignore
       }
     }
+    let activeBranchFilter = 'ALL';
+    let groupByBranch = false;
+    try {
+      activeBranchFilter = window.sessionStorage?.getItem('speculative_branch_filter') || 'ALL';
+      groupByBranch = window.sessionStorage?.getItem('speculative_branch_group') === '1';
+    } catch { /* ignore */ }
+    function setActiveBranchFilter(next) {
+      activeBranchFilter = String(next || '').trim() || 'ALL';
+      try { window.sessionStorage?.setItem('speculative_branch_filter', activeBranchFilter); } catch { /* ignore */ }
+    }
+    function setGroupByBranch(next) {
+      groupByBranch = Boolean(next);
+      try { window.sessionStorage?.setItem('speculative_branch_group', groupByBranch ? '1' : '0'); } catch { /* ignore */ }
+    }
     const openDetailsKeys = new Set();
     try {
       const savedKeys = JSON.parse(window.sessionStorage?.getItem('speculative_open_details') || '[]');
@@ -2673,6 +2693,47 @@
         if (!btn) return;
         const next = btn.getAttribute('data-size-filter') || 'ALL';
         setActiveSizeFilter(next);
+        if (currentView) renderView(currentView);
+      });
+    }
+
+    function updateBranchFilterButtons(activeList = []) {
+      if (!branchFilterBar) return;
+      const counts = new Map();
+      for (const p of activeList) {
+        const br = String(p?.branchContext || '').trim();
+        if (br) counts.set(br, (counts.get(br) || 0) + 1);
+      }
+      if (counts.size === 0 && activeBranchFilter === 'ALL') {
+        branchFilterBar.hidden = true;
+        branchFilterBar.replaceChildren();
+        return;
+      }
+      branchFilterBar.hidden = false;
+      const branches = Array.from(counts.keys()).sort((a, b) =>
+        a === 'main' ? -1 : b === 'main' ? 1 : a.localeCompare(b),
+      );
+      if (activeBranchFilter !== 'ALL' && !counts.has(activeBranchFilter)) branches.push(activeBranchFilter);
+      branchFilterBar.replaceChildren(
+        el('button', { type: 'button', className: 'size-filter-btn', 'data-branch-filter': 'ALL', 'aria-pressed': String(activeBranchFilter === 'ALL'), textContent: 'All branches' }),
+        ...branches.map((br) => {
+          const count = counts.get(br) || 0;
+          return el('button', { type: 'button', className: 'size-filter-btn mono', 'data-branch-filter': br, 'aria-pressed': String(activeBranchFilter === br), textContent: count > 0 ? `${br} ${count}` : br, 'aria-label': `Filter branch ${br} (${count})` });
+        }),
+        el('button', { type: 'button', className: 'size-filter-btn', 'data-branch-group': 'toggle', 'aria-pressed': String(groupByBranch), textContent: 'Group', title: 'Group proposals by branch context' }),
+      );
+    }
+
+    if (branchFilterBar) {
+      branchFilterBar.addEventListener('click', (e) => {
+        if (e.target.closest('[data-branch-group]')) {
+          setGroupByBranch(!groupByBranch);
+          if (currentView) renderView(currentView);
+          return;
+        }
+        const btn = e.target.closest('[data-branch-filter]');
+        if (!btn) return;
+        setActiveBranchFilter(btn.getAttribute('data-branch-filter') || 'ALL');
         if (currentView) renderView(currentView);
       });
     }
@@ -3475,6 +3536,9 @@
       const metaItems = [];
       if (proposal.repoName) metaItems.push(proposal.repoName);
       const originLabel = formatOriginLabel(proposal);
+      if (proposal.branchContext && !originLabel.startsWith('branch:')) {
+        metaItems.push(`branch: ${proposal.branchContext}`);
+      }
       if (originLabel) metaItems.push(originLabel);
       if (proposal.status === 'queued' && proposal.queue?.priority === 'auto') {
         metaItems.push('auto-queued');
@@ -3606,6 +3670,9 @@
       const metaItems = [];
       if (proposal.repoName) metaItems.push(proposal.repoName);
       const originLabel = formatOriginLabel(proposal);
+      if (proposal.branchContext && !originLabel.startsWith('branch:')) {
+        metaItems.push(`branch: ${proposal.branchContext}`);
+      }
       if (originLabel) metaItems.push(originLabel);
       if (proposal.staleAt) metaItems.push(`flagged ${formatRelativeTime(proposal.staleAt)}`);
 
@@ -4274,16 +4341,21 @@
       const canClear = totalTrackedProposals > 0 || droppedRemembered > 0;
 
       updateSizeFilterButtons(active);
-      const filteredActive =
-        activeSizeFilter === 'ALL'
-          ? active
-          : active.filter((p) => resolveIdeaSize(p) === activeSizeFilter);
+      updateBranchFilterButtons(active);
+      const filteredActive = active.filter((p) => {
+        if (activeSizeFilter !== 'ALL' && resolveIdeaSize(p) !== activeSizeFilter) return false;
+        if (activeBranchFilter !== 'ALL' && String(p.branchContext || '').trim() !== activeBranchFilter) return false;
+        return true;
+      });
 
+      const filterTags = [];
+      if (activeSizeFilter !== 'ALL') filterTags.push(activeSizeFilter);
+      if (activeBranchFilter !== 'ALL') filterTags.push(activeBranchFilter);
       if (proposalsHeading) {
         proposalsHeading.textContent =
-          active.length === 0 || activeSizeFilter === 'ALL'
+          active.length === 0 || filterTags.length === 0
             ? `Proposals (${active.length})`
-            : `Proposals (${filteredActive.length} of ${active.length} · ${activeSizeFilter})`;
+            : `Proposals (${filteredActive.length} of ${active.length} · ${filterTags.join(' · ')})`;
       }
       if (btnClearProposals) {
         btnClearProposals.disabled = !canClear;
@@ -4335,19 +4407,38 @@
         const showAllBtn = el('button', {
           type: 'button',
           className: 'compact-btn',
-          textContent: 'Show all sizes',
+          textContent: 'Show all',
           style: 'margin-left: 8px;',
         });
         showAllBtn.addEventListener('click', () => {
           setActiveSizeFilter('ALL');
+          setActiveBranchFilter('ALL');
           if (currentView) renderView(currentView);
         });
         proposalsList.append(
           el('div', { className: 'empty-state' }, [
-            `No active size ${activeSizeFilter} proposals right now.`,
+            `No active proposals match filter (${filterTags.join(' · ')}) right now.`,
             showAllBtn,
           ]),
         );
+      } else if (groupByBranch) {
+        const groups = new Map();
+        for (const p of filteredActive) {
+          const key = String(p.branchContext || '').trim() || 'No branch';
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(p);
+        }
+        for (const [branchKey, items] of groups.entries()) {
+          proposalsList.append(
+            el('div', { className: 'branch-group', 'data-branch-group-name': branchKey }, [
+              el('div', { className: 'branch-group-header' }, [
+                el('span', { className: 'mono', textContent: branchKey }),
+                el('span', { textContent: String(items.length) }),
+              ]),
+              ...items.map((p) => renderProposalCard(p, view)),
+            ]),
+          );
+        }
       } else {
         for (const p of filteredActive) {
           proposalsList.append(renderProposalCard(p, view));

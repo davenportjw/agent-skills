@@ -106,6 +106,7 @@ export function parseArgs(argv = []) {
         'rescore',
         'skip',
         'verify',
+        'group-by-branch',
         'help',
       ].includes(key)
     ) {
@@ -195,7 +196,28 @@ function formatProposedLineCli(proposal) {
   return parts.join(' | ');
 }
 
-function printStatus(view) {
+export function filterViewByBranch(view, branchName = '') {
+  const branch = String(branchName || '').trim();
+  if (!branch) return view;
+  const match = (p) => String(p?.branchContext || '').trim() === branch;
+  const activeProposals = (view.activeProposals || []).filter(match);
+  const staleProposals = (view.staleProposals || []).filter(match);
+  return {
+    ...view,
+    branchFilter: branch,
+    activeProposals,
+    staleProposals,
+    counts: {
+      readyBranches: activeProposals.filter((p) => p.status === 'ready_branch').length,
+      building: activeProposals.filter((p) => p.status === 'building').length,
+      queued: activeProposals.filter((p) => p.status === 'queued').length,
+      proposed: activeProposals.filter((p) => p.status === 'proposed').length,
+      stale: staleProposals.length,
+    },
+  };
+}
+
+function printStatus(view, { groupByBranch = false } = {}) {
   const sourceLabel =
     view.decisionsAuthSource && view.decisionsAuthSource !== 'none'
       ? ` (${view.decisionsAuthSource})`
@@ -228,48 +250,57 @@ function printStatus(view) {
   if (view.lastScanError) {
     lines.push(`Notice: ${view.lastScanError}`);
   }
-  if (view.activeProposals.length > 0) {
+  const active = Array.isArray(view.activeProposals) ? view.activeProposals : [];
+  if (active.length > 0) {
     lines.push('');
-    lines.push('Active proposals:');
-    for (const p of view.activeProposals) {
-      const pAdopt = p.gate?.effectivePAdopt ?? p.decision?.pAdopt ?? null;
-      const lane = p.decision?.lane || p.decisionStatus || 'unscored';
-      const tax = p.decision ? ` tax=${p.decision.reviewTax.toFixed(2)}` : '';
-      const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
-      const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
-      const heldTag =
-        p.status === 'proposed' && p.gate?.heldByActiveThread
-          ? p.gate.threadContinued
-            ? ' [held: thread continued]'
-            : ' [held: active thread]'
-          : '';
-      const sizeTag = `[${inferIdeaSize(p)}]`;
-      const statusLabel =
-        p.status === 'queued'
-          ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}`
-          : p.status;
-      lines.push(
-        `  ${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${branch}  ${p.title}`,
-      );
-      const proposedLine = formatProposedLineCli(p);
-      if (proposedLine) {
-        lines.push(`    ${proposedLine}`);
-      }
-      if (p.challengeNote) {
-        lines.push(`    Challenge: ${p.challengeNote}`);
-      }
-      if (p.impactSummary) {
-        lines.push(`    Impact: ${p.impactSummary}`);
-      }
-      const techNotes = p.technicalNotes || p.implementationSketch;
-      if (p.nonBuildable) {
-        lines.push(`    Warning: ${p.nonBuildableReason || 'Non-buildable UI link or manual action.'}`);
-      }
-      if (techNotes) {
-        const noteLabel = p.technicalNotesQuality === 'legacy' ? 'Legacy notes' : 'Notes';
-        lines.push(`    ${noteLabel}: ${techNotes}`);
+    lines.push(view.branchFilter ? `Active proposals (branch: ${view.branchFilter}):` : 'Active proposals:');
+    const distinctBranches = new Set(active.map((p) => String(p.branchContext || '').trim()).filter(Boolean));
+    const shouldGroup = groupByBranch || distinctBranches.size >= 2;
+    const groups = new Map();
+    for (const p of active) {
+      const key = shouldGroup ? String(p.branchContext || '').trim() || 'unscoped' : '';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    }
+    const indent = shouldGroup ? '    ' : '  ';
+    for (const [branchKey, items] of groups.entries()) {
+      if (shouldGroup) lines.push(`  [${branchKey}] (${items.length})`);
+      for (const p of items) {
+        const pAdopt = p.gate?.effectivePAdopt ?? p.decision?.pAdopt ?? null;
+        const lane = p.decision?.lane || p.decisionStatus || 'unscored';
+        const tax = p.decision ? ` tax=${p.decision.reviewTax.toFixed(2)}` : '';
+        const ctxBranch = !shouldGroup && p.branchContext ? ` branch=${p.branchContext}` : '';
+        const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
+        const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
+        const heldTag =
+          p.status === 'proposed' && p.gate?.heldByActiveThread
+            ? p.gate.threadContinued
+              ? ' [held: thread continued]'
+              : ' [held: active thread]'
+            : '';
+        const sizeTag = `[${inferIdeaSize(p)}]`;
+        const statusLabel =
+          p.status === 'queued'
+            ? `queued #${p.queuePosition ?? '?'} ${p.queue?.priority === 'auto' ? 'auto' : 'manual'}`
+            : p.status;
+        lines.push(`${indent}${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${ctxBranch}${branch}  ${p.title}`);
+        const proposedLine = formatProposedLineCli(p);
+        if (proposedLine) lines.push(`${indent}  ${proposedLine}`);
+        if (p.challengeNote) lines.push(`${indent}  Challenge: ${p.challengeNote}`);
+        if (p.impactSummary) lines.push(`${indent}  Impact: ${p.impactSummary}`);
+        const techNotes = p.technicalNotes || p.implementationSketch;
+        if (p.nonBuildable) {
+          lines.push(`${indent}  Warning: ${p.nonBuildableReason || 'Non-buildable UI link or manual action.'}`);
+        }
+        if (techNotes) {
+          const noteLabel = p.technicalNotesQuality === 'legacy' ? 'Legacy notes' : 'Notes';
+          lines.push(`${indent}  ${noteLabel}: ${techNotes}`);
+        }
       }
     }
+  } else if (view.branchFilter) {
+    lines.push('');
+    lines.push(`No active proposals for branch "${view.branchFilter}".`);
   }
   if (Array.isArray(view.staleProposals) && view.staleProposals.length > 0) {
     lines.push('');
@@ -387,7 +418,7 @@ function usageText() {
     'Usage: speculative-cli.mjs <command> [options]',
     '',
     'Commands:',
-    '  status                                         Show mode, budget, and active proposals',
+    '  status [--branch <name>] [--group-by-branch] Show mode, budget, and active proposals',
     '  auth status                                    Show Decisions API key configuration status',
     '  auth set [--service S] [--account A] [--verify]',
     '                                                 Save Gemini API key to OS Keychain (TTY or stdin)',
@@ -723,8 +754,20 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   }
 
   if (command === 'status') {
+    if (flags.branch === true) {
+      const msg = 'Missing value for --branch.';
+      errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+      return 1;
+    }
     const { view } = getView();
-    if (!flags.quiet) out(flags.json ? JSON.stringify(view, null, 2) : printStatus(view));
+    const filtered = flags.branch ? filterViewByBranch(view, flags.branch) : view;
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(filtered, null, 2)
+          : printStatus(filtered, { groupByBranch: Boolean(flags['group-by-branch']) }),
+      );
+    }
     return 0;
   }
 

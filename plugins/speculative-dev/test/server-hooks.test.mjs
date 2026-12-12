@@ -409,6 +409,9 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /Idea size \(rough scope\)/);
     assert.match(html, /id="size-filter-bar"/);
     assert.match(html, /data-size-filter="XL"/);
+    assert.match(html, /id="branch-filter-bar"/);
+    assert.match(html, /data-branch-filter/);
+    assert.match(html, /branch-group-header/);
     assert.match(html, /card-challenge/);
     assert.match(html, /bold feature/);
     assert.match(html, /Review tax \(0–3\)/);
@@ -3533,6 +3536,42 @@ test('server /api/state, CLI status, and UI HTML expose proposedAt timestamps an
     assert.match(statusOut, /Proposed: 2026-12-11T15:20:00\.000Z \| Origin: 2 sessions \(e7f8d6e1, 563990a9\)/);
     assert.match(statusOut, /Proposed: 2026-12-10T20:00:00\.000Z \| Origin: Code only · AST structural analysis/);
     assert.match(statusOut, /Proposed: 2026-12-09T10:00:00\.000Z \| Origin: Code only · Roadmap \(ROADMAP\.md\)/);
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI status --branch filters proposals by branchContext and groups multi-branch output', async () => {
+  const paths = makeTempPaths();
+  try {
+    const st = readState(paths.statePath);
+    st.proposals.push(
+      { id: 'spec_br_main1', fingerprint: 'fp-m1', title: 'Main guard', repoName: 'turflight', branchContext: 'main', status: 'proposed', decision: { pAdopt: 0.8, lane: 'propose_only', reviewTax: 0.8 }, gate: { action: 'propose', effectivePAdopt: 0.8, expectedValue: 0.6 } },
+      { id: 'spec_br_feat1', fingerprint: 'fp-f1', title: 'Swarm cache fix', repoName: 'turflight', branchContext: 'feat/swarm-a', status: 'proposed', decision: { pAdopt: 0.85, lane: 'propose_only', reviewTax: 1.0 }, gate: { action: 'propose', effectivePAdopt: 0.85, expectedValue: 0.7 } },
+      { id: 'spec_br_stale', fingerprint: 'fp-fs', title: 'Old swarm idea', repoName: 'turflight', branchContext: 'feat/swarm-a', status: 'stale', staleReason: 'Updated' },
+    );
+    writeState(st, paths.statePath);
+
+    let groupedTxt = '';
+    assert.equal(await runCli(['status', '--state', paths.statePath, '--config', paths.userConfigPath], { stdout: (s) => { groupedTxt += s; }, stderr: () => {}, env: { GEMINI_NO_KEYRING: '1' }, notify: false }), 0);
+    assert.match(groupedTxt, /\[main\] \(1\)/);
+    assert.match(groupedTxt, /\[feat\/swarm-a\] \(1\)/);
+
+    let jsonOut = '';
+    assert.equal(await runCli(['status', '--branch', 'feat/swarm-a', '--json', '--state', paths.statePath, '--config', paths.userConfigPath], { stdout: (s) => { jsonOut += s; }, stderr: () => {}, env: { GEMINI_NO_KEYRING: '1' }, notify: false }), 0);
+    const parsed = JSON.parse(jsonOut);
+    assert.equal(parsed.branchFilter, 'feat/swarm-a');
+    assert.deepEqual(parsed.activeProposals.map((p) => p.id), ['spec_br_feat1']);
+    assert.deepEqual(parsed.staleProposals.map((p) => p.id), ['spec_br_stale']);
+    assert.equal(parsed.counts.proposed, 1);
+
+    let txtOut = '';
+    assert.equal(await runCli(['status', '--branch=missing-branch', '--state', paths.statePath, '--config', paths.userConfigPath], { stdout: (s) => { txtOut += s; }, stderr: () => {}, env: { GEMINI_NO_KEYRING: '1' }, notify: false }), 0);
+    assert.match(txtOut, /No active proposals for branch "missing-branch"/);
+
+    let errTxt = '';
+    assert.equal(await runCli(['status', '--branch', '--state', paths.statePath, '--config', paths.userConfigPath], { stdout: () => {}, stderr: (s) => { errTxt += s; }, env: { GEMINI_NO_KEYRING: '1' }, notify: false }), 1);
+    assert.match(errTxt, /Missing value for --branch/);
   } finally {
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
