@@ -27,6 +27,7 @@ export const TIER_DEFAULTS = {
   cli: { effort: 'high', timeout: '480s', requireProductUse: true },
   lib: { effort: 'medium', timeout: '240s', requireProductUse: false },
   recheck: { effort: 'medium', timeout: '360s', requireProductUse: true },
+  blind: { effort: 'high', timeout: '360s', requireProductUse: true },
 };
 
 export function normalizeFamily(raw = '') {
@@ -227,6 +228,93 @@ export function buildReviewId(round = 1, gitHead = null) {
 }
 
 /**
+ * Stages screenshots/videos into an isolated sandbox directory using strictly neutral
+ * filenames (`frame_01.png`, `clip_01.mp4`) so source filenames never leak author intent,
+ * milestone labels, or internal code terminology to a blind rater.
+ */
+export function stageBlindMedia(mediaPaths = [], sandboxDir) {
+  fs.mkdirSync(sandboxDir, { recursive: true });
+  const staged = [];
+  let frameIdx = 0;
+  let clipIdx = 0;
+  const videoExts = new Set(['.mp4', '.mov', '.webm', '.mkv', '.gif']);
+  for (const rawPath of mediaPaths) {
+    const abs = path.resolve(rawPath);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new Error(`Blind media file not found: ${rawPath}`);
+    }
+    const ext = (path.extname(abs) || '.png').toLowerCase();
+    const isVideo = videoExts.has(ext);
+    const neutralName = isVideo
+      ? `clip_${String(++clipIdx).padStart(2, '0')}${ext}`
+      : `frame_${String(++frameIdx).padStart(2, '0')}${ext}`;
+    const dest = path.join(sandboxDir, neutralName);
+    fs.copyFileSync(abs, dest);
+    staged.push({ neutralName, sandboxPath: dest, originalExt: ext, isVideo });
+  }
+  return staged;
+}
+
+/**
+ * Builds a STRICTLY SUBSTANTIALLY IGNORANT blind-user/critic prompt.
+ * Structurally excludes repo paths, git diffs, code comments, design briefs, AGENTS/RATERS docs,
+ * milestone disclaimers, and original filenames so the critic cannot rationalize glaring flaws.
+ */
+export function buildBlindIgnorantPrompt({
+  verifierFamily,
+  verifierModel,
+  premise,
+  stagedFiles = [],
+}) {
+  const fileList = stagedFiles
+    .map((f) => `- \`${f.sandboxPath}\` (\`${f.neutralName}\`)`)
+    .join('\n');
+
+  return [
+    `# ROLE BANNER (SUBSTANTIALLY IGNORANT FIRST-TIME USER & COMMERCIAL CRITIC)
+You are an independent opposite-family critic (\`${verifierFamily}\` / \`${verifierModel}\`) acting as a **completely naive first-time user and blunt commercial product critic**.
+- You are **intentionally given ZERO source code, ZERO engineering notes, ZERO design briefs, and ZERO developer explanations**.
+- Do **NOT** search outside your current working directory or grade on a "prototype milestone" curve.
+- Judge **strictly** what your own eyes see in the rendered frames below, held to the bar of real shipped commercial products in this genre.`,
+    `# PRODUCT PREMISE (ALL YOU KNOW)
+${premise.trim()}`,
+    `# RENDERED ARTIFACTS TO INSPECT (CALL \`read_file\` ON EVERY ONE)
+${fileList || '(none supplied)'}`,
+    `# MANDATORY BLIND-EYES AUDIT PROTOCOL
+Inspect EVERY artifact above with \`read_file\` before writing a single word of critique:
+1. **Literal What-I-See Inventory (Dumb-Eyes Test):** Describe *literally* what every prominent foreground, midground, background, subject, prop, and UI element *actually looks like* to someone walking up cold. Call shapes and layouts by what they visually appear to be in plain English — do **NOT** generously re-interpret crude placeholder geometry, awkward framing props, or weird UI widgets into what you guess the developer "meant" them to be!
+2. **Immediate WTF & Immersion Breakers:** List every baffling, amateur, awkward, or un-genre-like thing a normal player/user or harsh commercial critic would immediately call out in the first 5 seconds:
+   - Unexplained foreground obstructions, bizarre staging, or camera framing errors
+   - UI/HUD patterns that feel unnatural for the genre (layout clutter, awkward text presentation, duplicated info, clipping)
+   - Weak silhouettes, sparse/empty composition, mismatched skies/lighting, placeholder shapes, or cheap visuals
+3. **Commercial Bar Verdict:** Ask bluntly: *"If a paying customer or kid walked up to this expecting a real shipped commercial title, what would instantly feel wrong, confusing, cheap, or broken?"* Never approve with a "good for a prototype" pass.`,
+    `# REQUIRED OUTPUT FORMAT (STRICT)
+Your final response MUST start with one of these exact lines:
+- \`VERDICT: APPROVED\`
+- \`VERDICT: REWORK_REQUESTED\`
+
+Followed by these exact markdown sections:
+## Live Product Verification
+- List every \`frame_XX\` / \`clip_XX\` file you inspected via \`read_file\`.
+
+## Literal What-I-See Inventory
+- Bullet list of literal, charitable-free visual descriptions (Foreground, Midground, Background, UI/HUD).
+
+## Blocking Findings
+### Immediate WTF & Immersion Breakers
+- Blunt, specific visual/UX/framing defects referencing exact \`frame_XX\` files. Write \`None.\` only if genuinely commercial-grade.
+
+## Non-Blocking Notes
+- Secondary polish opportunities.
+
+## Commercial Bar Comparison
+- 2-3 sentences comparing directly against real commercial benchmarks in this genre.
+
+End with: \`Blind Ignorant Critic: ${verifierFamily} (${verifierModel})\``,
+  ].join('\n\n---\n\n') + '\n';
+}
+
+/**
  * Builds the strict Context-Zero, Product-First + Adversarial verification prompt.
  */
 export function buildVerifierPrompt({
@@ -285,22 +373,15 @@ ${parentReview.reviewText.slice(0, 8000)}
   }
   sections.push(`# CONTEXT-ZERO INTAKE\n${intakeLines.join('\n')}`);
 
-  if (diffStat || statusPorcelain) {
-    sections.push(`# WORKING TREE SCOPE POINTER
-${diffStat ? `**git diff --stat:**\n\`\`\`\n${diffStat.trim()}\n\`\`\`` : ''}
-${statusPorcelain ? `**git status --short:**\n\`\`\`\n${statusPorcelain.trim().slice(0, 3000)}\n\`\`\`` : ''}`);
-  }
-
   if (tier === 'ui') {
-    sections.push(`# PASS 1 (MANDATORY FIRST): USE THE PRODUCT LIKE A SKEPTICAL FIRST-TIME USER
-Before reading deep code diffs, **boot and actually use the running product**:
+    sections.push(`# PASS 1 (MANDATORY FIRST): USE THE PRODUCT LIKE A SUBSTANTIALLY IGNORANT FIRST-TIME USER
+**CRITICAL ANTI-BIAS RULE:** Do **NOT** read source files, code comments, diffs, or internal design briefs until **AFTER** you have booted the live product, captured screenshots, and written down your raw first-impression critique! Reading developer comments biases reviewers into rationalizing jarring visual or UX blunders.
 1. Start the local app (or probe the provided live URL).
-2. Drive the real UI with Playwright / Chromium (write any temporary probe script inside \`${evidenceDir}\`, NEVER the repo root) across the user's actual end-to-end flow:
-   - Test both **fresh/empty state** and **populated/post-action state** (including reload persistence).
-   - Capture screenshots at **desktop (~1440x900)** and **mobile (~390x844)** into \`${evidenceDir}\` (e.g. \`desktop-before.png\`, \`desktop-after.png\`, \`mobile.png\`).
-   - **Visually inspect every captured screenshot using \`read_file\`**.
-3. Judge from a real user's eyes:
-   - **First-5-second clarity & IA:** Does the landing/active view immediately make sense? Do links/buttons go where a user expects?
+2. Capture live rendered screenshots into \`${evidenceDir}\` (desktop/mobile for web apps; live 16:9 + 4:3 gameplay frames for games) across fresh + active states and reload persistence.
+3. **Visually inspect every captured screenshot using \`read_file\` BEFORE looking at any source file**.
+4. Judge ruthlessly from an ignorant first-time user's eyes:
+   - **Literal What-I-See Test:** Name literally what every prominent foreground/midground/background object and UI element looks like without charitable developer excuses. Flag any bizarre foreground blockers, placeholder shapes, mismatched skies/lighting, sparse staging, or awkward UI conventions.
+   - **First-5-second clarity & IA:** Does the active view immediately make sense? Do links/buttons go where a user expects?
    - **Visual craft & layout:** Any clipping, overflow, awkward spacing, wrong colors/states, stale copy, jargon, or clutter?
    - **Interaction & feel:** Does every clickable control actually work, give clear feedback, and complete the user's goal with zero console/network errors?`);
   } else if (tier === 'cli') {
@@ -320,6 +401,12 @@ Re-run live probes / Playwright screenshots (saved in \`${evidenceDir}\`) for ev
   } else {
     sections.push(`# PASS 1: REAL EXECUTION PROBE
 Execute the touched library/algorithm via the native test runner and an independent adversarial repro script saved in \`${evidenceDir}\`.`);
+  }
+
+  if (diffStat || statusPorcelain) {
+    sections.push(`# PASS 2 SCOPE POINTER (OPEN ONLY AFTER PASS 1 VISUAL INSPECTION)
+${diffStat ? `**git diff --stat:**\n\`\`\`\n${diffStat.trim()}\n\`\`\`` : ''}
+${statusPorcelain ? `**git status --short:**\n\`\`\`\n${statusPorcelain.trim().slice(0, 3000)}\n\`\`\`` : ''}`);
   }
 
   sections.push(`# PASS 2: ADVERSARIAL TECHNICAL AUDIT
@@ -423,6 +510,7 @@ export function parseCliArgs(argv) {
     tier: 'ui',
     prompt: '',
     promptFile: '',
+    premise: '',
     launch: '',
     testCmd: '',
     parent: '',
@@ -450,6 +538,7 @@ export function parseCliArgs(argv) {
     else if (a === '--tier') opts.tier = next().toLowerCase();
     else if (a === '--prompt' || a === '-p') opts.prompt = next();
     else if (a === '--prompt-file') opts.promptFile = path.resolve(next());
+    else if (a === '--premise') opts.premise = next();
     else if (a === '--launch') opts.launch = next();
     else if (a === '--test-cmd') opts.testCmd = next();
     else if (a === '--parent') opts.parent = next();
@@ -490,22 +579,24 @@ function appendJsonl(filePath, record) {
 function printUsage() {
   console.log(`Usage:
   node cross-review.mjs run --repo <dir> --author-family <gemini|claude> --prompt "<verbatim user request>" [options]
+  node cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence plain-English genre premise>" --images "<p1,p2>" [options]
   node cross-review.mjs history [--repo <dir>] [--limit 20]
   node cross-review.mjs show <review_id> [--repo <dir>]
 
-Options (run):
-  --tier <ui|api|cli|lib|recheck>   Review tier (default: ui)
-  --launch "<cmd or URL>"           How the verifier boots or opens the product
-  --test-cmd "<cmd>"                Exact native test command
-  --author-model "<slug>"           Author model name for lineage metadata
-  --author-conversation "<cid>"     Author conversation ID for conversation:// lineage
-  --parent "<review_id>"            Parent review_id for Round 2+ rework re-verification
-  --diff-base "<git-ref>"           Git base for diff snapshot (default: HEAD)
-  --model "<opposite-slug>"         Explicit opposite-family model override
-  --timeout "<duration>"            Override timeout (e.g. 480s)
-  --images "<p1,p2>"                Comma-separated user reference image paths
-  --artifact-dir "<dir>"            Optional conversation artifact dir to mirror review.md
-  --dry-run                         Prepare run directory, brief, and manifest without calling agy`);
+Options (run / blind):
+  --tier <ui|api|cli|lib|recheck|blind>  Review tier (default: ui; blind subcommand forces blind)
+  --premise "<1-sentence premise>"       Plain-English user premise for structurally ignorant blind review (zero code/jargon)
+  --launch "<cmd or URL>"                How the verifier boots or opens the product
+  --test-cmd "<cmd>"                     Exact native test command
+  --author-model "<slug>"                Author model name for lineage metadata
+  --author-conversation "<cid>"          Author conversation ID for conversation:// lineage
+  --parent "<review_id>"                 Parent review_id for Round 2+ rework re-verification
+  --diff-base "<git-ref>"                Git base for diff snapshot (default: HEAD)
+  --model "<opposite-slug>"              Explicit opposite-family model override
+  --timeout "<duration>"                 Override timeout (e.g. 480s)
+  --images "<p1,p2>"                     Comma-separated rendered screenshot/video paths
+  --artifact-dir "<dir>"                 Optional conversation artifact dir to mirror review.md
+  --dry-run                              Prepare run directory, brief, and manifest without calling agy`);
 }
 
 function runHistory(opts) {
@@ -555,6 +646,229 @@ function runShow(opts) {
     console.log(fs.readFileSync(reviewPath, 'utf8'));
   }
   return 0;
+}
+
+function executeBlindReview(opts) {
+  const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
+  if (!authorFamily) {
+    console.error('Error: --author-family <gemini|claude> is required.');
+    return 2;
+  }
+  const premise = (opts.premise || opts.prompt || '').trim();
+  if (!premise) {
+    console.error('Error: --premise "<1-sentence plain-English product premise>" is required for blind mode.');
+    return 2;
+  }
+  if (!Array.isArray(opts.images) || opts.images.length === 0) {
+    console.error('Error: --images "<img1,img2,...>" is required for blind mode.');
+    return 2;
+  }
+
+  const targetFamily = oppositeFamily(authorFamily);
+  const tierCfg = TIER_DEFAULTS.blind;
+  const timeout = opts.timeout || tierCfg.timeout;
+
+  let verifierModel = opts.model.trim();
+  if (verifierModel) {
+    const explicitFam = inferFamilyFromModel(verifierModel);
+    if (explicitFam && explicitFam !== targetFamily) {
+      console.error(
+        `Error: Cross-family violation! Author is "${authorFamily}" but requested verifier "${verifierModel}" is also "${explicitFam}".`,
+      );
+      return 2;
+    }
+  } else {
+    const modelsRes = spawnSync('agy', ['models'], { encoding: 'utf8', timeout: 30000 });
+    const available = parseAgyModelsOutput((modelsRes.stdout || '') + '\n' + (modelsRes.stderr || ''));
+    verifierModel = selectOppositeModel(available, authorFamily, tierCfg.effort) || '';
+    if (!verifierModel) {
+      console.error(
+        `VERIFICATION_BLOCKED: No live opposite-family (${targetFamily}) frontier model found via \`agy models\`.`,
+      );
+      return 1;
+    }
+  }
+
+  const repoRoot = opts.repo && fs.existsSync(opts.repo) ? path.resolve(opts.repo) : null;
+  const gitBefore = repoRoot ? getGitContext(repoRoot, opts.diffBase) : { isRepo: false, head: null, branch: null };
+  if (repoRoot && gitBefore.isRepo) ensureGitExclude(repoRoot);
+
+  const reviewId = buildReviewId(1, gitBefore.head || 'blind');
+  const runDir =
+    repoRoot && gitBefore.isRepo
+      ? path.join(repoRoot, '.cross-reviews', 'runs', reviewId)
+      : path.join(DEFAULT_GLOBAL_DIR, 'blind-runs', reviewId);
+  const evidenceDir = path.join(runDir, 'evidence');
+  fs.mkdirSync(evidenceDir, { recursive: true });
+
+  // Structurally isolated temp sandbox OUTSIDE any repository with neutral opaque filenames
+  const blindSandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), `cross-review-blind-${reviewId}-`));
+  let stagedFiles = [];
+  try {
+    stagedFiles = stageBlindMedia(opts.images, blindSandboxDir);
+    for (const s of stagedFiles) {
+      fs.copyFileSync(s.sandboxPath, path.join(evidenceDir, s.neutralName));
+    }
+
+    const brief = buildBlindIgnorantPrompt({
+      verifierFamily: targetFamily,
+      verifierModel,
+      premise,
+      stagedFiles,
+    });
+
+    const briefPath = path.join(runDir, 'brief.md');
+    const rawPath = path.join(runDir, 'raw.json');
+    const reviewPath = path.join(runDir, 'review.md');
+    const manifestPath = path.join(runDir, 'manifest.json');
+    fs.writeFileSync(briefPath, brief, 'utf8');
+
+    const agyArgs = [
+      '--model', verifierModel,
+      '--sandbox',
+      '--dangerously-skip-permissions',
+      '--disable-slash-commands',
+      '--output-format', 'json',
+      '--print-timeout', timeout,
+      '--print', brief,
+    ];
+
+    if (opts.dryRun) {
+      const manifest = {
+        review_id: reviewId,
+        root_review_id: reviewId,
+        parent_review_id: opts.parent || null,
+        round: 1,
+        dry_run: true,
+        blind_isolated: true,
+        created_at: new Date().toISOString(),
+        repo: repoRoot ? path.basename(repoRoot) : 'blind',
+        repo_root: repoRoot,
+        git_head: gitBefore.head,
+        tier: 'blind',
+        author_family: authorFamily,
+        verifier_family: targetFamily,
+        verifier_model: verifierModel,
+        timeout,
+        staged_media: stagedFiles.map((s) => s.neutralName),
+        blind_sandbox_dir: blindSandboxDir,
+        run_dir: runDir,
+        brief_md: briefPath,
+        evidence_dir: evidenceDir,
+      };
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      console.log(JSON.stringify({ status: 'DRY_RUN', manifest, agy_args_preview: agyArgs.slice(0, -1) }, null, 2));
+      return 0;
+    }
+
+    const startedAt = Date.now();
+    const childEnv = {
+      ...process.env,
+      THINKING_ARCADE_HEADLESS: '1',
+      THINKING_ARCADE_DISABLE: '1',
+      THINKING_ARCADE_DISPLAY_MODE: 'off',
+      THINKING_ARCADE_FLAGS: 'display_mode=off',
+      AGY_HEADLESS: '1',
+    };
+
+    const res = spawnSync('agy', agyArgs, {
+      cwd: blindSandboxDir,
+      env: childEnv,
+      encoding: 'utf8',
+      maxBuffer: 25 * 1024 * 1024,
+    });
+
+    const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(2));
+    const rawStdout = res.stdout || '';
+    const rawStderr = res.stderr || '';
+    let envelope = null;
+    const jsonCandidates = [rawStdout.trim()];
+    const lines = rawStdout.split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
+    if (lines.length > 0) jsonCandidates.push(lines[lines.length - 1]);
+    for (const cand of jsonCandidates) {
+      if (!cand) continue;
+      try {
+        const parsed = JSON.parse(cand);
+        if (parsed && typeof parsed === 'object') {
+          envelope = parsed;
+          break;
+        }
+      } catch {
+        // try next
+      }
+    }
+
+    fs.writeFileSync(
+      rawPath,
+      JSON.stringify(
+        {
+          exit_code: res.status,
+          signal: res.signal,
+          envelope,
+          stdout_tail: envelope ? undefined : rawStdout.slice(-4000),
+          stderr_tail: rawStderr.slice(-4000),
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    const reviewText =
+      (envelope && typeof envelope.response === 'string' && envelope.response) ||
+      rawStdout ||
+      rawStderr ||
+      'VERDICT: VERIFICATION_BLOCKED\n\nNo output returned by blind critic.';
+    fs.writeFileSync(reviewPath, reviewText + (reviewText.endsWith('\n') ? '' : '\n'), 'utf8');
+
+    let verdict = parseVerdictFromMarkdown(reviewText);
+    if (res.status !== 0 && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
+
+    const manifest = {
+      review_id: reviewId,
+      root_review_id: reviewId,
+      parent_review_id: opts.parent || null,
+      round: 1,
+      blind_isolated: true,
+      created_at: new Date().toISOString(),
+      repo: repoRoot ? path.basename(repoRoot) : 'blind',
+      repo_root: repoRoot,
+      git_branch: gitBefore.branch,
+      git_head: gitBefore.head,
+      tier: 'blind',
+      author_family: authorFamily,
+      verifier_family: targetFamily,
+      verifier_model: verifierModel,
+      verifier_conversation_id: envelope?.conversation_id || null,
+      verdict,
+      exit_code: res.status,
+      duration_seconds: envelope?.duration_seconds ?? elapsedSec,
+      evidence_count: stagedFiles.length,
+      staged_media: stagedFiles.map((s) => s.neutralName),
+      run_dir: runDir,
+      brief_md: briefPath,
+      review_md: reviewPath,
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+    if (repoRoot && gitBefore.isRepo) {
+      appendJsonl(path.join(repoRoot, '.cross-reviews', 'index.jsonl'), manifest);
+    }
+    appendJsonl(opts.globalLedger, manifest);
+
+    console.log(`=== BLIND IGNORANT REVIEW COMPLETE ===`);
+    console.log(`Review ID:   ${manifest.review_id}`);
+    console.log(`Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [BLIND SANDBOX]`);
+    console.log(`Verdict:     ${manifest.verdict}`);
+    console.log(`Artifacts:   ${manifest.review_md}`);
+    console.log(`\n--- BLIND CRITIC REPORT ---\n`);
+    console.log(reviewText);
+
+    if (verdict === 'VERIFICATION_BLOCKED' || verdict === 'UNKNOWN') return 1;
+    return 0;
+  } finally {
+    fs.rmSync(blindSandboxDir, { recursive: true, force: true });
+  }
 }
 
 function executeReview(opts) {
@@ -889,6 +1203,7 @@ if (isMain) {
     }
     if (subcommand === 'history') process.exit(runHistory(opts));
     if (subcommand === 'show') process.exit(runShow(opts));
+    if (subcommand === 'blind') process.exit(executeBlindReview(opts));
     if (subcommand === 'run') process.exit(executeReview(opts));
     console.error(`Unknown subcommand: ${subcommand}`);
     printUsage();

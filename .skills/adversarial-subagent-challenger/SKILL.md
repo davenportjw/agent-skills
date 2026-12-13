@@ -28,7 +28,8 @@ node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-revie
 ```
 
 - **Tiers (`--tier`):**
-  - `ui` (`480s`, `high`): Web UIs, games, design/IA changes — **Pass 1 live browser + desktop/mobile screenshots mandatory**.
+  - `blind` (`360s`, `high`, via `cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence premise>" --images "<p1,p2>"`): **Substantially Ignorant First-Look Critic** — runs inside an isolated temp `--sandbox` outside the repo with opaque neutral filenames (`frame_01.png`, `clip_01.mp4`), **ZERO** repo path, **ZERO** `git diff`, **ZERO** `AGENTS.md`/`RATERS.md`/`RATER_BRIEF.md`, and **ZERO** author excuses. Forces a *Literal What-I-See Inventory* + *Immediate WTF & Immersion Breakers* critique before any developer rationalization can contaminate judgment. Use this on visual/game/UI milestones before or alongside `--tier ui`!
+  - `ui` (`480s`, `high`): Web UIs, games, design/IA changes — **Pass 1 live browser/app screenshots mandatory BEFORE opening source code or diffs**.
   - `api` (`480s`, `high`): Backend services, auth, infra — **Pass 1 live server + HTTP/auth probes mandatory**.
   - `cli` (`480s`, `high`): CLIs, plugins, skills, quickstarts — **Pass 1 verbatim command execution mandatory**.
   - `lib` (`240s`, `medium`): Pure libraries/algorithms — independent execution/repro script + boundary audit.

@@ -12,6 +12,8 @@ import {
   detectRepoMutations,
   buildReviewId,
   buildVerifierPrompt,
+  stageBlindMedia,
+  buildBlindIgnorantPrompt,
   parseVerdictFromMarkdown,
   checkProductProof,
 } from './cross-review.mjs';
@@ -262,6 +264,71 @@ test('CLI dry-run creates run dir, brief, manifest, and refuses same-family over
     // Git status remains completely clean
     const status = execFileSync('git', ['-C', tmp, 'status', '--porcelain'], { encoding: 'utf8' });
     assert.equal(status.trim(), '');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('blind ignorant mode stages opaque neutral filenames, leaks zero repo/diff/doc info, and runs sandboxed dry-run', () => {
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-blind-'));
+  const sandbox = path.join(tmp, 'sbx');
+  try {
+    const fakeShot = path.join(tmp, 'phase2a_brass_wind_rail_prototype.png');
+    const fakeClip = path.join(tmp, 'milestone1_smoke_capture.mp4');
+    fs.writeFileSync(fakeShot, 'PNGDATA');
+    fs.writeFileSync(fakeClip, 'MP4DATA');
+
+    const staged = stageBlindMedia([fakeShot, fakeClip], sandbox);
+    assert.equal(staged.length, 2);
+    assert.equal(staged[0].neutralName, 'frame_01.png');
+    assert.equal(staged[1].neutralName, 'clip_01.mp4');
+    assert.ok(fs.existsSync(staged[0].sandboxPath));
+
+    const prompt = buildBlindIgnorantPrompt({
+      verifierFamily: 'claude',
+      verifierModel: 'claude-opus-5-5-high',
+      premise: 'A cel-shaded sky-island arcade shooter for a big projector bay.',
+      stagedFiles: staged,
+    });
+    assert.match(prompt, /Literal What-I-See Inventory/i);
+    assert.match(prompt, /Immediate WTF & Immersion Breakers/i);
+    assert.match(prompt, /frame_01\.png/);
+    assert.match(prompt, /clip_01\.mp4/);
+    // Must NEVER leak source filenames, repo paths, git diffs, or internal docs
+    assert.ok(!prompt.includes('phase2a_brass_wind_rail_prototype'));
+    assert.ok(!prompt.includes('milestone1_smoke_capture'));
+    assert.ok(!prompt.includes('AGENTS.md'));
+    assert.ok(!prompt.includes('RATER_BRIEF.md'));
+    assert.ok(!prompt.includes('git diff'));
+
+    // Dry-run via CLI subcommand `blind` enforces --sandbox and blind_isolated manifest
+    const repoTmp = path.join(tmp, 'repo');
+    fs.mkdirSync(repoTmp);
+    execFileSync('git', ['init', '-q', repoTmp]);
+    const out = execFileSync(
+      'node',
+      [
+        script,
+        'blind',
+        '--repo', repoTmp,
+        '--author-family', 'gemini',
+        '--model', 'claude-opus-5-5-high',
+        '--premise', 'A cel-shaded sky-island arcade shooter.',
+        '--images', `${fakeShot},${fakeClip}`,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.status, 'DRY_RUN');
+    assert.equal(parsed.manifest.tier, 'blind');
+    assert.equal(parsed.manifest.blind_isolated, true);
+    assert.deepEqual(parsed.manifest.staged_media, ['frame_01.png', 'clip_01.mp4']);
+    assert.ok(parsed.agy_args_preview.includes('--sandbox'));
+    const briefContent = fs.readFileSync(parsed.manifest.brief_md, 'utf8');
+    assert.ok(!briefContent.includes(repoTmp));
+    assert.ok(!briefContent.includes('phase2a_brass_wind_rail_prototype'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
