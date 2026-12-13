@@ -373,21 +373,62 @@ def parse_ast_cli(cmd):
     return hits
 
 
+# Built-in invoke_subagent types are excluded so custom roster names count as native swarm workers;
+# custom define_subagent names share the agent_name column and would also match this heuristic.
+NON_SWARM_SUBAGENTS = frozenset({"self", "research", "browser", "image-generator"})
+LIGHTWEIGHT_MODEL_RE = re.compile(r"(?:^|[-_./:])(?:flash|hydrogen|haiku|mini|nano)(?:$|[-_./:\d])", re.I)
+RTK_CMD_RE = re.compile(r"(?:^|[;&|\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*rtk(?!\s+bypass\b)\s+")
+LOG_PIPE_RE = re.compile(r"(?:>\s*[^\s;&|]+[\s\S]*?(?:[;&\n]\s*)(?:tail|head)\b|\|\s*(?:tail|head|tee)\b)")
+
+
+def is_swarm_worker_agent(agent_name):
+    norm = (agent_name or "").strip().lower()
+    return bool(norm) and norm not in NON_SWARM_SUBAGENTS
+
+
+def is_lightweight_model(model_name):
+    norm = (model_name or "").strip().lower()
+    return bool(norm) and bool(LIGHTWEIGHT_MODEL_RE.search(norm))
+
+
+def is_frontier_model(model_name):
+    norm = (model_name or "").strip().lower()
+    return bool(norm) and norm != "unknown" and not is_lightweight_model(norm)
+
+
+def is_compact_user_input(rec):
+    if not isinstance(rec, dict) or rec.get("type") != "USER_INPUT":
+        return False
+    content = str(rec.get("content") or "")
+    m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.S)
+    body = (m.group(1) if m else content).strip()
+    return bool(re.match(r"^/compact(?:\s|$)", body, re.I))
+
+
+def is_rtk_or_log_piped(cmd):
+    if not cmd:
+        return False
+    return bool(RTK_CMD_RE.search(cmd) or LOG_PIPE_RE.search(cmd))
+
+
 def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
     r = {
         "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0,
+        "planner_turns": 0, "planner_turns_gt200k": 0,
         "cost_usd": 0.0, "unpriced_turns": 0,
         "turns_gt200k": 0, "cache_busts": 0, "cache_bust_fresh": 0,
         "swarm_poll_turns": 0, "swarm_poll_in": 0,
-        "flash_turns": 0, "models": Counter(), "model_usage": {},
+        "flash_turns": 0, "frontier_turns": 0, "lightweight_turns": 0,
+        "models": Counter(), "model_usage": {},
         "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_subcmds": Counter(),
         "ast_errs": 0, "hook_kills": 0,
         "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0,
         "code_reads": 0, "code_edits": 0, "rereads": 0,
         "micro_loops": [], "file_reads": Counter(),
-        "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0,
+        "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0, "rtk_or_pipe_cmds": 0,
         "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
         "truncated_cmd": 0, "truncated_board": 0,
+        "auto_compacts": 0, "manual_compacts": 0,
         "last_in_window_utc": None,
     }
     if not os.path.exists(tx_path):
@@ -436,6 +477,13 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
         else:
             in_window = (start_utc is None or line_dt >= start_utc) and (end_utc is None or line_dt < end_utc)
 
+        if in_window and d.get("type") == "CHECKPOINT" and str(d.get("content") or "").startswith("# Resuming from a compaction"):
+            is_man = any(is_compact_user_input(lines[b]) for b in range(max(0, i - 4), i))
+            if is_man:
+                r["manual_compacts"] += 1
+            else:
+                r["auto_compacts"] += 1
+
         if "input_tokens" in d or "output_tokens" in d:
             try:
                 fi = max(0, int(d.get("input_tokens") or 0))
@@ -454,6 +502,10 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 r["turns"] += 1
                 if ctx >= 200_000:
                     r["turns_gt200k"] += 1
+                if d.get("type") != "CHECKPOINT":
+                    r["planner_turns"] += 1
+                    if ctx >= 200_000:
+                        r["planner_turns_gt200k"] += 1
                 mdl = sanitize_tsv(d.get("model") or "unknown") or "unknown"
                 r["models"][mdl] += 1
                 turn_cost, priced = estimate_turn_cost(mdl, fi, ci, ot)
@@ -472,6 +524,11 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 mu["cost_usd"] += turn_cost
                 if "flash" in mdl.lower():
                     r["flash_turns"] += 1
+                if d.get("type") != "CHECKPOINT":
+                    if is_lightweight_model(mdl):
+                        r["lightweight_turns"] += 1
+                    elif is_frontier_model(mdl):
+                        r["frontier_turns"] += 1
                 if prev_ctx >= 40_000 and fi >= 35_000 and ci < 0.3 * prev_ctx:
                     r["cache_busts"] += 1
                     r["cache_bust_fresh"] += fi
@@ -544,6 +601,8 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 if failed:
                     r["cmd_fails"] += 1
                 cmd = unquote(args.get("CommandLine", ""))
+                if is_rtk_or_log_piped(cmd):
+                    r["rtk_or_pipe_cmds"] += 1
                 hits = parse_ast_cli(cmd)
                 if hits:
                     for sub in hits:
@@ -635,6 +694,12 @@ def aggregate_window(sessions):
         "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0,
         "truncated_cmd": 0, "truncated_board": 0,
         "kids_code": 0, "kids_ast": 0, "cross_family_roots": 0,
+        "root_turns": 0, "root_turns_gt200k": 0, "root_auto_compacts": 0, "root_manual_compacts": 0,
+        "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0,
+        "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
+        "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
+        "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
+        "sw_mon_count": 0, "sw_mon_turns": 0, "sw_mon_known_turns": 0, "sw_mon_frontier_turns": 0, "sw_mon_cost_usd": 0.0,
         "ast_scores": [], "hot_files": Counter(), "by_ws": defaultdict(list),
         "by_model": {}, "by_ws_model": defaultdict(dict),
     }
@@ -655,8 +720,14 @@ def aggregate_window(sessions):
                   "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
                   "code_legacy", "read_scoped", "read_unscoped", "rereads", "micro_loops",
                   "edits", "edit_fails", "cmds", "cmd_fails",
-                  "truncated_cmd", "truncated_board", "kids_code", "kids_ast"):
-            w[k] += s[k]
+                  "truncated_cmd", "truncated_board", "kids_code", "kids_ast",
+                  "root_turns", "root_turns_gt200k", "root_auto_compacts", "root_manual_compacts",
+                  "sw_count", "sw_over_80_turns", "sw_turns", "sw_turns_gt200k",
+                  "sw_cost_usd", "sw_in", "sw_poll_turns", "sw_poll_in",
+                  "sw_cmds", "sw_rtk_or_pipe_cmds", "sw_truncated_cmd", "sw_code_legacy",
+                  "sw_reads", "sw_rereads", "sw_auto_compacts",
+                  "sw_mon_count", "sw_mon_turns", "sw_mon_known_turns", "sw_mon_frontier_turns", "sw_mon_cost_usd"):
+            w[k] += s.get(k, 0)
         w["hot_files"].update(s["file_reads"])
         _merge_model_usage(w["by_model"], s["model_usage"], add_session=True)
         _merge_model_usage(w["by_ws_model"][s["ws"]], s["model_usage"], add_session=True)
@@ -690,7 +761,24 @@ def aggregate_window(sessions):
     hook_pen = min(20.0, (100.0 * w["hook_kills"] / cmds) * 8.0)
     g_exec = round(max(0, min(100, 100 - edit_err_pct * 8.0 - cmd_err_pct * 2.5 - hook_pen))) if (w["edits"] or w["cmds"]) else None
 
-    dims = [x for x in (g_ast, g_prop, g_ctx, g_reads, g_hygiene, g_exec) if x is not None]
+    sw_gt200_pct = (100.0 * w["sw_turns_gt200k"] / w["sw_turns"]) if w["sw_turns"] else None
+    sw_over80_pct = (100.0 * w["sw_over_80_turns"] / w["sw_count"]) if w["sw_count"] else None
+    sw_trunc_rate = (100.0 * w["sw_truncated_cmd"] / w["sw_cmds"]) if w["sw_cmds"] else None
+    sw_mon_frontier_pct = (100.0 * w["sw_mon_frontier_turns"] / w["sw_mon_known_turns"]) if w["sw_mon_known_turns"] else None
+
+    if w["sw_count"] and w["sw_turns"]:
+        sw_ctx_pts = max(0.0, 100.0 - sw_gt200_pct * 1.8)
+        sw_len_pts = max(0.0, 100.0 - sw_over80_pct * 2.0)
+        sw_trunc_pts = max(0.0, 100.0 - (sw_trunc_rate or 0.0) * 8.0)
+        if sw_mon_frontier_pct is not None:
+            sw_mon_pts = max(0.0, 100.0 - sw_mon_frontier_pct)
+            g_swarm = round(max(0, min(100, 0.35 * sw_ctx_pts + 0.25 * sw_len_pts + 0.20 * sw_trunc_pts + 0.20 * sw_mon_pts)))
+        else:
+            g_swarm = round(max(0, min(100, 0.45 * sw_ctx_pts + 0.30 * sw_len_pts + 0.25 * sw_trunc_pts)))
+    else:
+        g_swarm = None
+
+    dims = [x for x in (g_ast, g_prop, g_ctx, g_reads, g_hygiene, g_swarm, g_exec) if x is not None]
     gpa = round(sum(dims) / len(dims)) if dims else None
 
     # Rate-normalized metrics dictionary (used for both weekly summary AND fix-quality attribution)
@@ -716,10 +804,22 @@ def aggregate_window(sessions):
         "cargo_path_errors_per_100_cmds": round(100.0 * w["cargo_path_errs"] / cmds, 2) if w["cmds"] else 0.0,
         "zsh_glob_errors_per_100_cmds": round(100.0 * w["zsh_glob_errs"] / cmds, 2) if w["cmds"] else 0.0,
         "est_cost_usd": round(w["cost_usd"], 2),
+        "root_turns_over_200k": round(100.0 * w["root_turns_gt200k"] / w["root_turns"], 2) if w["root_turns"] else 0.0,
+        "root_auto_compacts_per_10_roots": round(10.0 * w["root_auto_compacts"] / roots, 2) if w["roots"] else 0.0,
+        "swarm_worker_turns_over_200k": round(sw_gt200_pct, 2) if sw_gt200_pct is not None else None,
+        "swarm_worker_over_80_turns_pct": round(sw_over80_pct, 2) if sw_over80_pct is not None else None,
+        "swarm_worker_truncated_per_100_cmds": round(sw_trunc_rate, 2) if sw_trunc_rate is not None else None,
+        "swarm_worker_rtk_or_pipe_pct": round(100.0 * w["sw_rtk_or_pipe_cmds"] / w["sw_cmds"], 2) if w["sw_cmds"] else None,
+        "swarm_worker_legacy_per_100_cmds": round(100.0 * w["sw_code_legacy"] / w["sw_cmds"], 2) if w["sw_cmds"] else None,
+        "swarm_worker_reread_rate": round(100.0 * w["sw_rereads"] / w["sw_reads"], 2) if w["sw_reads"] else None,
+        "swarm_worker_cost_per_turn": round(w["sw_cost_usd"] / w["sw_turns"], 4) if w["sw_turns"] else None,
+        "swarm_worker_auto_compacts_per_10_workers": round(10.0 * w["sw_auto_compacts"] / w["sw_count"], 2) if w["sw_count"] else None,
+        "swarm_monitor_frontier_pct": round(sw_mon_frontier_pct, 2) if sw_mon_frontier_pct is not None else None,
+        "swarm_monitor_cost_usd": round(w["sw_mon_cost_usd"], 2),
     }
     w["grades"] = {
         "ast": g_ast, "prop": g_prop, "ctx": g_ctx,
-        "reads": g_reads, "hygiene": g_hygiene, "exec": g_exec, "overall": gpa,
+        "reads": g_reads, "hygiene": g_hygiene, "swarm": g_swarm, "exec": g_exec, "overall": gpa,
     }
     return w
 
@@ -734,10 +834,21 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
         return []
     meta = {}
     try:
-        for row in conn.execute(
-            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id FROM conversation_summaries"
-        ):
-            meta[row[0]] = {"id": row[0], "title": row[1], "preview": row[2], "lmt": row[3], "ws_raw": row[4], "parent": row[5]}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)")}
+        has_agent_name = "agent_name" in cols
+        sql = (
+            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, agent_name "
+            "FROM conversation_summaries"
+            if has_agent_name
+            else "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id "
+                 "FROM conversation_summaries"
+        )
+        for row in conn.execute(sql):
+            meta[row[0]] = {
+                "id": row[0], "title": row[1], "preview": row[2], "lmt": row[3],
+                "ws_raw": row[4], "parent": row[5],
+                "agent_name": (row[6] or "") if has_agent_name else "",
+            }
     except sqlite3.Error:
         return []
     finally:
@@ -790,22 +901,26 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             if max_lmt < start_utc:
                 continue
             direct = analyze_tx(tx_path, start_utc=start_utc, end_utc=end_utc, fallback_dt_utc=dt_utc)
-            kid_stats = [
-                analyze_tx(
+            kid_pairs = []
+            for k, k_utc in active_kid_entries:
+                ks = analyze_tx(
                     os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl"),
                     start_utc=start_utc,
                     end_utc=end_utc,
                     fallback_dt_utc=k_utc,
                 )
-                for k, k_utc in active_kid_entries
-            ]
-            kid_stats = [ks for ks in kid_stats if ks["in"] > 0 or ks["out"] > 0 or ks["turns"] > 0]
+                if ks["in"] > 0 or ks["out"] > 0 or ks["turns"] > 0:
+                    kid_pairs.append((k, ks))
         else:
             if not (start_dt <= dt_local < end_dt):
                 continue
             direct = analyze_tx(tx_path)
-            kid_stats = [analyze_tx(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl")) for k in all_kid_ids]
+            kid_pairs = [
+                (k, analyze_tx(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl")))
+                for k in all_kid_ids
+            ]
 
+        kid_stats = [ks for _, ks in kid_pairs]
         last_active_utc = direct["last_in_window_utc"]
         for ks in kid_stats:
             if ks["last_in_window_utc"] is not None and (last_active_utc is None or ks["last_in_window_utc"] > last_active_utc):
@@ -826,9 +941,16 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0, "code_reads": 0, "code_edits": 0,
             "rereads": 0, "micro_loops": 0, "edits": 0, "edit_fails": 0,
             "cmds": 0, "cmd_fails": 0, "truncated_cmd": 0, "truncated_board": 0,
+            "root_turns": direct["planner_turns"], "root_turns_gt200k": direct["planner_turns_gt200k"],
+            "root_auto_compacts": direct["auto_compacts"], "root_manual_compacts": direct["manual_compacts"],
+            "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0,
+            "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
+            "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
+            "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
+            "sw_mon_count": 0, "sw_mon_turns": 0, "sw_mon_known_turns": 0, "sw_mon_frontier_turns": 0, "sw_mon_cost_usd": 0.0,
             "ast_subcmds": Counter(), "models": Counter(), "model_usage": {}, "file_reads": Counter(),
         }
-        for idx_p, p in enumerate([direct] + kid_stats):
+        for idx_p, (src_cid, p) in enumerate([(cid, direct)] + kid_pairs):
             for k in ("in", "fresh", "cache", "out", "turns", "turns_gt200k",
                       "cost_usd", "unpriced_turns",
                       "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
@@ -850,6 +972,30 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
                     agg["kids_code"] += 1
                     if k_ast > 0:
                         agg["kids_ast"] += 1
+                k_agent = meta.get(src_cid, {}).get("agent_name", "")
+                if is_swarm_worker_agent(k_agent) and (p["in"] > 0 or p["out"] > 0 or p["turns"] > 0):
+                    agg["sw_count"] += 1
+                    if p["planner_turns"] > 80:
+                        agg["sw_over_80_turns"] += 1
+                    agg["sw_turns"] += p["planner_turns"]
+                    agg["sw_turns_gt200k"] += p["planner_turns_gt200k"]
+                    agg["sw_cost_usd"] += p["cost_usd"]
+                    agg["sw_in"] += p["in"]
+                    agg["sw_poll_turns"] += p["swarm_poll_turns"]
+                    agg["sw_poll_in"] += p["swarm_poll_in"]
+                    agg["sw_cmds"] += p["cmds"]
+                    agg["sw_rtk_or_pipe_cmds"] += p["rtk_or_pipe_cmds"]
+                    agg["sw_truncated_cmd"] += p["truncated_cmd"]
+                    agg["sw_code_legacy"] += p["code_legacy"]
+                    agg["sw_reads"] += p["read_scoped"] + p["read_unscoped"]
+                    agg["sw_rereads"] += p["rereads"]
+                    agg["sw_auto_compacts"] += p["auto_compacts"]
+                    if "monitor" in k_agent.lower():
+                        agg["sw_mon_count"] += 1
+                        agg["sw_mon_turns"] += p["planner_turns"]
+                        agg["sw_mon_known_turns"] += p["frontier_turns"] + p["lightweight_turns"]
+                        agg["sw_mon_frontier_turns"] += p["frontier_turns"]
+                        agg["sw_mon_cost_usd"] += p["cost_usd"]
 
         if agg["in"] == 0 and agg["out"] == 0:
             continue
@@ -1019,10 +1165,12 @@ def evaluate_change_lineage(now_local):
                 metric_notes.append(f"{mk}: {bv:.2f} -> {av:.2f} ({delta:+.2f})")
 
                 # Concrete weekly impact estimates
-                if mk.endswith("_per_100_cmds") and post_w["cmds"] > 0:
-                    delta_cmds = (bv - av) / 100.0 * post_w["cmds"]
-                    if abs(delta_cmds) >= 1:
-                        est_parts.append(f"{delta_cmds:+.0f} cmds saved")
+                if mk.endswith("_per_100_cmds"):
+                    cmd_denom = post_w["sw_cmds"] if mk.startswith("swarm_worker_") else post_w["cmds"]
+                    if cmd_denom > 0:
+                        delta_cmds = (bv - av) / 100.0 * cmd_denom
+                        if abs(delta_cmds) >= 1:
+                            est_parts.append(f"{delta_cmds:+.0f} cmds saved")
                 elif mk == "cache_bust_fresh_pct" and post_w["fresh"] > 0:
                     saved_tok = (bv - av) / 100.0 * post_w["fresh"]
                     if abs(saved_tok) >= 100_000:
@@ -1188,11 +1336,27 @@ def main():
             print(f"{name}\t{fmt_usd(a)}\t{fmt_usd(b)}\t{fmt_usd(a - b, signed=True)}")
         elif fmt == "pct":
             if a is None or b is None:
-                print(f"{name}\t{a if a is not None else 'N/A'}\t{b if b is not None else 'N/A'}\t—")
+                sa = f"{a:.1f}%" if a is not None else "N/A"
+                sb = f"{b:.1f}%" if b is not None else "N/A"
+                print(f"{name}\t{sa}\t{sb}\t—")
             else:
                 print(f"{name}\t{a:.1f}%\t{b:.1f}%\t{a-b:+.1f}pp")
         elif fmt == "rate":
-            print(f"{name}\t{a:.2f}\t{b:.2f}\t{a-b:+.2f}")
+            if a is None or b is None:
+                sa = f"{a:.2f}" if a is not None else "N/A"
+                sb = f"{b:.2f}" if b is not None else "N/A"
+                print(f"{name}\t{sa}\t{sb}\t—")
+            else:
+                print(f"{name}\t{a:.2f}\t{b:.2f}\t{a-b:+.2f}")
+        elif fmt == "usd4":
+            if a is None or b is None:
+                sa = f"${a:.4f}" if a is not None else "N/A"
+                sb = f"${b:.4f}" if b is not None else "N/A"
+                print(f"{name}\t{sa}\t{sb}\t—")
+            else:
+                diff = a - b
+                sign = "+" if diff >= 0 else "-"
+                print(f"{name}\t${a:.4f}\t${b:.4f}\t{sign}${abs(diff):.4f}")
         elif fmt == "score":
             sa = f"{a} ({letter_grade(a)})" if a is not None else "N/A"
             sb = f"{b} ({letter_grade(b)})" if b is not None else "N/A"
@@ -1228,6 +1392,23 @@ def main():
     row("cargo_path_errors", tw["cargo_path_errs"], pw["cargo_path_errs"])
     row("zsh_glob_errors", tw["zsh_glob_errs"], pw["zsh_glob_errs"])
     row("cross_family_reviewed_roots", tw["cross_family_roots"], pw["cross_family_roots"])
+    row("root_turns_over_200k", tm["root_turns_over_200k"], pm["root_turns_over_200k"], "pct")
+    row("root_auto_compacts_per_10_roots", tm["root_auto_compacts_per_10_roots"], pm["root_auto_compacts_per_10_roots"], "rate")
+
+    print("\n=== SWARM_WORKER_METRICS ===")
+    print("metric\tthis_week\tprior_week\tdelta")
+    row("swarm_workers", tw["sw_count"], pw["sw_count"])
+    row("swarm_worker_est_cost_usd", tw["sw_cost_usd"], pw["sw_cost_usd"], "usd")
+    row("swarm_worker_cost_per_turn", tm["swarm_worker_cost_per_turn"], pm["swarm_worker_cost_per_turn"], "usd4")
+    row("swarm_worker_turns_over_200k", tm["swarm_worker_turns_over_200k"], pm["swarm_worker_turns_over_200k"], "pct")
+    row("swarm_worker_over_80_turns_pct", tm["swarm_worker_over_80_turns_pct"], pm["swarm_worker_over_80_turns_pct"], "pct")
+    row("swarm_worker_auto_compacts_per_10_workers", tm["swarm_worker_auto_compacts_per_10_workers"], pm["swarm_worker_auto_compacts_per_10_workers"], "rate")
+    row("swarm_worker_truncated_per_100_cmds", tm["swarm_worker_truncated_per_100_cmds"], pm["swarm_worker_truncated_per_100_cmds"], "rate")
+    row("swarm_worker_rtk_or_pipe_pct", tm["swarm_worker_rtk_or_pipe_pct"], pm["swarm_worker_rtk_or_pipe_pct"], "pct")
+    row("swarm_worker_legacy_per_100_cmds", tm["swarm_worker_legacy_per_100_cmds"], pm["swarm_worker_legacy_per_100_cmds"], "rate")
+    row("swarm_worker_reread_rate", tm["swarm_worker_reread_rate"], pm["swarm_worker_reread_rate"], "pct")
+    row("swarm_monitor_frontier_pct", tm["swarm_monitor_frontier_pct"], pm["swarm_monitor_frontier_pct"], "pct")
+    row("swarm_monitor_cost_usd", tw["sw_mon_cost_usd"], pw["sw_mon_cost_usd"], "usd")
 
     print("\n=== GRADING_REPORT ===")
     print("dimension\tthis_week\tprior_week\tdelta")
@@ -1238,6 +1419,7 @@ def main():
         ("ctx", "Context & Cache Hygiene"),
         ("reads", "File Read & Monolith Discipline"),
         ("hygiene", "Swarm & Log Quarantine Hygiene"),
+        ("swarm", "Swarm Worker Discipline"),
         ("exec", "Execution Cleanliness"),
     ]:
         row(label, tw["grades"][k], pw["grades"][k], "score")

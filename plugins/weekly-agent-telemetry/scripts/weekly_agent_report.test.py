@@ -495,6 +495,197 @@ class WeeklyAgentReportTests(unittest.TestCase):
         self.assertFalse(is_date_only)
         self.assertEqual(dt_z.astimezone(timezone.utc), datetime(2026, 12, 4, 0, 0, 0, tzinfo=timezone.utc))
 
+    def test_swarm_worker_and_root_compaction_metrics_and_lineage(self):
+        # Add optional agent_name column (matching real Antigravity DB schema)
+        self.conn.execute("ALTER TABLE conversation_summaries ADD COLUMN agent_name TEXT DEFAULT ''")
+        self.conn.commit()
+
+        def write_with_agent(cid, dt_utc, ws, lines, parent=None, agent_name="", title="Swarm test"):
+            self.conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, title, title, dt_utc.isoformat().replace("+00:00", "Z"), f'["file:///tmp/{ws}"]', parent, agent_name),
+            )
+            tx_dir = os.path.join(self.data_dir, "brain", cid, ".system_generated", "logs")
+            os.makedirs(tx_dir, exist_ok=True)
+            with open(os.path.join(tx_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                for obj in lines:
+                    f.write(json.dumps(obj) + "\n")
+
+        now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+        change_ts = now - timedelta(days=1)
+
+        # Pre-change: 3 swarm roots with root >200K + auto-compact, frontier monitor, bloated unpiped builder, and non-swarm 'self' child
+        for i in range(3):
+            t_pre = change_ts - timedelta(hours=12 + i)
+            write_with_agent(
+                f"sw-pre-root-{i}", t_pre, "game",
+                [
+                    {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 220000, "output_tokens": 500},
+                    {"type": "CHECKPOINT", "content": "# Resuming from a compaction\nsummary", "input_tokens": 2000, "cache_read_tokens": 500000, "output_tokens": 5000},
+                ],
+            )
+            write_with_agent(
+                f"sw-pre-mon-{i}", t_pre + timedelta(minutes=1), "game",
+                [
+                    {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 3000, "cache_read_tokens": 100000, "output_tokens": 200, "tool_calls": [{"name": "read_board", "args": {}}]},
+                ],
+                parent=f"sw-pre-root-{i}", agent_name="monitor",
+            )
+            builder_lines = [
+                {
+                    "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 5000, "cache_read_tokens": 210000, "output_tokens": 300,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "sed -n '1,80p' src/main.ts"}},
+                        {"name": "run_command", "args": {"CommandLine": "npx vitest run"}},
+                        {"name": "read_file", "args": {"Path": "/tmp/game/src/main.ts", "StartLine": 1, "EndLine": 100}},
+                        {"name": "read_file", "args": {"Path": "/tmp/game/src/main.ts", "StartLine": 1, "EndLine": 100}},
+                    ],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "The tool's output was truncated", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "code", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "code", "exit_code": 0},
+            ] + [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 215000, "output_tokens": 100}
+                for _ in range(85)
+            ]
+            write_with_agent(
+                f"sw-pre-bld-{i}", t_pre + timedelta(minutes=2), "game",
+                builder_lines,
+                parent=f"sw-pre-root-{i}", agent_name=f"builder-{i}",
+            )
+            # Non-swarm 'self' subagent must NOT be counted as a swarm worker
+            write_with_agent(
+                f"sw-pre-self-{i}", t_pre + timedelta(minutes=3), "game",
+                [{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 4000, "cache_read_tokens": 50000, "output_tokens": 100}],
+                parent=f"sw-pre-root-{i}", agent_name="self",
+            )
+
+        # Post-change: 3 swarm roots with manual /compact (no auto-compact), flash monitor, concise rtk-using builder under 100 turns
+        for i in range(3):
+            t_post = change_ts + timedelta(hours=i + 1)
+            write_with_agent(
+                f"sw-post-root-{i}", t_post, "game",
+                [
+                    {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 4000, "cache_read_tokens": 140000, "output_tokens": 400},
+                    {"type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"},
+                    # CHECKPOINT with >=200K pre-compaction tokens must NOT inflate root_turns_over_200k
+                    {"type": "CHECKPOINT", "content": "# Resuming from a compaction\nsummary", "input_tokens": 2000, "cache_read_tokens": 210000, "output_tokens": 4000},
+                ],
+            )
+            write_with_agent(
+                f"sw-post-mon-{i}", t_post + timedelta(minutes=1), "game",
+                [
+                    {"type": "PLANNER_RESPONSE", "model": "gemini-3.8-flash", "input_tokens": 2000, "cache_read_tokens": 30000, "output_tokens": 100, "tool_calls": [{"name": "read_board", "args": {}}]},
+                    {"type": "PLANNER_RESPONSE", "model": "unknown", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50},
+                ],
+                parent=f"sw-post-root-{i}", agent_name="monitor",
+            )
+            write_with_agent(
+                f"sw-post-bld-{i}", t_post + timedelta(minutes=2), "game",
+                [
+                    {
+                        "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                        "input_tokens": 4000, "cache_read_tokens": 80000, "output_tokens": 300,
+                        "tool_calls": [
+                            {"name": "run_command", "args": {"CommandLine": "rtk npx vitest run"}},
+                            {"name": "run_command", "args": {"CommandLine": "godot --headless > /tmp/w.log 2>&1; tail -n 60 /tmp/w.log"}},
+                            {"name": "read_file", "args": {"Path": "/tmp/game/src/main.ts", "StartLine": 1, "EndLine": 400}},
+                        ],
+                    },
+                    {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                    {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                    {"type": "TOOL_RESPONSE", "content": "code", "exit_code": 0},
+                ],
+                parent=f"sw-post-root-{i}", agent_name=f"builder-{i}",
+            )
+        self.conn.commit()
+
+        with open(self.ledger_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "change_id": "chg-swarm-test",
+                "timestamp": change_ts.isoformat().replace("+00:00", "Z"),
+                "category": "global_rules",
+                "title": "Swarm worker tiering and rtk briefs",
+                "min_post_sessions": 3,
+                "primary_metrics": [
+                    {"metric": "swarm_monitor_frontier_pct", "direction": "down", "min_effect": 10.0},
+                    {"metric": "swarm_worker_turns_over_200k", "direction": "down", "min_effect": 5.0},
+                    {"metric": "swarm_worker_over_80_turns_pct", "direction": "down", "min_effect": 5.0},
+                    {"metric": "swarm_worker_truncated_per_100_cmds", "direction": "down", "min_effect": 2.0},
+                    {"metric": "swarm_worker_rtk_or_pipe_pct", "direction": "up", "min_effect": 10.0},
+                    {"metric": "root_turns_over_200k", "direction": "down", "min_effect": 5.0},
+                    {"metric": "root_auto_compacts_per_10_roots", "direction": "down", "min_effect": 1.0},
+                ],
+                "guardrail_metrics": [
+                    {"metric": "cmd_error_rate", "direction": "down", "max_regression": 2.0},
+                ],
+            }) + "\n")
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        # Helper edge checks
+        self.assertTrue(mod.is_rtk_or_log_piped("rtk git diff"))
+        self.assertTrue(mod.is_rtk_or_log_piped("FOO=1 rtk npm test"))
+        self.assertTrue(mod.is_rtk_or_log_piped("cd /repo && rtk cargo test"))
+        self.assertTrue(mod.is_rtk_or_log_piped("pytest > /tmp/w.log 2>&1; tail -n 60 /tmp/w.log"))
+        self.assertTrue(mod.is_rtk_or_log_piped("npm test | tee /tmp/w.log"))
+        self.assertFalse(mod.is_rtk_or_log_piped("rtk bypass git status"))
+        self.assertFalse(mod.is_rtk_or_log_piped("echo hi > out.txt && cat README.head.md"))
+        self.assertFalse(mod.is_swarm_worker_agent("self"))
+        self.assertTrue(mod.is_swarm_worker_agent("monitor"))
+        self.assertTrue(mod.is_frontier_model("gemini-4-neon-high"))
+        self.assertFalse(mod.is_lightweight_model("gemini-4-neon-high"))
+        self.assertTrue(mod.is_lightweight_model("gemini-3.8-flash"))
+        self.assertTrue(mod.is_lightweight_model("gemini-4-hydrogen-low"))
+        self.assertTrue(mod.is_lightweight_model("gpt-4o-mini"))
+
+        pre_s = mod.build_sessions(change_ts - timedelta(days=2), change_ts, filter_turns=False)
+        post_s = mod.build_sessions(change_ts, now + timedelta(seconds=1), filter_turns=False)
+        pre_w = mod.aggregate_window(pre_s)
+        post_w = mod.aggregate_window(post_s)
+
+        # 'self' subagent excluded -> 6 swarm workers (3 monitors + 3 builders) in each window
+        self.assertEqual(pre_w["sw_count"], 6)
+        self.assertEqual(post_w["sw_count"], 6)
+        self.assertEqual(pre_w["metrics"]["swarm_monitor_frontier_pct"], 100.0)
+        self.assertEqual(post_w["metrics"]["swarm_monitor_frontier_pct"], 0.0)
+        self.assertEqual(pre_w["metrics"]["swarm_worker_rtk_or_pipe_pct"], 0.0)
+        self.assertEqual(post_w["metrics"]["swarm_worker_rtk_or_pipe_pct"], 100.0)
+        self.assertEqual(pre_w["metrics"]["swarm_worker_over_80_turns_pct"], 50.0)
+        self.assertEqual(post_w["metrics"]["swarm_worker_over_80_turns_pct"], 0.0)
+        self.assertEqual(pre_w["metrics"]["root_turns_over_200k"], 100.0)
+        self.assertEqual(post_w["metrics"]["root_turns_over_200k"], 0.0)
+        self.assertEqual(pre_w["root_auto_compacts"], 3)
+        self.assertEqual(post_w["root_manual_compacts"], 3)
+        self.assertEqual(pre_w["metrics"]["root_auto_compacts_per_10_roots"], 10.0)
+        self.assertEqual(post_w["metrics"]["root_auto_compacts_per_10_roots"], 0.0)
+        # Swarm Worker Discipline feeds GRADING_REPORT directly
+        self.assertIsNotNone(pre_w["grades"]["swarm"])
+        self.assertIsNotNone(post_w["grades"]["swarm"])
+        self.assertGreater(post_w["grades"]["swarm"], pre_w["grades"]["swarm"])
+
+        evals = mod.evaluate_change_lineage(now)
+        self.assertEqual(len(evals), 1)
+        self.assertEqual(evals[0]["verdict"], "BENEFIT")
+        # Impact estimate uses sw_cmds (6) instead of all cmds
+        self.assertIn("+3 cmds saved", evals[0]["impact_est"])
+
+        # Verify CLI emits SWARM_WORKER_METRICS table and Swarm Worker Discipline grade cleanly
+        env = os.environ.copy()
+        env["HOME"] = self.home_dir
+        env["AGY_DATA_DIR"] = self.data_dir
+        env["AGY_TELEMETRY_LEDGER"] = self.ledger_path
+        env["AGY_TELEMETRY_TZ"] = "UTC"
+        proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--since", change_ts.isoformat().replace("+00:00", "Z"), "--until", now.isoformat().replace("+00:00", "Z"), "--tz", "UTC"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("=== SWARM_WORKER_METRICS ===", proc.stdout)
+        self.assertIn("Swarm Worker Discipline\t", proc.stdout)
+        self.assertIn("swarm_monitor_frontier_pct\t0.0%\t100.0%\t-100.0pp", proc.stdout)
+        self.assertIn("swarm_worker_rtk_or_pipe_pct\t100.0%\t0.0%\t+100.0pp", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
