@@ -272,6 +272,42 @@ function resolveWorkspaceKey(rawWorkspace) {
   }
 }
 
+const DEFAULT_SPAWN_INFLIGHT_DEBOUNCE_MS = 90_000;
+
+function readSpawnInflightMap(statePath) {
+  if (!statePath) return {};
+  const raw = readJsonSafe(`${statePath}.spawn-inflight.json`);
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function isSpawnInflight(statePath, key, nowMs, debounceMs = 0) {
+  const ttl = Number(debounceMs);
+  if (!statePath || !key || !Number.isFinite(ttl) || ttl <= 0) return false;
+  const map = readSpawnInflightMap(statePath);
+  const ts = Number(map[key]);
+  return Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < ttl;
+}
+
+function markSpawnInflight(statePath, key, nowMs, debounceMs = 0) {
+  const ttl = Number(debounceMs);
+  if (!statePath || !key || !Number.isFinite(ttl) || ttl <= 0) return;
+  try {
+    const map = readSpawnInflightMap(statePath);
+    const next = {};
+    const pruneBefore = nowMs - Math.max(ttl * 2, 600_000);
+    for (const [k, v] of Object.entries(map)) {
+      if (Number.isFinite(Number(v)) && Number(v) >= pruneBefore) {
+        next[k] = Number(v);
+      }
+    }
+    next[key] = nowMs;
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(`${statePath}.spawn-inflight.json`, JSON.stringify(next), 'utf8');
+  } catch {
+    // best-effort debounce stamp
+  }
+}
+
 function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   const trigger = options.trigger || 'stop';
   if (trigger === 'active') {
@@ -279,10 +315,18 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   } else {
     if (!config.harvester?.autoScanOnStop) return false;
   }
-  const auth = resolveDecisionsAuth(config.decisions, env, options);
-  if (!auth.apiKey) return false;
   const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
   const wsKey = resolveWorkspaceKey(options.workspaceRoot);
+  if (
+    isSpawnInflight(
+      options.statePath,
+      `scan:${wsKey || '*'}`,
+      nowMs,
+      options.inflightDebounceMs,
+    )
+  ) {
+    return false;
+  }
   const wsMap = state.lastScanByWorkspace || {};
   const hasWsHistory = Object.keys(wsMap).length > 0;
   let lastIso = null;
@@ -305,6 +349,10 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
       return false;
     }
   }
+  // Check Keychain / Decisions auth ONLY after cooldown & in-flight checks pass,
+  // so high-frequency PreInvocation/Stop hooks never fork `security` on every turn.
+  const auth = resolveDecisionsAuth(config.decisions, env, options);
+  if (!auth.apiKey) return false;
   return true;
 }
 
@@ -330,11 +378,14 @@ function hasPendingValidityAuditItems(state, config) {
   return false;
 }
 
-function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, _options = {}) {
+function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options = {}) {
   if (config.harvester?.validityCheckEnabled === false) return false;
   const rawMin = Number(config.harvester?.validityCheckMinutes ?? 10);
   const intervalMin = Number.isFinite(rawMin) ? Math.max(0, Math.min(180, Math.round(rawMin))) : 10;
   if (intervalMin <= 0) return false;
+  if (isSpawnInflight(options.statePath, 'validity', nowMs, options.inflightDebounceMs)) {
+    return false;
+  }
   if (!hasPendingValidityAuditItems(state, config)) return false;
   const lastValidityMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;
   if (Number.isFinite(lastValidityMs) && lastValidityMs > 0 && nowMs - lastValidityMs < intervalMin * 60_000) {
@@ -533,6 +584,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     }
 
     const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
+    const inflightDebounceMs =
+      options.inflightDebounceMs !== undefined
+        ? Number(options.inflightDebounceMs)
+        : typeof options.spawnFn === 'function'
+          ? 0
+          : DEFAULT_SPAWN_INFLIGHT_DEBOUNCE_MS;
+    const scanInflightKey = `scan:${resolveWorkspaceKey(info.workspaceRoot) || '*'}`;
     let spawnedScan = false;
     let spawnedValidityCheck = false;
     if (
@@ -543,6 +601,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         trigger: 'active',
         readKeychainImpl: options.readKeychainImpl,
         workspaceRoot: info.workspaceRoot,
+        statePath,
+        inflightDebounceMs,
       })
     ) {
       const spawnFn = options.spawnFn || spawn;
@@ -559,6 +619,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         child?.on?.('error', () => {});
         child?.unref?.();
         spawnedScan = true;
+        markSpawnInflight(statePath, scanInflightKey, now.getTime(), inflightDebounceMs);
       } catch {
         spawnedScan = false;
       }
@@ -569,6 +630,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       options.allowSpawn !== false &&
       shouldSpawnBackgroundValidityCheck(nextState, config, env, now.getTime(), {
         readKeychainImpl: options.readKeychainImpl,
+        statePath,
+        inflightDebounceMs,
       })
     ) {
       const spawnFn = options.spawnFn || spawn;
@@ -584,6 +647,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         child?.on?.('error', () => {});
         child?.unref?.();
         spawnedValidityCheck = true;
+        markSpawnInflight(statePath, 'validity', now.getTime(), inflightDebounceMs);
       } catch {
         spawnedValidityCheck = false;
       }
@@ -662,6 +726,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     // authoritative timer govern ambient scans instead of spawning a duplicate CLI fallback
     // that would bypass the timer.
     const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
+    const inflightDebounceMs =
+      options.inflightDebounceMs !== undefined
+        ? Number(options.inflightDebounceMs)
+        : typeof options.spawnFn === 'function'
+          ? 0
+          : DEFAULT_SPAWN_INFLIGHT_DEBOUNCE_MS;
+    const scanInflightKey = `scan:${resolveWorkspaceKey(info.workspaceRoot) || '*'}`;
     let spawnedScan = false;
     let spawnedValidityCheck = false;
     if (
@@ -671,6 +742,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       shouldSpawnBackgroundScan(nextState, config, env, now.getTime(), {
         readKeychainImpl: options.readKeychainImpl,
         workspaceRoot: info.workspaceRoot,
+        statePath,
+        inflightDebounceMs,
       })
     ) {
       const spawnFn = options.spawnFn || spawn;
@@ -687,6 +760,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         child?.on?.('error', () => {});
         child?.unref?.();
         spawnedScan = true;
+        markSpawnInflight(statePath, scanInflightKey, now.getTime(), inflightDebounceMs);
       } catch {
         spawnedScan = false;
       }
@@ -697,6 +771,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       options.allowSpawn !== false &&
       shouldSpawnBackgroundValidityCheck(nextState, config, env, now.getTime(), {
         readKeychainImpl: options.readKeychainImpl,
+        statePath,
+        inflightDebounceMs,
       })
     ) {
       const spawnFn = options.spawnFn || spawn;
@@ -712,6 +788,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         child?.on?.('error', () => {});
         child?.unref?.();
         spawnedValidityCheck = true;
+        markSpawnInflight(statePath, 'validity', now.getTime(), inflightDebounceMs);
       } catch {
         spawnedValidityCheck = false;
       }

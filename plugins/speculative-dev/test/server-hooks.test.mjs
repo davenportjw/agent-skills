@@ -3845,3 +3845,114 @@ test('Sidecar UI auto-reload: uiHash injection, anti-cache headers, live disk-wa
     fs.rmSync(uiDir, { recursive: true, force: true });
   }
 });
+
+test('PreInvocation and Stop hooks skip Keychain reads during cooldown and debounce in-flight spawns', async () => {
+  const paths = makeTempPaths();
+  try {
+    const t0 = new Date('2026-12-14T20:00:00.000Z');
+    const st = readState(paths.statePath, t0);
+    st.lastScanAt = t0.toISOString();
+    st.lastScanByWorkspace = { '/tmp': t0.toISOString() };
+    st.lastValidityCheckAt = new Date(t0.getTime() - 20 * 60_000).toISOString();
+    st.proposals.push({
+      id: 'spec_kc_cool_1',
+      fingerprint: 'fp_kc_cool_1',
+      title: 'Verify cooldown skips keychain',
+      status: 'proposed',
+      repoName: 'tmp',
+      repoPath: '/tmp',
+    });
+    writeState(st, paths.statePath);
+
+    let keychainCalls = 0;
+    const spawned = [];
+
+    // 1. Within 15m scanCooldownMinutes: zero Keychain lookups across rapid PreInvocation & Stop calls
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await handleHookEvent(
+        i % 2 === 1 ? 'pre-invocation' : 'stop',
+        JSON.stringify({
+          conversationId: 'conv-kc-cool',
+          workspacePaths: ['/tmp'],
+          lastUserInput: 'Keep working',
+        }),
+        {
+          ...paths,
+          notify: false,
+          now: new Date(t0.getTime() + i * 3_000),
+          env: {},
+          inflightDebounceMs: 90_000,
+          readKeychainImpl: () => {
+            keychainCalls += 1;
+            return 'AIzaSyTestCooldownSecretKey123456';
+          },
+          spawnFn: (...args) => {
+            spawned.push(args);
+            return { on() {}, unref() {} };
+          },
+        },
+      );
+      assert.equal(res.spawnedScan, false);
+      // Validity check spawns once on i=1, then is suppressed by inflightDebounceMs on i=2..5
+      assert.equal(res.spawnedValidityCheck, i === 1);
+    }
+    assert.equal(keychainCalls, 0, 'Must never fork Keychain reads while inside scanCooldownMinutes');
+    assert.equal(spawned.length, 1, 'In-flight debounce must prevent duplicate validity-check spawns');
+
+    // 2. Once 16m elapsed: reads Keychain once, spawns scan once, and debounces concurrent turns during the 90s run window
+    const tDue = new Date(t0.getTime() + 16 * 60_000);
+    const due1 = await handleHookEvent(
+      'pre-invocation',
+      JSON.stringify({
+        conversationId: 'conv-kc-cool',
+        workspacePaths: ['/tmp'],
+        lastUserInput: 'Next milestone',
+      }),
+      {
+        ...paths,
+        notify: false,
+        now: tDue,
+        env: {},
+        inflightDebounceMs: 90_000,
+        readKeychainImpl: () => {
+          keychainCalls += 1;
+          return 'AIzaSyTestCooldownSecretKey123456';
+        },
+        spawnFn: (...args) => {
+          spawned.push(args);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(due1.spawnedScan, true);
+    assert.equal(keychainCalls, 1);
+
+    const due2 = await handleHookEvent(
+      'pre-invocation',
+      JSON.stringify({
+        conversationId: 'conv-kc-cool-2',
+        workspacePaths: ['/tmp'],
+        lastUserInput: 'Concurrent session turn 5s later',
+      }),
+      {
+        ...paths,
+        notify: false,
+        now: new Date(tDue.getTime() + 5_000),
+        env: {},
+        inflightDebounceMs: 90_000,
+        readKeychainImpl: () => {
+          keychainCalls += 1;
+          return 'AIzaSyTestCooldownSecretKey123456';
+        },
+        spawnFn: (...args) => {
+          spawned.push(args);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(due2.spawnedScan, false);
+    assert.equal(keychainCalls, 1, 'In-flight scan debounce must skip Keychain reads on concurrent sessions');
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
