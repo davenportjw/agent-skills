@@ -410,8 +410,44 @@ export class AstGraphDatabase {
     `);
         this.setMeta('fts_rowid_aligned', '1');
     }
+    /**
+     * Sub-millisecond O(1) drift check detecting mixed-version skew (e.g. a legacy hook or long-lived
+     * MCP process writing unaligned `INSERT INTO nodes_fts(id, ...)` rows while `fts_rowid_aligned='1'`).
+     */
+    isFtsRowidAlignedNow() {
+        if (this.getMeta('fts_rowid_aligned') !== '1')
+            return false;
+        try {
+            const nStats = this.db
+                .prepare('SELECT COUNT(*) AS c, COALESCE(MIN(rowid), 0) AS mn, COALESCE(MAX(rowid), 0) AS mx FROM nodes')
+                .get();
+            const fStats = this.db
+                .prepare('SELECT COUNT(*) AS c, COALESCE(MIN(id), 0) AS mn, COALESCE(MAX(id), 0) AS mx FROM nodes_fts_docsize')
+                .get();
+            if (Number(nStats.c) !== Number(fStats.c) ||
+                Number(nStats.mn) !== Number(fStats.mn) ||
+                Number(nStats.mx) !== Number(fStats.mx)) {
+                return false;
+            }
+            if (Number(nStats.c) > 0) {
+                const selNodeId = this.db.prepare('SELECT id FROM nodes WHERE rowid = ?');
+                const selFtsId = this.db.prepare('SELECT id FROM nodes_fts WHERE rowid = ?');
+                for (const probeRowid of new Set([Number(nStats.mn), Number(nStats.mx)])) {
+                    const nRow = selNodeId.get(probeRowid);
+                    const fRow = selFtsId.get(probeRowid);
+                    if (!nRow?.id || nRow.id !== fRow?.id) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
     ensureFtsRowidAligned() {
-        if (this.getMeta('fts_rowid_aligned') === '1')
+        if (this.isFtsRowidAlignedNow())
             return;
         if (this.dbPath !== ':memory:') {
             const owner = activeLockOwner(syncLockPath(this.dbPath));
@@ -430,7 +466,7 @@ export class AstGraphDatabase {
             throw err;
         }
         try {
-            if (this.getMeta('fts_rowid_aligned') !== '1') {
+            if (!this.isFtsRowidAlignedNow()) {
                 this.rebuildFtsAlignedInTx();
             }
             this.db.exec('COMMIT');
@@ -658,13 +694,24 @@ export class AstGraphDatabase {
             const delEdges = this.db.prepare('DELETE FROM edge_rows WHERE fid IN (SELECT fid FROM file_ids WHERE file_path = ?)');
             const delDiags = this.db.prepare('DELETE FROM diagnostics WHERE file_path = ?');
             const delFile = this.db.prepare('DELETE FROM files WHERE file_path = ?');
+            let ftsRebuildNeeded = false;
             for (const fp of toDelete) {
-                delFts.run(fp);
+                if (!ftsRebuildNeeded) {
+                    try {
+                        delFts.run(fp);
+                    }
+                    catch {
+                        ftsRebuildNeeded = true;
+                    }
+                }
                 delLabels.run(fp);
                 delNodes.run(fp);
                 delEdges.run(fp);
                 delDiags.run(fp);
                 delFile.run(fp);
+            }
+            if (ftsRebuildNeeded) {
+                this.rebuildFtsAlignedInTx();
             }
             // Also clean up any dangling edges whose src node was removed
             this.db.exec(`
@@ -687,6 +734,7 @@ export class AstGraphDatabase {
         const nowIso = new Date().toISOString();
         this.db.exec('BEGIN IMMEDIATE');
         try {
+            let ftsRebuildNeeded = false;
             if (clearExistingForFiles && batch.files.length > 0) {
                 const delFts = this.db.prepare('DELETE FROM nodes_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE file_path = ?)');
                 const delLabels = this.db.prepare('DELETE FROM node_labels WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?)');
@@ -695,7 +743,14 @@ export class AstGraphDatabase {
                 const delDiags = this.db.prepare('DELETE FROM diagnostics WHERE file_path = ?');
                 const delFile = this.db.prepare('DELETE FROM files WHERE file_path = ?');
                 for (const f of batch.files) {
-                    delFts.run(f.filePath);
+                    if (!ftsRebuildNeeded) {
+                        try {
+                            delFts.run(f.filePath);
+                        }
+                        catch {
+                            ftsRebuildNeeded = true;
+                        }
+                    }
                     delLabels.run(f.filePath);
                     delNodes.run(f.filePath);
                     delEdges.run(f.filePath);
@@ -729,8 +784,13 @@ export class AstGraphDatabase {
       `);
             for (const n of batch.nodes) {
                 const existingNode = selNodeRowid.get(n.id);
-                if (existingNode?.rowid !== undefined) {
-                    delFtsByRowid.run(Number(existingNode.rowid));
+                if (!ftsRebuildNeeded && existingNode?.rowid !== undefined) {
+                    try {
+                        delFtsByRowid.run(Number(existingNode.rowid));
+                    }
+                    catch {
+                        ftsRebuildNeeded = true;
+                    }
                 }
                 const insRes = insNode.run(n.id, n.kind, n.name, n.qualifiedName, n.packageName, n.filePath, n.language, n.startLine, n.startCol, n.endLine, n.endCol, n.signature, n.docstring, n.exported ? 1 : 0, n.complexity, JSON.stringify(n.properties ?? {}));
                 const nodeRowid = Number(insRes.lastInsertRowid);
@@ -738,7 +798,19 @@ export class AstGraphDatabase {
                 for (const label of n.labels) {
                     insLabel.run(n.id, label);
                 }
-                insFts.run(nodeRowid, n.id, n.name, n.qualifiedName, n.signature, n.docstring, n.packageName, n.filePath);
+                if (!ftsRebuildNeeded) {
+                    try {
+                        // Defensively clear any orphan mixed-version FTS entry occupying `nodeRowid` before inserting
+                        delFtsByRowid.run(nodeRowid);
+                        insFts.run(nodeRowid, n.id, n.name, n.qualifiedName, n.signature, n.docstring, n.packageName, n.filePath);
+                    }
+                    catch {
+                        ftsRebuildNeeded = true;
+                    }
+                }
+            }
+            if (ftsRebuildNeeded) {
+                this.rebuildFtsAlignedInTx();
             }
             if (batch.edges.length > 0) {
                 const symCache = new Map();

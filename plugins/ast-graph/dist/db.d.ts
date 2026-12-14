@@ -74,6 +74,11 @@ export declare class AstGraphDatabase {
      */
     seedFromParentDatabase(parentDbPath: string, targetWorkspaceRoot: string): boolean;
     private rebuildFtsAlignedInTx;
+    /**
+     * Sub-millisecond O(1) drift check detecting mixed-version skew (e.g. a legacy hook or long-lived
+     * MCP process writing unaligned `INSERT INTO nodes_fts(id, ...)` rows while `fts_rowid_aligned='1'`).
+     */
+    private isFtsRowidAlignedNow;
     private ensureFtsRowidAligned;
     private isSchemaAlreadyInitialized;
     private initializeSchema;

@@ -488,4 +488,113 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
       verifyDb.close();
     }
   });
+
+  it('self-heals mixed-version FTS5 rowid skew when fts_rowid_aligned is already 1 (both on DB open and mid-session applyBatch)', () => {
+    const repo = makeTempRepo('fts-mixed-version-skew');
+    const dbPath = path.join(repo, '.ast-graph', 'ast.db');
+
+    const makeBatch = (prefix: string, count: number): CompilerGraphBatch => ({
+      compiler: 'scip-polyglot',
+      files: [
+        {
+          filePath: `scripts/${prefix}.gd`,
+          packageName: 'gdscript',
+          language: 'gdscript',
+          sha256: `sha-${prefix}`,
+          mtimeMs: 1700000000000,
+          sizeBytes: 1024,
+          lineCount: 100,
+        },
+      ],
+      nodes: Array.from({ length: count }, (_, idx) => ({
+        id: `scip-gdscript pkg 0.1.0 scripts/${prefix}.gd/${prefix}Fn_${idx}().`,
+        kind: 'Function',
+        name: `${prefix}Fn_${idx}`,
+        qualifiedName: `${prefix}.${prefix}Fn_${idx}`,
+        packageName: 'gdscript',
+        filePath: `scripts/${prefix}.gd`,
+        language: 'gdscript',
+        startLine: idx * 3 + 1,
+        startCol: 1,
+        endLine: idx * 3 + 2,
+        endCol: 1,
+        signature: `func ${prefix}Fn_${idx}()`,
+        docstring: '',
+        exported: true,
+        complexity: 1,
+        labels: ['Function'],
+        properties: {},
+      })),
+      edges: [],
+      diagnostics: [],
+    });
+
+    // 1. Seed a clean aligned DB (`fts_rowid_aligned = '1'`, max nodes.rowid = 20)
+    const initDb = new AstGraphDatabase(dbPath, repo);
+    initDb.applyBatch(makeBatch('alpha', 20), true);
+    expect(initDb.getMeta('fts_rowid_aligned')).toBe('1');
+    initDb.close();
+
+    // 2. Simulate an old-version MCP/hook writer modifying the DB WITHOUT clearing `fts_rowid_aligned = '1'`:
+    //    inject orphan high-rowid FTS entries (including rowid 21..35 right where the next `nodes` inserts will land!)
+    //    plus misaligned boundary rows.
+    const staleWriter = new DatabaseSync(dbPath, { open: true, timeout: 15000 });
+    for (let r = 21; r <= 40; r++) {
+      staleWriter
+        .prepare(
+          'INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(r, `orphan-${r}`, `orphanSym_${r}`, `Orphan.${r}`, 'func orphan()', '', 'gdscript', 'scripts/orphan.gd');
+    }
+    staleWriter.close();
+
+    // 3. Reopen with AstGraphDatabase -> ensureFtsRowidAligned() must detect drift despite fts_rowid_aligned='1' and heal!
+    const reopened = new AstGraphDatabase(dbPath, repo);
+    try {
+      const orphansOnOpen = (
+        reopened.db
+          .prepare('SELECT COUNT(*) AS c FROM nodes_fts f LEFT JOIN nodes n ON n.rowid = f.rowid WHERE n.rowid IS NULL')
+          .get() as { c: number }
+      ).c;
+      expect(orphansOnOpen).toBe(0);
+
+      // 4. Simulate mid-session skew while `reopened` is ALREADY open: another process injects colliding rowids 21..45
+      //    into `nodes_fts` right before `reopened.applyBatch(...)` allocates new `nodes` rowids 21..35!
+      const liveStaleWriter = new DatabaseSync(dbPath, { open: true, timeout: 15000 });
+      for (let r = 21; r <= 45; r++) {
+        liveStaleWriter
+          .prepare(
+            'INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(r, `mid-orphan-${r}`, `midOrphan_${r}`, `Mid.${r}`, 'func mid()', '', 'gdscript', 'scripts/mid.gd');
+      }
+      liveStaleWriter.close();
+
+      // applyBatch must succeed with 0 `constraint failed` errors and leave clean search results
+      expect(() => reopened.applyBatch(makeBatch('beta', 15), true)).not.toThrow();
+      const hits = reopened.searchSymbols('betaFn 12', undefined, 5);
+      expect(hits.map((h) => h.name)).toContain('betaFn_12');
+    } finally {
+      reopened.close();
+    }
+
+    // Next open cleans any remaining high-rowid orphans (>35) to 0
+    const finalCheck = new AstGraphDatabase(dbPath, repo);
+    try {
+      const remainingOrphans = (
+        finalCheck.db
+          .prepare('SELECT COUNT(*) AS c FROM nodes_fts f LEFT JOIN nodes n ON n.rowid = f.rowid WHERE n.rowid IS NULL')
+          .get() as { c: number }
+      ).c;
+      const missingFts = (
+        finalCheck.db
+          .prepare('SELECT COUNT(*) AS c FROM nodes n LEFT JOIN nodes_fts f ON f.rowid = n.rowid WHERE f.rowid IS NULL')
+          .get() as { c: number }
+      ).c;
+      expect(remainingOrphans).toBe(0);
+      expect(missingFts).toBe(0);
+    } finally {
+      finalCheck.close();
+    }
+  });
 });
