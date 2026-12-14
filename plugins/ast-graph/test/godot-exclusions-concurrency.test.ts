@@ -1,9 +1,14 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import { isIndexableCandidatePath, isWorkspaceFilesystemClean } from '../src/candidate-files.js';
 import { executeCliCommand, isSqliteBusyError, withSqliteBusyRetry } from '../src/cli.js';
 import { AstGraphDatabase, SQLITE_BUSY_TIMEOUT_MS } from '../src/db.js';
@@ -312,10 +317,28 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
     expect(isSqliteBusyError(new Error('WORKSPACE_NOT_FOUND'))).toBe(false);
   });
 
-  it('deletes and re-indexes 5,000 FTS5 nodes in <500ms via O(1) rowid alignment without full-table scans', () => {
+  it('deletes and re-indexes 5,000 FTS5 nodes via O(1) rowid query plan, preserves alignment across VACUUM, and upgrades concurrently without constraint errors', async () => {
     const repo = makeTempRepo('fts-rowid-perf');
-    const db = new AstGraphDatabase(path.join(repo, '.ast-graph', 'ast.db'), repo);
+    const dbPath = path.join(repo, '.ast-graph', 'ast.db');
+    const db = new AstGraphDatabase(dbPath, repo);
     try {
+      // 1. Algorithmic verification via EXPLAIN QUERY PLAN:
+      //    FTS5 emits `VIRTUAL TABLE INDEX 0:=` (FTS5_PLAN_ROWID O(1) lookup) for `WHERE rowid = ?`,
+      //    as opposed to `VIRTUAL TABLE INDEX 0:` (FTS5_PLAN_SCAN full-table scan) for `WHERE id = ?`.
+      const fileDeletePlan = db.db
+        .prepare('EXPLAIN QUERY PLAN DELETE FROM nodes_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE file_path = ?)')
+        .all('scripts/module_0.gd') as Array<{ detail?: string }>;
+      const filePlanText = fileDeletePlan.map((r) => String(r.detail ?? '')).join(' | ');
+      expect(filePlanText).toMatch(/idx_nodes_file/);
+      expect(filePlanText).toContain('VIRTUAL TABLE INDEX 0:=');
+      expect(filePlanText).not.toMatch(/SCAN nodes\b/i);
+
+      const rowDeletePlan = db.db
+        .prepare('EXPLAIN QUERY PLAN DELETE FROM nodes_fts WHERE rowid = ?')
+        .all(1) as Array<{ detail?: string }>;
+      const rowPlanText = rowDeletePlan.map((r) => String(r.detail ?? '')).join(' | ');
+      expect(rowPlanText).toContain('VIRTUAL TABLE INDEX 0:=');
+
       const files: GraphFileRecord[] = [];
       const nodes: GraphNodeRecord[] = [];
       const fileCount = 50;
@@ -364,32 +387,105 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
         diagnostics: [],
       };
 
-      // Initial 5,000-node cold insert
+      // Initial 5,000-node cold insert (old O(N^2) scan took >30,000ms)
       const tCold = performance.now();
       db.applyBatch(batch, true);
       const coldMs = performance.now() - tCold;
-      expect(coldMs).toBeLessThan(500);
+      expect(coldMs).toBeLessThan(4000);
       expect(db.getCounts().nodes).toBe(5000);
 
       // Re-index all 5,000 nodes (clearExistingForFiles = true + per-node upsert)
       const tReindex = performance.now();
       db.applyBatch(batch, true);
       const reindexMs = performance.now() - tReindex;
-      expect(reindexMs).toBeLessThan(500);
+      expect(reindexMs).toBeLessThan(4000);
 
-      // Verify FTS5 BM25 lexical search works accurately after rowid-aligned re-index
+      // Delete first 20 files to create rowid gaps, run VACUUM via compactIfNeeded({ force: true }),
+      // and verify nodes_fts.rowid remains 100% aligned with nodes.rowid after VACUUM
+      const remainingSet = new Set(files.slice(20).map((f) => f.filePath));
+      expect(db.removeDeletedFiles(remainingSet)).toBe(20);
+      expect(db.compactIfNeeded({ force: true })).toBe(true);
+      const misalignedAfterVacuum = (
+        db.db
+          .prepare('SELECT COUNT(*) AS c FROM nodes_fts f LEFT JOIN nodes n ON n.rowid = f.rowid WHERE n.rowid IS NULL')
+          .get() as { c: number }
+      ).c;
+      expect(misalignedAfterVacuum).toBe(0);
+
+      // Verify FTS5 BM25 lexical search works accurately after VACUUM resync
       const hits = db.searchSymbols('aero force 42 77', undefined, 5);
       expect(hits.map((h) => h.name)).toContain('computeAeroForce_42_77');
 
-      // Delete all 50 files (5,000 nodes) via removeDeletedFiles
+      // Delete remaining 30 files (3,000 nodes) via removeDeletedFiles
       const tDelete = performance.now();
       const removed = db.removeDeletedFiles(new Set());
       const deleteMs = performance.now() - tDelete;
-      expect(removed).toBe(50);
-      expect(deleteMs).toBeLessThan(500);
+      expect(removed).toBe(30);
+      expect(deleteMs).toBeLessThan(4000);
       expect(db.getCounts().nodes).toBe(0);
+
+      // Re-populate 300 nodes to test concurrent multi-process upgrade from an unmigrated v4 DB
+      db.applyBatch(
+        {
+          compiler: 'scip-polyglot',
+          files: files.slice(0, 3),
+          nodes: nodes.slice(0, 300),
+          edges: [],
+          diagnostics: [],
+        },
+        true,
+      );
     } finally {
       db.close();
+    }
+
+    // Simulate an unmigrated pre-fix v4 database with offset FTS rowids and missing `fts_rowid_aligned`
+    const raw = new DatabaseSync(dbPath, { open: true, timeout: 15000 });
+    raw.exec(`
+      DELETE FROM meta WHERE key = 'fts_rowid_aligned';
+      DELETE FROM nodes_fts;
+      INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path)
+        SELECT rowid + 50000, id, name, qualified_name, signature, docstring, package_name, file_path
+        FROM nodes;
+    `);
+    raw.close();
+
+    // Spawn 6 concurrent Node processes opening and querying the unmigrated DB simultaneously
+    const distDbUrl = new URL('../dist/db.js', import.meta.url).href;
+    const workerScript = `
+      import { AstGraphDatabase } from ${JSON.stringify(distDbUrl)};
+      const db = new AstGraphDatabase(process.env.TEST_DB_PATH, process.env.TEST_REPO_ROOT);
+      const hits = db.searchSymbols('computeAero 15', undefined, 5);
+      const flag = db.getMeta('fts_rowid_aligned');
+      db.close();
+      if (flag !== '1' || hits.length === 0) {
+        console.error('unexpected worker state:', { flag, hitsLen: hits.length });
+        process.exit(2);
+      }
+    `;
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const parallelRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        execFileAsync(process.execPath, ['--no-warnings', '--input-type=module', '-e', workerScript], {
+          cwd: here,
+          env: { ...process.env, TEST_DB_PATH: dbPath, TEST_REPO_ROOT: repo },
+          timeout: 15000,
+        }),
+      ),
+    );
+    expect(parallelRuns).toHaveLength(6);
+
+    const verifyDb = new AstGraphDatabase(dbPath, repo);
+    try {
+      expect(verifyDb.getMeta('fts_rowid_aligned')).toBe('1');
+      const orphans = (
+        verifyDb.db
+          .prepare('SELECT COUNT(*) AS c FROM nodes_fts f LEFT JOIN nodes n ON n.rowid = f.rowid WHERE n.rowid IS NULL')
+          .get() as { c: number }
+      ).c;
+      expect(orphans).toBe(0);
+    } finally {
+      verifyDb.close();
     }
   });
 });

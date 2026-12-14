@@ -266,8 +266,24 @@ export class AstGraphDatabase {
             if (!shouldCompact)
                 return false;
             this.pruneOrphanedInternEntries();
-            this.db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize');");
             this.db.exec('VACUUM;');
+            // VACUUM can renumber implicit rowids on TEXT PRIMARY KEY tables (`nodes`), so re-align
+            // `nodes_fts.rowid` 1:1 with `nodes.rowid` inside an atomic write transaction afterwards.
+            this.db.exec('BEGIN IMMEDIATE');
+            try {
+                this.rebuildFtsAlignedInTx();
+                this.db.exec('COMMIT');
+            }
+            catch (innerErr) {
+                try {
+                    this.db.exec('ROLLBACK');
+                }
+                catch {
+                    // ignore rollback error
+                }
+                throw innerErr;
+            }
+            this.db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize');");
             this.checkpointWal();
             return true;
         }
@@ -385,6 +401,50 @@ export class AstGraphDatabase {
             this.checkpointWal();
         }
     }
+    rebuildFtsAlignedInTx() {
+        this.db.exec(`
+      DELETE FROM nodes_fts;
+      INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path)
+        SELECT rowid, id, name, qualified_name, signature, docstring, package_name, file_path
+        FROM nodes;
+    `);
+        this.setMeta('fts_rowid_aligned', '1');
+    }
+    ensureFtsRowidAligned() {
+        if (this.getMeta('fts_rowid_aligned') === '1')
+            return;
+        if (this.dbPath !== ':memory:') {
+            const owner = activeLockOwner(syncLockPath(this.dbPath));
+            if (owner && owner.pid !== process.pid) {
+                return;
+            }
+        }
+        try {
+            this.db.exec('BEGIN IMMEDIATE');
+        }
+        catch (err) {
+            const msg = String(err?.message ?? err);
+            if (/readonly|READONLY|PERM|EACCES/i.test(msg)) {
+                return;
+            }
+            throw err;
+        }
+        try {
+            if (this.getMeta('fts_rowid_aligned') !== '1') {
+                this.rebuildFtsAlignedInTx();
+            }
+            this.db.exec('COMMIT');
+        }
+        catch (err) {
+            try {
+                this.db.exec('ROLLBACK');
+            }
+            catch {
+                // ignore rollback error
+            }
+            throw err;
+        }
+    }
     isSchemaAlreadyInitialized() {
         if (this.dbPath === ':memory:' || this.schemaRebuilt !== null)
             return false;
@@ -399,8 +459,7 @@ export class AstGraphDatabase {
             const present = new Set(rows.map((r) => r.name));
             if (!required.every((t) => present.has(t)))
                 return false;
-            return (this.getMeta('schema_version') === String(AstGraphDatabase.SCHEMA_VERSION) &&
-                this.getMeta('fts_rowid_aligned') === '1');
+            return this.getMeta('schema_version') === String(AstGraphDatabase.SCHEMA_VERSION);
         }
         catch {
             return false;
@@ -417,6 +476,7 @@ export class AstGraphDatabase {
         PRAGMA synchronous = NORMAL;
         PRAGMA journal_size_limit = 67108864;
       `);
+            this.ensureFtsRowidAligned();
             return;
         }
         this.db.exec(`
@@ -563,15 +623,7 @@ export class AstGraphDatabase {
     `);
         this.db.exec(`PRAGMA user_version = ${AstGraphDatabase.SCHEMA_VERSION};`);
         this.setMeta('schema_version', String(AstGraphDatabase.SCHEMA_VERSION));
-        if (this.getMeta('fts_rowid_aligned') !== '1') {
-            this.db.exec(`
-        DELETE FROM nodes_fts;
-        INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path)
-          SELECT rowid, id, name, qualified_name, signature, docstring, package_name, file_path
-          FROM nodes;
-      `);
-            this.setMeta('fts_rowid_aligned', '1');
-        }
+        this.ensureFtsRowidAligned();
     }
     close() {
         if (this.isClosed)

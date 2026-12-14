@@ -53,7 +53,7 @@ const NON_CODE_EXTS = [
 ];
 
 // Patterns that clearly search for AST declarations rather than UI copy / string literals
-const STRUCTURAL_GREP_RE = /(?:function\s*\||class\s*\||interface\s*\||\\bfunction\b|\\bclass\b|\\binterface\b|\\bstruct\b|\\bimpl\b|\\bdef\s+|\\bfn\s+|\\bfunc\s+|\bstatic\s+func\s+|\bclass_name\s+|\\bstatic(?:\\s+|\s+)func(?:\\s+|\s+)|\\bclass_name(?:\\s+|\s+)|\^\s*signal\s+[A-Za-z_]\w*\s*(?:\(|$)|\^?\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)|async\s+function|pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|def\s+\w|class\s+\w|func\s+\w|struct\s+\w|impl\s+\w))/;
+const STRUCTURAL_GREP_RE = /(?:function\s*\||class\s*\||interface\s*\||\\bfunction\b|\\bclass\b|\\binterface\b|\\bstruct\b|\\bimpl\b|\\bdef\s+|\\bfn\s+|\\bfunc\s+|\bstatic\s+func\s+|\bclass_name\s+|\\bstatic(?:\\s+|\s+)func(?:\\s+|\s+)|\\bclass_name(?:\\s+|\s+)|\^\s*signal\s+|\^?\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)|async\s+function|pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|def\s+\w|class\s+\w|func\s+\w|struct\s+\w|impl\s+\w))/;
 
 const TRANSCRIPT_TAIL_BYTES = 192 * 1024;
 

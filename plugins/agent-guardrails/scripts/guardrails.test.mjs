@@ -84,6 +84,12 @@ test("blocks structural regex grep on code (including GDScript declarations), al
   );
   assert.equal(
     handlePreCommand({
+      toolCall: { args: { CommandLine: "grep -rn '^signal ' --include='*.gd' scripts/" } },
+    }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({
       toolCall: { args: { CommandLine: "grep -rn '^signal altitude_changed(' scripts/hud.gd" } },
     }).decision,
     "deny"

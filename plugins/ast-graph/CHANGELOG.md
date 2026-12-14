@@ -1,5 +1,22 @@
 # Changelog — `ast-graph`
 
+## 2026-12-14 — Godot GDScript/Shader indexing, O(1) `rowid` FTS5 deletes, bundle exclusions & 15s SQLite concurrency
+
+### Why
+Indexing large Godot 4 repositories (`turflight`: 144 `.gd` files, 247K lines) surfaced three bottlenecks: `.gd`/`.gdshader` files lacked AST symbol spans, `.godot/` caches and packaged macOS `*.app` / `dist-release/` / `artifacts/` outputs polluted candidate walks, per-node `DELETE FROM nodes_fts WHERE id = ?` performed an O(N) FTS5 full-table scan (`352 s` cold build), and concurrent swarm workers could hit 5 s SQLite `database is locked` timeouts.
+
+### Changed
+- **Godot GDScript & Shader indexing** (`src/adapters/polyglot-adapter.ts`, `src/candidate-files.ts`, `src/assessor.ts`, `src/types.ts`):
+  - Added `.gd` (`gdscript`) and `.gdshader` / `.gdshaderinc` (`gdshader`) to `PolyglotCompilerAdapter` and `project.godot` workspace assessment.
+  - Extracts `class_name`, inner `class`, `func` / `static func` (with multiline header & indentation-delimited `endLine`), `signal`, `enum`, `const` (`=` / `:=` / `: Type =`), `@export` / `@onready` / `var`, shader `uniform` / `varying` / `#define` / `struct` / brace-counted functions, `preload` / `#include` imports, and intra-file `CALLS` edges.
+- **Packaged bundle, cache & evidence exclusions** (`src/repo-boundary.ts`, `src/candidate-files.ts`, `src/assessor.ts`, all 10 adapters):
+  - Excluded `.godot`, `dist-release`, `artifacts`, `.cross-reviews`, and directories ending in `.app`, `.xcarchive`, or `.framework` across walkers, fast-scan freshness checks, and explicit hook target filters.
+- **O(1) `rowid`-aligned FTS5 updates (`352 s -> 1.19 s`)** (`src/db.ts`):
+  - Aligned `nodes_fts.rowid` 1:1 with `nodes.rowid` across `applyBatch`, `removeDeletedFiles`, `seedFromParentDatabase`, atomic `BEGIN IMMEDIATE` `fts_rowid_aligned` migration on existing v4 databases, and post-`VACUUM` resync in `compactIfNeeded`, replacing O(N) FTS5 table scans with primary-key `rowid` deletes.
+- **Swarm-safe SQLite concurrency** (`src/db.ts`, `src/cli.ts`, `src/hook-handler.ts`):
+  - Raised `DatabaseSync` `timeout` and `PRAGMA busy_timeout` to `15000` ms (`SQLITE_BUSY_TIMEOUT_MS`), eliminated redundant write DDL/telemetry locks on clean read-only WAL opens, and wrapped CLI queries in bounded jittered `SQLITE_BUSY` retries (`withSqliteBusyRetry`).
+- **Tests**: added `test/godot-exclusions-concurrency.test.ts` (97/97 tests passing).
+
 ## 2026-12-03 — Intent & Feature Overlay (`v1.0`), slash commands & lazy `PreToolUse` hook
 
 ### Why

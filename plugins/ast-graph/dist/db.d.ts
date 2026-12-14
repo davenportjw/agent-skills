@@ -73,6 +73,8 @@ export declare class AstGraphDatabase {
      * any files that diverged on the worktree branch.
      */
     seedFromParentDatabase(parentDbPath: string, targetWorkspaceRoot: string): boolean;
+    private rebuildFtsAlignedInTx;
+    private ensureFtsRowidAligned;
     private isSchemaAlreadyInitialized;
     private initializeSchema;
     close(): void;
