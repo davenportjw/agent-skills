@@ -21,6 +21,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "swarm|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/guardrails.mjs pre-swarm",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [

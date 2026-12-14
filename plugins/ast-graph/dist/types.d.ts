@@ -17,7 +17,7 @@ export interface ProjectAssessmentManifest {
 export interface GraphFileRecord {
     filePath: string;
     packageName: string;
-    language: 'typescript' | 'javascript' | 'terraform' | 'python' | 'go' | 'templ' | 'sql' | 'html' | 'css' | 'markdown' | 'config' | 'dockerfile' | 'protobuf' | 'graphql' | 'rust' | 'java' | 'kotlin' | 'csharp' | 'ruby' | 'elixir' | 'php' | 'cpp' | 'swift' | 'zig' | 'wasm';
+    language: 'typescript' | 'javascript' | 'terraform' | 'python' | 'go' | 'templ' | 'sql' | 'html' | 'css' | 'markdown' | 'config' | 'dockerfile' | 'protobuf' | 'graphql' | 'rust' | 'java' | 'kotlin' | 'csharp' | 'ruby' | 'elixir' | 'php' | 'cpp' | 'swift' | 'zig' | 'wasm' | 'gdscript' | 'gdshader';
     sha256: string;
     mtimeMs: number;
     sizeBytes: number;

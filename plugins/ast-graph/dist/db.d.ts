@@ -9,6 +9,12 @@ import type { BlastRadiusResult, CompilerGraphBatch, FileOutlineResult, LineageR
  */
 export declare const REPO_CONFIG_FILENAME = "ast-graph.config.json";
 export declare function loadRepoQueryAliases(repoRoot: string): Record<string, string[]>;
+/**
+ * SQLite busy timeout (ms) applied to every DatabaseSync handle and connection PRAGMA so
+ * concurrent swarm workers wait cleanly across WAL checkpoints / incremental writes instead
+ * of failing immediately with `database is locked`.
+ */
+export declare const SQLITE_BUSY_TIMEOUT_MS = 15000;
 export declare class AstGraphDatabase {
     readonly dbPath: string;
     readonly db: DatabaseSync;
@@ -67,6 +73,7 @@ export declare class AstGraphDatabase {
      * any files that diverged on the worktree branch.
      */
     seedFromParentDatabase(parentDbPath: string, targetWorkspaceRoot: string): boolean;
+    private isSchemaAlreadyInitialized;
     private initializeSchema;
     close(): void;
     getTrackedFilesMap(): Map<string, {

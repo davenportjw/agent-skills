@@ -5,6 +5,16 @@ export interface CliExecutionOptions {
     daemonHost?: string;
     daemonPort?: number;
 }
+export declare function isSqliteBusyError(err: unknown): boolean;
+/**
+ * Bounded exponential-backoff + random-jitter retry wrapper for transient SQLite lock contention
+ * (`SQLITE_BUSY` / `database is locked`) when multiple swarm workers access `ast.db` simultaneously.
+ */
+export declare function withSqliteBusyRetry<T>(operation: () => Promise<T>, options?: {
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+}): Promise<T>;
 /**
  * Marker that separates the actionable summary block from detail lines. Formatters emit it
  * near the end; {@link moveSummaryFirst} hoists it directly under the header line so that

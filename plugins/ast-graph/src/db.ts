@@ -17,6 +17,7 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
 type DatabaseSync = DatabaseSyncType;
 import { buildFallbackStructuralOutline } from './adapters/fallback-outline.js';
 import { canonicalizeWorkspaceRoot, computeRepoId } from './assessor.js';
+import { activeLockOwner, syncLockPath } from './sync-lock.js';
 import type {
   BlastRadiusNode,
   BlastRadiusResult,
@@ -61,6 +62,13 @@ export function loadRepoQueryAliases(repoRoot: string): Record<string, string[]>
   }
 }
 
+/**
+ * SQLite busy timeout (ms) applied to every DatabaseSync handle and connection PRAGMA so
+ * concurrent swarm workers wait cleanly across WAL checkpoints / incremental writes instead
+ * of failing immediately with `database is locked`.
+ */
+export const SQLITE_BUSY_TIMEOUT_MS = 15000;
+
 export class AstGraphDatabase {
   public readonly dbPath: string;
   public readonly db: DatabaseSync;
@@ -74,7 +82,7 @@ export class AstGraphDatabase {
     this.db = new DatabaseSync(this.dbPath, {
       open: true,
       enableForeignKeyConstraints: true,
-      timeout: 5000,
+      timeout: SQLITE_BUSY_TIMEOUT_MS,
     });
     try {
       this.initializeSchema();
@@ -424,12 +432,42 @@ export class AstGraphDatabase {
     }
   }
 
+  private isSchemaAlreadyInitialized(): boolean {
+    if (this.dbPath === ':memory:' || this.schemaRebuilt !== null) return false;
+    try {
+      const uv = Number(
+        (this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0,
+      );
+      if (uv !== AstGraphDatabase.SCHEMA_VERSION) return false;
+      const required = ['meta', 'files', 'nodes', 'edge_rows', 'nodes_fts'];
+      const rows = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+        .all() as Array<{ name: string }>;
+      const present = new Set(rows.map((r) => r.name));
+      if (!required.every((t) => present.has(t))) return false;
+      return this.getMeta('schema_version') === String(AstGraphDatabase.SCHEMA_VERSION);
+    } catch {
+      return false;
+    }
+  }
+
   private initializeSchema(): void {
+    this.db.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};
+    `);
     this.migrateSchema();
+    if (this.isSchemaAlreadyInitialized()) {
+      this.db.exec(`
+        PRAGMA synchronous = NORMAL;
+        PRAGMA journal_size_limit = 67108864;
+      `);
+      return;
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
+      PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};
       PRAGMA synchronous = NORMAL;
       PRAGMA journal_size_limit = 67108864;
 
@@ -874,6 +912,12 @@ export class AstGraphDatabase {
   }
 
   public recordQueryTelemetry(queryType: string, target: string, latencyMs: number, resultCount: number): void {
+    if (this.dbPath !== ':memory:') {
+      const owner = activeLockOwner(syncLockPath(this.dbPath));
+      if (owner && owner.pid !== process.pid) {
+        return;
+      }
+    }
     try {
       const stmt = this.db.prepare(`
         INSERT INTO query_telemetry (executed_at, query_type, target, latency_ms, result_count)
@@ -882,7 +926,7 @@ export class AstGraphDatabase {
       stmt.run(new Date().toISOString(), queryType, target, latencyMs, resultCount);
       this.db.exec('DELETE FROM query_telemetry WHERE id <= (SELECT MAX(id) - 500 FROM query_telemetry)');
     } catch {
-      // Ignore telemetry write errors if read-only
+      // Ignore telemetry write errors if read-only or contended
     }
   }
 

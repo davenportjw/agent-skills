@@ -10,7 +10,10 @@ export const FAST_SCAN_IGNORED_DIRS = new Set([
     '.git',
     'node_modules',
     'dist',
+    'dist-release',
     'build',
+    'artifacts',
+    '.cross-reviews',
     '.venv',
     'venv',
     '.ast-graph',
@@ -38,10 +41,11 @@ const INDEXABLE_EXTS = new Set([
     '.proto', '.graphql', '.gql',
     // Web / Templates / Styles
     '.html', '.htm', '.jinja', '.jinja2', '.njk', '.astro', '.vue', '.svelte', '.css',
-    // Polyglot (Java, Kotlin, C#, Ruby, Elixir, PHP, C/C++, Swift, Zig, WASM/WIT)
+    // Polyglot (Java, Kotlin, C#, Ruby, Elixir, PHP, C/C++, Swift, Zig, WASM/WIT, Godot GDScript & Shaders)
     '.java', '.kt', '.kts', '.cs', '.rb', '.ex', '.exs', '.php',
     '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
     '.swift', '.zig', '.wat', '.wit', '.wasm',
+    '.gd', '.gdshader', '.gdshaderinc',
 ]);
 export function isIndexableCandidatePath(relOrAbsPath) {
     const base = path.basename(relOrAbsPath);

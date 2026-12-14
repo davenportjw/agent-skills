@@ -9,7 +9,10 @@ import { isExcludedSubtree } from './repo-boundary.js';
 const SKIP_DIRS = new Set([
   'node_modules',
   'dist',
+  'dist-release',
   'build',
+  'artifacts',
+  '.cross-reviews',
   'site',
   'out',
   '.git',
@@ -125,7 +128,8 @@ export function findEnclosingRepoRoot(targetPath: string): string | null {
         fs.existsSync(path.join(dir, 'composer.json')) ||
         fs.existsSync(path.join(dir, 'CMakeLists.txt')) ||
         fs.existsSync(path.join(dir, 'Package.swift')) ||
-        fs.existsSync(path.join(dir, 'build.zig'))) &&
+        fs.existsSync(path.join(dir, 'build.zig')) ||
+        fs.existsSync(path.join(dir, 'project.godot'))) &&
       !isUnindexableSystemDir(dir)
     ) {
       return canonicalizeWorkspaceRoot(dir);
@@ -494,6 +498,8 @@ export function assessWorkspace(workspaceRoot: string): ProjectAssessmentManifes
     swift: 0,
     zig: 0,
     wasm: 0,
+    gdscript: 0,
+    gdshader: 0,
   };
   const frameworksSet = new Set<string>();
 
@@ -511,9 +517,11 @@ export function assessWorkspace(workspaceRoot: string): ProjectAssessmentManifes
     'CMakeLists.txt',
     'Package.swift',
     'build.zig',
+    'project.godot',
   ]) {
     if (fs.existsSync(path.join(canonicalRoot, rootManifest))) {
       manifests.push(rootManifest);
+      if (rootManifest === 'project.godot') frameworksSet.add('Godot');
     }
   }
 
@@ -653,6 +661,12 @@ export function assessWorkspace(workspaceRoot: string): ProjectAssessmentManifes
           fileCounts.zig = (fileCounts.zig ?? 0) + 1;
         } else if (entry.name.endsWith('.wat') || entry.name.endsWith('.wit') || entry.name.endsWith('.wasm')) {
           fileCounts.wasm = (fileCounts.wasm ?? 0) + 1;
+        } else if (entry.name.endsWith('.gd')) {
+          fileCounts.gdscript = (fileCounts.gdscript ?? 0) + 1;
+          frameworksSet.add('Godot');
+        } else if (entry.name.endsWith('.gdshader') || entry.name.endsWith('.gdshaderinc')) {
+          fileCounts.gdshader = (fileCounts.gdshader ?? 0) + 1;
+          frameworksSet.add('Godot');
         } else if (
           entry.name.endsWith('.html') ||
           entry.name.endsWith('.htm') ||
@@ -721,7 +735,9 @@ export function assessWorkspace(workspaceRoot: string): ProjectAssessmentManifes
     (fileCounts.cpp ?? 0) > 0 ||
     (fileCounts.swift ?? 0) > 0 ||
     (fileCounts.zig ?? 0) > 0 ||
-    (fileCounts.wasm ?? 0) > 0
+    (fileCounts.wasm ?? 0) > 0 ||
+    (fileCounts.gdscript ?? 0) > 0 ||
+    (fileCounts.gdshader ?? 0) > 0
   ) {
     activeAdapters.push('scip-polyglot');
   }

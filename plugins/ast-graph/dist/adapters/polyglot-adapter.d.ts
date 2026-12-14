@@ -21,7 +21,7 @@ interface GraphEdgeRecord {
     confidence: number;
     evidence?: string;
 }
-export type PolyglotLanguage = 'java' | 'kotlin' | 'csharp' | 'ruby' | 'elixir' | 'php' | 'cpp' | 'swift' | 'zig' | 'wasm';
+export type PolyglotLanguage = 'java' | 'kotlin' | 'csharp' | 'ruby' | 'elixir' | 'php' | 'cpp' | 'swift' | 'zig' | 'wasm' | 'gdscript' | 'gdshader';
 interface BraceScanState {
     inBlockComment: boolean;
     inRawString: boolean;
@@ -39,7 +39,7 @@ export declare function countPolyglotBracesLine(line: string, state: BraceScanSt
 export declare function detectPolyglotLanguage(filePath: string): PolyglotLanguage | null;
 export declare class PolyglotCompilerAdapter implements CompilerAdapter {
     readonly name = "scip-polyglot";
-    readonly languages: readonly ["java", "kotlin", "csharp", "ruby", "elixir", "php", "cpp", "swift", "zig", "wasm"];
+    readonly languages: readonly ["java", "kotlin", "csharp", "ruby", "elixir", "php", "cpp", "swift", "zig", "wasm", "gdscript", "gdshader"];
     supportsFile(filePath: string): boolean;
     discoverPolyglotFiles(workspaceRoot: string): string[];
     extract(workspaceRoot: string, targetFiles?: string[]): CompilerGraphBatch;
@@ -58,6 +58,8 @@ export declare class PolyglotCompilerAdapter implements CompilerAdapter {
     private parseSwift;
     private parseZig;
     private parseWasm;
+    private parseGdScript;
+    private parseGdShader;
 }
 export {};
 //# sourceMappingURL=polyglot-adapter.d.ts.map

@@ -13,6 +13,7 @@ process.env.AGY_GUARDRAILS_LOG_DIR = path.join(tmpRoot, "logs");
 const {
   handlePreCommand,
   handlePreRead,
+  handlePreSwarm,
   handlePostEdit,
   handlePreInvocation,
   loadConfig,
@@ -33,9 +34,21 @@ test("blocks bare rg and rtk rg when rg is not installed, allows literal rg when
   assert.equal(handlePreCommand({ toolCall: { args: { CommandLine: "rg 'function|class|interface' src/" } } }, { rgInstalled: true }).decision, "deny");
 });
 
-test("blocks sed -n on code files, allows sed -n on non-code files", () => {
+test("blocks sed -n on code files (including Godot .gd/.gdshader/.gdshaderinc), allows sed -n on non-code files", () => {
   assert.equal(
     handlePreCommand({ toolCall: { args: { CommandLine: "sed -n '1,50p' src/renderer.ts" } } }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({ toolCall: { args: { CommandLine: "sed -n '10,40p' scripts/flight_controller.gd" } } }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({ toolCall: { args: { CommandLine: "sed -n '1,30p' shaders/sky.gdshader" } } }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({ toolCall: { args: { CommandLine: "sed -n '1,30p' shaders/noise.gdshaderinc" } } }).decision,
     "deny"
   );
   assert.equal(
@@ -44,7 +57,7 @@ test("blocks sed -n on code files, allows sed -n on non-code files", () => {
   );
 });
 
-test("blocks structural regex grep on code, allows string literal grep and non-code grep", () => {
+test("blocks structural regex grep on code (including GDScript declarations), allows string literal grep and non-code grep", () => {
   assert.equal(
     handlePreCommand({
       toolCall: { args: { CommandLine: "grep -rnE 'function|class|interface' src/" } },
@@ -54,6 +67,24 @@ test("blocks structural regex grep on code, allows string literal grep and non-c
   assert.equal(
     handlePreCommand({
       toolCall: { args: { CommandLine: "grep -rn 'export function ' src/app.ts" } },
+    }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({
+      toolCall: { args: { CommandLine: "grep -rn 'static func ' scripts/flight.gd" } },
+    }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({
+      toolCall: { args: { CommandLine: "grep -rn 'class_name ' scripts/" } },
+    }).decision,
+    "deny"
+  );
+  assert.equal(
+    handlePreCommand({
+      toolCall: { args: { CommandLine: "grep -rn 'signal ' scripts/hud.gd" } },
     }).decision,
     "deny"
   );
@@ -85,22 +116,41 @@ test("auto-quarantines un-redirected flutter test, skips rtk-covered commands an
   assert.equal(vitest.overwrite, undefined);
 });
 
-test("read_file micro-loop denies once on 3rd small slice, allows retry and resets after edit", () => {
+test("read_file micro-loop auto-expands adjacent small slice to 700 lines by default, denies only when autoExpandMicroLoop=false, and resets after edit", () => {
   const cid = "conv-micro-loop";
   const fp = "/tmp/fake/sceneRenderer.ts";
 
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }).decision, "allow");
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }).decision, "allow");
+  const first = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } });
+  assert.equal(first.decision, "allow");
+  assert.equal(first.overwrite, undefined);
 
-  const third = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } });
-  assert.equal(third.decision, "deny");
-  assert.match(third.reason, /StartLine=401, EndLine=1200/);
+  const second = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } });
+  assert.equal(second.decision, "allow");
+  assert.equal(
+    second.reason,
+    "Auto-expanded adjacent small read slice to 700 contiguous lines to prevent micro-slicing loop."
+  );
+  assert.deepEqual(second.overwrite, { StartLine: 201, EndLine: 900 });
 
-  const retry = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } });
-  assert.equal(retry.decision, "allow");
+  // Subsequent adjacent small slice near L900 also auto-expands cleanly instead of leaking slices #3..N
+  const third = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 901, EndLine: 1050 } } });
+  assert.equal(third.decision, "allow");
+  assert.deepEqual(third.overwrite, { StartLine: 901, EndLine: 1600 });
 
   handlePostEdit({ conversationId: cid, toolCall: { args: { Path: fp } } });
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 150 } } }).decision, "allow");
+  const afterEdit = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 150 } } });
+  assert.equal(afterEdit.decision, "allow");
+  assert.equal(afterEdit.overwrite, undefined);
+
+  // Legacy deny mode remains available when autoExpandMicroLoop: false
+  const denyCfg = { ...loadConfig(), autoExpandMicroLoop: false };
+  const cidDeny = "conv-micro-loop-deny";
+  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }, { config: denyCfg }).decision, "allow");
+  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }, { config: denyCfg }).decision, "allow");
+  const denied = handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } }, { config: denyCfg });
+  assert.equal(denied.decision, "deny");
+  assert.match(denied.reason, /StartLine=401, EndLine=1200/);
+  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } }, { config: denyCfg }).decision, "allow");
 });
 
 test("PreInvocation fires 150K/185K context, truncated log, and swarm polling alerts once per threshold", () => {
@@ -129,6 +179,7 @@ test("PreInvocation fires 150K/185K context, truncated log, and swarm polling al
   const third = handlePreInvocation({ conversationId: cid, invocationNum: 12, transcriptPath: txPath });
   const msg3 = third.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   assert.match(msg3, /CONTEXT 191K >= 185K/);
+  assert.match(msg3, /STOP launching new waves or multi-file edits above 185K/);
 });
 
 test("local override config file customizes thresholds and blocked executables without repo edits", () => {
@@ -195,9 +246,10 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   const txPath = path.join(tmpRoot, "transcript-compact-reset.jsonl");
   const fp = "/tmp/fake/postCompact.ts";
 
-  // Build up pre-compaction read_file micro-slices + 150K/185K warnings
+  // Build up 3 pre-compaction reads (including micro-slices) + 150K/185K warnings
   assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }).decision, "allow");
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }).decision, "allow");
+  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }).overwrite?.EndLine, 900);
+  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1200, EndLine: 1300 } } }).overwrite, undefined);
 
   fs.writeFileSync(
     txPath,
@@ -232,15 +284,20 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   const afterCkpt1 = handlePreInvocation({ conversationId: cid, invocationNum: 18, transcriptPath: txPath });
   assert.equal(afterCkpt1.injectSteps, undefined);
 
-  // Pre-compaction read_file micro-loop state should also have reset after CHECKPOINT
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } }).decision, "allow");
+  // Pre-compaction smallSlices/nudgedMicroLoop cleared after CHECKPOINT, WHILE totalReads (3 -> 4) survives compaction!
+  const postCkptRead = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } });
+  assert.equal(postCkptRead.decision, "allow");
+  assert.equal(postCkptRead.overwrite, undefined);
 
-  // Turn 2 after compaction sits at 31K -> still silent
+  // Turn 2 after compaction sits at 31K -> flushes the HOT FILE RE-READ notice (4th unedited read across compaction), no false context warning
   fs.appendFileSync(
     txPath,
     JSON.stringify({ step_index: 19, type: "PLANNER_RESPONSE", input_tokens: 31500, cache_read_tokens: 0 }) + "\n"
   );
-  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 19, transcriptPath: txPath }).injectSteps, undefined);
+  const turn2 = handlePreInvocation({ conversationId: cid, invocationNum: 19, transcriptPath: txPath });
+  const turn2Msg = turn2.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(turn2Msg, /HOT FILE RE-READ.*postCompact\.ts 4 times/);
+  assert.doesNotMatch(turn2Msg, /CONTEXT/);
 
   // Re-climbing past 150K in the new cycle MUST warn again
   fs.appendFileSync(
@@ -331,9 +388,10 @@ test("PreInvocation resets latches on genuine <100K drop even if CHECKPOINT scro
   );
 });
 
-test("PreInvocation fires configurable +60K follow-up nudges past hard limit and supports legacy state files", () => {
+test("PreInvocation fires configurable +35K follow-up nudges past hard limit with stop-wave directive and supports legacy state files", () => {
   const cid = "conv-escalate";
   const txPath = path.join(tmpRoot, "transcript-escalate.jsonl");
+  assert.equal(loadConfig().ctxRepeatStep, 35000);
 
   fs.writeFileSync(
     txPath,
@@ -342,25 +400,24 @@ test("PreInvocation fires configurable +60K follow-up nudges past hard limit and
   );
   assert.match(
     handlePreInvocation({ conversationId: cid, invocationNum: 10, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 191K >= 185K/
+    /CONTEXT 191K >= 185K.*STOP launching new waves or multi-file edits above 185K/
   );
 
-  // 240K is below 191K + 60K (251K) -> silent
+  // 220K is below 191K + 35K (226K) -> silent
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 235000 }) + "\n"
+    JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 215000 }) + "\n"
   );
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 15, transcriptPath: txPath }).injectSteps, undefined);
 
-  // 252K crosses 251K -> follow-up nudge fires once
+  // 227K crosses 226K -> follow-up nudge fires once with stop-wave directive
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 18, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 247000 }) + "\n"
+    JSON.stringify({ step_index: 18, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 222000 }) + "\n"
   );
-  assert.match(
-    handlePreInvocation({ conversationId: cid, invocationNum: 18, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 252K.*Still uncompacted above 185K/
-  );
+  const escMsg = handlePreInvocation({ conversationId: cid, invocationNum: 18, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(escMsg, /CONTEXT 227K.*Still uncompacted above 185K/);
+  assert.match(escMsg, /STOP launching new waves or multi-file edits above 185K/);
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 19, transcriptPath: txPath }).injectSteps, undefined);
 
   // ctxRepeatStep: 0 disables follow-ups
@@ -381,7 +438,7 @@ test("PreInvocation fires configurable +60K follow-up nudges past hard limit and
   );
   assert.equal(handlePreInvocation({ conversationId: cidNoRep, invocationNum: 5, transcriptPath: txPath }, { config: cfgNoRep }).injectSteps, undefined);
 
-  // Legacy state file (ctx185Warned=true without nextCtxWarnAt) escalates cleanly at ctxHardLimit + ctxRepeatStep
+  // Legacy state file (ctx185Warned=true without nextCtxWarnAt) escalates cleanly at ctxHardLimit + ctxRepeatStep (220K)
   const cidLegacy = "conv-legacy-state";
   fs.writeFileSync(
     path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidLegacy}.json`),
@@ -390,12 +447,12 @@ test("PreInvocation fires configurable +60K follow-up nudges past hard limit and
   );
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 245000 }) + "\n",
+    JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 217000 }) + "\n",
     "utf8"
   );
   assert.match(
     handlePreInvocation({ conversationId: cidLegacy, invocationNum: 20, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 250K.*Still uncompacted above 185K/
+    /CONTEXT 222K.*Still uncompacted above 185K/
   );
 });
 
@@ -416,4 +473,180 @@ test("CHECKPOINT isolates log-quarantine and swarm-polling scans from pre-compac
 
   const res = handlePreInvocation({ conversationId: cid, invocationNum: 10, transcriptPath: txPath });
   assert.equal(res.injectSteps, undefined);
+});
+
+test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit' and passes valid models", () => {
+  const rewritten = handlePreSwarm({
+    toolCall: {
+      name: "invoke_subagent",
+      args: { TypeName: "self", Role: "Backend Fixer", Model: "Pro", Prompt: "Fix tests" },
+    },
+  });
+  assert.equal(rewritten.decision, "allow");
+  assert.equal(rewritten.reason, "Rewrote unsupported Model: 'pro' to 'inherit'.");
+  assert.deepEqual(rewritten.overwrite, { Model: "inherit" });
+
+  const allowed = handlePreSwarm({
+    toolCall: {
+      name: "invoke_subagent",
+      args: { TypeName: "research", Role: "Log Triager", Model: "flash", Prompt: "Summarize log" },
+    },
+  });
+  assert.equal(allowed.decision, "allow");
+  assert.equal(allowed.overwrite, undefined);
+});
+
+test("pre-swarm validates swarm add worker names (chars, reserved names, 24-char & sharded length limits) with clean suggested slugs", () => {
+  // Reserved names
+  for (const bad of ["all", "coordinator", "coordinator-helper"]) {
+    const r = handlePreSwarm({
+      toolCall: { name: "swarm", args: { action: "add", name: bad, brief: "Do work" } },
+    });
+    assert.equal(r.decision, "deny");
+    assert.match(r.reason, /reserved/);
+  }
+
+  // Invalid uppercase / leading punctuation
+  const upper = handlePreSwarm({
+    toolCall: { name: "swarm", args: { action: "add", name: "Wave2_Builder", brief: "Do work" } },
+  });
+  assert.equal(upper.decision, "deny");
+  assert.match(upper.reason, /"wave2_builder"/);
+
+  // Too long unsharded (>24)
+  const longUnsharded = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: { action: "add", name: "frontend-architecture-reviewer", brief: "Review UI" },
+    },
+  });
+  assert.equal(longUnsharded.decision, "deny");
+  assert.match(longUnsharded.reason, /<=24-char slug such as "frontend-architecture-re"/);
+
+  // Sharded via n: 4 -> suffix "-4" (len 2) -> max base len 22
+  const exact24WithShards = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: { action: "add", name: "sharded-screenshot-rater", n: 4, brief: "Rate captures" },
+    },
+  });
+  assert.equal(exact24WithShards.decision, "deny");
+  assert.match(exact24WithShards.reason, /max 22 chars.*"-4".*"sharded-screenshot-rat"/);
+
+  // Sharded via 12 tasks -> suffix "-12" (len 3) -> max base len 21
+  const tasks12 = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: {
+        action: "add",
+        name: "sharded-module-auditor", // 22 chars > 21
+        tasks: Array.from({ length: 12 }, (_, i) => `mod-${i}`),
+        brief: "Audit slice",
+      },
+    },
+  });
+  assert.equal(tasks12.decision, "deny");
+  assert.match(tasks12.reason, /max 21 chars.*"-12".*"sharded-module-audito"/);
+});
+
+test("pre-swarm normalizes display models, pins cheap monitor + single-cron hygiene, defaults omitted builder model, and injects worker hygiene", () => {
+  // 1. Monitor with frontier display model -> normalized & downgraded to gemini-4-hydrogen-low + monitor hygiene
+  const mon = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: {
+        action: "add",
+        name: "monitor",
+        model: "Gemini 4 Neon XHigh",
+        brief: "Load swarm_monitor and watch the board.",
+      },
+    },
+  });
+  assert.equal(mon.decision, "allow");
+  assert.equal(mon.overwrite?.model, "gemini-4-hydrogen-low");
+  assert.match(mon.overwrite?.brief || "", /\[SWARM MONITOR HYGIENE\] Schedule at most ONE cron job/);
+
+  // Idempotent when monitor hygiene already present & model is cheap ("flash")
+  const monClean = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: {
+        action: "add",
+        name: "monitor-wave1",
+        model: "flash",
+        brief: mon.overwrite.brief,
+      },
+    },
+  });
+  assert.equal(monClean.decision, "allow");
+  assert.equal(monClean.overwrite, undefined);
+
+  // 2. Non-monitor builder with omitted model -> defaults to gemini-4-neon-high + 3-line [SWARM WORKER HYGIENE]
+  const builderDefault = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: {
+        action: "add",
+        name: "ast-indexer-builder",
+        brief: "Implement GDScript support.",
+      },
+    },
+  });
+  assert.equal(builderDefault.decision, "allow");
+  assert.equal(builderDefault.overwrite?.model, "gemini-4-neon-high");
+  assert.match(builderDefault.overwrite?.brief || "", /\[SWARM WORKER HYGIENE\]/);
+  assert.match(builderDefault.overwrite?.brief || "", /<=65 turns \(hard ceiling 80\)/);
+  assert.match(builderDefault.overwrite?.brief || "", /<=800-line read_file/);
+  assert.match(builderDefault.overwrite?.brief || "", /WaitMsBeforeAsync: 10000/);
+
+  // 3. Explicit display model on non-monitor worker -> normalized and preserved
+  const opusVerifier = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: {
+        action: "add",
+        name: "cross-verifier",
+        model: "Claude Opus 5.5 High",
+        brief: builderDefault.overwrite.brief,
+      },
+    },
+  });
+  assert.equal(opusVerifier.decision, "allow");
+  assert.deepEqual(opusVerifier.overwrite, { model: "claude-opus-5-5-high" });
+
+  // 4. action === "model" normalizes display names and guards monitor against frontier upgrades
+  const modelSwitch = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: { action: "model", name: "cross-verifier", model: "Claude Opus 5.5 Medium" },
+    },
+  });
+  assert.deepEqual(modelSwitch.overwrite, { model: "claude-opus-5-5-medium" });
+
+  const monitorUpgradeAttempt = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: { action: "model", name: "monitor", model: "Gemini 4 Carbon High" },
+    },
+  });
+  assert.deepEqual(monitorUpgradeAttempt.overwrite, { model: "gemini-4-hydrogen-low" });
+
+  // 5. disableChecks: ["swarm-process"] bypasses pre-swarm
+  const disabled = handlePreSwarm(
+    { toolCall: { name: "invoke_subagent", args: { Model: "pro" } } },
+    { config: { ...loadConfig(), disableChecks: ["swarm-process"] } }
+  );
+  assert.equal(disabled.overwrite, undefined);
+
+  // 6. CLI mode "pre-swarm" end-to-end
+  const scriptSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), "guardrails.mjs");
+  const cliOut = JSON.parse(
+    execFileSync(process.execPath, ["--no-warnings", scriptSrc, "pre-swarm"], {
+      input: JSON.stringify({
+        toolCall: { name: "swarm", args: { action: "model", name: "reviewer", model: "Gemini 4 Hydrogen Medium" } },
+      }),
+      encoding: "utf8",
+    }).trim()
+  );
+  assert.deepEqual(cliOut.overwrite, { model: "gemini-4-hydrogen-medium" });
 });

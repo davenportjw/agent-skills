@@ -5,6 +5,11 @@
  */
 export declare const EXCLUDED_DIR_NAMES: Set<string>;
 /**
+ * True for packaged macOS/iOS bundle directories (`Turflight.app`, `App.xcarchive`, `Godot.framework`)
+ * whose contents are build outputs rather than repository source code.
+ */
+export declare function isPackagedBundleDirName(name: string): boolean;
+/**
  * True when `absDir` is the root of a different git checkout nested inside the indexed repo:
  * a git worktree (`.git` file), a submodule, or a vendored clone (`.git` directory).
  * The indexed workspace root itself is never excluded.

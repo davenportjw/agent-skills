@@ -5,7 +5,7 @@ import { isExcludedSubtree } from '../repo-boundary.js';
 function sha256Hex(s) {
     return crypto.createHash('sha256').update(s).digest('hex');
 }
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.venv', 'venv', 'target', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
 function normalizeCrossLayerId(id) {
     if (id.startsWith('route:')) {
         const rest = id.slice('route:'.length);

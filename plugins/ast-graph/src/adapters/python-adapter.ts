@@ -858,7 +858,10 @@ export class PythonCompilerAdapter implements CompilerAdapter {
     const skipDirs = new Set([
       'node_modules',
       'dist',
+      'dist-release',
       'build',
+      'artifacts',
+      '.cross-reviews',
       'site',
       '.git',
       '.venv',

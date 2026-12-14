@@ -319,7 +319,8 @@ async function runHookSync(wsRoot, dbPath, coldBuild, work) {
         return work(indexer, db);
     }
     catch (err) {
-        if (String(err?.message ?? err).includes('INDEX_BUILDING'))
+        const msg = String(err?.message ?? err);
+        if (msg.includes('INDEX_BUILDING') || /SQLITE_BUSY|database is locked/i.test(msg))
             return 0;
         throw err;
     }

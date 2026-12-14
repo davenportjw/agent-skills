@@ -91,7 +91,9 @@ export interface GraphFileRecord {
     | 'cpp'
     | 'swift'
     | 'zig'
-    | 'wasm';
+    | 'wasm'
+    | 'gdscript'
+    | 'gdshader';
   sha256: string;
   mtimeMs: number;
   sizeBytes: number;

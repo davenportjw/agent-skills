@@ -5,7 +5,24 @@ import path from 'node:path';
  * `.worktrees` / `worktrees` hold sibling git worktrees (full copies of the repo or of other repos);
  * indexing them duplicates every symbol.
  */
-export const EXCLUDED_DIR_NAMES = new Set(['.worktrees', '.ast-graph', '.git', 'node_modules']);
+export const EXCLUDED_DIR_NAMES = new Set([
+    '.worktrees',
+    '.ast-graph',
+    '.git',
+    'node_modules',
+    'dist-release',
+    'artifacts',
+    '.cross-reviews',
+]);
+const PACKAGED_BUNDLE_SUFFIXES = ['.app', '.xcarchive', '.framework'];
+/**
+ * True for packaged macOS/iOS bundle directories (`Turflight.app`, `App.xcarchive`, `Godot.framework`)
+ * whose contents are build outputs rather than repository source code.
+ */
+export function isPackagedBundleDirName(name) {
+    const lower = name.toLowerCase();
+    return PACKAGED_BUNDLE_SUFFIXES.some((suffix) => lower.endsWith(suffix) && lower.length > suffix.length);
+}
 const nestedRepoCache = new Map();
 /**
  * True when `absDir` is the root of a different git checkout nested inside the indexed repo:
@@ -28,11 +45,11 @@ export function isNestedRepoRoot(absDir) {
 }
 /** Whether a directory encountered while walking `workspaceRoot` should be pruned. */
 export function isExcludedSubtree(absDir, workspaceRoot) {
-    const name = path.basename(absDir);
-    if (EXCLUDED_DIR_NAMES.has(name))
-        return true;
     if (workspaceRoot && path.resolve(absDir) === path.resolve(workspaceRoot))
         return false;
+    const name = path.basename(absDir);
+    if (EXCLUDED_DIR_NAMES.has(name) || isPackagedBundleDirName(name))
+        return true;
     return isNestedRepoRoot(absDir);
 }
 /**

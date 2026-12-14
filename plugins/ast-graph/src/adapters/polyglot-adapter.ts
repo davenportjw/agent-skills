@@ -16,7 +16,7 @@ function sha256Hex(s: string): string {
   return crypto.createHash('sha256').update(s).digest('hex');
 }
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.venv', 'venv', 'target', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
 
 interface GraphNodeRecord {
   id: string;
@@ -68,7 +68,9 @@ export type PolyglotLanguage =
   | 'cpp'
   | 'swift'
   | 'zig'
-  | 'wasm';
+  | 'wasm'
+  | 'gdscript'
+  | 'gdshader';
 
 interface BraceScanState {
   inBlockComment: boolean;
@@ -317,6 +319,11 @@ export function detectPolyglotLanguage(filePath: string): PolyglotLanguage | nul
     case '.wit':
     case '.wasm':
       return 'wasm';
+    case '.gd':
+      return 'gdscript';
+    case '.gdshader':
+    case '.gdshaderinc':
+      return 'gdshader';
     default:
       return null;
   }
@@ -335,6 +342,8 @@ export class PolyglotCompilerAdapter implements CompilerAdapter {
     'swift',
     'zig',
     'wasm',
+    'gdscript',
+    'gdshader',
   ] as const;
 
   public supportsFile(filePath: string): boolean {
@@ -459,6 +468,10 @@ export class PolyglotCompilerAdapter implements CompilerAdapter {
         return this.parseZig(relPath, content);
       case 'wasm':
         return this.parseWasm(relPath, content);
+      case 'gdscript':
+        return this.parseGdScript(relPath, content);
+      case 'gdshader':
+        return this.parseGdShader(relPath, content);
     }
   }
 
@@ -2448,6 +2461,880 @@ export class PolyglotCompilerAdapter implements CompilerAdapter {
           line: lineNo,
           confidence: 1.0,
         });
+      }
+    }
+
+    return { nodes, edges };
+  }
+
+  // ============================================================================
+  // 11. GODOT GDSCRIPT (.gd)
+  // ============================================================================
+  private parseGdScript(
+    relPath: string,
+    content: string
+  ): { nodes: GraphNodeRecord[]; edges: GraphEdgeRecord[] } {
+    const nodes: GraphNodeRecord[] = [];
+    const edges: GraphEdgeRecord[] = [];
+    const lines = content.split(/\r?\n/);
+    const lowerBase = path.basename(relPath).toLowerCase();
+    const isTestFile =
+      lowerBase.startsWith('test_') ||
+      lowerBase.endsWith('_test.gd') ||
+      `/${relPath}/`.includes('/test/') ||
+      `/${relPath}/`.includes('/tests/');
+    const { fileId, node: fileNode } = this.createFileNode(relPath, 'gdscript', lines.length || 1, isTestFile);
+    nodes.push(fileNode);
+
+    const gdIndentWidth = (raw: string): number => {
+      let col = 0;
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (ch === ' ') col += 1;
+        else if (ch === '\t') col += 4;
+        else break;
+      }
+      return col;
+    };
+
+    const stripGdCommentAndStrings = (
+      raw: string,
+      inTriple: '"""' | "'''" | null,
+    ): { code: string; inTriple: '"""' | "'''" | null; parenDelta: number; delimDelta: number } => {
+      let out = '';
+      let triple = inTriple;
+      let quote: '"' | "'" | null = null;
+      let parenDelta = 0;
+      let delimDelta = 0;
+      let i = 0;
+      while (i < raw.length) {
+        if (triple) {
+          const endIdx = raw.indexOf(triple, i);
+          if (endIdx < 0) {
+            return { code: out, inTriple: triple, parenDelta, delimDelta };
+          }
+          triple = null;
+          i = endIdx + 3;
+          out += '""';
+          continue;
+        }
+        const ch = raw[i];
+        if (quote) {
+          if (ch === '\\') {
+            i += 2;
+            continue;
+          }
+          if (ch === quote) {
+            quote = null;
+            out += quote === "'" ? "''" : '""';
+          }
+          i += 1;
+          continue;
+        }
+        if (ch === '#') {
+          break;
+        }
+        if ((ch === '"' && raw.slice(i, i + 3) === '"""') || (ch === "'" && raw.slice(i, i + 3) === "'''")) {
+          const marker = raw.slice(i, i + 3) as '"""' | "'''";
+          const closeIdx = raw.indexOf(marker, i + 3);
+          if (closeIdx >= 0) {
+            out += '""';
+            i = closeIdx + 3;
+          } else {
+            triple = marker;
+            return { code: out, inTriple: triple, parenDelta, delimDelta };
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i += 1;
+          continue;
+        }
+        if (ch === '(') {
+          parenDelta += 1;
+          delimDelta += 1;
+        } else if (ch === ')') {
+          parenDelta -= 1;
+          delimDelta -= 1;
+        } else if (ch === '[' || ch === '{') {
+          delimDelta += 1;
+        } else if (ch === ']' || ch === '}') {
+          delimDelta -= 1;
+        }
+        out += ch;
+        i += 1;
+      }
+      return { code: out, inTriple: triple, parenDelta, delimDelta };
+    };
+
+    const findGdBlockEndLine = (
+      startIdx: number,
+      baseIndent: number,
+    ): { headerEndIdx: number; endLine: number; headerText: string } => {
+      let parenDepth = 0;
+      let triple: '"""' | "'''" | null = null;
+      let headerEndIdx = startIdx;
+      const headerParts: string[] = [];
+
+      for (let i = startIdx; i < lines.length; i++) {
+        const scanned = stripGdCommentAndStrings(lines[i], triple);
+        triple = scanned.inTriple;
+        parenDepth += scanned.parenDelta;
+        const trimmedCode = scanned.code.trim();
+        if (trimmedCode) headerParts.push(trimmedCode);
+        headerEndIdx = i;
+        if (!triple && parenDepth <= 0 && (trimmedCode.includes(':') || !lines[i].trimEnd().endsWith('\\'))) {
+          if (trimmedCode.includes(':')) break;
+          if (i > startIdx) break;
+        }
+      }
+
+      let lastContentLine = headerEndIdx + 1;
+      let delimDepth = 0;
+      for (let i = headerEndIdx + 1; i < lines.length; i++) {
+        const rawLine = lines[i];
+        const trimmedRaw = rawLine.trim();
+        if (!trimmedRaw || trimmedRaw.startsWith('#')) continue;
+
+        const atTopOfStatement = triple === null && delimDepth <= 0;
+        const scanned = stripGdCommentAndStrings(rawLine, triple);
+        triple = scanned.inTriple;
+
+        if (atTopOfStatement) {
+          const ind = gdIndentWidth(rawLine);
+          if (ind <= baseIndent) {
+            break;
+          }
+        }
+        delimDepth = Math.max(0, delimDepth + scanned.delimDelta);
+        lastContentLine = i + 1;
+      }
+
+      return {
+        headerEndIdx,
+        endLine: Math.max(headerEndIdx + 1, lastContentLine),
+        headerText: headerParts.join(' '),
+      };
+    };
+
+    const findGdEnumEndLine = (startIdx: number): number => {
+      let braceDepth = 0;
+      let opened = false;
+      let triple: '"""' | "'''" | null = null;
+      for (let i = startIdx; i < lines.length; i++) {
+        const scanned = stripGdCommentAndStrings(lines[i], triple);
+        triple = scanned.inTriple;
+        for (const ch of scanned.code) {
+          if (ch === '{') {
+            braceDepth += 1;
+            opened = true;
+          } else if (ch === '}') {
+            braceDepth -= 1;
+            if (opened && braceDepth <= 0) {
+              return i + 1;
+            }
+          }
+        }
+        if (!opened && i === startIdx) {
+          return startIdx + 1;
+        }
+      }
+      return startIdx + 1;
+    };
+
+    let fileClassId: string | null = null;
+    let fileClassName = '';
+    const classStack: Array<{ id: string; name: string; indent: number; endLine: number }> = [];
+    const declaredFuncs: Array<{ id: string; name: string; startLine: number; endLine: number }> = [];
+    const declaredSignals = new Map<string, string>();
+    let activeBodyEndLine = 0;
+    let pendingExport = false;
+    let pendingOnready = false;
+
+    const GD_PRELOAD_RE = /\b(?:preload|load)\s*\(\s*["']([^"']+)["']\s*\)/g;
+    const GD_CLASS_NAME_RE = /^(?:@tool\s+)?class_name\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_][\w.]*))?/;
+    const GD_EXTENDS_RE = /^extends\s+([A-Za-z_][\w.]*)/;
+    const GD_INNER_CLASS_RE = /^class\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_][\w.]*))?\s*:/;
+    const GD_FUNC_RE = /^(?:@\w+(?:\([^)]*\))?\s+)*(static\s+)?func\s+([A-Za-z_]\w*)\s*\(/;
+    const GD_SIGNAL_RE = /^signal\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/;
+    const GD_ENUM_RE = /^enum\s+([A-Za-z_]\w*)\b/;
+    const GD_CONST_RE = /^const\s+([A-Za-z_]\w*)(?:\s*:\s*([^=]+?))?\s*=/;
+    const GD_VAR_RE =
+      /^(?:(@export(?:_[A-Za-z_]+)?(?:\([^)]*\))?|@onready|@\w+(?:\([^)]*\))?)\s+)*(static\s+)?var\s+([A-Za-z_]\w*)(?:\s*:\s*([^:=]+?))?(?:\s*(?::=|=|:)|$)/;
+
+    let scanTriple: '"""' | "'''" | null = null;
+
+    for (let i = 0; i < lines.length; i++) {
+      const lineNo = i + 1;
+      const rawLine = lines[i];
+
+      GD_PRELOAD_RE.lastIndex = 0;
+      let impMatch: RegExpExecArray | null;
+      while ((impMatch = GD_PRELOAD_RE.exec(rawLine)) !== null) {
+        edges.push({
+          sourceId: fileId,
+          targetId: `gdscript:import:${impMatch[1]}`,
+          kind: 'IMPORTS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 0.95,
+        });
+      }
+
+      const preTriple = scanTriple;
+      const scanned = stripGdCommentAndStrings(rawLine, scanTriple);
+      scanTriple = scanned.inTriple;
+      if (preTriple !== null) continue;
+
+      const clean = scanned.code.trim();
+      if (!clean) continue;
+
+      if (lineNo <= activeBodyEndLine) {
+        continue;
+      }
+
+      const indent = gdIndentWidth(rawLine);
+      while (
+        classStack.length > 0 &&
+        (lineNo > classStack[classStack.length - 1].endLine || indent <= classStack[classStack.length - 1].indent)
+      ) {
+        classStack.pop();
+      }
+
+      const containerId = classStack.length > 0 ? classStack[classStack.length - 1].id : (fileClassId ?? fileId);
+      const containerName = classStack.length > 0 ? classStack[classStack.length - 1].name : fileClassName;
+
+      // Standalone annotations (@export, @export_range(...), @onready, @rpc, @tool)
+      if (clean.startsWith('@') && !/\b(?:func|var|class_name)\b/.test(clean)) {
+        if (/^@export\b|^@export_/.test(clean)) pendingExport = true;
+        if (/^@onready\b/.test(clean)) pendingOnready = true;
+        continue;
+      }
+
+      const cnMatch = GD_CLASS_NAME_RE.exec(clean);
+      if (cnMatch && indent === 0) {
+        const clsName = cnMatch[1];
+        const baseName = cnMatch[2];
+        const clsId = `${fileId}${clsName}#`;
+        fileClassId = clsId;
+        fileClassName = clsName;
+        nodes.push({
+          id: clsId,
+          kind: 'Class',
+          name: clsName,
+          qualifiedName: `${relPath}:${clsName}`,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine: lines.length || 1,
+          signature: baseName ? `class_name ${clsName} extends ${baseName}` : `class_name ${clsName}`,
+          exported: true,
+        });
+        edges.push({
+          sourceId: fileId,
+          targetId: clsId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        if (baseName) {
+          edges.push({
+            sourceId: clsId,
+            targetId: `gdscript:type:${baseName}`,
+            kind: 'EXTENDS',
+            filePath: relPath,
+            line: lineNo,
+            confidence: 0.95,
+          });
+        }
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const extMatch = GD_EXTENDS_RE.exec(clean);
+      if (extMatch && classStack.length === 0 && indent === 0) {
+        edges.push({
+          sourceId: fileClassId ?? fileId,
+          targetId: `gdscript:type:${extMatch[1]}`,
+          kind: 'EXTENDS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 0.95,
+        });
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const icMatch = GD_INNER_CLASS_RE.exec(clean);
+      if (icMatch) {
+        const clsName = icMatch[1];
+        const baseName = icMatch[2];
+        const block = findGdBlockEndLine(i, indent);
+        const clsId = `${containerId}${clsName}#`;
+        const qName = containerName ? `${containerName}.${clsName}` : `${relPath}:${clsName}`;
+        nodes.push({
+          id: clsId,
+          kind: 'Class',
+          name: clsName,
+          qualifiedName: qName,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine: block.endLine,
+          signature: baseName ? `class ${clsName} extends ${baseName}` : `class ${clsName}`,
+          exported: !clsName.startsWith('_'),
+        });
+        edges.push({
+          sourceId: containerId,
+          targetId: clsId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        if (baseName) {
+          edges.push({
+            sourceId: clsId,
+            targetId: `gdscript:type:${baseName}`,
+            kind: 'EXTENDS',
+            filePath: relPath,
+            line: lineNo,
+            confidence: 0.95,
+          });
+        }
+        classStack.push({ id: clsId, name: qName, indent, endLine: block.endLine });
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const fnMatch = GD_FUNC_RE.exec(clean);
+      if (fnMatch) {
+        const isStatic = Boolean(fnMatch[1]);
+        const fnName = fnMatch[2];
+        const block = findGdBlockEndLine(i, indent);
+        const sigMatch = /(?:static\s+)?func\s+[A-Za-z_]\w*\s*\(([\s\S]*?)\)(?:\s*->\s*([A-Za-z_][\w.]*))?/.exec(
+          block.headerText,
+        );
+        const params = sigMatch?.[1]?.replace(/\s+/g, ' ').trim() ?? '';
+        const retType = sigMatch?.[2]?.trim();
+        const fnId = `${containerId}${fnName}().`;
+        const kind: NodeKind =
+          isTestFile && fnName.startsWith('test_')
+            ? 'TestCase'
+            : classStack.length > 0
+              ? 'Method'
+              : 'Function';
+        const sigPrefix = isStatic ? 'static func' : 'func';
+        nodes.push({
+          id: fnId,
+          kind,
+          name: fnName,
+          qualifiedName: containerName ? `${containerName}.${fnName}` : fnName,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine: block.endLine,
+          signature: `${sigPrefix} ${fnName}(${params})${retType ? ` -> ${retType}` : ''}`,
+          returnType: retType,
+          exported: !fnName.startsWith('_'),
+        });
+        edges.push({
+          sourceId: containerId,
+          targetId: fnId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        declaredFuncs.push({ id: fnId, name: fnName, startLine: lineNo, endLine: block.endLine });
+        activeBodyEndLine = block.endLine;
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const sigDecl = GD_SIGNAL_RE.exec(clean);
+      if (sigDecl) {
+        const sigName = sigDecl[1];
+        const sigParams = sigDecl[2]?.trim() ?? '';
+        const sigId = `${containerId}${sigName}.`;
+        nodes.push({
+          id: sigId,
+          kind: classStack.length > 0 ? 'Property' : 'Variable',
+          name: sigName,
+          qualifiedName: containerName ? `${containerName}.${sigName}` : sigName,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine: lineNo,
+          signature: sigParams ? `signal ${sigName}(${sigParams})` : `signal ${sigName}`,
+          exported: !sigName.startsWith('_'),
+        });
+        edges.push({
+          sourceId: containerId,
+          targetId: sigId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        declaredSignals.set(sigName, sigId);
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const enumMatch = GD_ENUM_RE.exec(clean);
+      if (enumMatch) {
+        const enumName = enumMatch[1];
+        const endLine = findGdEnumEndLine(i);
+        const enumId = `${containerId}${enumName}#`;
+        nodes.push({
+          id: enumId,
+          kind: 'Enum',
+          name: enumName,
+          qualifiedName: containerName ? `${containerName}.${enumName}` : `${relPath}:${enumName}`,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine,
+          signature: `enum ${enumName}`,
+          exported: !enumName.startsWith('_'),
+        });
+        edges.push({
+          sourceId: containerId,
+          targetId: enumId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        activeBodyEndLine = Math.max(activeBodyEndLine, endLine);
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const constMatch = GD_CONST_RE.exec(clean);
+      if (constMatch) {
+        const constName = constMatch[1];
+        const constType = constMatch[2]?.trim();
+        const constId = `${containerId}${constName}.`;
+        nodes.push({
+          id: constId,
+          kind: 'Variable',
+          name: constName,
+          qualifiedName: containerName ? `${containerName}.${constName}` : constName,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine: lineNo,
+          signature: constType ? `const ${constName}: ${constType}` : `const ${constName}`,
+          returnType: constType,
+          exported: !constName.startsWith('_'),
+        });
+        edges.push({
+          sourceId: containerId,
+          targetId: constId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      const varMatch = GD_VAR_RE.exec(clean);
+      if (varMatch) {
+        const inlineExport = /^@export\b|@export_/.test(clean);
+        const inlineOnready = /(?:^|\s)@onready\b/.test(clean);
+        const isExport = inlineExport || pendingExport;
+        const isOnready = inlineOnready || pendingOnready;
+        const isStatic = Boolean(varMatch[2]);
+        const varName = varMatch[3];
+        const varType = varMatch[4]?.trim();
+        const varId = `${containerId}${varName}.`;
+        const kind: NodeKind = classStack.length > 0 ? 'Property' : 'Variable';
+        const prefixParts: string[] = [];
+        if (isExport) prefixParts.push('@export');
+        if (isOnready) prefixParts.push('@onready');
+        if (isStatic) prefixParts.push('static');
+        prefixParts.push('var');
+        let varEndLine = lineNo;
+        if (clean.endsWith(':')) {
+          const propBlock = findGdBlockEndLine(i, indent);
+          varEndLine = propBlock.endLine;
+          activeBodyEndLine = Math.max(activeBodyEndLine, varEndLine);
+        }
+        nodes.push({
+          id: varId,
+          kind,
+          name: varName,
+          qualifiedName: containerName ? `${containerName}.${varName}` : varName,
+          filePath: relPath,
+          language: 'gdscript',
+          startLine: lineNo,
+          endLine: varEndLine,
+          signature: varType ? `${prefixParts.join(' ')} ${varName}: ${varType}` : `${prefixParts.join(' ')} ${varName}`,
+          returnType: varType,
+          exported: isExport || !varName.startsWith('_'),
+        });
+        edges.push({
+          sourceId: containerId,
+          targetId: varId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        pendingExport = false;
+        pendingOnready = false;
+        continue;
+      }
+
+      pendingExport = false;
+      pendingOnready = false;
+    }
+
+    // Pass 2: intra-file CALLS and signal REFERENCES inside declared functions/methods
+    if (declaredFuncs.length > 0) {
+      const funcByName = new Map<string, string>();
+      for (const fn of declaredFuncs) {
+        if (!funcByName.has(fn.name)) {
+          funcByName.set(fn.name, fn.id);
+        }
+      }
+      const CALL_RE = /\b([A-Za-z_]\w*)\s*\(/g;
+      const SIG_EMIT_DOT_RE = /\b([A-Za-z_]\w*)\.emit\s*\(/g;
+      const SIG_EMIT_FN_RE = /\bemit_signal\s*\(\s*["']([A-Za-z_]\w*)["']/g;
+
+      for (const fn of declaredFuncs) {
+        let bodyTriple: '"""' | "'''" | null = null;
+        const seenEdges = new Set<string>();
+        for (let idx = fn.startLine - 1; idx < Math.min(lines.length, fn.endLine); idx++) {
+          const lineNo = idx + 1;
+          const scanned = stripGdCommentAndStrings(lines[idx], bodyTriple);
+          bodyTriple = scanned.inTriple;
+          if (lineNo === fn.startLine) continue;
+
+          CALL_RE.lastIndex = 0;
+          let cm: RegExpExecArray | null;
+          while ((cm = CALL_RE.exec(scanned.code)) !== null) {
+            const calleeName = cm[1];
+            const targetId = funcByName.get(calleeName);
+            if (targetId) {
+              const key = `CALLS:${targetId}:${lineNo}`;
+              if (!seenEdges.has(key)) {
+                seenEdges.add(key);
+                edges.push({
+                  sourceId: fn.id,
+                  targetId,
+                  kind: 'CALLS',
+                  filePath: relPath,
+                  line: lineNo,
+                  confidence: 0.9,
+                });
+              }
+            }
+          }
+
+          if (declaredSignals.size > 0) {
+            SIG_EMIT_DOT_RE.lastIndex = 0;
+            let sm: RegExpExecArray | null;
+            while ((sm = SIG_EMIT_DOT_RE.exec(scanned.code)) !== null) {
+              const sigId = declaredSignals.get(sm[1]);
+              if (sigId) {
+                const key = `REF:${sigId}:${lineNo}`;
+                if (!seenEdges.has(key)) {
+                  seenEdges.add(key);
+                  edges.push({
+                    sourceId: fn.id,
+                    targetId: sigId,
+                    kind: 'REFERENCES',
+                    filePath: relPath,
+                    line: lineNo,
+                    confidence: 0.9,
+                  });
+                }
+              }
+            }
+            SIG_EMIT_FN_RE.lastIndex = 0;
+            while ((sm = SIG_EMIT_FN_RE.exec(lines[idx])) !== null) {
+              const sigId = declaredSignals.get(sm[1]);
+              if (sigId) {
+                const key = `REF:${sigId}:${lineNo}`;
+                if (!seenEdges.has(key)) {
+                  seenEdges.add(key);
+                  edges.push({
+                    sourceId: fn.id,
+                    targetId: sigId,
+                    kind: 'REFERENCES',
+                    filePath: relPath,
+                    line: lineNo,
+                    confidence: 0.9,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return { nodes, edges };
+  }
+
+  // ============================================================================
+  // 12. GODOT SHADER (.gdshader, .gdshaderinc)
+  // ============================================================================
+  private parseGdShader(
+    relPath: string,
+    content: string
+  ): { nodes: GraphNodeRecord[]; edges: GraphEdgeRecord[] } {
+    const nodes: GraphNodeRecord[] = [];
+    const edges: GraphEdgeRecord[] = [];
+    const lines = content.split(/\r?\n/);
+    const { fileId, node: fileNode } = this.createFileNode(relPath, 'gdshader', lines.length || 1, false);
+    nodes.push(fileNode);
+
+    const SHADER_INCLUDE_RE = /^\s*#include\s+"([^"]+)"/;
+    const SHADER_STRUCT_RE = /^\s*struct\s+([A-Za-z_]\w*)\b/;
+    const SHADER_UNIFORM_RE =
+      /^\s*(?:global\s+|instance\s+)?uniform\s+(?:(?:lowp|mediump|highp|flat|smooth)\s+)*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)/;
+    const SHADER_CONST_RE =
+      /^\s*const\s+(?:(?:lowp|mediump|highp)\s+)*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)/;
+    const SHADER_FN_RE =
+      /^\s*(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/;
+    const SHADER_NON_FN_KEYWORDS = new Set([
+      'if',
+      'for',
+      'while',
+      'switch',
+      'return',
+      'uniform',
+      'varying',
+      'const',
+      'struct',
+      'shader_type',
+      'render_mode',
+      'group_uniforms',
+    ]);
+
+    const declaredFuncs: Array<{ id: string; name: string; startLine: number; endLine: number }> = [];
+    let braceDepth = 0;
+    let braceState: BraceScanState = {
+      inBlockComment: false,
+      inRawString: false,
+      heredocEnd: '',
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const lineNo = i + 1;
+      const rawLine = lines[i];
+      const wasTopLevel = braceDepth === 0 && !braceState.inBlockComment;
+
+      const step = countPolyglotBracesLine(rawLine, braceState, 'gdshader');
+      braceState = step.state;
+      braceDepth += step.delta;
+
+      const incMatch = SHADER_INCLUDE_RE.exec(rawLine);
+      if (incMatch) {
+        edges.push({
+          sourceId: fileId,
+          targetId: `gdshader:include:${incMatch[1]}`,
+          kind: 'IMPORTS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 0.95,
+        });
+        continue;
+      }
+
+      if (!wasTopLevel) continue;
+      const lineNoComments = rawLine.replace(/\/\/.*$/, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      if (!lineNoComments) continue;
+
+      const structMatch = SHADER_STRUCT_RE.exec(lineNoComments);
+      if (structMatch) {
+        const structName = structMatch[1];
+        const endLine = findMatchingEndLineBrace(lines, i, 'gdshader');
+        const structId = `${fileId}${structName}#`;
+        nodes.push({
+          id: structId,
+          kind: 'Class',
+          name: structName,
+          qualifiedName: `${relPath}:${structName}`,
+          filePath: relPath,
+          language: 'gdshader',
+          startLine: lineNo,
+          endLine,
+          signature: `struct ${structName}`,
+          exported: true,
+        });
+        edges.push({
+          sourceId: fileId,
+          targetId: structId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        continue;
+      }
+
+      const uniformMatch = SHADER_UNIFORM_RE.exec(lineNoComments);
+      if (uniformMatch) {
+        const uType = uniformMatch[1];
+        const uName = uniformMatch[2];
+        let endLine = lineNo;
+        for (let j = i; j < Math.min(lines.length, i + 8); j++) {
+          endLine = j + 1;
+          if (lines[j].replace(/\/\/.*$/, '').includes(';')) break;
+        }
+        const uId = `${fileId}${uName}.`;
+        nodes.push({
+          id: uId,
+          kind: 'Variable',
+          name: uName,
+          qualifiedName: `${relPath}:${uName}`,
+          filePath: relPath,
+          language: 'gdshader',
+          startLine: lineNo,
+          endLine,
+          signature: `uniform ${uType} ${uName}`,
+          returnType: uType,
+          exported: true,
+        });
+        edges.push({
+          sourceId: fileId,
+          targetId: uId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        continue;
+      }
+
+      const constMatch = SHADER_CONST_RE.exec(lineNoComments);
+      if (constMatch) {
+        const cType = constMatch[1];
+        const cName = constMatch[2];
+        const cId = `${fileId}${cName}.`;
+        nodes.push({
+          id: cId,
+          kind: 'Variable',
+          name: cName,
+          qualifiedName: `${relPath}:${cName}`,
+          filePath: relPath,
+          language: 'gdshader',
+          startLine: lineNo,
+          endLine: lineNo,
+          signature: `const ${cType} ${cName}`,
+          returnType: cType,
+          exported: true,
+        });
+        edges.push({
+          sourceId: fileId,
+          targetId: cId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        continue;
+      }
+
+      // Join multiline shader function headers up to `{` or `;`
+      let headerCandidate = lineNoComments;
+      if (
+        /^\s*(?:(?:lowp|mediump|highp)\s+)?[A-Za-z_]\w*\s+[A-Za-z_]\w*\s*\(/.test(lineNoComments) &&
+        !lineNoComments.includes(')')
+      ) {
+        const parts = [lineNoComments];
+        for (let j = i + 1; j < Math.min(lines.length, i + 10); j++) {
+          const seg = lines[j].replace(/\/\/.*$/, '').trim();
+          parts.push(seg);
+          if (seg.includes(')')) break;
+        }
+        headerCandidate = parts.join(' ');
+      }
+
+      const fnMatch = SHADER_FN_RE.exec(headerCandidate);
+      if (
+        fnMatch &&
+        !SHADER_NON_FN_KEYWORDS.has(fnMatch[1]) &&
+        !SHADER_NON_FN_KEYWORDS.has(fnMatch[2])
+      ) {
+        // Confirm an opening `{` follows (not a prototype/call ending only with `;` unless declaration)
+        const retType = fnMatch[1];
+        const fnName = fnMatch[2];
+        const params = fnMatch[3].replace(/\s+/g, ' ').trim();
+        const endLine = findMatchingEndLineBrace(lines, i, 'gdshader');
+        const fnId = `${fileId}${fnName}().`;
+        nodes.push({
+          id: fnId,
+          kind: 'Function',
+          name: fnName,
+          qualifiedName: `${relPath}:${fnName}`,
+          filePath: relPath,
+          language: 'gdshader',
+          startLine: lineNo,
+          endLine,
+          signature: `${retType} ${fnName}(${params})`,
+          returnType: retType,
+          exported: true,
+        });
+        edges.push({
+          sourceId: fileId,
+          targetId: fnId,
+          kind: 'CONTAINS',
+          filePath: relPath,
+          line: lineNo,
+          confidence: 1.0,
+        });
+        declaredFuncs.push({ id: fnId, name: fnName, startLine: lineNo, endLine });
+      }
+    }
+
+    if (declaredFuncs.length > 0) {
+      const funcByName = new Map<string, string>();
+      for (const fn of declaredFuncs) {
+        if (!funcByName.has(fn.name)) funcByName.set(fn.name, fn.id);
+      }
+      const CALL_RE = /\b([A-Za-z_]\w*)\s*\(/g;
+      for (const fn of declaredFuncs) {
+        const seen = new Set<string>();
+        for (let idx = fn.startLine; idx < Math.min(lines.length, fn.endLine); idx++) {
+          const lineNo = idx + 1;
+          const clean = lines[idx].replace(/\/\/.*$/, '');
+          CALL_RE.lastIndex = 0;
+          let cm: RegExpExecArray | null;
+          while ((cm = CALL_RE.exec(clean)) !== null) {
+            const targetId = funcByName.get(cm[1]);
+            if (targetId) {
+              const key = `${targetId}:${lineNo}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                edges.push({
+                  sourceId: fn.id,
+                  targetId,
+                  kind: 'CALLS',
+                  filePath: relPath,
+                  line: lineNo,
+                  confidence: 0.9,
+                });
+              }
+            }
+          }
+        }
       }
     }
 

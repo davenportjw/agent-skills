@@ -409,7 +409,8 @@ async function runHookSync(
     }
     return work(indexer, db);
   } catch (err) {
-    if (String((err as Error)?.message ?? err).includes('INDEX_BUILDING')) return 0;
+    const msg = String((err as Error)?.message ?? err);
+    if (msg.includes('INDEX_BUILDING') || /SQLITE_BUSY|database is locked/i.test(msg)) return 0;
     throw err;
   } finally {
     try {

@@ -110,6 +110,44 @@ export interface CliExecutionOptions {
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 4319;
 
+export function isSqliteBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err ?? '');
+  const code = (err as { code?: unknown; errcode?: unknown } | null)?.code;
+  return (
+    code === 'ERR_SQLITE_ERROR' && /database is locked|SQLITE_BUSY/i.test(msg) ||
+    /SQLITE_BUSY|database is locked|database table is locked/i.test(msg)
+  );
+}
+
+/**
+ * Bounded exponential-backoff + random-jitter retry wrapper for transient SQLite lock contention
+ * (`SQLITE_BUSY` / `database is locked`) when multiple swarm workers access `ast.db` simultaneously.
+ */
+export async function withSqliteBusyRetry<T>(
+  operation: () => Promise<T>,
+  options?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number },
+): Promise<T> {
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
+  const baseDelayMs = Math.max(5, options?.baseDelayMs ?? 60);
+  const maxDelayMs = Math.max(baseDelayMs, options?.maxDelayMs ?? 1200);
+
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastErr = err;
+      if (!isSqliteBusyError(err) || attempt >= maxAttempts) {
+        throw err;
+      }
+      const exp = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(exp * 0.4)));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(maxDelayMs, exp + jitter)));
+    }
+  }
+  throw lastErr;
+}
+
 async function fetchDaemonJson<T>(
   method: 'GET' | 'POST',
   endpointPath: string,
@@ -1256,9 +1294,10 @@ export async function executeCliCommand(
     }
   }
 
-  // Fallback to direct SQLite WAL mode access
-  const db = new AstGraphDatabase(dbPath);
-  try {
+  // Fallback to direct SQLite WAL mode access (with bounded jittered retry on SQLITE_BUSY)
+  return withSqliteBusyRetry(async () => {
+    const db = new AstGraphDatabase(dbPath);
+    try {
     let loadedIndexer: import('./indexer.js').AstGraphIndexer | null = null;
     const getIndexer = async (): Promise<import('./indexer.js').AstGraphIndexer> => {
       if (!loadedIndexer) {
@@ -1591,9 +1630,10 @@ export async function executeCliCommand(
         return { exitCode: 1, output: JSON.stringify(helpData, null, 2), data: helpData };
       }
     }
-  } finally {
-    db.close();
-  }
+    } finally {
+      db.close();
+    }
+  });
 }
 
 const isMain = (() => {

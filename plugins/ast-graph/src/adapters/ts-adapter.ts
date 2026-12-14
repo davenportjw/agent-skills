@@ -164,6 +164,7 @@ export class TypeScriptCompilerAdapter implements CompilerAdapter {
       for (const entry of fs.readdirSync(groupDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const absDir = path.join(groupDir, entry.name);
+        if (isExcludedSubtree(absDir, workspaceRoot)) continue;
         const pkgJsonPath = path.join(absDir, 'package.json');
         if (!fs.existsSync(pkgJsonPath)) continue;
         try {
@@ -231,7 +232,10 @@ export class TypeScriptCompilerAdapter implements CompilerAdapter {
     const skipDirs = new Set([
       'node_modules',
       'dist',
+      'dist-release',
       'build',
+      'artifacts',
+      '.cross-reviews',
       'site',
       '.git',
       '.venv',

@@ -73,6 +73,37 @@ function checkFastIndexClean(workspaceRoot, db, outlineHint) {
 }
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 4319;
+export function isSqliteBusyError(err) {
+    const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err ?? '');
+    const code = err?.code;
+    return (code === 'ERR_SQLITE_ERROR' && /database is locked|SQLITE_BUSY/i.test(msg) ||
+        /SQLITE_BUSY|database is locked|database table is locked/i.test(msg));
+}
+/**
+ * Bounded exponential-backoff + random-jitter retry wrapper for transient SQLite lock contention
+ * (`SQLITE_BUSY` / `database is locked`) when multiple swarm workers access `ast.db` simultaneously.
+ */
+export async function withSqliteBusyRetry(operation, options) {
+    const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
+    const baseDelayMs = Math.max(5, options?.baseDelayMs ?? 60);
+    const maxDelayMs = Math.max(baseDelayMs, options?.maxDelayMs ?? 1200);
+    let lastErr;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            return await operation();
+        }
+        catch (err) {
+            lastErr = err;
+            if (!isSqliteBusyError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            const exp = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+            const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(exp * 0.4)));
+            await new Promise((resolve) => setTimeout(resolve, Math.min(maxDelayMs, exp + jitter)));
+        }
+    }
+    throw lastErr;
+}
 async function fetchDaemonJson(method, endpointPath, body, host = DEFAULT_HOST, port = DEFAULT_PORT, connectTimeoutMs = 50, responseTimeoutMs = 2500) {
     return new Promise((resolve) => {
         let settled = false;
@@ -1043,324 +1074,326 @@ export async function executeCliCommand(rawArgs, options) {
             }
         }
     }
-    // Fallback to direct SQLite WAL mode access
-    const db = new AstGraphDatabase(dbPath);
-    try {
-        let loadedIndexer = null;
-        const getIndexer = async () => {
-            if (!loadedIndexer) {
-                const { AstGraphIndexer } = await import('./indexer.js');
-                loadedIndexer = new AstGraphIndexer(workspaceRoot, db);
+    // Fallback to direct SQLite WAL mode access (with bounded jittered retry on SQLITE_BUSY)
+    return withSqliteBusyRetry(async () => {
+        const db = new AstGraphDatabase(dbPath);
+        try {
+            let loadedIndexer = null;
+            const getIndexer = async () => {
+                if (!loadedIndexer) {
+                    const { AstGraphIndexer } = await import('./indexer.js');
+                    loadedIndexer = new AstGraphIndexer(workspaceRoot, db);
+                }
+                return loadedIndexer;
+            };
+            if (command === 'sync') {
+                const indexer = await getIndexer();
+                const force = rawArgs.includes('--force') || rawArgs.includes('--full');
+                const syncResult = indexer.syncWorkspace({
+                    full: force,
+                    exportSnapshots: rawArgs.includes('--export') && !rawArgs.includes('--no-export'),
+                });
+                const counts = db.getCounts();
+                const data = { sync: syncResult, counts };
+                return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
             }
-            return loadedIndexer;
-        };
-        if (command === 'sync') {
-            const indexer = await getIndexer();
-            const force = rawArgs.includes('--force') || rawArgs.includes('--full');
-            const syncResult = indexer.syncWorkspace({
-                full: force,
-                exportSnapshots: rawArgs.includes('--export') && !rawArgs.includes('--no-export'),
-            });
-            const counts = db.getCounts();
-            const data = { sync: syncResult, counts };
-            return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
-        }
-        // Ensure graph is initialized and lazily up to date before querying (scoped for single-file outline).
-        // Uses zero-TypeScript fast check when index is clean; dynamically loads AstGraphIndexer only when dirty.
-        const outlineHint = command === 'outline' && rawTargets.length === 1 ? primaryTarget : undefined;
-        let indexNotice = '';
-        let indexBusyBy;
-        const fastCheck = checkFastIndexClean(workspaceRoot, db, outlineHint);
-        if (fastCheck.status === 'busy') {
-            indexBusyBy = { pid: fastCheck.lockedBy.pid, startedAt: fastCheck.lockedBy.startedAt };
-            indexNotice =
-                `[index busy] pid ${fastCheck.lockedBy.pid} is re-indexing this repo; ` +
-                    `results reflect the last committed index.\n`;
-        }
-        else if (fastCheck.status === 'needs-indexer') {
-            const indexer = await getIndexer();
-            const lazy = indexer.lazySyncIfDirty(outlineHint ? { targetFileHint: outlineHint } : undefined);
-            if (lazy.lockedBy) {
-                indexBusyBy = lazy.lockedBy;
+            // Ensure graph is initialized and lazily up to date before querying (scoped for single-file outline).
+            // Uses zero-TypeScript fast check when index is clean; dynamically loads AstGraphIndexer only when dirty.
+            const outlineHint = command === 'outline' && rawTargets.length === 1 ? primaryTarget : undefined;
+            let indexNotice = '';
+            let indexBusyBy;
+            const fastCheck = checkFastIndexClean(workspaceRoot, db, outlineHint);
+            if (fastCheck.status === 'busy') {
+                indexBusyBy = { pid: fastCheck.lockedBy.pid, startedAt: fastCheck.lockedBy.startedAt };
                 indexNotice =
-                    `[index busy] pid ${lazy.lockedBy.pid} is re-indexing this repo; ` +
+                    `[index busy] pid ${fastCheck.lockedBy.pid} is re-indexing this repo; ` +
                         `results reflect the last committed index.\n`;
             }
-        }
-        const formatOutWithNotice = (cmd, payload) => {
-            if (rawJson && indexBusyBy && payload && typeof payload === 'object' && !Array.isArray(payload)) {
-                return JSON.stringify({ indexBusy: indexBusyBy, ...payload }, null, 2);
-            }
-            const formatted = formatOut(cmd, payload);
-            return !rawJson && indexNotice ? `${indexNotice}${formatted}` : formatted;
-        };
-        switch (command) {
-            case 'status': {
-                const counts = db.getCounts();
-                const data = { mode: 'sqlite-wal', dbPath: db.dbPath, counts };
-                return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
-            }
-            case 'symbol': {
-                const targets = rawTargets.length > 0 ? rawTargets : [''];
-                const kind = parseFlagValue(rawArgs, '--kind');
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
-                if (targets.length > 1) {
-                    const batchItems = targets.map((t) => ({
-                        target: t,
-                        result: kind
-                            ? { query: t, kind, count: 0, matches: db.searchSymbols(t, kind, limit) }
-                            : attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(t, { limit })),
-                    }));
-                    const data = { batchCount: batchItems.length, batchItems };
-                    return { exitCode: 0, output: formatOutWithNotice('symbol', data), data };
+            else if (fastCheck.status === 'needs-indexer') {
+                const indexer = await getIndexer();
+                const lazy = indexer.lazySyncIfDirty(outlineHint ? { targetFileHint: outlineHint } : undefined);
+                if (lazy.lockedBy) {
+                    indexBusyBy = lazy.lockedBy;
+                    indexNotice =
+                        `[index busy] pid ${lazy.lockedBy.pid} is re-indexing this repo; ` +
+                            `results reflect the last committed index.\n`;
                 }
-                const query = targets[0] ?? '';
-                if (kind) {
-                    const matches = db.searchSymbols(query, kind, limit);
-                    const data = { query, kind, count: matches.length, matches };
-                    return { exitCode: 0, output: formatOutWithNotice('symbol', data), data };
-                }
-                const neighborhood = attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(query, { limit }));
-                return { exitCode: 0, output: formatOutWithNotice('symbol', neighborhood), data: neighborhood };
             }
-            case 'refs':
-            case 'references': {
-                const targets = rawTargets.length > 0 ? rawTargets : [''];
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '25');
-                const queryOne = (t) => {
-                    const res = db.getSymbolReferences(t, { limit });
-                    return res.resolvedSymbols.length === 0 &&
-                        res.totalWritesCount === 0 &&
-                        res.totalReadsCount === 0 &&
-                        res.totalReferencesCount === 0
-                        ? { ...res, didYouMean: db.suggestClosestSymbols(t, 6) }
-                        : res;
-                };
-                if (targets.length > 1) {
-                    const batchItems = targets.map((t) => ({
-                        target: t,
-                        result: queryOne(t),
-                    }));
-                    const data = { batchCount: batchItems.length, batchItems };
+            const formatOutWithNotice = (cmd, payload) => {
+                if (rawJson && indexBusyBy && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+                    return JSON.stringify({ indexBusy: indexBusyBy, ...payload }, null, 2);
+                }
+                const formatted = formatOut(cmd, payload);
+                return !rawJson && indexNotice ? `${indexNotice}${formatted}` : formatted;
+            };
+            switch (command) {
+                case 'status': {
+                    const counts = db.getCounts();
+                    const data = { mode: 'sqlite-wal', dbPath: db.dbPath, counts };
+                    return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+                }
+                case 'symbol': {
+                    const targets = rawTargets.length > 0 ? rawTargets : [''];
+                    const kind = parseFlagValue(rawArgs, '--kind');
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
+                    if (targets.length > 1) {
+                        const batchItems = targets.map((t) => ({
+                            target: t,
+                            result: kind
+                                ? { query: t, kind, count: 0, matches: db.searchSymbols(t, kind, limit) }
+                                : attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(t, { limit })),
+                        }));
+                        const data = { batchCount: batchItems.length, batchItems };
+                        return { exitCode: 0, output: formatOutWithNotice('symbol', data), data };
+                    }
+                    const query = targets[0] ?? '';
+                    if (kind) {
+                        const matches = db.searchSymbols(query, kind, limit);
+                        const data = { query, kind, count: matches.length, matches };
+                        return { exitCode: 0, output: formatOutWithNotice('symbol', data), data };
+                    }
+                    const neighborhood = attachIntentGuardrailsToSymbol(workspaceRoot, db.getSymbolNeighborhood(query, { limit }));
+                    return { exitCode: 0, output: formatOutWithNotice('symbol', neighborhood), data: neighborhood };
+                }
+                case 'refs':
+                case 'references': {
+                    const targets = rawTargets.length > 0 ? rawTargets : [''];
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '25');
+                    const queryOne = (t) => {
+                        const res = db.getSymbolReferences(t, { limit });
+                        return res.resolvedSymbols.length === 0 &&
+                            res.totalWritesCount === 0 &&
+                            res.totalReadsCount === 0 &&
+                            res.totalReferencesCount === 0
+                            ? { ...res, didYouMean: db.suggestClosestSymbols(t, 6) }
+                            : res;
+                    };
+                    if (targets.length > 1) {
+                        const batchItems = targets.map((t) => ({
+                            target: t,
+                            result: queryOne(t),
+                        }));
+                        const data = { batchCount: batchItems.length, batchItems };
+                        return { exitCode: 0, output: formatOutWithNotice('refs', data), data };
+                    }
+                    const data = queryOne(targets[0] ?? '');
                     return { exitCode: 0, output: formatOutWithNotice('refs', data), data };
                 }
-                const data = queryOne(targets[0] ?? '');
-                return { exitCode: 0, output: formatOutWithNotice('refs', data), data };
-            }
-            case 'outline': {
-                const targets = rawTargets.length > 0 ? rawTargets : [''];
-                const filter = parseFlagValue(rawArgs, '--filter');
-                const kind = parseFlagValue(rawArgs, '--kind');
-                const exportedOnly = rawArgs.includes('--exported') || rawArgs.includes('--exported-only');
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '40');
-                if (targets.length > 1) {
-                    const batchItems = targets.map((fp) => ({
-                        target: fp,
-                        result: db.getFileOutline(fp, { filter, kind, exportedOnly, limit }),
-                    }));
-                    const data = { batchCount: batchItems.length, batchItems };
+                case 'outline': {
+                    const targets = rawTargets.length > 0 ? rawTargets : [''];
+                    const filter = parseFlagValue(rawArgs, '--filter');
+                    const kind = parseFlagValue(rawArgs, '--kind');
+                    const exportedOnly = rawArgs.includes('--exported') || rawArgs.includes('--exported-only');
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '40');
+                    if (targets.length > 1) {
+                        const batchItems = targets.map((fp) => ({
+                            target: fp,
+                            result: db.getFileOutline(fp, { filter, kind, exportedOnly, limit }),
+                        }));
+                        const data = { batchCount: batchItems.length, batchItems };
+                        return { exitCode: 0, output: formatOutWithNotice('outline', data), data };
+                    }
+                    const data = db.getFileOutline(targets[0] ?? '', {
+                        filter,
+                        kind,
+                        exportedOnly,
+                        limit,
+                    });
                     return { exitCode: 0, output: formatOutWithNotice('outline', data), data };
                 }
-                const data = db.getFileOutline(targets[0] ?? '', {
-                    filter,
-                    kind,
-                    exportedOnly,
-                    limit,
-                });
-                return { exitCode: 0, output: formatOutWithNotice('outline', data), data };
-            }
-            case 'search': {
-                const targets = rawTargets.length > 0 ? rawTargets : [''];
-                const kind = parseFlagValue(rawArgs, '--kind');
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '15');
-                const searchOne = (query) => {
-                    const matches = db.searchSymbols(query, kind, limit);
-                    return matches.length === 0
-                        ? {
-                            workspaceRoot,
-                            query,
-                            kind,
-                            count: 0,
-                            matches,
-                            didYouMean: db.suggestClosestSymbols(query, 6),
-                            ...(kind ? { availableKinds: db.listKindCounts() } : {}),
-                        }
-                        : { workspaceRoot, query, kind, count: matches.length, matches };
-                };
-                if (targets.length > 1) {
-                    const batchItems = targets.map((q) => ({
-                        target: q,
-                        result: searchOne(q),
-                    }));
-                    const data = { batchCount: batchItems.length, batchItems };
+                case 'search': {
+                    const targets = rawTargets.length > 0 ? rawTargets : [''];
+                    const kind = parseFlagValue(rawArgs, '--kind');
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '15');
+                    const searchOne = (query) => {
+                        const matches = db.searchSymbols(query, kind, limit);
+                        return matches.length === 0
+                            ? {
+                                workspaceRoot,
+                                query,
+                                kind,
+                                count: 0,
+                                matches,
+                                didYouMean: db.suggestClosestSymbols(query, 6),
+                                ...(kind ? { availableKinds: db.listKindCounts() } : {}),
+                            }
+                            : { workspaceRoot, query, kind, count: matches.length, matches };
+                    };
+                    if (targets.length > 1) {
+                        const batchItems = targets.map((q) => ({
+                            target: q,
+                            result: searchOne(q),
+                        }));
+                        const data = { batchCount: batchItems.length, batchItems };
+                        return { exitCode: 0, output: formatOutWithNotice('search', data), data };
+                    }
+                    const data = searchOne(targets[0] ?? '');
                     return { exitCode: 0, output: formatOutWithNotice('search', data), data };
                 }
-                const data = searchOne(targets[0] ?? '');
-                return { exitCode: 0, output: formatOutWithNotice('search', data), data };
-            }
-            case 'callers': {
-                const symbol = primaryTarget;
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
-                const neighborhood = db.getSymbolNeighborhood(symbol, { limit });
-                const data = {
-                    symbol,
-                    resolvedSymbol: neighborhood.symbol,
-                    count: neighborhood.callers.length,
-                    totalCallersCount: neighborhood.totalCallersCount,
-                    callers: neighborhood.callers,
-                };
-                return { exitCode: 0, output: formatOutWithNotice('callers', data), data };
-            }
-            case 'callees': {
-                const symbol = primaryTarget;
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
-                const neighborhood = db.getSymbolNeighborhood(symbol, { limit });
-                const data = {
-                    symbol,
-                    resolvedSymbol: neighborhood.symbol,
-                    count: neighborhood.callees.length,
-                    totalCalleesCount: neighborhood.totalCalleesCount,
-                    callees: neighborhood.callees,
-                };
-                return { exitCode: 0, output: formatOutWithNotice('callees', data), data };
-            }
-            case 'blast-radius':
-            case 'blast': {
-                const symbol = primaryTarget;
-                const depth = Number(parseFlagValue(rawArgs, '--depth') ?? parseFlagValue(rawArgs, '--hops') ?? '3');
-                const data = attachIntentGuardrailsToBlast(workspaceRoot, db.getBlastRadius(symbol, depth));
-                return { exitCode: 0, output: formatOutWithNotice('blast-radius', data), data };
-            }
-            case 'features': {
-                const data = buildFeaturesReport(workspaceRoot, db);
-                return { exitCode: 0, output: formatOutWithNotice('features', data), data };
-            }
-            case 'drift': {
-                const staleHours = Number(parseFlagValue(rawArgs, '--stale-hours') ?? '24');
-                const data = buildDriftReport(workspaceRoot, db, {
-                    staleThresholdHours: Number.isFinite(staleHours) && staleHours > 0 ? staleHours : 24,
-                });
-                return { exitCode: 0, output: formatOutWithNotice('drift', data), data };
-            }
-            case 'capture': {
-                const brainDir = parseFlagValue(rawArgs, '--brain-dir');
-                const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
-                const writesOnly = rawArgs.includes('--writes-only');
-                const data = captureAntigravitySessions(workspaceRoot, db, {
-                    brainDir,
-                    limit: Number.isFinite(limit) && limit > 0 ? limit : 20,
-                    writesOnly,
-                });
-                return { exitCode: 0, output: formatOutWithNotice('capture', data), data };
-            }
-            case 'ui':
-            case 'graph-ui': {
-                const payload = buildIntentGraphPayload(workspaceRoot, db);
-                const outFlag = parseFlagValue(rawArgs, '--out');
-                const outPath = outFlag
-                    ? path.resolve(workspaceRoot, outFlag)
-                    : path.join(workspaceRoot, '.ast-graph', 'intent-overlay.html');
-                fs.mkdirSync(path.dirname(outPath), { recursive: true });
-                const html = renderIntentGraphHtml(payload);
-                fs.writeFileSync(outPath, html, 'utf8');
-                if (rawArgs.includes('--open')) {
-                    const openCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
-                    const openArgs = process.platform === 'win32' ? ['/c', 'start', '', outPath] : [outPath];
-                    execFile(openCmd, openArgs, () => {
-                        // fire-and-forget browser launch
+                case 'callers': {
+                    const symbol = primaryTarget;
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
+                    const neighborhood = db.getSymbolNeighborhood(symbol, { limit });
+                    const data = {
+                        symbol,
+                        resolvedSymbol: neighborhood.symbol,
+                        count: neighborhood.callers.length,
+                        totalCallersCount: neighborhood.totalCallersCount,
+                        callers: neighborhood.callers,
+                    };
+                    return { exitCode: 0, output: formatOutWithNotice('callers', data), data };
+                }
+                case 'callees': {
+                    const symbol = primaryTarget;
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
+                    const neighborhood = db.getSymbolNeighborhood(symbol, { limit });
+                    const data = {
+                        symbol,
+                        resolvedSymbol: neighborhood.symbol,
+                        count: neighborhood.callees.length,
+                        totalCalleesCount: neighborhood.totalCalleesCount,
+                        callees: neighborhood.callees,
+                    };
+                    return { exitCode: 0, output: formatOutWithNotice('callees', data), data };
+                }
+                case 'blast-radius':
+                case 'blast': {
+                    const symbol = primaryTarget;
+                    const depth = Number(parseFlagValue(rawArgs, '--depth') ?? parseFlagValue(rawArgs, '--hops') ?? '3');
+                    const data = attachIntentGuardrailsToBlast(workspaceRoot, db.getBlastRadius(symbol, depth));
+                    return { exitCode: 0, output: formatOutWithNotice('blast-radius', data), data };
+                }
+                case 'features': {
+                    const data = buildFeaturesReport(workspaceRoot, db);
+                    return { exitCode: 0, output: formatOutWithNotice('features', data), data };
+                }
+                case 'drift': {
+                    const staleHours = Number(parseFlagValue(rawArgs, '--stale-hours') ?? '24');
+                    const data = buildDriftReport(workspaceRoot, db, {
+                        staleThresholdHours: Number.isFinite(staleHours) && staleHours > 0 ? staleHours : 24,
                     });
+                    return { exitCode: 0, output: formatOutWithNotice('drift', data), data };
                 }
-                const resultData = {
-                    workspaceRoot,
-                    outPath,
-                    overlayPath: payload.overlayPath,
-                    stats: payload.stats,
-                };
-                const output = rawJson
-                    ? JSON.stringify(resultData, null, 2)
-                    : [
-                        `[repo=${path.basename(workspaceRoot)}] [AST UI] Generated live intent overlay graph -> ${outPath}`,
-                        SUMMARY_MARKER,
-                        `Output HTML: ${outPath}`,
-                        `Graph Stats: ${payload.stats.sessions} sessions, ${payload.stats.features} features, ${payload.stats.activeRules} active rules (${payload.stats.supersededRules} superseded), ${payload.stats.codeNodes} code nodes`,
-                    ].join('\n');
-                return { exitCode: 0, output, data: resultData };
-            }
-            case 'tests-for':
-            case 'tests': {
-                const symbol = primaryTarget;
-                const data = db.getTestsForChange(symbol);
-                return { exitCode: 0, output: formatOutWithNotice('tests-for', data), data };
-            }
-            case 'lineage': {
-                const target = primaryTarget;
-                const data = db.getCrossLayerLineage(target);
-                return { exitCode: 0, output: formatOutWithNotice('lineage', data), data };
-            }
-            case 'path': {
-                const from = positionals[1] ?? '';
-                const to = positionals[2] ?? '';
-                const depth = Number(parseFlagValue(rawArgs, '--depth') ?? parseFlagValue(rawArgs, '--hops') ?? '6');
-                const data = db.findShortestPath(from, to, depth);
-                return { exitCode: 0, output: formatOutWithNotice('path', data), data };
-            }
-            case 'analyze': {
-                const { analyzeGraph } = await import('./analyzer.js');
-                const data = analyzeGraph(db);
-                return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
-            }
-            case 'benchmark': {
-                const indexer = await getIndexer();
-                const { runBenchmark } = await import('./analyzer.js');
-                const data = runBenchmark(workspaceRoot, db, indexer);
-                return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
-            }
-            case 'export': {
-                const format = (parseFlagValue(rawArgs, '--format') ?? positionals[1] ?? 'both').toLowerCase();
-                const exportDir = path.dirname(db.dbPath);
-                const exported = db.exportGraph(exportDir);
-                if (format === 'cypher' || format === 'opencypher') {
-                    const cypherText = fs.readFileSync(exported.cypherPath, 'utf8');
-                    return { exitCode: 0, output: cypherText, data: exported };
+                case 'capture': {
+                    const brainDir = parseFlagValue(rawArgs, '--brain-dir');
+                    const limit = Number(parseFlagValue(rawArgs, '--limit') ?? '20');
+                    const writesOnly = rawArgs.includes('--writes-only');
+                    const data = captureAntigravitySessions(workspaceRoot, db, {
+                        brainDir,
+                        limit: Number.isFinite(limit) && limit > 0 ? limit : 20,
+                        writesOnly,
+                    });
+                    return { exitCode: 0, output: formatOutWithNotice('capture', data), data };
                 }
-                if (format === 'jsonl') {
-                    const jsonlText = fs.readFileSync(exported.jsonlPath, 'utf8');
-                    return { exitCode: 0, output: jsonlText, data: exported };
+                case 'ui':
+                case 'graph-ui': {
+                    const payload = buildIntentGraphPayload(workspaceRoot, db);
+                    const outFlag = parseFlagValue(rawArgs, '--out');
+                    const outPath = outFlag
+                        ? path.resolve(workspaceRoot, outFlag)
+                        : path.join(workspaceRoot, '.ast-graph', 'intent-overlay.html');
+                    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+                    const html = renderIntentGraphHtml(payload);
+                    fs.writeFileSync(outPath, html, 'utf8');
+                    if (rawArgs.includes('--open')) {
+                        const openCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
+                        const openArgs = process.platform === 'win32' ? ['/c', 'start', '', outPath] : [outPath];
+                        execFile(openCmd, openArgs, () => {
+                            // fire-and-forget browser launch
+                        });
+                    }
+                    const resultData = {
+                        workspaceRoot,
+                        outPath,
+                        overlayPath: payload.overlayPath,
+                        stats: payload.stats,
+                    };
+                    const output = rawJson
+                        ? JSON.stringify(resultData, null, 2)
+                        : [
+                            `[repo=${path.basename(workspaceRoot)}] [AST UI] Generated live intent overlay graph -> ${outPath}`,
+                            SUMMARY_MARKER,
+                            `Output HTML: ${outPath}`,
+                            `Graph Stats: ${payload.stats.sessions} sessions, ${payload.stats.features} features, ${payload.stats.activeRules} active rules (${payload.stats.supersededRules} superseded), ${payload.stats.codeNodes} code nodes`,
+                        ].join('\n');
+                    return { exitCode: 0, output, data: resultData };
                 }
-                return { exitCode: 0, output: JSON.stringify(exported, null, 2), data: exported };
-            }
-            default: {
-                const helpData = {
-                    error: `Unknown command: ${command}`,
-                    commands: [
-                        'sync [--force]',
-                        'status',
-                        'symbol <query...> [--kind <kind>] [--limit <n>] [--raw-json]',
-                        'refs <propertyOrSymbol...> [--limit <n>] [--raw-json]',
-                        'outline <filePath...> [--filter <substr>] [--kind <kind>] [--exported] [--limit <n>] [--raw-json]',
-                        'search <query...> [--kind <kind>] [--limit <n>] [--raw-json]',
-                        'callers <symbol> [--limit <n>] [--raw-json]',
-                        'callees <symbol> [--limit <n>] [--raw-json]',
-                        'blast | blast-radius <symbol> [--depth <n>] [--raw-json]',
-                        'features [--raw-json]',
-                        'drift [--stale-hours <n>] [--raw-json]',
-                        'capture [--brain-dir <dir>] [--limit <n>] [--writes-only] [--raw-json]',
-                        'ui | graph-ui [--out <file>] [--open] [--raw-json]',
-                        'tests | tests-for <symbol> [--raw-json]',
-                        'lineage <schemaOrRoute> [--raw-json]',
-                        'path <fromSymbol> <toSymbol> [--depth <n>] [--raw-json]',
-                        'analyze',
-                        'benchmark',
-                        'export [--format jsonl|cypher|both]',
-                    ],
-                };
-                return { exitCode: 1, output: JSON.stringify(helpData, null, 2), data: helpData };
+                case 'tests-for':
+                case 'tests': {
+                    const symbol = primaryTarget;
+                    const data = db.getTestsForChange(symbol);
+                    return { exitCode: 0, output: formatOutWithNotice('tests-for', data), data };
+                }
+                case 'lineage': {
+                    const target = primaryTarget;
+                    const data = db.getCrossLayerLineage(target);
+                    return { exitCode: 0, output: formatOutWithNotice('lineage', data), data };
+                }
+                case 'path': {
+                    const from = positionals[1] ?? '';
+                    const to = positionals[2] ?? '';
+                    const depth = Number(parseFlagValue(rawArgs, '--depth') ?? parseFlagValue(rawArgs, '--hops') ?? '6');
+                    const data = db.findShortestPath(from, to, depth);
+                    return { exitCode: 0, output: formatOutWithNotice('path', data), data };
+                }
+                case 'analyze': {
+                    const { analyzeGraph } = await import('./analyzer.js');
+                    const data = analyzeGraph(db);
+                    return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+                }
+                case 'benchmark': {
+                    const indexer = await getIndexer();
+                    const { runBenchmark } = await import('./analyzer.js');
+                    const data = runBenchmark(workspaceRoot, db, indexer);
+                    return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+                }
+                case 'export': {
+                    const format = (parseFlagValue(rawArgs, '--format') ?? positionals[1] ?? 'both').toLowerCase();
+                    const exportDir = path.dirname(db.dbPath);
+                    const exported = db.exportGraph(exportDir);
+                    if (format === 'cypher' || format === 'opencypher') {
+                        const cypherText = fs.readFileSync(exported.cypherPath, 'utf8');
+                        return { exitCode: 0, output: cypherText, data: exported };
+                    }
+                    if (format === 'jsonl') {
+                        const jsonlText = fs.readFileSync(exported.jsonlPath, 'utf8');
+                        return { exitCode: 0, output: jsonlText, data: exported };
+                    }
+                    return { exitCode: 0, output: JSON.stringify(exported, null, 2), data: exported };
+                }
+                default: {
+                    const helpData = {
+                        error: `Unknown command: ${command}`,
+                        commands: [
+                            'sync [--force]',
+                            'status',
+                            'symbol <query...> [--kind <kind>] [--limit <n>] [--raw-json]',
+                            'refs <propertyOrSymbol...> [--limit <n>] [--raw-json]',
+                            'outline <filePath...> [--filter <substr>] [--kind <kind>] [--exported] [--limit <n>] [--raw-json]',
+                            'search <query...> [--kind <kind>] [--limit <n>] [--raw-json]',
+                            'callers <symbol> [--limit <n>] [--raw-json]',
+                            'callees <symbol> [--limit <n>] [--raw-json]',
+                            'blast | blast-radius <symbol> [--depth <n>] [--raw-json]',
+                            'features [--raw-json]',
+                            'drift [--stale-hours <n>] [--raw-json]',
+                            'capture [--brain-dir <dir>] [--limit <n>] [--writes-only] [--raw-json]',
+                            'ui | graph-ui [--out <file>] [--open] [--raw-json]',
+                            'tests | tests-for <symbol> [--raw-json]',
+                            'lineage <schemaOrRoute> [--raw-json]',
+                            'path <fromSymbol> <toSymbol> [--depth <n>] [--raw-json]',
+                            'analyze',
+                            'benchmark',
+                            'export [--format jsonl|cypher|both]',
+                        ],
+                    };
+                    return { exitCode: 1, output: JSON.stringify(helpData, null, 2), data: helpData };
+                }
             }
         }
-    }
-    finally {
-        db.close();
-    }
+        finally {
+            db.close();
+        }
+    });
 }
 const isMain = (() => {
     if (!process.argv[1])
