@@ -3845,3 +3845,201 @@ test('Sidecar UI auto-reload: uiHash injection, anti-cache headers, live disk-wa
     fs.rmSync(uiDir, { recursive: true, force: true });
   }
 });
+
+test('PreInvocation and Stop hooks skip Keychain reads during cooldown and debounce in-flight spawns', async () => {
+  const paths = makeTempPaths();
+  try {
+    const t0 = new Date('2026-12-14T20:00:00.000Z');
+    const st = readState(paths.statePath, t0);
+    st.lastScanAt = t0.toISOString();
+    st.lastScanByWorkspace = { '/tmp': t0.toISOString() };
+    st.lastValidityCheckAt = new Date(t0.getTime() - 20 * 60_000).toISOString();
+    st.proposals.push({
+      id: 'spec_kc_cool_1',
+      fingerprint: 'fp_kc_cool_1',
+      title: 'Verify cooldown skips keychain',
+      status: 'proposed',
+      repoName: 'tmp',
+      repoPath: '/tmp',
+    });
+    writeState(st, paths.statePath);
+
+    let keychainCalls = 0;
+    const spawned = [];
+
+    // 1. Within 15m scanCooldownMinutes: zero Keychain lookups across rapid PreInvocation & Stop calls
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await handleHookEvent(
+        i % 2 === 1 ? 'pre-invocation' : 'stop',
+        JSON.stringify({
+          conversationId: 'conv-kc-cool',
+          workspacePaths: ['/tmp'],
+          lastUserInput: 'Keep working',
+        }),
+        {
+          ...paths,
+          notify: false,
+          now: new Date(t0.getTime() + i * 3_000),
+          env: {},
+          inflightDebounceMs: 90_000,
+          readKeychainImpl: () => {
+            keychainCalls += 1;
+            return 'AIzaSyTestCooldownSecretKey123456';
+          },
+          spawnFn: (...args) => {
+            spawned.push(args);
+            return { on() {}, unref() {} };
+          },
+        },
+      );
+      assert.equal(res.spawnedScan, false);
+      // Validity check spawns once on i=1, then is suppressed by inflightDebounceMs on i=2..5
+      assert.equal(res.spawnedValidityCheck, i === 1);
+    }
+    assert.equal(keychainCalls, 0, 'Must never fork Keychain reads while inside scanCooldownMinutes');
+    assert.equal(spawned.length, 1, 'In-flight debounce must prevent duplicate validity-check spawns');
+
+    // 2. Once 16m elapsed: reads Keychain once, spawns scan once, and debounces concurrent turns during the 90s run window
+    const tDue = new Date(t0.getTime() + 16 * 60_000);
+    const due1 = await handleHookEvent(
+      'pre-invocation',
+      JSON.stringify({
+        conversationId: 'conv-kc-cool',
+        workspacePaths: ['/tmp'],
+        lastUserInput: 'Next milestone',
+      }),
+      {
+        ...paths,
+        notify: false,
+        now: tDue,
+        env: {},
+        inflightDebounceMs: 90_000,
+        readKeychainImpl: () => {
+          keychainCalls += 1;
+          return 'AIzaSyTestCooldownSecretKey123456';
+        },
+        spawnFn: (...args) => {
+          spawned.push(args);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(due1.spawnedScan, true);
+    assert.equal(keychainCalls, 1);
+
+    const due2 = await handleHookEvent(
+      'pre-invocation',
+      JSON.stringify({
+        conversationId: 'conv-kc-cool-2',
+        workspacePaths: ['/tmp'],
+        lastUserInput: 'Concurrent session turn 5s later',
+      }),
+      {
+        ...paths,
+        notify: false,
+        now: new Date(tDue.getTime() + 5_000),
+        env: {},
+        inflightDebounceMs: 90_000,
+        readKeychainImpl: () => {
+          keychainCalls += 1;
+          return 'AIzaSyTestCooldownSecretKey123456';
+        },
+        spawnFn: (...args) => {
+          spawned.push(args);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(due2.spawnedScan, false);
+    assert.equal(keychainCalls, 1, 'In-flight scan debounce must skip Keychain reads on concurrent sessions');
+
+    // 3. Keyless / timed-out Keychain (empty return) still stamps 90s backoff so subsequent turns do not hammer Keychain
+    const keylessPaths = makeTempPaths();
+    try {
+      let keylessLookups = 0;
+      for (let i = 0; i < 6; i += 1) {
+        const res = await handleHookEvent(
+          i % 2 === 0 ? 'pre-invocation' : 'stop',
+          JSON.stringify({
+            conversationId: 'conv-keyless',
+            workspacePaths: ['/tmp'],
+            lastUserInput: `turn ${i}`,
+          }),
+          {
+            ...keylessPaths,
+            notify: false,
+            now: new Date(t0.getTime() + i * 2_000),
+            env: {},
+            inflightDebounceMs: 90_000,
+            readKeychainImpl: () => {
+              keylessLookups += 1;
+              return '';
+            },
+            spawnFn: () => ({ on() {}, unref() {} }),
+          },
+        );
+        assert.equal(res.spawnedScan, false);
+      }
+      assert.equal(keylessLookups, 1, 'Unconfigured/timed-out Keychain must be queried at most once per 90s debounce window');
+    } finally {
+      fs.rmSync(keylessPaths.dir, { recursive: true, force: true });
+    }
+
+    // 4. Multi-process race: 6 simultaneous hook subprocesses claim the atomic slot once (1 Keychain lookup total)
+    const racePaths = makeTempPaths();
+    try {
+      const binDir = path.join(racePaths.dir, 'bin');
+      const kcLog = path.join(racePaths.dir, 'kc.log');
+      fs.mkdirSync(binDir, { recursive: true });
+      const fakeSec = path.join(binDir, 'security');
+      fs.writeFileSync(
+        fakeSec,
+        `#!/bin/sh\necho "$$" >> "${kcLog}"\nsleep 0.15\necho ""\nexit 44\n`,
+        { mode: 0o755 },
+      );
+      const childEnv = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH || '/usr/bin:/bin'}`,
+        SPECULATIVE_DEV_PORT: '59996',
+        SPECULATIVE_DEV_STATE_PATH: racePaths.statePath,
+        SPECULATIVE_DEV_CONFIG_PATH: racePaths.userConfigPath,
+      };
+      delete childEnv.AGY_HEADLESS;
+      delete childEnv.ANTIGRAVITY_HEADLESS;
+      delete childEnv.SPECULATIVE_DEV_HEADLESS;
+      delete childEnv.SPECULATIVE_DEV_DISABLE;
+      delete childEnv.GEMINI_API_KEY;
+      delete childEnv.GOOGLE_API_KEY;
+      delete childEnv.SPECULATIVE_DEV_API_KEY;
+
+      const { spawn: spawnProc } = await import('node:child_process');
+      await Promise.all(
+        Array.from({ length: 6 }, (_, idx) =>
+          new Promise((resolve, reject) => {
+            const p = spawnProc(process.execPath, [HOOK_SCRIPT, 'pre-invocation'], {
+              env: childEnv,
+              stdio: ['pipe', 'pipe', 'pipe'],
+            });
+            p.on('error', reject);
+            p.on('close', (code) => resolve(code));
+            p.stdin.end(
+              JSON.stringify({
+                conversationId: `conv-race-${idx}`,
+                workspacePaths: ['/tmp'],
+                lastUserInput: `parallel ${idx}`,
+              }),
+            );
+          }),
+        ),
+      );
+      const lines = fs.existsSync(kcLog)
+        ? fs.readFileSync(kcLog, 'utf8').trim().split('\n').filter(Boolean)
+        : [];
+      assert.equal(lines.length, 1, `Expected exactly 1 Keychain lookup across 6 parallel hooks, got ${lines.length}`);
+    } finally {
+      fs.rmSync(racePaths.dir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
