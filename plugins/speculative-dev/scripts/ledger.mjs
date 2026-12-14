@@ -1890,6 +1890,62 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
   };
 }
 
+/** Auto-expires unpinned `proposed` / `stale` proposals older than `ttlHours` (default 24h). */
+export function expireStaleProposals(state, options = {}) {
+  const ttlHours = Number(options.ttlHours ?? 48);
+  if (!Number.isFinite(ttlHours) || ttlHours <= 0) return { state, expiredIds: [], expiredCount: 0 };
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowMs = now.getTime(), nowIso = now.toISOString(), ttlMs = ttlHours * 3600_000;
+  const expiredIds = [];
+  const nextProposals = (Array.isArray(state?.proposals) ? state.proposals : []).map((p) => {
+    if (!p || (p.status !== 'proposed' && p.status !== 'stale') || p.pinned) return p;
+    const anchorMs = Date.parse((p.status === 'stale' ? p.staleAt : '') || p.restoredAt || p.proposedAt || p.createdAt || p.updatedAt || '');
+    if (!Number.isFinite(anchorMs) || nowMs - anchorMs <= ttlMs) return p;
+    expiredIds.push(p.id);
+    return { ...p, status: 'expired', expiredAt: nowIso, expiredReason: `Auto-expired after ${ttlHours}h TTL`, updatedAt: nowIso };
+  });
+  if (expiredIds.length === 0) return { state, expiredIds: [], expiredCount: 0 };
+  return {
+    state: { ...state, proposals: nextProposals, stats: { ...state.stats, expired: Number(state.stats?.expired || 0) + expiredIds.length } },
+    expiredIds,
+    expiredCount: expiredIds.length,
+  };
+}
+
+/** Toggles or sets `pinned` on a proposal so TTL decay will not evict it. */
+export function setProposalPinned(state, proposalId, pinned, options = {}) {
+  const proposals = Array.isArray(state?.proposals) ? state.proposals : [];
+  const idx = proposals.findIndex((p) => p && p.id === proposalId);
+  if (idx === -1) return { state, proposal: null, code: 'NOT_FOUND' };
+  const prev = proposals[idx];
+  if (TERMINAL_PROPOSAL_STATUSES.has(prev.status)) return { state, proposal: null, code: 'ALREADY_RESOLVED', previousStatus: prev.status };
+  const updated = { ...prev, pinned: typeof pinned === 'boolean' ? pinned : !prev.pinned, updatedAt: (options.now instanceof Date ? options.now : new Date()).toISOString() };
+  const nextProposals = [...proposals];
+  nextProposals[idx] = updated;
+  return { state: { ...state, proposals: nextProposals }, proposal: updated, code: 'OK' };
+}
+
+/** Groups tournament variant proposals into side-by-side comparison matrices. */
+export function buildTournamentMatrices(proposals = []) {
+  const groups = new Map();
+  for (const p of Array.isArray(proposals) ? proposals : []) {
+    const tid = p?.tournament?.id;
+    if (!tid || p.status === 'discarded' || p.status === 'expired') continue;
+    if (!groups.has(tid)) groups.set(tid, { id: tid, title: p.tournament.title || p.title, variants: [] });
+    const lMs = Date.parse(p.build?.launchedAt || ''), dMs = Date.parse(p.build?.verifiedAt || p.build?.flushedAt || '');
+    const latencyMs = Number.isFinite(Number(p.build?.latencyMs)) ? Number(p.build.latencyMs) : Number.isFinite(lMs) && Number.isFinite(dMs) ? Math.max(0, dMs - lMs) : null;
+    groups.get(tid).variants.push({
+      id: p.id, variantLabel: p.tournament.variantLabel || p.title, approach: p.tournament.approach || '', status: p.status, branch: p.build?.branch || '',
+      diffLines: Number.isFinite(Number(p.build?.diffLines)) ? Number(p.build.diffLines) : null, testExitCode: p.build?.testExitCode ?? null,
+      testPassRate: p.status === 'ready_branch' || p.status === 'adopted' ? 1 : p.status === 'flushed_red' ? 0 : null, latencyMs, tokensUsed: Number(p.build?.tokensUsed || 0),
+    });
+  }
+  return Array.from(groups.values()).map((g) => ({
+    ...g,
+    winnerId: g.variants.filter((v) => v.status === 'ready_branch' || v.status === 'adopted').sort((a, b) => (a.diffLines ?? Infinity) - (b.diffLines ?? Infinity) || (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity))[0]?.id || null,
+  }));
+}
+
 /**
  * Auto-discards invalid `proposed` Inbox proposals and watched-repo `todo`/`in_progress`
  * backlog items in ONE grouped discard block so the user can review why they were invalidated
@@ -3376,6 +3432,12 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       parseValidIsoTimestamp(p.proposedAt) ||
       parseValidIsoTimestamp(p.createdAt) ||
       null;
+    const ttlHours = Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
+    const anchorMs = Date.parse((p.status === 'stale' ? p.staleAt : '') || p.restoredAt || proposedAt || p.updatedAt || '');
+    const ttlExpiresAt =
+      (p.status === 'proposed' || p.status === 'stale') && !p.pinned && ttlHours > 0 && Number.isFinite(anchorMs)
+        ? new Date(anchorMs + ttlHours * 3600_000).toISOString()
+        : null;
     const provenance = resolveProposalProvenance(p, sessionIndex);
     const enrichedSessionIds =
       provenance.sessions.length > 0
@@ -3388,6 +3450,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ...(p.status === 'queued' && p.queue?.forNextDay && !budget.tokenLimitReached
         ? { queue: { ...p.queue, forNextDay: false } }
         : {}),
+      pinned: Boolean(p.pinned),
+      ...(ttlExpiresAt ? { ttlExpiresAt } : {}),
       proposedAt,
       provenance,
       linkedSessions: provenance.sessions,
@@ -3501,6 +3565,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),
     validityCheckEnabled: budget.validityCheckEnabled,
     validityCheckMinutes: budget.validityCheckMinutes,
+    proposalTtlHours: Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48)),
     activeThreadStaleMinutes,
     autoScanWhileActive: config.harvester?.autoScanWhileActive !== false,
     ambientPollIntervalSec: Math.max(
@@ -3640,6 +3705,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   }
   const pendingFeedbackBlocks = discardBlocks.length;
   const pendingFeedbackItems = discardBlocks.reduce((sum, blk) => sum + blk.pendingCount, 0);
+  const tournaments = buildTournamentMatrices(state.proposals);
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
@@ -3701,7 +3767,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       stale: allStaleProposals.length,
       pendingFeedbackBlocks,
       pendingFeedbackItems,
+      tournaments: tournaments.length,
     },
+    tournaments,
     buildQueue: {
       maxConcurrent: budget.maxConcurrentBuilds,
       running: budget.runningBuilds,

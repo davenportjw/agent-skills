@@ -48,7 +48,8 @@
     "ambientEnabled": true,
     "ambientPollIntervalMs": 20000,
     "validityCheckEnabled": true,
-    "validityCheckMinutes": 10
+    "validityCheckMinutes": 10,
+    "proposalTtlHours": 48
   },
   "preferences": {
     "configured": false,

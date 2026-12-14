@@ -12,6 +12,7 @@ import {
   buildViewPayload,
   emptyState,
   evaluateBacklogGraph,
+  expireStaleProposals,
   loadConfig,
   markProposalsStale,
   readState,
@@ -34,7 +35,9 @@ import {
   flushWorktreeForProposal,
   forgetMemoryRule,
   launchSpeculativeBuild,
+  launchSpeculativeTournament,
   pinMemoryRule,
+  pinProposal,
   pollActiveBuildsAndDrain,
   promoteQueuedBuild,
   rateProposal,
@@ -2530,6 +2533,50 @@ test('Stale-proposal auto-archive guard cross-checks live git branches during ha
     assert.equal(scan.staleMarkedCount, 1);
     assert.deepEqual(scan.view.activeProposals.map((p) => p.id), ['spec_live']);
     assert.deepEqual(scan.view.staleProposals.map((p) => p.id), ['spec_dead']);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Proposal TTL expiration preserves pinned items and multi-variant tournament builds parallel worktrees with comparison matrix', async () => {
+  const repo = makeTempGitRepo(), cfg = makeTempConfigPaths();
+  try {
+    const t0 = new Date('2026-12-10T10:00:00Z'), t25h = new Date('2026-12-11T11:00:00Z');
+    const st = { ...emptyState(t0), proposals: [
+      { id: 'spec_old', fingerprint: 'fp-old', status: 'proposed', title: 'Old unpinned', repoPath: repo, proposedAt: t0.toISOString() },
+      { id: 'spec_pin', fingerprint: 'fp-pin', status: 'proposed', title: 'Old pinned', repoPath: repo, proposedAt: t0.toISOString(), pinned: true },
+      { id: 'spec_epic', fingerprint: 'fp-epic', status: 'proposed', title: 'Epic tournament', repoPath: repo, proposedAt: t25h.toISOString(), ideaSize: 'XL' },
+    ] };
+    writeState(st, cfg.statePath);
+    assert.equal(pinProposal('spec_old', true, cfg).pinned, true);
+    assert.equal(pinProposal('spec_old', 'false', cfg).code, 'INVALID_PINNED');
+    assert.equal(pinProposal('spec_old', false, cfg).pinned, false);
+    const exp = expireStaleProposals(readState(cfg.statePath, t25h), { ttlHours: 24, now: t25h });
+    assert.deepEqual(exp.expiredIds, ['spec_old']);
+    assert.equal(exp.state.stats.expired, 1);
+    assert.equal(exp.state.proposals.find((p) => p.id === 'spec_pin').status, 'proposed');
+    writeState(exp.state, cfg.statePath);
+    assert.equal(pinProposal('spec_old', true, cfg).code, 'ALREADY_RESOLVED');
+    assert.equal((await launchSpeculativeTournament('spec_epic', { ...cfg, count: 'abc' })).code, 'INVALID_COUNT');
+
+    const tourn = await launchSpeculativeTournament('spec_epic', { ...cfg, count: 3, now: t25h });
+    assert.equal(tourn.ok, true);
+    assert.equal((await launchSpeculativeTournament('spec_epic_v3', cfg)).code, 'NOT_ELIGIBLE');
+    assert.equal(tourn.launchedCount, 2); // maxConcurrentBuilds=2 launches A & B in parallel, C queues
+    const byId = Object.fromEntries(tourn.state.proposals.map((p) => [p.id, p]));
+    assert.equal(byId.spec_epic.status, 'building');
+    assert.equal(byId.spec_epic_v2.status, 'building');
+    assert.equal(byId.spec_epic_v3.status, 'queued');
+    fs.writeFileSync(path.join(byId.spec_epic.build.worktreePath, 'a.txt'), 'a\n', 'utf8');
+    fs.writeFileSync(path.join(byId.spec_epic_v2.build.worktreePath, 'b.txt'), 'b1\nb2\nb3\n', 'utf8');
+    assert.equal(flushWorktreeForProposal('spec_epic', { ...cfg, testCommand: 'node -e "process.exit(0)"', now: new Date(t25h.getTime() + 5000) }).outcome, 'ready_branch');
+    const fl2 = flushWorktreeForProposal('spec_epic_v2', { ...cfg, testCommand: 'node -e "process.exit(0)"', now: new Date(t25h.getTime() + 8000) });
+    assert.equal(fl2.outcome, 'ready_branch');
+    assert.equal(fl2.view.tournaments.length, 1);
+    assert.equal(fl2.view.tournaments[0].winnerId, 'spec_epic'); // smaller diffLines (1 < 3)
+    assert.equal(fl2.view.tournaments[0].variants[0].latencyMs, 5000);
+    assert.equal(fl2.view.tournaments[0].variants[1].testPassRate, 1);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
