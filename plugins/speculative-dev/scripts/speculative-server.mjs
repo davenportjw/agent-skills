@@ -56,7 +56,9 @@ import {
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
   launchSpeculativeBuild,
+  launchSpeculativeTournament,
   pinMemoryRule,
+  pinProposal,
   pollActiveBuildsAndDrain,
   promoteQueuedBuild,
   rateProposal,
@@ -1830,7 +1832,7 @@ export function createSpeculativeServer(options = {}) {
       }
 
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|queue|unqueue|promote|verify|adopt|discard|restore|rate)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -2132,6 +2134,15 @@ export function createSpeculativeServer(options = {}) {
             view,
           });
           return;
+        }
+
+        if (action === 'pin') {
+          const result = pinProposal(proposalId, body.pinned, runnerOpts);
+          return !result.ok ? sendJson(res, result.code === 'NOT_FOUND' ? 404 : result.code === 'ALREADY_RESOLVED' ? 409 : 400, result) : sendJson(res, 200, { ok: true, proposal: result.proposal, pinned: result.pinned, view: broadcast(result.view) });
+        }
+        if (action === 'tournament') {
+          const result = await launchSpeculativeTournament(proposalId, { ...runnerOpts, variants: body.variants, count: body.count, dispatchConversation: body.dispatchConversation ?? options.dispatchConversation });
+          return !result.ok ? sendJson(res, result.code === 'NOT_FOUND' ? 404 : result.code === 'NOT_ELIGIBLE' ? 409 : 400, result) : sendJson(res, 200, { ok: true, tournamentId: result.tournamentId, variants: result.variants, launchedCount: result.launchedCount, view: broadcast(result.view) });
         }
       }
 

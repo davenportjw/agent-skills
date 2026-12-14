@@ -2840,6 +2840,11 @@
       border-top: 1px solid var(--ui-border);
       line-height: 1.4;
     }
+
+    .tournament-matrix { padding: 10px 12px; overflow-x: auto; }
+    .tournament-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
+    .tournament-table th, .tournament-table td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--ui-divider); }
+    .tournament-winner { background: var(--ui-ok-bg); font-weight: 600; }
   </style>
 </head>
 <body>
@@ -2976,6 +2981,7 @@
           </div>
         </div>
         <div id="repo-filter-bar" class="repo-filter-bar" hidden></div>
+        <div id="tournaments-list" class="list" style="margin-top: 8px;" hidden></div>
         <div id="proposals-list" class="list" style="margin-top: 8px;"></div>
       </section>
 
@@ -3532,6 +3538,7 @@
     const backlogAddRepo = document.getElementById('backlog-add-repo');
     const backlogAddDepends = document.getElementById('backlog-add-depends');
     const backlogAddPriority = document.getElementById('backlog-add-priority');
+    const tournamentsList = document.getElementById('tournaments-list');
     const proposalsList = document.getElementById('proposals-list');
     const discardBlocksSection = document.getElementById('discard-blocks-section');
     const discardBlocksList = document.getElementById('discard-blocks-list');
@@ -4903,6 +4910,11 @@
         metaItems.push(`tax ${Number(proposal.decision.reviewTax).toFixed(1)}/3 (${taxBucket.label})`);
       }
       if (proposal.build?.branch) metaItems.push(proposal.build.branch);
+      if (proposal.pinned) metaItems.push('pinned');
+      else if (proposal.ttlExpiresAt) {
+        const remM = Math.round((Date.parse(proposal.ttlExpiresAt) - Date.now()) / 60000);
+        metaItems.push(remM <= 0 ? 'TTL expired' : remM < 60 ? `expires in ${remM}m` : `expires in ${Math.round(remM / 60)}h`);
+      }
       if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
         metaItems.push('builder finished · no changes');
       }
@@ -4923,6 +4935,11 @@
         });
         btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
         actionButtons.push(btnBuild);
+        if (!proposal.tournament) {
+          const btnRace = el('button', { type: 'button', textContent: 'Compare 2', title: 'Build and compare 2 competing approaches in parallel worktrees' });
+          btnRace.addEventListener('click', () => runProposalAction(proposal.id, 'tournament', btnRace));
+          actionButtons.push(btnRace);
+        }
       } else if (proposal.status === 'queued') {
         if (Number(proposal.queuePosition ?? 1) > 1) {
           const btnPromote = el('button', {
@@ -4948,9 +4965,11 @@
         actionButtons.push(btnAdopt);
       }
 
+      const btnPin = el('button', { type: 'button', 'aria-pressed': String(Boolean(proposal.pinned)), textContent: proposal.pinned ? 'Pinned' : 'Pin' });
+      btnPin.addEventListener('click', () => runProposalAction(proposal.id, 'pin', btnPin));
       const btnDiscard = el('button', { className: 'danger', type: 'button', textContent: 'Discard' });
       btnDiscard.addEventListener('click', () => openDiscardDialog(proposal));
-      actionButtons.push(btnDiscard);
+      actionButtons.push(btnPin, btnDiscard);
       actionButtons.push(buildRatingControls(proposal));
 
       const detailKey = `proposal:${proposal.id}`;
@@ -6454,6 +6473,32 @@
         apiNotice.hidden = true;
       }
 
+      if (tournamentsList) {
+        const tournaments = Array.isArray(view.tournaments) ? view.tournaments : [];
+        tournamentsList.replaceChildren();
+        tournamentsList.hidden = tournaments.length === 0;
+        for (const t of tournaments) {
+          const rows = (t.variants || []).map((v) => {
+            const btn = v.status === 'ready_branch'
+              ? el('button', { className: 'primary compact-btn', type: 'button', textContent: 'Adopt', onclick: () => runProposalAction(v.id, 'adopt') })
+              : v.status === 'building'
+                ? el('button', { className: 'compact-btn', type: 'button', textContent: 'Verify', onclick: () => runProposalAction(v.id, 'verify') })
+                : el('span', { className: 'mono', textContent: v.branch || v.status });
+            return el('tr', { className: t.winnerId === v.id ? 'tournament-winner' : '' }, [
+              el('td', { textContent: `${v.variantLabel}${t.winnerId === v.id ? ' ★' : ''}` }),
+              el('td', { textContent: v.status }),
+              el('td', { className: 'mono', textContent: v.diffLines !== null ? `${v.diffLines}L` : '—' }),
+              el('td', { className: 'mono', textContent: v.testPassRate === 1 ? '100%' : v.testPassRate === 0 ? '0%' : '—' }),
+              el('td', { className: 'mono', textContent: v.latencyMs !== null ? `${Math.round(v.latencyMs / 1000)}s` : '—' }),
+              el('td', {}, [btn]),
+            ]);
+          });
+          tournamentsList.append(el('section', { className: 'card tournament-matrix', 'data-tournament-id': t.id }, [
+            el('div', { className: 'card-head' }, [el('h2', { className: 'card-title', textContent: `Tournament: ${t.title}` }), el('span', { className: 'badge', textContent: `${(t.variants || []).length} variants` })]),
+            el('table', { className: 'tournament-table' }, [el('thead', {}, [el('tr', {}, ['Variant', 'Status', 'Diff', 'Tests', 'Latency', 'Action'].map((h) => el('th', { textContent: h })))]), el('tbody', {}, rows)]),
+          ]));
+        }
+      }
       proposalsList.replaceChildren();
       const active = Array.isArray(view.activeProposals) ? view.activeProposals : [];
       const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
@@ -6913,6 +6958,10 @@
           );
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');
+        } else if (action === 'pin') {
+          showFeedback(res.pinned ? 'Pinned proposal (exempt from TTL expiry)' : 'Unpinned proposal');
+        } else if (action === 'tournament') {
+          showFeedback(`Started tournament (${res.launchedCount ?? 0} launched in parallel worktrees)`);
         } else if (action === 'discard') {
           const drainSuffix =
             res.drainedCount > 0

@@ -79,6 +79,7 @@ import {
   dismissDiscardBlockInState,
   dropAutoQueuedBuildsForTokenLimit,
   evaluateBacklogGraph,
+  expireStaleProposals,
   forgetTasteMemoryRule,
   getBudgetSnapshot,
   getOrderedBuildQueue,
@@ -102,6 +103,7 @@ import {
   restoreStaleProposal,
   saveUserConfig,
   sessionIdsMatch,
+  setProposalPinned,
   setTasteMemoryRulePinned,
   updateBacklogItemInState,
   upsertProposals,
@@ -2139,6 +2141,11 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
       );
     }
     harvesterPatch.validityCheckEnabled = patch.validityCheckEnabled;
+  }
+  if (patch.proposalTtlHours !== undefined && patch.proposalTtlHours !== null && patch.proposalTtlHours !== '') {
+    const hrs = Number(patch.proposalTtlHours);
+    if (!Number.isFinite(hrs) || hrs < 0 || hrs > 720) throw new Error(`Invalid proposalTtlHours: ${patch.proposalTtlHours}`);
+    harvesterPatch.proposalTtlHours = Math.round(hrs);
   }
 
   saveUserConfig(
@@ -4888,6 +4895,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
 
   if (verification.ok) {
     const nowIso = (options.now || new Date()).toISOString();
+    const lMs = Date.parse(build.launchedAt || ''), latencyMs = Number.isFinite(lMs) ? Math.max(0, Date.parse(nowIso) - lMs) : null;
     const updated = {
       ...proposal,
       status: 'ready_branch',
@@ -4897,6 +4905,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         verifiedAt: nowIso,
         diffLines: verification.diffLines,
         testExitCode: verification.testExitCode,
+        ...(latencyMs !== null ? { latencyMs } : {}),
         verifyReason: verification.reason,
         autoVerifyDeferredReason: '',
         ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
@@ -5404,6 +5413,58 @@ export function rateProposal(proposalId, rating, options = {}) {
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
+}
+
+/** Pins or unpins a proposal to exempt it from TTL expiration. */
+export function pinProposal(proposalId, pinned, options = {}) {
+  if (pinned !== undefined && typeof pinned !== 'boolean') return { ok: false, code: 'INVALID_PINNED', error: 'Expected boolean pinned value.' };
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const res = setProposalPinned(state, proposalId, pinned, { now: options.now });
+  if (res.code !== 'OK' || !res.proposal) return { ok: false, code: res.code, error: res.code === 'ALREADY_RESOLVED' ? `Proposal "${proposalId}" is already ${res.previousStatus}.` : `Proposal "${proposalId}" not found.` };
+  const saved = writeState(res.state, statePath);
+  return { ok: true, proposal: res.proposal, pinned: Boolean(res.proposal.pinned), state: saved, view: buildViewPayload(saved, config, options.env, authOpts(options)) };
+}
+
+/** Splits a `proposed` idea into 2-3 competing tournament variants queued for parallel worktree slots. */
+export async function launchSpeculativeTournament(proposalId, options = {}) {
+  if (options.variants !== undefined && !Array.isArray(options.variants)) return { ok: false, code: 'INVALID_VARIANTS', error: 'Expected variants array.' };
+  if (options.count !== undefined && options.count !== null && (!Number.isInteger(Number(options.count)) || Number(options.count) < 2 || Number(options.count) > 3)) {
+    return { ok: false, code: 'INVALID_COUNT', error: 'Tournament count must be 2 or 3.' };
+  }
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const prep = await withStateMutationLock(statePath, () => {
+    const { state } = loadSyncedStateAndConfig(options);
+    const idx = state.proposals.findIndex((p) => p && p.id === proposalId);
+    if (idx === -1) return { error: { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` } };
+    const base = state.proposals[idx];
+    if (base.status !== 'proposed' || base.tournament) return { error: { ok: false, code: 'NOT_ELIGIBLE', error: `Proposal "${proposalId}" cannot start a tournament (status "${base.status}").` } };
+    const targetRepo = options.repoPath || base.repoPath;
+    if (!targetRepo || !fs.existsSync(targetRepo)) return { error: { ok: false, code: 'NO_REPO', error: `Proposal "${proposalId}" has no valid git repository path.` } };
+    const defaults = [{ label: 'Variant A · Minimal Patch', approach: 'Minimal localized patch with smallest diff footprint' }, { label: 'Variant B · Modular Helper', approach: 'Extract shared helper with clean boundary abstractions' }, { label: 'Variant C · Alternative Architecture', approach: 'Orthogonal design optimizing extensibility' }];
+    const count = options.count !== undefined && options.count !== null ? Math.round(Number(options.count)) : Math.max(2, Math.min(3, Array.isArray(options.variants) ? options.variants.length : 2));
+    const specs = (Array.isArray(options.variants) && options.variants.length >= 2 ? options.variants : defaults).slice(0, count);
+    const tournamentId = `tourn_${crypto.randomBytes(4).toString('hex')}`, nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString(), baseOrder = nextQueueOrder(state.proposals);
+    const existingIds = new Set(state.proposals.map((p) => p?.id).filter(Boolean));
+    const variants = specs.map((v, i) => {
+      const label = String(v?.label || defaults[i]?.label || `Variant ${i + 1}`).trim().slice(0, 80), approach = String(v?.approach || defaults[i]?.approach || label).trim().slice(0, 240);
+      const vid = i === 0 ? base.id : existingIds.has(`${base.id}_v${i + 1}`) ? `${base.id}_${tournamentId}_v${i + 1}` : `${base.id}_v${i + 1}`;
+      return {
+        ...base, id: vid, fingerprint: i === 0 ? base.fingerprint : `${base.fingerprint}:${tournamentId}:v${i + 1}`,
+        slug: slugify(`${base.slug || base.title}-v${i + 1}`), title: `${base.title} [${label}]`,
+        technicalNotes: [approach, v?.technicalNotes || base.technicalNotes || ''].filter(Boolean).join('\n'), status: 'queued', updatedAt: nowIso,
+        tournament: { id: tournamentId, parentProposalId: base.id, title: base.title, variantLabel: label, approach, index: i },
+        queue: { priority: 'manual', queuedAt: nowIso, order: baseOrder + i, reason: `Tournament ${tournamentId} (${label})` },
+      };
+    });
+    const nextProposals = [...state.proposals];
+    nextProposals[idx] = variants[0];
+    nextProposals.push(...variants.slice(1));
+    writeState({ ...state, proposals: nextProposals }, statePath);
+    return { tournamentId, variants };
+  });
+  if (prep.error) return prep.error;
+  const drain = await drainBuildQueue({ ...options, statePath, userConfigPath, defaultsPath });
+  return { ok: true, tournamentId: prep.tournamentId, variants: prep.variants, launchedCount: drain.launchedCount, launched: drain.launched, skipped: drain.skipped, state: drain.state, view: drain.view };
 }
 
 /**
@@ -6457,6 +6518,11 @@ export async function runSpeculativeScan(options = {}) {
       { now, extraEntries: staleEntries },
     );
     state = staleRes.state;
+    const ttlRes = expireStaleProposals(state, {
+      ttlHours: latest.config.harvester?.proposalTtlHours ?? 48,
+      now,
+    });
+    state = ttlRes.state;
     staleMarkedCount = state.proposals.filter(
       (p) => p.status === 'stale' && (prevProposedIds.has(p.id) || preStaleProposedIds.has(p.id)),
     ).length;
