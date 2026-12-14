@@ -84,9 +84,16 @@ test("blocks structural regex grep on code (including GDScript declarations), al
   );
   assert.equal(
     handlePreCommand({
-      toolCall: { args: { CommandLine: "grep -rn 'signal ' scripts/hud.gd" } },
+      toolCall: { args: { CommandLine: "grep -rn '^signal altitude_changed(' scripts/hud.gd" } },
     }).decision,
     "deny"
+  );
+  // Regression guard: string-literal grep for "signal " (e.g., JS AbortSignal) must NOT be blocked
+  assert.equal(
+    handlePreCommand({
+      toolCall: { args: { CommandLine: "grep -rn 'signal ' src/fetch.ts || true" } },
+    }).decision,
+    "allow"
   );
   assert.equal(
     handlePreCommand({
@@ -116,41 +123,59 @@ test("auto-quarantines un-redirected flutter test, skips rtk-covered commands an
   assert.equal(vitest.overwrite, undefined);
 });
 
-test("read_file micro-loop auto-expands adjacent small slice to 700 lines by default, denies only when autoExpandMicroLoop=false, and resets after edit", () => {
-  const cid = "conv-micro-loop";
-  const fp = "/tmp/fake/sceneRenderer.ts";
+test("read_file micro-loop allows 2 nearby slices untouched, auto-expands 3rd nearby slice capped at EOF, leaves distant reads unexpanded, and denies when autoExpandMicroLoop=false", () => {
+  // (a) Real 450-line file on disk: slices #1 and #2 untouched, slice #3 auto-expands capped to 450
+  const cid = "conv-micro-loop-eof";
+  const fp = path.join(tmpRoot, "sceneRenderer.ts");
+  fs.writeFileSync(
+    fp,
+    Array.from({ length: 450 }, (_, idx) => `export const line_${idx + 1} = ${idx + 1};`).join("\n") + "\n",
+    "utf8"
+  );
 
-  const first = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } });
+  const first = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 100 } } });
   assert.equal(first.decision, "allow");
   assert.equal(first.overwrite, undefined);
 
-  const second = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } });
+  const second = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 101, EndLine: 200 } } });
   assert.equal(second.decision, "allow");
-  assert.equal(
-    second.reason,
-    "Auto-expanded adjacent small read slice to 700 contiguous lines to prevent micro-slicing loop."
-  );
-  assert.deepEqual(second.overwrite, { StartLine: 201, EndLine: 900 });
+  assert.equal(second.overwrite, undefined);
 
-  // Subsequent adjacent small slice near L900 also auto-expands cleanly instead of leaking slices #3..N
-  const third = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 901, EndLine: 1050 } } });
+  const third = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 300 } } });
   assert.equal(third.decision, "allow");
-  assert.deepEqual(third.overwrite, { StartLine: 901, EndLine: 1600 });
+  assert.deepEqual(third.overwrite, { StartLine: 201, EndLine: 450 });
+  assert.match(third.reason, /Auto-expanded adjacent small read slice to 250 contiguous lines/);
+
+  // Reading up to EOF already (EndLine === totalLines) omits redundant overwrite
+  const atEof = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 301, EndLine: 450 } } });
+  assert.equal(atEof.decision, "allow");
+  assert.equal(atEof.overwrite, undefined);
 
   handlePostEdit({ conversationId: cid, toolCall: { args: { Path: fp } } });
-  const afterEdit = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 150 } } });
+  const afterEdit = handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 100 } } });
   assert.equal(afterEdit.decision, "allow");
   assert.equal(afterEdit.overwrite, undefined);
+
+  // (b) Recording original requested span ensures a distant read L300-320 after L1-20 + L21-40 + L41-60 is NOT expanded
+  const cidDistantAfterExpand = "conv-distant-after-expand";
+  const virtualLongFile = "/tmp/fake/nonexistent-2000-line-monolith.ts";
+  assert.equal(handlePreRead({ conversationId: cidDistantAfterExpand, toolCall: { args: { Path: virtualLongFile, StartLine: 1, EndLine: 20 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidDistantAfterExpand, toolCall: { args: { Path: virtualLongFile, StartLine: 21, EndLine: 40 } } }).overwrite, undefined);
+  const expandedThird = handlePreRead({ conversationId: cidDistantAfterExpand, toolCall: { args: { Path: virtualLongFile, StartLine: 41, EndLine: 60 } } });
+  assert.deepEqual(expandedThird.overwrite, { StartLine: 41, EndLine: 740 });
+  const distantFourth = handlePreRead({ conversationId: cidDistantAfterExpand, toolCall: { args: { Path: virtualLongFile, StartLine: 300, EndLine: 320 } } });
+  assert.equal(distantFourth.decision, "allow");
+  assert.equal(distantFourth.overwrite, undefined);
 
   // Legacy deny mode remains available when autoExpandMicroLoop: false
   const denyCfg = { ...loadConfig(), autoExpandMicroLoop: false };
   const cidDeny = "conv-micro-loop-deny";
-  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }, { config: denyCfg }).decision, "allow");
-  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }, { config: denyCfg }).decision, "allow");
-  const denied = handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } }, { config: denyCfg });
+  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: virtualLongFile, StartLine: 1, EndLine: 200 } } }, { config: denyCfg }).decision, "allow");
+  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: virtualLongFile, StartLine: 201, EndLine: 400 } } }, { config: denyCfg }).decision, "allow");
+  const denied = handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: virtualLongFile, StartLine: 401, EndLine: 600 } } }, { config: denyCfg });
   assert.equal(denied.decision, "deny");
   assert.match(denied.reason, /StartLine=401, EndLine=1200/);
-  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 600 } } }, { config: denyCfg }).decision, "allow");
+  assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: virtualLongFile, StartLine: 401, EndLine: 600 } } }, { config: denyCfg }).decision, "allow");
 });
 
 test("PreInvocation fires 150K/185K context, truncated log, and swarm polling alerts once per threshold", () => {
@@ -247,9 +272,9 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   const fp = "/tmp/fake/postCompact.ts";
 
   // Build up 3 pre-compaction reads (including micro-slices) + 150K/185K warnings
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }).decision, "allow");
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }).overwrite?.EndLine, 900);
-  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1200, EndLine: 1300 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 500 } } }).overwrite?.EndLine, 1100);
 
   fs.writeFileSync(
     txPath,
@@ -483,7 +508,7 @@ test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit' and passes va
     },
   });
   assert.equal(rewritten.decision, "allow");
-  assert.equal(rewritten.reason, "Rewrote unsupported Model: 'pro' to 'inherit'.");
+  assert.equal(rewritten.reason, "Rewrote Model: 'pro' to 'inherit' per delegation policy.");
   assert.deepEqual(rewritten.overwrite, { Model: "inherit" });
 
   const allowed = handlePreSwarm({
@@ -506,12 +531,12 @@ test("pre-swarm validates swarm add worker names (chars, reserved names, 24-char
     assert.match(r.reason, /reserved/);
   }
 
-  // Invalid uppercase / leading punctuation
+  // Invalid uppercase / trailing punctuation -> clean trimmed slug ("UI Builder!" -> "ui-builder")
   const upper = handlePreSwarm({
-    toolCall: { name: "swarm", args: { action: "add", name: "Wave2_Builder", brief: "Do work" } },
+    toolCall: { name: "swarm", args: { action: "add", name: "UI Builder!", brief: "Do work" } },
   });
   assert.equal(upper.decision, "deny");
-  assert.match(upper.reason, /"wave2_builder"/);
+  assert.match(upper.reason, /"ui-builder"/);
 
   // Too long unsharded (>24)
   const longUnsharded = handlePreSwarm({
@@ -549,22 +574,41 @@ test("pre-swarm validates swarm add worker names (chars, reserved names, 24-char
   assert.match(tasks12.reason, /max 21 chars.*"-12".*"sharded-module-audito"/);
 });
 
-test("pre-swarm normalizes display models, pins cheap monitor + single-cron hygiene, defaults omitted builder model, and injects worker hygiene", () => {
-  // 1. Monitor with frontier display model -> normalized & downgraded to gemini-4-hydrogen-low + monitor hygiene
-  const mon = handlePreSwarm({
+test("pre-swarm normalizes known display models (with or without parens), distinguishes monitors vs builders, and composes ast-graph CLI into worker hygiene", () => {
+  // 1. Monitor names (monitor, monitor-2, monitor-r3) & positive role assignment -> gemini-4-hydrogen-low + monitor hygiene
+  for (const monName of ["monitor", "monitor-2", "monitor-r3"]) {
+    const mon = handlePreSwarm({
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: monName,
+          model: "Gemini 4 Neon (XHigh)",
+          brief: "You are the swarm monitor. Watch the board.",
+        },
+      },
+    });
+    assert.equal(mon.decision, "allow");
+    assert.equal(mon.overwrite?.model, "gemini-4-hydrogen-low");
+    assert.match(mon.overwrite?.brief || "", /\[SWARM MONITOR HYGIENE\] Schedule at most ONE cron job/);
+  }
+
+  // False-positive guard: "monitor-dashboard" and "Do not load the swarm_monitor skill." are BUILDERS, not monitors!
+  const monDashboard = handlePreSwarm({
     toolCall: {
       name: "swarm",
       args: {
         action: "add",
-        name: "monitor",
-        model: "Gemini 4 Neon XHigh",
-        brief: "Load swarm_monitor and watch the board.",
+        name: "monitor-dashboard",
+        brief: "Build UI. Do not load the swarm_monitor skill.",
       },
     },
   });
-  assert.equal(mon.decision, "allow");
-  assert.equal(mon.overwrite?.model, "gemini-4-hydrogen-low");
-  assert.match(mon.overwrite?.brief || "", /\[SWARM MONITOR HYGIENE\] Schedule at most ONE cron job/);
+  assert.equal(monDashboard.decision, "allow");
+  assert.equal(monDashboard.overwrite?.model, "gemini-4-neon-high");
+  assert.match(monDashboard.overwrite?.brief || "", /\[SWARM WORKER HYGIENE\]/);
+  assert.match(monDashboard.overwrite?.brief || "", /ast-graph\/dist\/cli\.js/);
+  assert.doesNotMatch(monDashboard.overwrite?.brief || "", /\[SWARM MONITOR HYGIENE\]/);
 
   // Idempotent when monitor hygiene already present & model is cheap ("flash")
   const monClean = handlePreSwarm({
@@ -572,16 +616,16 @@ test("pre-swarm normalizes display models, pins cheap monitor + single-cron hygi
       name: "swarm",
       args: {
         action: "add",
-        name: "monitor-wave1",
+        name: "monitor-1",
         model: "flash",
-        brief: mon.overwrite.brief,
+        brief: "Role: Swarm Monitor\n\n[SWARM MONITOR HYGIENE] Schedule at most ONE cron job (check manage_task list first; never stack duplicate crons) and cancel/exit cleanly once active workers finish.",
       },
     },
   });
   assert.equal(monClean.decision, "allow");
   assert.equal(monClean.overwrite, undefined);
 
-  // 2. Non-monitor builder with omitted model -> defaults to gemini-4-neon-high + 3-line [SWARM WORKER HYGIENE]
+  // 2. Non-monitor builder with omitted model -> defaults to gemini-4-neon-high + [SWARM WORKER HYGIENE] including ast-graph CLI
   const builderDefault = handlePreSwarm({
     toolCall: {
       name: "swarm",
@@ -595,18 +639,19 @@ test("pre-swarm normalizes display models, pins cheap monitor + single-cron hygi
   assert.equal(builderDefault.decision, "allow");
   assert.equal(builderDefault.overwrite?.model, "gemini-4-neon-high");
   assert.match(builderDefault.overwrite?.brief || "", /\[SWARM WORKER HYGIENE\]/);
+  assert.match(builderDefault.overwrite?.brief || "", /ast-graph\/dist\/cli\.js outline\|symbol\|refs\|search\|blast\|tests/);
   assert.match(builderDefault.overwrite?.brief || "", /<=65 turns \(hard ceiling 80\)/);
   assert.match(builderDefault.overwrite?.brief || "", /<=800-line read_file/);
   assert.match(builderDefault.overwrite?.brief || "", /WaitMsBeforeAsync: 10000/);
 
-  // 3. Explicit display model on non-monitor worker -> normalized and preserved
+  // 3. Parenthesized & unparenthesized known display models map cleanly, while unknown display names are not guessed
   const opusVerifier = handlePreSwarm({
     toolCall: {
       name: "swarm",
       args: {
         action: "add",
         name: "cross-verifier",
-        model: "Claude Opus 5.5 High",
+        model: "Claude Opus 5.5 (High)",
         brief: builderDefault.overwrite.brief,
       },
     },
@@ -614,11 +659,19 @@ test("pre-swarm normalizes display models, pins cheap monitor + single-cron hygi
   assert.equal(opusVerifier.decision, "allow");
   assert.deepEqual(opusVerifier.overwrite, { model: "claude-opus-5-5-high" });
 
+  const unknownDisplay = handlePreSwarm({
+    toolCall: {
+      name: "swarm",
+      args: { action: "model", name: "cross-verifier", model: "Gemini 9 Experimental Ultra" },
+    },
+  });
+  assert.equal(unknownDisplay.overwrite, undefined);
+
   // 4. action === "model" normalizes display names and guards monitor against frontier upgrades
   const modelSwitch = handlePreSwarm({
     toolCall: {
       name: "swarm",
-      args: { action: "model", name: "cross-verifier", model: "Claude Opus 5.5 Medium" },
+      args: { action: "model", name: "cross-verifier", model: "Claude Opus 5.5 (Medium)" },
     },
   });
   assert.deepEqual(modelSwitch.overwrite, { model: "claude-opus-5-5-medium" });
@@ -626,7 +679,7 @@ test("pre-swarm normalizes display models, pins cheap monitor + single-cron hygi
   const monitorUpgradeAttempt = handlePreSwarm({
     toolCall: {
       name: "swarm",
-      args: { action: "model", name: "monitor", model: "Gemini 4 Carbon High" },
+      args: { action: "model", name: "monitor", model: "Gemini 4 Carbon (High)" },
     },
   });
   assert.deepEqual(monitorUpgradeAttempt.overwrite, { model: "gemini-4-hydrogen-low" });

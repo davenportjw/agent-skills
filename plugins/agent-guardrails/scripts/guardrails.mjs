@@ -53,7 +53,7 @@ const NON_CODE_EXTS = [
 ];
 
 // Patterns that clearly search for AST declarations rather than UI copy / string literals
-const STRUCTURAL_GREP_RE = /(?:function\s*\||class\s*\||interface\s*\||\\bfunction\b|\\bclass\b|\\binterface\b|\\bstruct\b|\\bimpl\b|\\bdef\s+|\\bfn\s+|\\bfunc\s+|\bstatic\s+func\s+|\bclass_name\s+|\bsignal\s+|\\bstatic(?:\\s+|\s+)func(?:\\s+|\s+)|\\bclass_name(?:\\s+|\s+)|\\bsignal(?:\\s+|\s+)|\^?\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)|async\s+function|pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|def\s+\w|class\s+\w|func\s+\w|struct\s+\w|impl\s+\w))/;
+const STRUCTURAL_GREP_RE = /(?:function\s*\||class\s*\||interface\s*\||\\bfunction\b|\\bclass\b|\\binterface\b|\\bstruct\b|\\bimpl\b|\\bdef\s+|\\bfn\s+|\\bfunc\s+|\bstatic\s+func\s+|\bclass_name\s+|\\bstatic(?:\\s+|\s+)func(?:\\s+|\s+)|\\bclass_name(?:\\s+|\s+)|\^\s*signal\s+[A-Za-z_]\w*\s*(?:\(|$)|\^?\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)|async\s+function|pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|def\s+\w|class\s+\w|func\s+\w|struct\s+\w|impl\s+\w))/;
 
 const TRANSCRIPT_TAIL_BYTES = 192 * 1024;
 
@@ -539,10 +539,28 @@ export function handlePreRead(payload, opts = {}) {
     entry.smallSlices.some((prev) => s <= prev.e + 40 && e >= prev.s - 40);
 
   if (cfg.autoExpandMicroLoop !== false) {
-    if (isSmallSlice && isNearExistingSlice && entry.smallSlices.length >= 1) {
-      const expandedEnd = Math.max(e, s + 699);
+    if (isSmallSlice && isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount) {
+      const targetEnd = Math.max(e, s + 699);
+      let expandedEnd = targetEnd;
+      try {
+        if (fs.existsSync(key)) {
+          const st = fs.statSync(key);
+          if (st.isFile() && st.size < 4 * 1024 * 1024) {
+            const content = fs.readFileSync(key, "utf8");
+            const totalLines =
+              content.length === 0 ? 0 : content.replace(/\r?\n$/, "").split(/\r?\n/).length;
+            if (totalLines > 0) {
+              expandedEnd = Math.min(totalLines, targetEnd);
+            }
+          }
+        }
+      } catch {
+        // Fall back to uncapped targetEnd if file cannot be inspected
+      }
+
       entry.totalReads += 1;
-      entry.smallSlices.push({ s, e: expandedEnd, span: expandedEnd - s + 1 });
+      // Record the originally requested narrow span so distant subsequent reads are not falsely adjacent
+      entry.smallSlices.push({ s, e, span: e - s + 1 });
       entry.nudgedMicroLoop = true;
       if (entry.totalReads >= cfg.repeatReadWarnCount && !entry.rereadWarned) {
         entry.rereadWarned = true;
@@ -554,11 +572,15 @@ export function handlePreRead(payload, opts = {}) {
       }
       state.files[key] = entry;
       saveState(cid, state);
-      return {
-        decision: "allow",
-        reason: "Auto-expanded adjacent small read slice to 700 contiguous lines to prevent micro-slicing loop.",
-        overwrite: { StartLine: s, EndLine: expandedEnd },
-      };
+
+      if (expandedEnd > e) {
+        return {
+          decision: "allow",
+          reason: `Auto-expanded adjacent small read slice to ${expandedEnd - s + 1} contiguous lines to prevent micro-slicing loop.`,
+          overwrite: { StartLine: s, EndLine: expandedEnd },
+        };
+      }
+      return { decision: "allow" };
     }
   } else if (isSmallSlice && isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount && !entry.nudgedMicroLoop) {
     entry.nudgedMicroLoop = true;
@@ -613,27 +635,53 @@ const SWARM_DISPLAY_MODELS = new Map([
 const SWARM_MONITOR_HYGIENE_BLOCK =
   "\n\n[SWARM MONITOR HYGIENE] Schedule at most ONE cron job (check manage_task list first; never stack duplicate crons) and cancel/exit cleanly once active workers finish.";
 
-const SWARM_WORKER_HYGIENE_BLOCK =
-  "\n\n[SWARM WORKER HYGIENE] (1) Scope budget: <=65 turns (hard ceiling 80) — finish your deliverable, run targeted tests, post a <=15-line summary, and stop.\n" +
-  "(2) Monolith reads: use a single <=800-line read_file on >250-line files after ast-graph outline (never <250-line slices, sed -n, or rg).\n" +
-  "(3) Command & task hygiene: pipe verbose test/build logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops).";
+const AST_GRAPH_CLI_SNIPPET =
+  "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline|symbol|refs|search|blast|tests <targets...> --workspace <your-worktree-cwd>";
+
+function buildSwarmWorkerHygieneBlock(rawBrief) {
+  const hasAstGraphCli = /ast-graph[\/\\]dist[\/\\]cli\.js/i.test(String(rawBrief || ""));
+  const line2 = hasAstGraphCli
+    ? "(2) Monolith reads: use a single <=800-line read_file on >250-line files after ast-graph outline (never <250-line slices, sed -n, or rg)."
+    : `(2) Code nav & monolith reads: use \`${AST_GRAPH_CLI_SNIPPET}\` instead of grep/sed/cat, then a single <=800-line read_file on >250-line files (never <250-line slices, sed -n, or rg).`;
+  return (
+    "\n\n[SWARM WORKER HYGIENE] (1) Scope budget: <=65 turns (hard ceiling 80) — finish your deliverable, run targeted tests, post a <=15-line summary, and stop.\n" +
+    `${line2}\n` +
+    "(3) Command & task hygiene: pipe verbose test/build logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops)."
+  );
+}
 
 const FRONTIER_SWARM_MODEL_RE = /(?:^|[-_\s])(?:neon|opus|carbon|pro)(?:$|[-_\s0-9])/i;
+const MONITOR_NAME_RE = /^monitor(?:[-_](?:r?\d+))?$/i;
+
+function isSwarmMonitorAssignment(rawName, rawBrief) {
+  const cleanName = String(rawName || "").trim();
+  if (MONITOR_NAME_RE.test(cleanName)) {
+    return true;
+  }
+  const text = String(rawBrief || "");
+  if (!text) return false;
+  const roleRe =
+    /\b(?:you\s+are\s+the\s+(?:swarm[-_\s]+)?monitor|your\s+role\s+is\s+(?:the\s+)?(?:swarm[-_\s]+)?monitor|role\s*:\s*(?:the\s+)?(?:swarm[-_\s]+)?monitor)\b/gi;
+  let m;
+  while ((m = roleRe.exec(text)) !== null) {
+    const prefix = text.slice(Math.max(0, m.index - 32), m.index);
+    if (
+      !/\b(?:not|never|don't|dont|neither|nor)\s*$/i.test(prefix) &&
+      !/\b(?:do\s+not|are\s+not|is\s+not)\b[^.\n]*$/i.test(prefix)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function normalizeSwarmModelName(rawModel) {
   if (typeof rawModel !== "string") return "";
   const trimmed = rawModel.trim();
   if (!trimmed) return "";
-  const collapsedKey = trimmed.toLowerCase().replace(/\s+/g, " ");
-  if (SWARM_DISPLAY_MODELS.has(collapsedKey)) {
-    return SWARM_DISPLAY_MODELS.get(collapsedKey);
-  }
-  if (/^(?:claude|gemini)\b[\w.\s-]*\s[\w.\s-]*$/i.test(trimmed)) {
-    return trimmed
-      .toLowerCase()
-      .replace(/[\s.]+/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "");
+  const lookupKey = trimmed.toLowerCase().replace(/[()]/g, " ").replace(/\s+/g, " ").trim();
+  if (SWARM_DISPLAY_MODELS.has(lookupKey)) {
+    return SWARM_DISPLAY_MODELS.get(lookupKey);
   }
   return trimmed;
 }
@@ -643,9 +691,10 @@ function suggestSwarmWorkerSlug(rawName, maxLen) {
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^[^a-z0-9]+/, "");
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/[-_]+$/, "");
   if (slug.startsWith("coordinator-")) {
-    slug = slug.slice("coordinator-".length).replace(/^[^a-z0-9]+/, "");
+    slug = slug.slice("coordinator-".length).replace(/^[^a-z0-9]+/, "").replace(/[-_]+$/, "");
   }
   if (!slug || slug === "all" || slug === "coordinator") {
     slug = "worker";
@@ -654,7 +703,7 @@ function suggestSwarmWorkerSlug(rawName, maxLen) {
     slug = slug.slice(0, maxLen).replace(/[-_]+$/, "");
   }
   if (!slug || slug === "all" || slug === "coordinator" || slug.startsWith("coordinator-")) {
-    slug = "worker".slice(0, maxLen);
+    slug = "worker".slice(0, maxLen).replace(/[-_]+$/, "");
   }
   return slug;
 }
@@ -677,7 +726,7 @@ export function handlePreSwarm(payload, opts = {}) {
     if (String(args.Model || "").trim().toLowerCase() === "pro") {
       return {
         decision: "allow",
-        reason: "Rewrote unsupported Model: 'pro' to 'inherit'.",
+        reason: "Rewrote Model: 'pro' to 'inherit' per delegation policy.",
         overwrite: { Model: "inherit" },
       };
     }
@@ -699,7 +748,7 @@ export function handlePreSwarm(payload, opts = {}) {
   if (action === "add" && hasNameArg) {
     const tasksCount = Array.isArray(args.tasks) && args.tasks.length > 0 ? args.tasks.length : 0;
     const nCount = Number(args.n) > 1 ? Math.floor(Number(args.n)) : 0;
-    const shardCount = tasksCount > 0 ? tasksCount : nCount;
+    const shardCount = Math.max(tasksCount, nCount);
     const suffixLen = shardCount > 0 ? `-${shardCount}`.length : 0;
     const maxLen = 24 - suffixLen;
 
@@ -737,7 +786,7 @@ export function handlePreSwarm(payload, opts = {}) {
     reasons.push(`Normalized display model "${args.model}" to "${effectiveModel}".`);
   }
 
-  const isMonitor = /^monitor(?:[-_]|$)/i.test(rawName.trim()) || /\bswarm_monitor\b/i.test(rawBrief);
+  const isMonitor = isSwarmMonitorAssignment(rawName, rawBrief);
   if (isMonitor) {
     const targetMonitorModel = cfg.monitorModel || "gemini-4-hydrogen-low";
     if (!effectiveModel || FRONTIER_SWARM_MODEL_RE.test(effectiveModel)) {
@@ -759,7 +808,7 @@ export function handlePreSwarm(payload, opts = {}) {
       reasons.push(`Pinned omitted swarm worker model to "${defaultBuilder}".`);
     }
     if (typeof args.brief === "string" && !rawBrief.includes("[SWARM WORKER HYGIENE]")) {
-      overwrite.brief = `${rawBrief.trimEnd()}${SWARM_WORKER_HYGIENE_BLOCK}`;
+      overwrite.brief = `${rawBrief.trimEnd()}${buildSwarmWorkerHygieneBlock(rawBrief)}`;
       reasons.push("Injected [SWARM WORKER HYGIENE] scope, monolith-read, and log-quarantine rules.");
     }
   }

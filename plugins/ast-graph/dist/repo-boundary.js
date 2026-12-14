@@ -9,6 +9,7 @@ export const EXCLUDED_DIR_NAMES = new Set([
     '.worktrees',
     '.ast-graph',
     '.git',
+    '.godot',
     'node_modules',
     'dist-release',
     'artifacts',

@@ -8,6 +8,7 @@ import { isExcludedSubtree } from './repo-boundary.js';
  */
 export const FAST_SCAN_IGNORED_DIRS = new Set([
     '.git',
+    '.godot',
     'node_modules',
     'dist',
     'dist-release',

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isIndexableCandidatePath, isWorkspaceFilesystemClean } from '../src/candidate-files.js';
@@ -8,6 +9,7 @@ import { executeCliCommand, isSqliteBusyError, withSqliteBusyRetry } from '../sr
 import { AstGraphDatabase, SQLITE_BUSY_TIMEOUT_MS } from '../src/db.js';
 import { AstGraphIndexer } from '../src/indexer.js';
 import { clearRepoBoundaryCache, isExcludedSubtree, isPathInExcludedSubtree } from '../src/repo-boundary.js';
+import type { CompilerGraphBatch, GraphFileRecord, GraphNodeRecord } from '../src/types.js';
 
 const tempDirs: string[] = [];
 
@@ -42,6 +44,8 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
         'extends CharacterBody3D',
         '',
         'const HUD_SCENE := preload("res://scenes/hud.tscn")',
+        'const MAX_SPEED := 10.0',
+        'const PLAIN_LIMIT = 5',
         'const MAX_THRUST: float = 240.0',
         '',
         'signal altitude_changed(meters: float)',
@@ -79,6 +83,7 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
       repo,
       'shaders/noise.gdshaderinc',
       [
+        '#define MAX_NOISE_OCTAVES 6',
         'const float NOISE_SCALE = 0.25;',
         '',
         'float hash21(vec2 p) {',
@@ -104,6 +109,7 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
         '',
         'global uniform vec3 sun_direction;',
         'uniform lowp vec4 horizon_tint : source_color = vec4(0.4, 0.6, 0.9, 1.0);',
+        'varying vec3 v_world_pos;',
         'const float RAYLEIGH_COEFF = 0.0025;',
         '',
         'vec3 compute_scatter(vec3 dir, float altitude) {',
@@ -135,11 +141,14 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
 
       expect(gdByName.get('FlightController')?.kind).toBe('Class');
       expect(gdByName.get('FlightController')?.exported).toBe(true);
+      expect(gdByName.get('HUD_SCENE')?.kind).toBe('Variable');
+      expect(gdByName.get('MAX_SPEED')?.kind).toBe('Variable');
+      expect(gdByName.get('PLAIN_LIMIT')?.kind).toBe('Variable');
       expect(gdByName.get('MAX_THRUST')?.kind).toBe('Variable');
       expect(gdByName.get('altitude_changed')?.kind).toBe('Variable');
       expect(gdByName.get('FlightMode')?.kind).toBe('Enum');
-      expect(gdByName.get('FlightMode')?.startLine).toBe(9);
-      expect(gdByName.get('FlightMode')?.endLine).toBe(12);
+      expect(gdByName.get('FlightMode')?.startLine).toBe(11);
+      expect(gdByName.get('FlightMode')?.endLine).toBe(14);
       expect(gdByName.get('wing_span')?.kind).toBe('Variable');
       expect(gdByName.get('wing_span')?.exported).toBe(true);
       expect(gdByName.get('throttle')?.kind).toBe('Variable');
@@ -150,14 +159,14 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
       const propOutline = db.getFileOutline('scripts/flight_controller.gd', { kind: 'Property', limit: 20 });
       expect(propOutline.symbols.map((s) => s.name)).toContain('speed');
       expect(gdByName.get('TelemetrySample')?.kind).toBe('Class');
-      expect(gdByName.get('TelemetrySample')?.endLine).toBe(23);
+      expect(gdByName.get('TelemetrySample')?.endLine).toBe(25);
       expect(gdByName.get('reset')?.kind).toBe('Method');
       expect(gdByName.get('_physics_process')?.kind).toBe('Function');
-      expect(gdByName.get('_physics_process')?.startLine).toBe(25);
-      expect(gdByName.get('_physics_process')?.endLine).toBe(28);
+      expect(gdByName.get('_physics_process')?.startLine).toBe(27);
+      expect(gdByName.get('_physics_process')?.endLine).toBe(30);
       expect(gdByName.get('clamp_thrust')?.kind).toBe('Function');
-      expect(gdByName.get('clamp_thrust')?.startLine).toBe(30);
-      expect(gdByName.get('clamp_thrust')?.endLine).toBe(33);
+      expect(gdByName.get('clamp_thrust')?.startLine).toBe(32);
+      expect(gdByName.get('clamp_thrust')?.endLine).toBe(35);
       // Local `var clamped` inside `_physics_process` must NOT pollute top-level outline
       expect(gdByName.has('clamped')).toBe(false);
 
@@ -173,19 +182,20 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
       expect(shByName.get('SkySample')?.endLine).toBe(7);
       expect(shByName.get('sun_direction')?.kind).toBe('Variable');
       expect(shByName.get('horizon_tint')?.kind).toBe('Variable');
+      expect(shByName.get('v_world_pos')?.kind).toBe('Variable');
       expect(shByName.get('RAYLEIGH_COEFF')?.kind).toBe('Variable');
       expect(shByName.get('compute_scatter')?.kind).toBe('Function');
-      expect(shByName.get('compute_scatter')?.startLine).toBe(13);
-      expect(shByName.get('compute_scatter')?.endLine).toBe(16);
+      expect(shByName.get('compute_scatter')?.startLine).toBe(14);
+      expect(shByName.get('compute_scatter')?.endLine).toBe(17);
       expect(shByName.get('fragment')?.kind).toBe('Function');
-      expect(shByName.get('fragment')?.startLine).toBe(18);
-      expect(shByName.get('fragment')?.endLine).toBe(20);
+      expect(shByName.get('fragment')?.startLine).toBe(19);
+      expect(shByName.get('fragment')?.endLine).toBe(21);
 
       const scatterHood = db.getSymbolNeighborhood('compute_scatter');
       expect(scatterHood.callers.map((c) => c.srcName)).toContain('fragment');
 
       const incOutline = db.getFileOutline('shaders/noise.gdshaderinc', { limit: 20 });
-      expect(incOutline.symbols.map((s) => s.name)).toEqual(['NOISE_SCALE', 'hash21']);
+      expect(incOutline.symbols.map((s) => s.name)).toEqual(['MAX_NOISE_OCTAVES', 'NOISE_SCALE', 'hash21']);
     } finally {
       db.close();
     }
@@ -202,7 +212,8 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
     write(repo, 'package.json', JSON.stringify({ name: 'turflight-host' }));
     write(repo, 'src/app.ts', 'export function realSource(): number { return 1; }\n');
 
-    // Packaged bundles and evidence/artifact directories that must NEVER be indexed
+    // Packaged bundles, Godot .godot cache, and evidence/artifact directories that must NEVER be indexed
+    write(repo, '.godot/imported/cached_script.gd', 'func cached_gd():\n\tpass\n');
     write(repo, 'Turflight.app/Contents/Resources/scripts/leak.gd', 'func bundled_gd():\n\tpass\n');
     write(repo, 'dist-release/Turflight.app/Contents/Resources/app.js', 'export function distReleaseJs() {}\n');
     write(repo, 'dist-release/bundle.ts', 'export function distReleaseTs() {}\n');
@@ -212,6 +223,7 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
     write(repo, 'ios/Build.xcarchive/Products/main.swift', 'struct ArchivedSwift {}\n');
     write(repo, 'macos/Godot.framework/Headers/godot.h', 'void godot_init(void);\n');
 
+    expect(isExcludedSubtree(path.join(repo, '.godot'), repo)).toBe(true);
     expect(isExcludedSubtree(path.join(repo, 'Turflight.app'), repo)).toBe(true);
     expect(isExcludedSubtree(path.join(repo, 'ios', 'Build.xcarchive'), repo)).toBe(true);
     expect(isExcludedSubtree(path.join(repo, 'macos', 'Godot.framework'), repo)).toBe(true);
@@ -298,5 +310,86 @@ describe('Godot GDScript & Shader indexing, bundle/artifact exclusions, and SQLi
     expect(attempts).toBe(3);
     expect(isSqliteBusyError(new Error('database is locked'))).toBe(true);
     expect(isSqliteBusyError(new Error('WORKSPACE_NOT_FOUND'))).toBe(false);
+  });
+
+  it('deletes and re-indexes 5,000 FTS5 nodes in <500ms via O(1) rowid alignment without full-table scans', () => {
+    const repo = makeTempRepo('fts-rowid-perf');
+    const db = new AstGraphDatabase(path.join(repo, '.ast-graph', 'ast.db'), repo);
+    try {
+      const files: GraphFileRecord[] = [];
+      const nodes: GraphNodeRecord[] = [];
+      const fileCount = 50;
+      const nodesPerFile = 100; // 5,000 nodes total
+
+      for (let f = 0; f < fileCount; f++) {
+        const relPath = `scripts/module_${f}.gd`;
+        files.push({
+          filePath: relPath,
+          packageName: 'gdscript',
+          language: 'gdscript',
+          sha256: `sha-${f}`,
+          mtimeMs: 1700000000000,
+          sizeBytes: 4096,
+          lineCount: 400,
+        });
+        for (let n = 0; n < nodesPerFile; n++) {
+          const symName = `computeAeroForce_${f}_${n}`;
+          nodes.push({
+            id: `scip-gdscript pkg 0.1.0 ${relPath}/${symName}().`,
+            kind: 'Function',
+            name: symName,
+            qualifiedName: `Module${f}.${symName}`,
+            packageName: 'gdscript',
+            filePath: relPath,
+            language: 'gdscript',
+            startLine: n * 4 + 1,
+            startCol: 1,
+            endLine: n * 4 + 3,
+            endCol: 1,
+            signature: `func ${symName}(delta: float) -> Vector3`,
+            docstring: '',
+            exported: true,
+            complexity: 1,
+            labels: ['Function'],
+            properties: {},
+          });
+        }
+      }
+
+      const batch: CompilerGraphBatch = {
+        compiler: 'scip-polyglot',
+        files,
+        nodes,
+        edges: [],
+        diagnostics: [],
+      };
+
+      // Initial 5,000-node cold insert
+      const tCold = performance.now();
+      db.applyBatch(batch, true);
+      const coldMs = performance.now() - tCold;
+      expect(coldMs).toBeLessThan(500);
+      expect(db.getCounts().nodes).toBe(5000);
+
+      // Re-index all 5,000 nodes (clearExistingForFiles = true + per-node upsert)
+      const tReindex = performance.now();
+      db.applyBatch(batch, true);
+      const reindexMs = performance.now() - tReindex;
+      expect(reindexMs).toBeLessThan(500);
+
+      // Verify FTS5 BM25 lexical search works accurately after rowid-aligned re-index
+      const hits = db.searchSymbols('aero force 42 77', undefined, 5);
+      expect(hits.map((h) => h.name)).toContain('computeAeroForce_42_77');
+
+      // Delete all 50 files (5,000 nodes) via removeDeletedFiles
+      const tDelete = performance.now();
+      const removed = db.removeDeletedFiles(new Set());
+      const deleteMs = performance.now() - tDelete;
+      expect(removed).toBe(50);
+      expect(deleteMs).toBeLessThan(500);
+      expect(db.getCounts().nodes).toBe(0);
+    } finally {
+      db.close();
+    }
   });
 });

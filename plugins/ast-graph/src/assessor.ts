@@ -16,6 +16,7 @@ const SKIP_DIRS = new Set([
   'site',
   'out',
   '.git',
+  '.godot',
   '.venv',
   'venv',
   '__pycache__',

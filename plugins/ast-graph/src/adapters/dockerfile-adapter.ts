@@ -13,6 +13,7 @@ import { isExcludedSubtree } from '../repo-boundary.js';
 
 const IGNORED_DIRS = new Set([
   '.git',
+  '.godot',
   'node_modules',
   'dist',
   'dist-release',

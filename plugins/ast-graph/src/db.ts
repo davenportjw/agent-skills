@@ -401,12 +401,13 @@ export class AstGraphDatabase {
             SELECT file_path, enclosing_symbol_id, compiler, severity, code, message, line, col
             FROM seed_parent.diagnostics
             WHERE file_path NOT LIKE '.worktrees/%' AND file_path NOT LIKE '%/.worktrees/%';
-          INSERT INTO nodes_fts(id, name, qualified_name, signature, docstring, package_name, file_path)
-            SELECT id, name, qualified_name, signature, docstring, package_name, file_path
+          INSERT INTO nodes_fts(rowid, id, name, qualified_name, signature, docstring, package_name, file_path)
+            SELECT rowid, id, name, qualified_name, signature, docstring, package_name, file_path
             FROM nodes;
         `);
         this.setMeta('repo_id', computeRepoId(canonicalTarget));
         this.setMeta('canonical_root', canonicalTarget);
+        this.setMeta('fts_rowid_aligned', '1');
         this.deleteMeta('last_git_head');
         this.db.exec('COMMIT');
       } catch (innerErr) {
@@ -445,7 +446,10 @@ export class AstGraphDatabase {
         .all() as Array<{ name: string }>;
       const present = new Set(rows.map((r) => r.name));
       if (!required.every((t) => present.has(t))) return false;
-      return this.getMeta('schema_version') === String(AstGraphDatabase.SCHEMA_VERSION);
+      return (
+        this.getMeta('schema_version') === String(AstGraphDatabase.SCHEMA_VERSION) &&
+        this.getMeta('fts_rowid_aligned') === '1'
+      );
     } catch {
       return false;
     }
@@ -608,6 +612,15 @@ export class AstGraphDatabase {
     `);
     this.db.exec(`PRAGMA user_version = ${AstGraphDatabase.SCHEMA_VERSION};`);
     this.setMeta('schema_version', String(AstGraphDatabase.SCHEMA_VERSION));
+    if (this.getMeta('fts_rowid_aligned') !== '1') {
+      this.db.exec(`
+        DELETE FROM nodes_fts;
+        INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path)
+          SELECT rowid, id, name, qualified_name, signature, docstring, package_name, file_path
+          FROM nodes;
+      `);
+      this.setMeta('fts_rowid_aligned', '1');
+    }
   }
 
   public close(): void {
@@ -638,7 +651,9 @@ export class AstGraphDatabase {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const delFts = this.db.prepare('DELETE FROM nodes_fts WHERE file_path = ?');
+      const delFts = this.db.prepare(
+        'DELETE FROM nodes_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE file_path = ?)',
+      );
       const delLabels = this.db.prepare(
         'DELETE FROM node_labels WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?)',
       );
@@ -679,7 +694,9 @@ export class AstGraphDatabase {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (clearExistingForFiles && batch.files.length > 0) {
-        const delFts = this.db.prepare('DELETE FROM nodes_fts WHERE file_path = ?');
+        const delFts = this.db.prepare(
+          'DELETE FROM nodes_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE file_path = ?)',
+        );
         const delLabels = this.db.prepare(
           'DELETE FROM node_labels WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?)',
         );
@@ -719,6 +736,7 @@ export class AstGraphDatabase {
         );
       }
 
+      const selNodeRowid = this.db.prepare('SELECT rowid FROM nodes WHERE id = ?');
       const insNode = this.db.prepare(`
         INSERT OR REPLACE INTO nodes (
           id, kind, name, qualified_name, package_name, file_path, language,
@@ -729,14 +747,18 @@ export class AstGraphDatabase {
       const insLabel = this.db.prepare(`
         INSERT OR IGNORE INTO node_labels (node_id, label) VALUES (?, ?)
       `);
-      const delFtsById = this.db.prepare('DELETE FROM nodes_fts WHERE id = ?');
+      const delFtsByRowid = this.db.prepare('DELETE FROM nodes_fts WHERE rowid = ?');
       const insFts = this.db.prepare(`
-        INSERT INTO nodes_fts (id, name, qualified_name, signature, docstring, package_name, file_path)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO nodes_fts (rowid, id, name, qualified_name, signature, docstring, package_name, file_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const n of batch.nodes) {
-        insNode.run(
+        const existingNode = selNodeRowid.get(n.id) as { rowid?: number | bigint } | undefined;
+        if (existingNode?.rowid !== undefined) {
+          delFtsByRowid.run(Number(existingNode.rowid));
+        }
+        const insRes = insNode.run(
           n.id,
           n.kind,
           n.name,
@@ -754,12 +776,13 @@ export class AstGraphDatabase {
           n.complexity,
           JSON.stringify(n.properties ?? {}),
         );
+        const nodeRowid = Number(insRes.lastInsertRowid);
         insLabel.run(n.id, n.kind);
         for (const label of n.labels) {
           insLabel.run(n.id, label);
         }
-        delFtsById.run(n.id);
         insFts.run(
+          nodeRowid,
           n.id,
           n.name,
           n.qualifiedName,
@@ -1090,7 +1113,7 @@ export class AstGraphDatabase {
     const normalizedPath = this.normalizeFilePathQuery(trimmed);
     if (
       normalizedPath.includes('/') ||
-      /(?:^|\/)[Dd]ockerfile(?:\.[A-Za-z0-9_.-]+)?$|\.(ts|tsx|mjs|js|jsx|tf|hcl|tfvars|py|go|templ|sql|sqlx|html|proto|graphql|gql|rs|java|kt|kts|cs|rb|ex|exs|php|c|cc|cpp|cxx|h|hh|hpp|hxx|swift|zig|wat|wit)$/.test(
+      /(?:^|\/)[Dd]ockerfile(?:\.[A-Za-z0-9_.-]+)?$|\.(ts|tsx|mjs|js|jsx|tf|hcl|tfvars|py|go|templ|sql|sqlx|html|proto|graphql|gql|rs|java|kt|kts|cs|rb|ex|exs|php|c|cc|cpp|cxx|h|hh|hpp|hxx|swift|zig|wat|wit|gd|gdshader|gdshaderinc)$/.test(
         normalizedPath,
       )
     ) {
@@ -1139,7 +1162,7 @@ export class AstGraphDatabase {
     // 5. Dotted Class.method or Package.symbol suffix match (matching qualified_name, never SCIP id prefix)
     if (
       trimmed.includes('.') &&
-      !/\.(ts|tsx|mjs|js|jsx|tf|py|go|templ|sql|html)$/.test(trimmed)
+      !/\.(ts|tsx|mjs|js|jsx|tf|py|go|templ|sql|html|gd|gdshader|gdshaderinc)$/.test(trimmed)
     ) {
       const parts = trimmed.split('.');
       const memberPart = parts[parts.length - 1] ?? trimmed;
@@ -1352,7 +1375,7 @@ export class AstGraphDatabase {
             .prepare(
               `SELECT n.*
                FROM nodes_fts f
-               JOIN nodes n ON n.id = f.id
+               JOIN nodes n ON n.rowid = f.rowid
                WHERE nodes_fts MATCH ?
                ${kind ? 'AND (LOWER(n.kind) = LOWER(?) OR EXISTS (SELECT 1 FROM node_labels nl WHERE nl.node_id = n.id AND LOWER(nl.label) = LOWER(?)))' : "AND n.kind NOT IN ('File', 'WorkspacePackage', 'TestCase', 'TestSuite')"}
                ORDER BY

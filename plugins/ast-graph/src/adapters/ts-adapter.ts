@@ -238,6 +238,7 @@ export class TypeScriptCompilerAdapter implements CompilerAdapter {
       '.cross-reviews',
       'site',
       '.git',
+      '.godot',
       '.venv',
       'venv',
       '__pycache__',

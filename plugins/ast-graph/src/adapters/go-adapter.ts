@@ -136,6 +136,7 @@ export class GoCompilerAdapter implements CompilerAdapter {
       'site',
       'bin',
       '.git',
+      '.godot',
       '.venv',
       'venv',
       '.ast-graph',

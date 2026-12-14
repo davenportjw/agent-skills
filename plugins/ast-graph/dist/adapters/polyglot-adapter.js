@@ -5,7 +5,7 @@ import { isExcludedSubtree } from '../repo-boundary.js';
 function sha256Hex(s) {
     return crypto.createHash('sha256').update(s).digest('hex');
 }
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', '.godot', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
 function normalizeCrossLayerId(id) {
     if (id.startsWith('route:')) {
         const rest = id.slice('route:'.length);
@@ -2399,7 +2399,7 @@ export class PolyglotCompilerAdapter {
         const GD_FUNC_RE = /^(?:@\w+(?:\([^)]*\))?\s+)*(static\s+)?func\s+([A-Za-z_]\w*)\s*\(/;
         const GD_SIGNAL_RE = /^signal\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/;
         const GD_ENUM_RE = /^enum\s+([A-Za-z_]\w*)\b/;
-        const GD_CONST_RE = /^const\s+([A-Za-z_]\w*)(?:\s*:\s*([^=]+?))?\s*=/;
+        const GD_CONST_RE = /^const\s+([A-Za-z_]\w*)(?:\s*:\s*([^:=]+?))?\s*:?=/;
         const GD_VAR_RE = /^(?:(@export(?:_[A-Za-z_]+)?(?:\([^)]*\))?|@onready|@\w+(?:\([^)]*\))?)\s+)*(static\s+)?var\s+([A-Za-z_]\w*)(?:\s*:\s*([^:=]+?))?(?:\s*(?::=|=|:)|$)/;
         let scanTriple = null;
         for (let i = 0; i < lines.length; i++) {
@@ -2819,8 +2819,10 @@ export class PolyglotCompilerAdapter {
         const { fileId, node: fileNode } = this.createFileNode(relPath, 'gdshader', lines.length || 1, false);
         nodes.push(fileNode);
         const SHADER_INCLUDE_RE = /^\s*#include\s+"([^"]+)"/;
+        const SHADER_DEFINE_RE = /^\s*#define\s+([A-Za-z_]\w*)(?:\(([^)]*)\))?/;
         const SHADER_STRUCT_RE = /^\s*struct\s+([A-Za-z_]\w*)\b/;
         const SHADER_UNIFORM_RE = /^\s*(?:global\s+|instance\s+)?uniform\s+(?:(?:lowp|mediump|highp|flat|smooth)\s+)*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)/;
+        const SHADER_VARYING_RE = /^\s*(?:(?:flat|smooth)\s+)?varying\s+(?:(?:lowp|mediump|highp|flat|smooth)\s+)*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)/;
         const SHADER_CONST_RE = /^\s*const\s+(?:(?:lowp|mediump|highp)\s+)*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)/;
         const SHADER_FN_RE = /^\s*(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/;
         const SHADER_NON_FN_KEYWORDS = new Set([
@@ -2861,6 +2863,38 @@ export class PolyglotCompilerAdapter {
                     line: lineNo,
                     confidence: 0.95,
                 });
+                continue;
+            }
+            const defMatch = wasTopLevel ? SHADER_DEFINE_RE.exec(rawLine) : null;
+            if (defMatch) {
+                const defName = defMatch[1];
+                const defParams = defMatch[2]?.trim();
+                let endLine = lineNo;
+                while (endLine < lines.length && lines[endLine - 1].trimEnd().endsWith('\\')) {
+                    endLine += 1;
+                }
+                const defId = `${fileId}${defName}.`;
+                nodes.push({
+                    id: defId,
+                    kind: 'Variable',
+                    name: defName,
+                    qualifiedName: `${relPath}:${defName}`,
+                    filePath: relPath,
+                    language: 'gdshader',
+                    startLine: lineNo,
+                    endLine,
+                    signature: defParams !== undefined ? `#define ${defName}(${defParams})` : `#define ${defName}`,
+                    exported: true,
+                });
+                edges.push({
+                    sourceId: fileId,
+                    targetId: defId,
+                    kind: 'CONTAINS',
+                    filePath: relPath,
+                    line: lineNo,
+                    confidence: 1.0,
+                });
+                i = endLine - 1;
                 continue;
             }
             if (!wasTopLevel)
@@ -2922,6 +2956,34 @@ export class PolyglotCompilerAdapter {
                 edges.push({
                     sourceId: fileId,
                     targetId: uId,
+                    kind: 'CONTAINS',
+                    filePath: relPath,
+                    line: lineNo,
+                    confidence: 1.0,
+                });
+                continue;
+            }
+            const varyingMatch = SHADER_VARYING_RE.exec(lineNoComments);
+            if (varyingMatch) {
+                const vType = varyingMatch[1];
+                const vName = varyingMatch[2];
+                const vId = `${fileId}${vName}.`;
+                nodes.push({
+                    id: vId,
+                    kind: 'Variable',
+                    name: vName,
+                    qualifiedName: `${relPath}:${vName}`,
+                    filePath: relPath,
+                    language: 'gdshader',
+                    startLine: lineNo,
+                    endLine: lineNo,
+                    signature: `varying ${vType} ${vName}`,
+                    returnType: vType,
+                    exported: true,
+                });
+                edges.push({
+                    sourceId: fileId,
+                    targetId: vId,
                     kind: 'CONTAINS',
                     filePath: relPath,
                     line: lineNo,

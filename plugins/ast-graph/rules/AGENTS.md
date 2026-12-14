@@ -1,6 +1,6 @@
 ---
 trigger: always_on
-description: Multi-Repo AST & Cross-Layer Lineage GraphDB Sidecar rules for TypeScript/JS, Python, Go/Templ, Rust, Terraform/HCL, SQL, Dockerfile, Protobuf, GraphQL, Java, Kotlin, C#, Ruby, Elixir, PHP, C/C++, Swift, Zig, and WASM/WIT repositories.
+description: Multi-Repo AST & Cross-Layer Lineage GraphDB Sidecar rules for TypeScript/JS, Python, Go/Templ, Rust, Terraform/HCL, SQL, Dockerfile, Protobuf, GraphQL, Java, Kotlin, C#, Ruby, Elixir, PHP, C/C++, Swift, Zig, WASM/WIT, and Godot GDScript/Shader (.gd, .gdshader, .gdshaderinc) repositories.
 ---
 
 # AST GraphDB Traceability Rules (`ast-graph`)
@@ -10,8 +10,8 @@ Always use the **AST GraphDB Plugin** (`node ~/.gemini/config/plugins/ast-graph/
 ## 1. Per-Repository Isolation & Zero Cross-Contamination
 - Every repository owns its own isolated SQLite WAL database at `<repo-root>/.ast-graph/ast.db` and assessment manifest at `<repo-root>/.ast-graph/manifest.json`.
 - `.ast-graph/` is automatically excluded via `<repo-root>/.git/info/exclude` so git status stays clean without modifying committed `.gitignore` files.
-- Always pass `--workspace <repo-path>` to the CLI (or `workspace: "<repo-name-or-path>"` if using MCP). Git worktrees and nested clones are separate repos with their own index: pass the worktree path as `--workspace <path-to-worktree>`; the parent index never contains `.worktrees/` files.
-- `[index busy]` means another session is re-indexing; results come from the last committed index and are safe to use. `INDEX_BUILDING` means the first index is still being built: retry the same call shortly instead of switching to grep.
+- Always pass `--workspace <repo-path>` to the CLI (or `workspace: "<repo-name-or-path>"` if using MCP). Git worktrees and nested clones are separate repos with their own index: pass the worktree path as `--workspace <path-to-worktree>`; the parent index never contains `.worktrees/`, `.godot/`, `dist-release/`, `artifacts/`, `.cross-reviews/`, or packaged `*.app`/`*.xcarchive`/`*.framework` bundles.
+- `[index busy]` means another session is re-indexing; results come from the last committed index and are safe to use (backed by a 15 s SQLite WAL `busy_timeout` and jittered `SQLITE_BUSY` CLI retries). `INDEX_BUILDING` means the first index is still being built: retry the same call shortly instead of switching to grep.
 - If an MCP call returns `NO_WORKSPACE`, `UNKNOWN_WORKSPACE`, or `INVALID_WORKSPACE`, retry with `--workspace <repo-or-worktree-root>` via CLI or pass a real repository path/name. Never target `/`, `~`, or bare system/temp roots. Do not fall back to grep.
 
 ## 2. AST-First Lookup & Smart Read Sizing

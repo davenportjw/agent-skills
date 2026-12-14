@@ -8,7 +8,7 @@ function sha256Hex(s: string): string {
   return crypto.createHash('sha256').update(s).digest('hex');
 }
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', '.godot', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
 
 interface RawRustNode {
   id: string;

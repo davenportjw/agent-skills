@@ -37,7 +37,7 @@ interface RawContractEdge {
   confidence: number;
 }
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', '.godot', 'node_modules', 'dist', 'dist-release', 'build', 'artifacts', '.cross-reviews', '.venv', 'venv', 'target', 'vendor']);
 
 interface GqlToken {
   kind: 'NAME' | 'STRING' | 'PUNCT' | 'DIRECTIVE';

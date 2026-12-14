@@ -122,6 +122,7 @@ export class GoCompilerAdapter {
             'site',
             'bin',
             '.git',
+            '.godot',
             '.venv',
             'venv',
             '.ast-graph',
