@@ -1667,6 +1667,15 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
  * Silent Flush: if the diff exceeds `maxDiffLines`, tests fail, or the branch is not
  * clean to merge, immediately removes the isolated worktree and branch.
  */
+function buildVerificationChildEnv(options = {}) {
+  const childEnv = { ...(options.env || process.env) };
+  delete childEnv.NODE_TEST_CONTEXT;
+  delete childEnv.ANTIGRAVITY_LS_ADDRESS;
+  delete childEnv.ANTIGRAVITY_CSRF_TOKEN;
+  delete childEnv.ANTIGRAVITY_CONVERSATION_ID;
+  return childEnv;
+}
+
 export function verifyAndGateWorktree(worktreePath, options = {}) {
   const prep = prepareWorktreeVerification(worktreePath, options);
   if (prep.earlyResult) return prep.earlyResult;
@@ -1675,8 +1684,7 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
   let testExitCode = null;
   let lastTail = '';
   if (ctx.testCommands.length > 0) {
-    const childEnv = { ...(options.env || process.env) };
-    delete childEnv.NODE_TEST_CONTEXT;
+    const childEnv = buildVerificationChildEnv(options);
     for (const cmd of ctx.testCommands) {
       const res = spawnSync('/bin/sh', ['-lc', cmd], {
         cwd: worktreePath,
@@ -1762,8 +1770,7 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
   let testExitCode = null;
   let lastTail = '';
   if (ctx.testCommands.length > 0) {
-    const childEnv = { ...(options.env || process.env) };
-    delete childEnv.NODE_TEST_CONTEXT;
+    const childEnv = buildVerificationChildEnv(options);
     for (const cmd of ctx.testCommands) {
       const res = await runCommandAsync(cmd, worktreePath, ctx.testTimeoutMs, childEnv);
       const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
@@ -1889,11 +1896,45 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   return briefPath;
 }
 
-async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, config, options = {}) {
+function resolveAntigravityLsCredentials(options = {}, { allowExplicitFlag = false } = {}) {
   const env = options.env || process.env;
+  if (allowExplicitFlag && options.dispatchConversation === false) {
+    return { allowed: false, lsAddress: '', csrfToken: '', env };
+  }
   const lsAddress = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrfToken = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-  if (!lsAddress || !csrfToken || options.dispatchConversation === false) {
+  if (!lsAddress || !csrfToken) {
+    return { allowed: false, lsAddress: '', csrfToken: '', env };
+  }
+  const explicitDispatch = allowExplicitFlag && options.dispatchConversation === true;
+  if (String(env.SPECULATIVE_DEV_DISABLE_DISPATCH || '').trim() === '1' && !explicitDispatch) {
+    return { allowed: false, lsAddress: '', csrfToken: '', env };
+  }
+  const inTestRunner = Boolean(
+    process.env.NODE_TEST_CONTEXT ||
+      process.env.VITEST ||
+      process.env.JEST_WORKER_ID ||
+      env.NODE_TEST_CONTEXT,
+  );
+  if (inTestRunner) {
+    const customFetch = typeof options.fetchImpl === 'function';
+    const ambientLs = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+    const explicitIsolatedEnv =
+      Boolean(options.env) &&
+      options.env !== process.env &&
+      (!ambientLs || lsAddress !== ambientLs);
+    if (!explicitDispatch && !customFetch && !explicitIsolatedEnv) {
+      return { allowed: false, lsAddress: '', csrfToken: '', env };
+    }
+  }
+  return { allowed: true, lsAddress, csrfToken, env };
+}
+
+async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, config, options = {}) {
+  const { allowed, lsAddress, csrfToken, env } = resolveAntigravityLsCredentials(options, {
+    allowExplicitFlag: true,
+  });
+  if (!allowed) {
     return { dispatched: false, status: 'worktree_ready', conversationId: '', error: '' };
   }
 
@@ -1972,10 +2013,8 @@ async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, c
 export async function checkConversationRunState(conversationId, options = {}) {
   const id = String(conversationId || '').trim();
   if (!id) return { ok: false, status: 'invalid_id', runState: '', updateTime: '' };
-  const env = options.env || process.env;
-  const lsAddress = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
-  const csrfToken = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-  if (!lsAddress || !csrfToken) {
+  const { allowed, lsAddress, csrfToken } = resolveAntigravityLsCredentials(options);
+  if (!allowed) {
     return { ok: false, status: 'unavailable', runState: '', updateTime: '' };
   }
 
@@ -3822,8 +3861,8 @@ export async function checkProposalThreadsLiveRunState(proposal, threads = [], o
     reason: '',
   };
   if (!proposal) return empty;
-  const env = options.env || process.env;
-  if (!String(env.ANTIGRAVITY_LS_ADDRESS || '').trim() || !String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim()) {
+  const { allowed } = resolveAntigravityLsCredentials(options);
+  if (!allowed) {
     return empty;
   }
 

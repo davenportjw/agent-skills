@@ -2558,11 +2558,11 @@ test('Proposal TTL expiration preserves pinned items and multi-variant tournamen
     assert.equal(exp.state.proposals.find((p) => p.id === 'spec_pin').status, 'proposed');
     writeState(exp.state, cfg.statePath);
     assert.equal(pinProposal('spec_old', true, cfg).code, 'ALREADY_RESOLVED');
-    assert.equal((await launchSpeculativeTournament('spec_epic', { ...cfg, count: 'abc' })).code, 'INVALID_COUNT');
+    assert.equal((await launchSpeculativeTournament('spec_epic', { ...cfg, count: 'abc', dispatchConversation: false })).code, 'INVALID_COUNT');
 
-    const tourn = await launchSpeculativeTournament('spec_epic', { ...cfg, count: 3, now: t25h });
+    const tourn = await launchSpeculativeTournament('spec_epic', { ...cfg, count: 3, dispatchConversation: false, now: t25h });
     assert.equal(tourn.ok, true);
-    assert.equal((await launchSpeculativeTournament('spec_epic_v3', cfg)).code, 'NOT_ELIGIBLE');
+    assert.equal((await launchSpeculativeTournament('spec_epic_v3', { ...cfg, dispatchConversation: false })).code, 'NOT_ELIGIBLE');
     assert.equal(tourn.launchedCount, 2); // maxConcurrentBuilds=2 launches A & B in parallel, C queues
     const byId = Object.fromEntries(tourn.state.proposals.map((p) => [p.id, p]));
     assert.equal(byId.spec_epic.status, 'building');
@@ -2578,6 +2578,122 @@ test('Proposal TTL expiration preserves pinned items and multi-variant tournamen
     assert.equal(fl2.view.tournaments[0].variants[0].latencyMs, 5000);
     assert.equal(fl2.view.tournaments[0].variants[1].testPassRate, 1);
   } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('Test-runner and verification subprocess guards block ambient Antigravity ConversationService leaks while preserving explicit mocks', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  let spyCalls = 0;
+  const spyServer = http.createServer((_req, res) => {
+    spyCalls += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversationId: `conv-leak-${spyCalls}` }));
+  });
+  await new Promise((r) => spyServer.listen(0, '127.0.0.1', r));
+  const spyAddr = `127.0.0.1:${spyServer.address().port}`;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const prevConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  process.env.ANTIGRAVITY_LS_ADDRESS = spyAddr;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'ambient-live-csrf';
+  process.env.ANTIGRAVITY_CONVERSATION_ID = 'ambient-live-conv';
+
+  try {
+    const now = new Date('2026-12-14T12:00:00Z');
+    writeState(
+      {
+        ...emptyState(now),
+        proposals: [
+          {
+            id: 'spec_guard_tourn',
+            fingerprint: 'fp-guard-tourn',
+            status: 'proposed',
+            title: 'Ambient leak tournament guard',
+            repoPath: repo,
+            proposedAt: now.toISOString(),
+          },
+          {
+            id: 'spec_guard_clone',
+            fingerprint: 'fp-guard-clone',
+            status: 'proposed',
+            title: 'Cloned env leak guard',
+            repoPath: repo,
+            proposedAt: now.toISOString(),
+          },
+          {
+            id: 'spec_guard_explicit',
+            fingerprint: 'fp-guard-explicit',
+            status: 'proposed',
+            title: 'Explicit opt-in dispatch',
+            repoPath: repo,
+            proposedAt: now.toISOString(),
+          },
+        ],
+      },
+      cfg.statePath,
+    );
+
+    // 1. Default ambient process.env under node --test must NOT dispatch live conversations
+    const tourn = await launchSpeculativeTournament('spec_guard_tourn', { ...cfg, count: 2, now });
+    assert.equal(tourn.ok, true);
+    assert.equal(tourn.launchedCount, 2);
+    assert.equal(spyCalls, 0);
+    for (const launched of tourn.launched) {
+      assert.equal(launched.dispatchStatus, 'worktree_ready');
+    }
+
+    // 2. Shallow-cloned ambient process.env with identical ANTIGRAVITY_LS_ADDRESS is also blocked
+    const cloned = await launchSpeculativeBuild('spec_guard_clone', {
+      ...cfg,
+      force: true,
+      env: { ...process.env, EXTRA_FLAG: '1' },
+      now,
+    });
+    assert.equal(cloned.ok, true);
+    assert.equal(cloned.dispatchStatus, 'worktree_ready');
+    assert.equal(spyCalls, 0);
+
+    // 3. Explicit dispatchConversation: true still allows testing live dispatch path
+    const explicit = await launchSpeculativeBuild('spec_guard_explicit', {
+      ...cfg,
+      force: true,
+      dispatchConversation: true,
+      now,
+    });
+    assert.equal(explicit.ok, true);
+    assert.equal(explicit.dispatchStatus, 'dispatched');
+    assert.equal(spyCalls, 1);
+
+    // 4. verifyAndGateWorktree strips ANTIGRAVITY_LS_ADDRESS / CSRF / CONVERSATION_ID from test subprocesses
+    const wtPath = explicit.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'guard-check.mjs'), 'export const ok = true;\n', 'utf8');
+    const verifyRes = verifyAndGateWorktree(wtPath, {
+      repoRoot: repo,
+      branch: explicit.branch,
+      baseCommit: explicit.baseCommit,
+      maxDiffLines: 250,
+      env: {
+        ...process.env,
+        ANTIGRAVITY_LS_ADDRESS: spyAddr,
+        ANTIGRAVITY_CSRF_TOKEN: 'ambient-live-csrf',
+        ANTIGRAVITY_CONVERSATION_ID: 'ambient-live-conv',
+      },
+      testCommand:
+        'node -e "if (process.env.ANTIGRAVITY_LS_ADDRESS || process.env.ANTIGRAVITY_CSRF_TOKEN || process.env.ANTIGRAVITY_CONVERSATION_ID) process.exit(1)"',
+    });
+    assert.equal(verifyRes.ok, true);
+    assert.equal(verifyRes.outcome, 'ready_branch');
+  } finally {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    if (prevConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    else process.env.ANTIGRAVITY_CONVERSATION_ID = prevConv;
+    await new Promise((r) => spyServer.close(r));
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
   }
