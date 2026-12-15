@@ -184,19 +184,30 @@ test("read_file micro-loop allows 2 nearby slices untouched, auto-expands 3rd ne
   assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: virtualLongFile, StartLine: 401, EndLine: 600 } } }, { config: denyCfg }).decision, "allow");
 });
 
-test("PreInvocation fires 150K/185K context, truncated log, and swarm polling alerts once per threshold", () => {
+test("PreInvocation stays silent at 150K-379K, fires non-blocking 380K/420K boundary advisories once per threshold, and keeps log-quarantine & swarm-polling alerts", () => {
   const cid = "conv-pre-inv";
   const txPath = path.join(tmpRoot, "transcript.jsonl");
+
+  // 220K turn alone must NOT fire any context halt or alert
+  fs.writeFileSync(
+    txPath,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 215000, tool_calls: [{ name: "edit_file" }] }) + "\n",
+    "utf8"
+  );
+  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 8, transcriptPath: txPath }).injectSteps, undefined);
+
   const lines = [
-    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 150000, tool_calls: [{ name: "read_board" }] }),
-    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 151000, tool_calls: [{ name: "read_board" }] }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 380000, tool_calls: [{ name: "read_board" }] }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 381000, tool_calls: [{ name: "read_board" }] }),
     JSON.stringify({ type: "TOOL_RESPONSE", content: "... The tool's output was truncated ..." }),
   ];
   fs.writeFileSync(txPath, lines.join("\n") + "\n", "utf8");
 
   const first = handlePreInvocation({ conversationId: cid, invocationNum: 10, transcriptPath: txPath });
   const msg1 = first.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-  assert.match(msg1, /CONTEXT 156K >= 150K/);
+  assert.match(msg1, /CONTEXT 386K >= 380K/);
+  assert.match(msg1, /Boundary advisory only — do NOT stop or interrupt active work/);
+  assert.doesNotMatch(msg1, /STOP launching/);
   assert.match(msg1, /LOG QUARANTINE/);
   assert.match(msg1, /SWARM POLLING/);
 
@@ -205,12 +216,20 @@ test("PreInvocation fires 150K/185K context, truncated log, and swarm polling al
 
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 6000, cache_read_tokens: 185000, tool_calls: [{ name: "edit_file" }] }) + "\n"
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 6000, cache_read_tokens: 420000, tool_calls: [{ name: "edit_file" }] }) + "\n"
   );
   const third = handlePreInvocation({ conversationId: cid, invocationNum: 12, transcriptPath: txPath });
   const msg3 = third.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-  assert.match(msg3, /CONTEXT 191K >= 185K/);
-  assert.match(msg3, /STOP launching new waves or multi-file edits above 185K/);
+  assert.match(msg3, /CONTEXT 426K >= 420K/);
+  assert.match(msg3, /High-context boundary advisory — do NOT halt or pause active work mid-task/);
+  assert.doesNotMatch(msg3, /STOP launching/);
+
+  // Default ctxRepeatStep is 0 (no repeat nagging on continuous runs to native auto-compaction)
+  fs.appendFileSync(
+    txPath,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 6000, cache_read_tokens: 480000, tool_calls: [{ name: "edit_file" }] }) + "\n"
+  );
+  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 13, transcriptPath: txPath }).injectSteps, undefined);
 });
 
 test("local override config file customizes thresholds and blocked executables without repo edits", () => {
@@ -277,7 +296,7 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   const txPath = path.join(tmpRoot, "transcript-compact-reset.jsonl");
   const fp = "/tmp/fake/postCompact.ts";
 
-  // Build up 3 pre-compaction reads (including micro-slices) + 150K/185K warnings
+  // Build up 3 pre-compaction reads (including micro-slices) + 380K/420K advisories
   assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 200 } } }).overwrite, undefined);
   assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 201, EndLine: 400 } } }).overwrite, undefined);
   assert.equal(handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 401, EndLine: 500 } } }).overwrite?.EndLine, 1100);
@@ -285,13 +304,13 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   fs.writeFileSync(
     txPath,
     [
-      JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 151000 }),
-      JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 186000 }),
+      JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 381000 }),
+      JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 421000 }),
     ].join("\n") + "\n",
     "utf8"
   );
   const w1 = handlePreInvocation({ conversationId: cid, invocationNum: 15, transcriptPath: txPath });
-  assert.match(w1.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 191K >= 185K/);
+  assert.match(w1.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 426K >= 420K/);
 
   // Real Antigravity CHECKPOINT carries the *pre-compaction* token counts used to write the summary
   fs.appendFileSync(
@@ -303,7 +322,7 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
         type: "CHECKPOINT",
         created_at: "2026-12-12T04:07:35Z",
         input_tokens: 2077,
-        cache_read_tokens: 301590,
+        cache_read_tokens: 508590,
         output_tokens: 5082,
         content: "# Resuming from a compaction\n...",
       }),
@@ -311,7 +330,7 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
     ].join("\n") + "\n"
   );
 
-  // Turn 1 right after CHECKPOINT (no post-checkpoint PLANNER_RESPONSE yet): must NOT fire on CHECKPOINT's 304K tokens
+  // Turn 1 right after CHECKPOINT (no post-checkpoint PLANNER_RESPONSE yet): must NOT fire on CHECKPOINT's 511K tokens
   const afterCkpt1 = handlePreInvocation({ conversationId: cid, invocationNum: 18, transcriptPath: txPath });
   assert.equal(afterCkpt1.injectSteps, undefined);
 
@@ -330,24 +349,24 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   assert.match(turn2Msg, /HOT FILE RE-READ.*postCompact\.ts 4 times/);
   assert.doesNotMatch(turn2Msg, /CONTEXT/);
 
-  // Re-climbing past 150K in the new cycle MUST warn again
+  // Re-climbing past 380K in the new cycle MUST advise again
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 45, type: "PLANNER_RESPONSE", input_tokens: 3500, cache_read_tokens: 150500 }) + "\n"
+    JSON.stringify({ step_index: 45, type: "PLANNER_RESPONSE", input_tokens: 3500, cache_read_tokens: 380500 }) + "\n"
   );
   const w2 = handlePreInvocation({ conversationId: cid, invocationNum: 45, transcriptPath: txPath });
-  assert.match(w2.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 154K >= 150K/);
+  assert.match(w2.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 384K >= 380K/);
 
-  // Same cycle stays one-shot until 185K
+  // Same cycle stays one-shot until 420K
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 46, transcriptPath: txPath }).injectSteps, undefined);
 
-  // Re-climbing past 185K in the new cycle MUST warn again
+  // Re-climbing past 420K in the new cycle MUST advise again
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 55, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 186000 }) + "\n"
+    JSON.stringify({ step_index: 55, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 421000 }) + "\n"
   );
   const w3 = handlePreInvocation({ conversationId: cid, invocationNum: 55, transcriptPath: txPath });
-  assert.match(w3.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 190K >= 185K/);
+  assert.match(w3.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 425K >= 420K/);
 
   // A second compaction resets cleanly again
   fs.appendFileSync(
@@ -357,7 +376,7 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
       type: "CHECKPOINT",
       created_at: "2026-12-12T05:00:00Z",
       input_tokens: 2000,
-      cache_read_tokens: 192000,
+      cache_read_tokens: 432000,
       output_tokens: 4900,
       content: "# Resuming from a compaction\n...",
     }) + "\n"
@@ -365,10 +384,10 @@ test("PreInvocation resets context and read-file latches after CHECKPOINT withou
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 57, transcriptPath: txPath }).injectSteps, undefined);
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 80, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 152000 }) + "\n"
+    JSON.stringify({ step_index: 80, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 382000 }) + "\n"
   );
   const w4 = handlePreInvocation({ conversationId: cid, invocationNum: 80, transcriptPath: txPath });
-  assert.match(w4.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 156K >= 150K/);
+  assert.match(w4.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CONTEXT 386K >= 380K/);
 });
 
 test("PreInvocation resets latches on genuine <100K drop even if CHECKPOINT scrolled past tail, without flapping on minor dips", () => {
@@ -377,24 +396,24 @@ test("PreInvocation resets latches on genuine <100K drop even if CHECKPOINT scro
 
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 152000 }) + "\n",
+    JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 382000 }) + "\n",
     "utf8"
   );
   assert.match(
     handlePreInvocation({ conversationId: cid, invocationNum: 10, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 156K >= 150K/
+    /CONTEXT 386K >= 380K/
   );
 
-  // Minor dip to 145K and back to 158K must NOT re-fire
+  // Minor dip to 365K and back to 388K must NOT re-fire
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 11, type: "PLANNER_RESPONSE", input_tokens: 3000, cache_read_tokens: 142000 }) + "\n",
+    JSON.stringify({ step_index: 11, type: "PLANNER_RESPONSE", input_tokens: 3000, cache_read_tokens: 362000 }) + "\n",
     "utf8"
   );
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 11, transcriptPath: txPath }).injectSteps, undefined);
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 12, type: "PLANNER_RESPONSE", input_tokens: 3000, cache_read_tokens: 155000 }) + "\n",
+    JSON.stringify({ step_index: 12, type: "PLANNER_RESPONSE", input_tokens: 3000, cache_read_tokens: 385000 }) + "\n",
     "utf8"
   );
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 12, transcriptPath: txPath }).injectSteps, undefined);
@@ -407,83 +426,83 @@ test("PreInvocation resets latches on genuine <100K drop even if CHECKPOINT scro
   );
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 25, transcriptPath: txPath }).injectSteps, undefined);
 
-  // Subsequent re-climb to 155K fires again
+  // Subsequent re-climb to 385K fires again
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 40, type: "PLANNER_RESPONSE", input_tokens: 3000, cache_read_tokens: 152000 }) + "\n",
+    JSON.stringify({ step_index: 40, type: "PLANNER_RESPONSE", input_tokens: 3000, cache_read_tokens: 382000 }) + "\n",
     "utf8"
   );
   assert.match(
     handlePreInvocation({ conversationId: cid, invocationNum: 40, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 155K >= 150K/
+    /CONTEXT 385K >= 380K/
   );
 });
 
-test("PreInvocation fires configurable +35K follow-up nudges past hard limit with stop-wave directive and supports legacy state files", () => {
+test("PreInvocation defaults ctxRepeatStep to 0, supports opt-in repeat advisories without STOP directive, and ignores stale 150K/185K state latches", () => {
   const cid = "conv-escalate";
   const txPath = path.join(tmpRoot, "transcript-escalate.jsonl");
-  assert.equal(loadConfig().ctxRepeatStep, 35000);
+  assert.equal(loadConfig().ctxSoftLimit, 380000);
+  assert.equal(loadConfig().ctxHardLimit, 420000);
+  assert.equal(loadConfig().ctxRepeatStep, 0);
+
+  const cfgRepeat = { ...loadConfig(), ctxRepeatStep: 35000 };
 
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 186000 }) + "\n",
+    JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 421000 }) + "\n",
     "utf8"
   );
   assert.match(
-    handlePreInvocation({ conversationId: cid, invocationNum: 10, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 191K >= 185K.*STOP launching new waves or multi-file edits above 185K/
+    handlePreInvocation({ conversationId: cid, invocationNum: 10, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
+    /CONTEXT 426K >= 420K.*High-context boundary advisory/
   );
 
-  // 220K is below 191K + 35K (226K) -> silent
+  // 450K is below 426K + 35K (461K) -> silent
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 215000 }) + "\n"
+    JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 445000 }) + "\n"
   );
-  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 15, transcriptPath: txPath }).injectSteps, undefined);
+  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 15, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps, undefined);
 
-  // 227K crosses 226K -> follow-up nudge fires once with stop-wave directive
+  // 462K crosses 461K -> opt-in non-blocking follow-up advisory fires once
   fs.appendFileSync(
     txPath,
-    JSON.stringify({ step_index: 18, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 222000 }) + "\n"
+    JSON.stringify({ step_index: 18, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 457000 }) + "\n"
   );
-  const escMsg = handlePreInvocation({ conversationId: cid, invocationNum: 18, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
-  assert.match(escMsg, /CONTEXT 227K.*Still uncompacted above 185K/);
-  assert.match(escMsg, /STOP launching new waves or multi-file edits above 185K/);
-  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 19, transcriptPath: txPath }).injectSteps, undefined);
+  const escMsg = handlePreInvocation({ conversationId: cid, invocationNum: 18, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(escMsg, /CONTEXT 462K.*High-context advisory \(above 420K\)/);
+  assert.doesNotMatch(escMsg, /STOP launching/);
+  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 19, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps, undefined);
 
-  // ctxRepeatStep: 0 disables follow-ups
-  const cidNoRep = "conv-no-repeat";
-  const cfgNoRep = { ...loadConfig(), ctxRepeatStep: 0 };
+  // Stale old 150K/185K state file (ctx185Warned=true, nextCtxWarnAt=220000) must NOT fire a phantom nudge at 225K
+  const cidStale185 = "conv-stale-185-state";
+  fs.writeFileSync(
+    path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidStale185}.json`),
+    JSON.stringify({ files: {}, pendingNotices: [], ctx150Warned: true, ctx185Warned: true, nextCtxWarnAt: 220000, lastTruncWarnInv: -10, lastPollWarnInv: -10 }),
+    "utf8"
+  );
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 186000 }) + "\n",
+    JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 220000 }) + "\n",
+    "utf8"
+  );
+  assert.equal(handlePreInvocation({ conversationId: cidStale185, invocationNum: 20, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps, undefined);
+
+  // Partial new state file (ctxHardWarned=true without nextCtxWarnAt) escalates cleanly at ctxHardLimit + ctxRepeatStep (455K) when opt-in repeat is enabled
+  const cidPartial = "conv-partial-state";
+  fs.writeFileSync(
+    path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidPartial}.json`),
+    JSON.stringify({ files: {}, pendingNotices: [], ctxSoftWarned: true, ctxHardWarned: true, lastTruncWarnInv: -10, lastPollWarnInv: -10 }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    txPath,
+    JSON.stringify({ step_index: 21, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 452000 }) + "\n",
     "utf8"
   );
   assert.match(
-    handlePreInvocation({ conversationId: cidNoRep, invocationNum: 1, transcriptPath: txPath }, { config: cfgNoRep }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 191K >= 185K/
-  );
-  fs.appendFileSync(
-    txPath,
-    JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 300000 }) + "\n"
-  );
-  assert.equal(handlePreInvocation({ conversationId: cidNoRep, invocationNum: 5, transcriptPath: txPath }, { config: cfgNoRep }).injectSteps, undefined);
-
-  // Legacy state file (ctx185Warned=true without nextCtxWarnAt) escalates cleanly at ctxHardLimit + ctxRepeatStep (220K)
-  const cidLegacy = "conv-legacy-state";
-  fs.writeFileSync(
-    path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidLegacy}.json`),
-    JSON.stringify({ files: {}, pendingNotices: [], ctx150Warned: true, ctx185Warned: true, lastTruncWarnInv: -10, lastPollWarnInv: -10 }),
-    "utf8"
-  );
-  fs.writeFileSync(
-    txPath,
-    JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 217000 }) + "\n",
-    "utf8"
-  );
-  assert.match(
-    handlePreInvocation({ conversationId: cidLegacy, invocationNum: 20, transcriptPath: txPath }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
-    /CONTEXT 222K.*Still uncompacted above 185K/
+    handlePreInvocation({ conversationId: cidPartial, invocationNum: 21, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps?.[0]?.systemMessage?.systemMessage || "",
+    /CONTEXT 457K.*High-context advisory \(above 420K\)/
   );
 });
 

@@ -547,7 +547,7 @@ class WeeklyAgentReportTests(unittest.TestCase):
                 {"type": "TOOL_RESPONSE", "content": "code", "exit_code": 0},
                 {"type": "TOOL_RESPONSE", "content": "code", "exit_code": 0},
             ] + [
-                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 215000, "output_tokens": 100}
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 415000, "output_tokens": 100}
                 for _ in range(85)
             ]
             write_with_agent(
@@ -587,7 +587,7 @@ class WeeklyAgentReportTests(unittest.TestCase):
                 [
                     {
                         "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
-                        "input_tokens": 4000, "cache_read_tokens": 80000, "output_tokens": 300,
+                        "input_tokens": 4000, "cache_read_tokens": 220000, "output_tokens": 300,
                         "tool_calls": [
                             {"name": "run_command", "args": {"CommandLine": "rtk npx vitest run"}},
                             {"name": "run_command", "args": {"CommandLine": "godot --headless > /tmp/w.log 2>&1; tail -n 60 /tmp/w.log"}},
@@ -611,7 +611,7 @@ class WeeklyAgentReportTests(unittest.TestCase):
                 "min_post_sessions": 3,
                 "primary_metrics": [
                     {"metric": "swarm_monitor_frontier_pct", "direction": "down", "min_effect": 10.0},
-                    {"metric": "swarm_worker_turns_over_200k", "direction": "down", "min_effect": 5.0},
+                    {"metric": "swarm_worker_turns_over_400k", "direction": "down", "min_effect": 5.0},
                     {"metric": "swarm_worker_over_80_turns_pct", "direction": "down", "min_effect": 5.0},
                     {"metric": "swarm_worker_truncated_per_100_cmds", "direction": "down", "min_effect": 2.0},
                     {"metric": "swarm_worker_rtk_or_pipe_pct", "direction": "up", "min_effect": 10.0},
@@ -656,13 +656,25 @@ class WeeklyAgentReportTests(unittest.TestCase):
         self.assertEqual(post_w["metrics"]["swarm_worker_over_80_turns_pct"], 0.0)
         self.assertEqual(pre_w["metrics"]["root_turns_over_200k"], 100.0)
         self.assertEqual(post_w["metrics"]["root_turns_over_200k"], 0.0)
+        # Pre-change root CHECKPOINT at 502K must NOT inflate root_turns_over_400k,
+        # and warm 224K post-change Gemini 4 turns must NOT tank Context & Cache Hygiene (g_ctx >= 90)
+        self.assertEqual(pre_w["metrics"]["root_turns_over_400k"], 0.0)
+        self.assertEqual(post_w["metrics"]["turns_over_400k_ctx"], 0.0)
+        self.assertGreaterEqual(post_w["grades"]["ctx"], 90)
         self.assertEqual(pre_w["root_auto_compacts"], 3)
         self.assertEqual(post_w["root_manual_compacts"], 3)
         self.assertEqual(pre_w["metrics"]["root_auto_compacts_per_10_roots"], 10.0)
         self.assertEqual(post_w["metrics"]["root_auto_compacts_per_10_roots"], 0.0)
-        # Swarm Worker Discipline feeds GRADING_REPORT directly
+        self.assertEqual(pre_w["metrics"]["root_manual_compacts_per_10_roots"], 0.0)
+        self.assertEqual(post_w["metrics"]["root_manual_compacts_per_10_roots"], 10.0)
+        # Swarm Worker Discipline feeds GRADING_REPORT directly and grades >=400K (not >=200K):
+        # post-change builder sits at 224K (>200K, <400K) with <=80 turns, rtk piping, and flash monitor -> perfect 100!
         self.assertIsNotNone(pre_w["grades"]["swarm"])
         self.assertIsNotNone(post_w["grades"]["swarm"])
+        self.assertGreater(pre_w["metrics"]["swarm_worker_turns_over_400k"], 90.0)
+        self.assertEqual(post_w["metrics"]["swarm_worker_turns_over_400k"], 0.0)
+        self.assertGreater(post_w["metrics"]["swarm_worker_turns_over_200k"], 0.0)
+        self.assertEqual(post_w["grades"]["swarm"], 100)
         self.assertGreater(post_w["grades"]["swarm"], pre_w["grades"]["swarm"])
 
         evals = mod.evaluate_change_lineage(now)

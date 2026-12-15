@@ -414,9 +414,9 @@ def is_rtk_or_log_piped(cmd):
 def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
     r = {
         "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0,
-        "planner_turns": 0, "planner_turns_gt200k": 0,
+        "planner_turns": 0, "planner_turns_gt200k": 0, "planner_turns_gt400k": 0,
         "cost_usd": 0.0, "unpriced_turns": 0,
-        "turns_gt200k": 0, "cache_busts": 0, "cache_bust_fresh": 0,
+        "turns_gt200k": 0, "turns_gt400k": 0, "cache_busts": 0, "cache_bust_fresh": 0,
         "swarm_poll_turns": 0, "swarm_poll_in": 0,
         "flash_turns": 0, "frontier_turns": 0, "lightweight_turns": 0,
         "models": Counter(), "model_usage": {},
@@ -506,6 +506,9 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                     r["planner_turns"] += 1
                     if ctx >= 200_000:
                         r["planner_turns_gt200k"] += 1
+                    if ctx >= 400_000:
+                        r["turns_gt400k"] += 1
+                        r["planner_turns_gt400k"] += 1
                 mdl = sanitize_tsv(d.get("model") or "unknown") or "unknown"
                 r["models"][mdl] += 1
                 turn_cost, priced = estimate_turn_cost(mdl, fi, ci, ot)
@@ -685,7 +688,8 @@ def _merge_model_usage(dst, src, add_session=False):
 def aggregate_window(sessions):
     w = {
         "roots": len(sessions), "code_roots": 0, "ast_roots": 0, "children": 0,
-        "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "turns_gt200k": 0,
+        "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "planner_turns": 0,
+        "turns_gt200k": 0, "turns_gt400k": 0,
         "cost_usd": 0.0, "unpriced_turns": 0,
         "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
         "flash_turns": 0, "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
@@ -694,8 +698,8 @@ def aggregate_window(sessions):
         "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0,
         "truncated_cmd": 0, "truncated_board": 0,
         "kids_code": 0, "kids_ast": 0, "cross_family_roots": 0,
-        "root_turns": 0, "root_turns_gt200k": 0, "root_auto_compacts": 0, "root_manual_compacts": 0,
-        "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0,
+        "root_turns": 0, "root_turns_gt200k": 0, "root_turns_gt400k": 0, "root_auto_compacts": 0, "root_manual_compacts": 0,
+        "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0, "sw_turns_gt400k": 0,
         "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
         "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
         "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
@@ -713,7 +717,7 @@ def aggregate_window(sessions):
             w["ast_scores"].append(s["ast_score"])
         if s["cross_family"]:
             w["cross_family_roots"] += 1
-        for k in ("in", "fresh", "cache", "out", "turns", "turns_gt200k",
+        for k in ("in", "fresh", "cache", "out", "turns", "planner_turns", "turns_gt200k", "turns_gt400k",
                   "cost_usd", "unpriced_turns",
                   "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
                   "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
@@ -721,8 +725,8 @@ def aggregate_window(sessions):
                   "code_legacy", "read_scoped", "read_unscoped", "rereads", "micro_loops",
                   "edits", "edit_fails", "cmds", "cmd_fails",
                   "truncated_cmd", "truncated_board", "kids_code", "kids_ast",
-                  "root_turns", "root_turns_gt200k", "root_auto_compacts", "root_manual_compacts",
-                  "sw_count", "sw_over_80_turns", "sw_turns", "sw_turns_gt200k",
+                  "root_turns", "root_turns_gt200k", "root_turns_gt400k", "root_auto_compacts", "root_manual_compacts",
+                  "sw_count", "sw_over_80_turns", "sw_turns", "sw_turns_gt200k", "sw_turns_gt400k",
                   "sw_cost_usd", "sw_in", "sw_poll_turns", "sw_poll_in",
                   "sw_cmds", "sw_rtk_or_pipe_cmds", "sw_truncated_cmd", "sw_code_legacy",
                   "sw_reads", "sw_rereads", "sw_auto_compacts",
@@ -745,8 +749,10 @@ def aggregate_window(sessions):
 
     cache_pct = (100.0 * w["cache"] / w["in"]) if w["in"] else 0.0
     gt200_pct = (100.0 * w["turns_gt200k"] / w["turns"]) if w["turns"] else 0.0
+    planner_denom = w["planner_turns"] if w["planner_turns"] > 0 else w["turns"]
+    gt400_pct = (100.0 * w["turns_gt400k"] / planner_denom) if planner_denom else 0.0
     bust_fresh_pct = (100.0 * w["cache_bust_fresh"] / w["fresh"]) if w["fresh"] else 0.0
-    g_ctx = round(max(0, min(100, 0.4 * cache_pct + 0.35 * max(0, 100 - gt200_pct * 2.0) + 0.25 * max(0, 100 - bust_fresh_pct)))) if w["turns"] else None
+    g_ctx = round(max(0, min(100, 0.50 * cache_pct + 0.35 * max(0, 100 - bust_fresh_pct) + 0.15 * max(0, 100 - gt400_pct * 2.0)))) if w["turns"] else None
 
     scoped_pct = (100.0 * w["read_scoped"] / reads) if reads else 100.0
     reread_pct = (100.0 * w["rereads"] / reads) if reads else 0.0
@@ -762,12 +768,13 @@ def aggregate_window(sessions):
     g_exec = round(max(0, min(100, 100 - edit_err_pct * 8.0 - cmd_err_pct * 2.5 - hook_pen))) if (w["edits"] or w["cmds"]) else None
 
     sw_gt200_pct = (100.0 * w["sw_turns_gt200k"] / w["sw_turns"]) if w["sw_turns"] else None
+    sw_gt400_pct = (100.0 * w["sw_turns_gt400k"] / w["sw_turns"]) if w["sw_turns"] else None
     sw_over80_pct = (100.0 * w["sw_over_80_turns"] / w["sw_count"]) if w["sw_count"] else None
     sw_trunc_rate = (100.0 * w["sw_truncated_cmd"] / w["sw_cmds"]) if w["sw_cmds"] else None
     sw_mon_frontier_pct = (100.0 * w["sw_mon_frontier_turns"] / w["sw_mon_known_turns"]) if w["sw_mon_known_turns"] else None
 
     if w["sw_count"] and w["sw_turns"]:
-        sw_ctx_pts = max(0.0, 100.0 - sw_gt200_pct * 1.8)
+        sw_ctx_pts = max(0.0, 100.0 - sw_gt400_pct * 1.8)
         sw_len_pts = max(0.0, 100.0 - sw_over80_pct * 2.0)
         sw_trunc_pts = max(0.0, 100.0 - (sw_trunc_rate or 0.0) * 8.0)
         if sw_mon_frontier_pct is not None:
@@ -788,6 +795,7 @@ def aggregate_window(sessions):
         "subagent_ast_propagation": round(100.0 * w["kids_ast"] / w["kids_code"], 2) if w["kids_code"] else None,
         "cache_hit_rate": round(cache_pct, 2),
         "turns_over_200k_ctx": round(gt200_pct, 2),
+        "turns_over_400k_ctx": round(gt400_pct, 2),
         "cache_bust_fresh_pct": round(bust_fresh_pct, 2),
         "scoped_read_rate": round(scoped_pct, 2),
         "file_reread_rate": round(reread_pct, 2),
@@ -805,8 +813,11 @@ def aggregate_window(sessions):
         "zsh_glob_errors_per_100_cmds": round(100.0 * w["zsh_glob_errs"] / cmds, 2) if w["cmds"] else 0.0,
         "est_cost_usd": round(w["cost_usd"], 2),
         "root_turns_over_200k": round(100.0 * w["root_turns_gt200k"] / w["root_turns"], 2) if w["root_turns"] else 0.0,
+        "root_turns_over_400k": round(100.0 * w["root_turns_gt400k"] / w["root_turns"], 2) if w["root_turns"] else 0.0,
         "root_auto_compacts_per_10_roots": round(10.0 * w["root_auto_compacts"] / roots, 2) if w["roots"] else 0.0,
+        "root_manual_compacts_per_10_roots": round(10.0 * w["root_manual_compacts"] / roots, 2) if w["roots"] else 0.0,
         "swarm_worker_turns_over_200k": round(sw_gt200_pct, 2) if sw_gt200_pct is not None else None,
+        "swarm_worker_turns_over_400k": round(sw_gt400_pct, 2) if sw_gt400_pct is not None else None,
         "swarm_worker_over_80_turns_pct": round(sw_over80_pct, 2) if sw_over80_pct is not None else None,
         "swarm_worker_truncated_per_100_cmds": round(sw_trunc_rate, 2) if sw_trunc_rate is not None else None,
         "swarm_worker_rtk_or_pipe_pct": round(100.0 * w["sw_rtk_or_pipe_cmds"] / w["sw_cmds"], 2) if w["sw_cmds"] else None,
@@ -933,7 +944,8 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "date": disp_dt_local.strftime("%Y-%m-%d"),
             "ws": sanitize_tsv(", ".join(dict.fromkeys(os.path.basename(u.rstrip("/")) for u in re.findall(r"file://([^,\"\]]+)", m["ws_raw"] or "")))) or "-",
             "children": len(kid_stats), "kids_code": 0, "kids_ast": 0,
-            "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "turns_gt200k": 0,
+            "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "planner_turns": 0,
+            "turns_gt200k": 0, "turns_gt400k": 0,
             "cost_usd": 0.0, "unpriced_turns": 0,
             "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
             "flash_turns": 0, "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
@@ -942,8 +954,9 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "rereads": 0, "micro_loops": 0, "edits": 0, "edit_fails": 0,
             "cmds": 0, "cmd_fails": 0, "truncated_cmd": 0, "truncated_board": 0,
             "root_turns": direct["planner_turns"], "root_turns_gt200k": direct["planner_turns_gt200k"],
+            "root_turns_gt400k": direct["planner_turns_gt400k"],
             "root_auto_compacts": direct["auto_compacts"], "root_manual_compacts": direct["manual_compacts"],
-            "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0,
+            "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0, "sw_turns_gt400k": 0,
             "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
             "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
             "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
@@ -951,7 +964,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "ast_subcmds": Counter(), "models": Counter(), "model_usage": {}, "file_reads": Counter(),
         }
         for idx_p, (src_cid, p) in enumerate([(cid, direct)] + kid_pairs):
-            for k in ("in", "fresh", "cache", "out", "turns", "turns_gt200k",
+            for k in ("in", "fresh", "cache", "out", "turns", "planner_turns", "turns_gt200k", "turns_gt400k",
                       "cost_usd", "unpriced_turns",
                       "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
                       "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
@@ -979,6 +992,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
                         agg["sw_over_80_turns"] += 1
                     agg["sw_turns"] += p["planner_turns"]
                     agg["sw_turns_gt200k"] += p["planner_turns_gt200k"]
+                    agg["sw_turns_gt400k"] += p["planner_turns_gt400k"]
                     agg["sw_cost_usd"] += p["cost_usd"]
                     agg["sw_in"] += p["in"]
                     agg["sw_poll_turns"] += p["swarm_poll_turns"]
@@ -1373,6 +1387,7 @@ def main():
     row("unpriced_turns", tw["unpriced_turns"], pw["unpriced_turns"])
     row("cache_hit_rate", tm["cache_hit_rate"], pm["cache_hit_rate"], "pct")
     row("turns_over_200k_ctx", tm["turns_over_200k_ctx"], pm["turns_over_200k_ctx"], "pct")
+    row("turns_over_400k_ctx", tm["turns_over_400k_ctx"], pm["turns_over_400k_ctx"], "pct")
     row("cache_bust_fresh_pct", tm["cache_bust_fresh_pct"], pm["cache_bust_fresh_pct"], "pct")
     row("ast_graph_adoption_coding", tm["ast_graph_adoption_coding"], pm["ast_graph_adoption_coding"], "pct")
     row("ast_graph_avg_score", tm["ast_graph_avg_score"], pm["ast_graph_avg_score"], "pct")
@@ -1393,7 +1408,9 @@ def main():
     row("zsh_glob_errors", tw["zsh_glob_errs"], pw["zsh_glob_errs"])
     row("cross_family_reviewed_roots", tw["cross_family_roots"], pw["cross_family_roots"])
     row("root_turns_over_200k", tm["root_turns_over_200k"], pm["root_turns_over_200k"], "pct")
+    row("root_turns_over_400k", tm["root_turns_over_400k"], pm["root_turns_over_400k"], "pct")
     row("root_auto_compacts_per_10_roots", tm["root_auto_compacts_per_10_roots"], pm["root_auto_compacts_per_10_roots"], "rate")
+    row("root_manual_compacts_per_10_roots", tm["root_manual_compacts_per_10_roots"], pm["root_manual_compacts_per_10_roots"], "rate")
 
     print("\n=== SWARM_WORKER_METRICS ===")
     print("metric\tthis_week\tprior_week\tdelta")
@@ -1401,6 +1418,7 @@ def main():
     row("swarm_worker_est_cost_usd", tw["sw_cost_usd"], pw["sw_cost_usd"], "usd")
     row("swarm_worker_cost_per_turn", tm["swarm_worker_cost_per_turn"], pm["swarm_worker_cost_per_turn"], "usd4")
     row("swarm_worker_turns_over_200k", tm["swarm_worker_turns_over_200k"], pm["swarm_worker_turns_over_200k"], "pct")
+    row("swarm_worker_turns_over_400k", tm["swarm_worker_turns_over_400k"], pm["swarm_worker_turns_over_400k"], "pct")
     row("swarm_worker_over_80_turns_pct", tm["swarm_worker_over_80_turns_pct"], pm["swarm_worker_over_80_turns_pct"], "pct")
     row("swarm_worker_auto_compacts_per_10_workers", tm["swarm_worker_auto_compacts_per_10_workers"], pm["swarm_worker_auto_compacts_per_10_workers"], "rate")
     row("swarm_worker_truncated_per_100_cmds", tm["swarm_worker_truncated_per_100_cmds"], pm["swarm_worker_truncated_per_100_cmds"], "rate")

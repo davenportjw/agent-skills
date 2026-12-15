@@ -56,7 +56,7 @@ fi
 ## Context & Swarm Hygiene
 
 - **High-Entropy Quarantine (`Model: "flash"`)**: `rtk` automatically condenses standard test/build/git commands; for oversized or unfiltered outputs (>150 lines, Playwright DOM dumps, long transcripts, or any `[GUARDRAIL: LOG QUARANTINE]` alert), pipe commands to a scratch file (`> /tmp/cmd.log 2>&1`) and inspect only the last 40 lines or delegate triage to a read-only `Model: "flash"` subagent.
-- **Context & Cache-TTL Budget**: Honor `[GUARDRAIL: CONTEXT]` alerts at 150K/185K tokens—at the next natural milestone (or before a multi-minute pause/review that risks KV cache TTL expiry), recommend `/compact` or hand off to a fresh milestone session/subagent instead of running past 200K.
+- **Context & Cache-TTL Budget**: Let active continuous tasks run uninterrupted (native auto-compaction handles continuous runs automatically, and Gemini 4 / Claude Opus 5.5 have flat pricing past 200K with a 95% KV-cache discount). Treat `[GUARDRAIL: CONTEXT]` notices at 380K/420K strictly as non-blocking boundary advisories — never halt mid-task to ask for `/compact`; only suggest `/compact` or a fresh session at a clean topic switch or before a >5m idle break that risks KV cache TTL expiry. *(Note: if you previously created `~/.gemini/config/agent-guardrails.local.json` with custom `150000`/`185000` thresholds, remove or update those keys so the `380000`/`420000` defaults take effect.)*
 - **Swarm Board Efficiency**: Keep board posts concise (≤15 lines: status, files touched, test result, blocker) and link long diffs/logs in artifacts so `read_board` never truncates. Avoid bare `read_board` polling turns — pair status checks with concrete work or stop calling tools and let reactive wakeup resume you.
 ```
 

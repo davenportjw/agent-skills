@@ -16,15 +16,15 @@
  *   - post-edit      (PostToolUse: edit/write tools)
  *       Reset read counters for edited files
  *   - pre-invocation (PreInvocation)
- *       Inject one-time 150K/185K context ceiling (preserving hot-file read counts across compaction, plus +35K follow-ups past 185K),
- *       truncated-log quarantine, and swarm-polling nudges
+ *       Inject non-blocking 380K/420K context boundary advisories (preserving hot-file read counts across compaction,
+ *       with optional repeat advisories via ctxRepeatStep), truncated-log quarantine, and swarm-polling nudges
  *
  * Machine-local / private overrides (never committed to git):
  *   Place optional JSON at `~/.gemini/config/agent-guardrails.local.json` (or set `AGY_GUARDRAILS_CONFIG`):
  *   {
- *     "ctxSoftLimit": 150000,
- *     "ctxHardLimit": 185000,
- *     "ctxRepeatStep": 35000,         // Follow-up nudge increment past ctxHardLimit (0 disables)
+ *     "ctxSoftLimit": 380000,
+ *     "ctxHardLimit": 420000,
+ *     "ctxRepeatStep": 0,             // Optional follow-up advisory increment past ctxHardLimit (0 disables)
  *     "smallSliceMaxLines": 260,
  *     "autoExpandMicroLoop": true,    // Auto-expand adjacent small slices via overwrite instead of denying
  *     "microLoopTriggerCount": 2,
@@ -59,9 +59,9 @@ const TRANSCRIPT_TAIL_BYTES = 192 * 1024;
 
 export function loadConfig() {
   const defaults = {
-    ctxSoftLimit: 150_000,
-    ctxHardLimit: 185_000,
-    ctxRepeatStep: 35_000,
+    ctxSoftLimit: 380_000,
+    ctxHardLimit: 420_000,
+    ctxRepeatStep: 0,
     smallSliceMaxLines: 260,
     autoExpandMicroLoop: true,
     microLoopTriggerCount: 2, // Deny once on the 3rd small slice when autoExpandMicroLoop is false
@@ -154,9 +154,12 @@ function loadState(conversationId) {
     return {
       files: parsed.files || {},
       pendingNotices: Array.isArray(parsed.pendingNotices) ? parsed.pendingNotices : [],
-      ctx150Warned: Boolean(parsed.ctx150Warned),
-      ctx185Warned: Boolean(parsed.ctx185Warned),
-      nextCtxWarnAt: Number.isFinite(parsed.nextCtxWarnAt) ? parsed.nextCtxWarnAt : 0,
+      ctxSoftWarned: Boolean(parsed.ctxSoftWarned),
+      ctxHardWarned: Boolean(parsed.ctxHardWarned),
+      nextCtxWarnAt:
+        Boolean(parsed.ctxHardWarned) && Number.isFinite(parsed.nextCtxWarnAt)
+          ? parsed.nextCtxWarnAt
+          : 0,
       lastCheckpointKey: typeof parsed.lastCheckpointKey === "string" ? parsed.lastCheckpointKey : "",
       lastTruncWarnInv: Number.isFinite(parsed.lastTruncWarnInv) ? parsed.lastTruncWarnInv : -10,
       lastPollWarnInv: Number.isFinite(parsed.lastPollWarnInv) ? parsed.lastPollWarnInv : -10,
@@ -165,8 +168,8 @@ function loadState(conversationId) {
     return {
       files: {},
       pendingNotices: [],
-      ctx150Warned: false,
-      ctx185Warned: false,
+      ctxSoftWarned: false,
+      ctxHardWarned: false,
       nextCtxWarnAt: 0,
       lastCheckpointKey: "",
       lastTruncWarnInv: -10,
@@ -888,8 +891,8 @@ function checkpointKey(record) {
 }
 
 /**
- * Evaluate PreInvocation: context ceiling (150K/185K + compaction reset + post-hard-limit
- * follow-ups), truncated log quarantine, bare swarm polling guard, and pending read_file notices.
+ * Evaluate PreInvocation: non-blocking context boundary advisories (380K/420K + compaction reset +
+ * optional repeat follow-ups), truncated log quarantine, bare swarm polling guard, and pending read_file notices.
  */
 export function handlePreInvocation(payload, opts = {}) {
   const cfg = opts.config || loadConfig();
@@ -916,8 +919,8 @@ export function handlePreInvocation(payload, opts = {}) {
     const ckKey = checkpointKey(records[latestCkptIdx]);
     if (ckKey !== state.lastCheckpointKey) {
       state.lastCheckpointKey = ckKey;
-      state.ctx150Warned = false;
-      state.ctx185Warned = false;
+      state.ctxSoftWarned = false;
+      state.ctxHardWarned = false;
       state.nextCtxWarnAt = 0;
       const preservedFiles = {};
       for (const [fpKey, fEntry] of Object.entries(state.files || {})) {
@@ -956,25 +959,26 @@ export function handlePreInvocation(payload, opts = {}) {
     const droppedBelowReset =
       (latestCkptIdx >= 0 && !foundLatestCtx) ||
       (foundLatestCtx && latestCtx > 0 && latestCtx < resetThreshold);
-    if (droppedBelowReset && (state.ctx150Warned || state.ctx185Warned || state.nextCtxWarnAt > 0)) {
-      state.ctx150Warned = false;
-      state.ctx185Warned = false;
+    if (droppedBelowReset && (state.ctxSoftWarned || state.ctxHardWarned || state.nextCtxWarnAt > 0)) {
+      state.ctxSoftWarned = false;
+      state.ctxHardWarned = false;
       state.nextCtxWarnAt = 0;
       dirty = true;
     }
 
     if (foundLatestCtx) {
       const hardK = Math.round(cfg.ctxHardLimit / 1000);
-      if (latestCtx >= cfg.ctxHardLimit && !state.ctx185Warned) {
-        state.ctx185Warned = true;
-        state.ctx150Warned = true;
+      if (latestCtx >= cfg.ctxHardLimit && !state.ctxHardWarned) {
+        state.ctxHardWarned = true;
+        state.ctxSoftWarned = true;
         state.nextCtxWarnAt = cfg.ctxRepeatStep > 0 ? latestCtx + cfg.ctxRepeatStep : 0;
         dirty = true;
         notices.push(
           `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${hardK}K] ` +
-          `STOP launching new waves or multi-file edits above 185K. Finish ONLY the active atomic step, summarize state, and pause for /compact or hand off to a fresh session.`
+          `High-context boundary advisory — do NOT halt or pause active work mid-task (native auto-compaction handles continuous runs automatically). ` +
+          `Finish the current deliverable completely; avoid starting a brand-new unrelated wave in this session, and mention /compact or a fresh session only when wrapping up.`
         );
-      } else if (state.ctx185Warned && cfg.ctxRepeatStep > 0) {
+      } else if (state.ctxHardWarned && cfg.ctxRepeatStep > 0 && latestCtx >= cfg.ctxHardLimit) {
         const escalateAt = state.nextCtxWarnAt > 0
           ? state.nextCtxWarnAt
           : cfg.ctxHardLimit + cfg.ctxRepeatStep;
@@ -982,16 +986,17 @@ export function handlePreInvocation(payload, opts = {}) {
           state.nextCtxWarnAt = latestCtx + cfg.ctxRepeatStep;
           dirty = true;
           notices.push(
-            `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K] Still uncompacted above ${hardK}K (high cache-miss cost after >5m pauses). ` +
-            `STOP launching new waves or multi-file edits above 185K. Finish ONLY the active atomic step, summarize state, and pause for /compact or hand off to a fresh session.`
+            `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K] High-context advisory (above ${hardK}K) — ` +
+            `continue finishing the active deliverable without pausing mid-task; once complete, suggest /compact or a fresh session before starting unrelated work.`
           );
         }
-      } else if (latestCtx >= cfg.ctxSoftLimit && !state.ctx150Warned) {
-        state.ctx150Warned = true;
+      } else if (latestCtx >= cfg.ctxSoftLimit && !state.ctxSoftWarned) {
+        state.ctxSoftWarned = true;
         dirty = true;
         notices.push(
-          `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxSoftLimit / 1000)}K] At the next natural milestone (or before a long review/pause), ` +
-          `recommend /compact or delegate remaining independent work to a fresh subagent/session instead of running past 200K.`
+          `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxSoftLimit / 1000)}K] ` +
+          `Boundary advisory only — do NOT stop or interrupt active work (native auto-compaction handles continuous runs automatically). ` +
+          `Complete the current task normally and only suggest /compact at a clean topic switch or before a >5m idle break.`
         );
       }
     }

@@ -60,10 +60,10 @@ See [`spec_changes.example.jsonl`](spec_changes.example.jsonl) for the ledger en
 
 ### Supported Ledger Metrics
 
-In addition to core metrics (`ast_graph_adoption_coding`, `ast_graph_avg_score`, `subagent_ast_propagation`, `cache_hit_rate`, `turns_over_200k_ctx`, `cache_bust_fresh_pct`, `scoped_read_rate`, `file_reread_rate`, `micro_loops_per_10_sessions`, `swarm_poll_token_pct`, `truncated_cmd_per_100_cmds`, `truncated_board_per_10_sessions`, `flash_quarantine_pct`, `ast_tests_per_10_code_sessions`, `edit_error_rate`, `cmd_error_rate`, `rg_not_found_per_100_cmds`, `cargo_path_errors_per_100_cmds`, `zsh_glob_errors_per_100_cmds`), `spec_changes.jsonl` also supports root-compaction and swarm-worker metrics:
+In addition to core metrics (`ast_graph_adoption_coding`, `ast_graph_avg_score`, `subagent_ast_propagation`, `cache_hit_rate`, `turns_over_400k_ctx`, `turns_over_200k_ctx`, `cache_bust_fresh_pct`, `scoped_read_rate`, `file_reread_rate`, `micro_loops_per_10_sessions`, `swarm_poll_token_pct`, `truncated_cmd_per_100_cmds`, `truncated_board_per_10_sessions`, `flash_quarantine_pct`, `ast_tests_per_10_code_sessions`, `edit_error_rate`, `cmd_error_rate`, `rg_not_found_per_100_cmds`, `cargo_path_errors_per_100_cmds`, `zsh_glob_errors_per_100_cmds`), `spec_changes.jsonl` also supports root-compaction and swarm-worker metrics (`Context & Cache Hygiene` and `Swarm Worker Discipline` grade `>=400K` planner turns — `turns_over_400k_ctx` and `swarm_worker_turns_over_400k`, excluding `CHECKPOINT` summary rows — while `*_over_200k*` metrics are retained for historical lineage continuity):
 
-- `root_turns_over_200k`, `root_auto_compacts_per_10_roots`
-- `swarm_worker_turns_over_200k`, `swarm_worker_over_80_turns_pct`, `swarm_worker_auto_compacts_per_10_workers`
+- `root_turns_over_400k`, `root_turns_over_200k`, `root_auto_compacts_per_10_roots`, `root_manual_compacts_per_10_roots`
+- `swarm_worker_turns_over_400k`, `swarm_worker_turns_over_200k`, `swarm_worker_over_80_turns_pct`, `swarm_worker_auto_compacts_per_10_workers`
 - `swarm_worker_truncated_per_100_cmds`, `swarm_worker_rtk_or_pipe_pct`, `swarm_worker_legacy_per_100_cmds`, `swarm_worker_reread_rate`, `swarm_worker_cost_per_turn`
 - `swarm_monitor_frontier_pct`, `swarm_monitor_cost_usd`
 

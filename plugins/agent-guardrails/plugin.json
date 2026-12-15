@@ -2,7 +2,7 @@
   "name": "agent-guardrails",
   "displayName": "Agent Guardrails — Runtime Hygiene Hooks",
   "version": "1.0.0",
-  "description": "Lightweight lifecycle hooks for Google Antigravity that enforce command hygiene (block missing rg, sed -n on code including Godot .gd/.gdshader, structural regex grep), auto-expand read_file micro-slicing loops, govern swarm/subagent process creation (worker slug validation, display model normalization, cheap monitor pinning, worker hygiene injection), auto-quarantine noisy non-rtk test/build logs, and inject 150K/185K/+35K context and swarm-polling nudges.",
+  "description": "Lightweight lifecycle hooks for Google Antigravity that enforce command hygiene (block missing rg, sed -n on code including Godot .gd/.gdshader, structural regex grep), auto-expand read_file micro-slicing loops, govern swarm/subagent process creation (worker slug validation, display model normalization, cheap monitor pinning, worker hygiene injection), auto-quarantine noisy non-rtk test/build logs, and inject non-blocking 380K/420K context boundary advisories and swarm-polling nudges.",
   "author": {
     "name": "Jason Davenport",
     "url": "https://github.com/davenportjw"

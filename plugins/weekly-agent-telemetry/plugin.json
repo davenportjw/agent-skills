@@ -2,7 +2,7 @@
   "name": "weekly-agent-telemetry",
   "displayName": "Weekly Agent Telemetry & Spec Audit",
   "version": "1.0.0",
-  "description": "Local Antigravity session telemetry, 6-dimension A-F agent grading report (this week vs prior week), and strict before/after FIX_LINEAGE_EVALUATION attribution for spec, hook, and shell changes.",
+  "description": "Local Antigravity session telemetry, 7-dimension A-F agent grading report (this week vs prior week), and strict before/after FIX_LINEAGE_EVALUATION attribution for spec, hook, and shell changes.",
   "author": {
     "name": "Jason Davenport",
     "url": "https://github.com/davenportjw"

@@ -10,7 +10,7 @@ Zero-dependency Google Antigravity lifecycle hooks (`hooks.json`) that enforce c
 | `PreToolUse` | `read_file\|view_file` | Auto-expands (`autoExpandMicroLoop: true` default) a 3rd adjacent `<=260`-line read slice (within 40 lines of an earlier slice) up to 700 contiguous lines (capped at actual file EOF) via `overwrite` while leaving targeted reads of distant symbols untouched (or denies once when `autoExpandMicroLoop: false`). Flags `>=4` unedited reads of the same file. |
 | `PreToolUse` | `swarm\|invoke_subagent` | `pre-swarm` (`swarm-process`): pre-validates `swarm` `add` worker names (`^[a-z0-9][a-z0-9_-]*$`, reserved `"all"`/`"coordinator"`/`"coordinator-*"`, 24-char & sharded suffix limits) with a suggested slug; normalizes known display model names (`"Claude Opus 5.5 (High)"` -> `"claude-opus-5-5-high"`, etc.); pins `monitor` workers to `monitorModel` (`gemini-4-hydrogen-low`) with `[SWARM MONITOR HYGIENE]` single-cron rules; pins omitted builder models to `defaultSwarmBuilderModel` (`gemini-4-neon-high`) and injects `[SWARM WORKER HYGIENE]` (with `ast-graph` CLI composition); and rewrites `invoke_subagent` `Model: "pro"` -> `"inherit"`. |
 | `PostToolUse` | edit/write tools | Resets per-file read counters after edits. |
-| `PreInvocation` | *(all turns)* | Tail-reads the active transcript to inject `[GUARDRAIL: CONTEXT]` alerts at **150K** and **185K** tokens (preserving per-file `totalReads`/`rereadWarned` hot-file memory across compaction `CHECKPOINT`s while clearing slice windows, plus explicit stop-wave follow-up nudges every **+35K** above `185K`), a `[GUARDRAIL: LOG QUARANTINE]` alert after truncated tool output, and a `[GUARDRAIL: SWARM POLLING]` alert after consecutive bare `read_board`/`swarm_wait` turns. |
+| `PreInvocation` | *(all turns)* | Tail-reads the active transcript to inject non-blocking `[GUARDRAIL: CONTEXT]` boundary advisories at **380K** and **420K** tokens (letting continuous runs proceed uninterrupted to native auto-compaction while preserving per-file `totalReads`/`rereadWarned` hot-file memory across compaction `CHECKPOINT`s; optional repeat advisories via `ctxRepeatStep`), a `[GUARDRAIL: LOG QUARANTINE]` alert after truncated tool output, and a `[GUARDRAIL: SWARM POLLING]` alert after consecutive bare `read_board`/`swarm_wait` turns. |
 
 ## Install (Google Antigravity)
 
@@ -27,9 +27,9 @@ Keep private rules or custom thresholds out of git by creating `~/.gemini/config
 
 ```json
 {
-  "ctxSoftLimit": 150000,
-  "ctxHardLimit": 185000,
-  "ctxRepeatStep": 35000,
+  "ctxSoftLimit": 380000,
+  "ctxHardLimit": 420000,
+  "ctxRepeatStep": 0,
   "smallSliceMaxLines": 260,
   "autoExpandMicroLoop": true,
   "microLoopTriggerCount": 2,
