@@ -1,5 +1,5 @@
 {
-  "description": "Speculative Dev Inbox sidecar showing calibrated gemini-decision-1 branch proposals, ready worktrees, mode toggle, and daily budget controls.",
+  "description": "Speculative Dev Inbox sidecar showing calibrated gemini-decision-2 branch proposals, ready worktrees, mode toggle, and daily budget controls.",
   "display_name": "Speculative Dev",
   "command": "node",
   "args": ["../../scripts/speculative-server.mjs"],

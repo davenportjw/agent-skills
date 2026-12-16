@@ -48,7 +48,7 @@
     {
       "name": "speculative-dev",
       "source": "./plugins/speculative-dev",
-      "description": "Speculative branch prediction and isolated worktree inbox powered by Gemini Decisions API (gemini-decision-1), with propose-only default, auto-budget toggle, Beta-Binomial calibration throttling, Silent Flush gate, and Right Auxiliary Pane sidecar.",
+      "description": "Speculative branch prediction and isolated worktree inbox powered by Gemini Decisions API (gemini-decision-2), with propose-only default, auto-budget toggle, Beta-Binomial calibration throttling, Silent Flush gate, and Right Auxiliary Pane sidecar.",
       "version": "1.0.0"
     }
   ]

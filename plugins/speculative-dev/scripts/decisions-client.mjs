@@ -1,10 +1,10 @@
 /**
- * Gemini Decisions API (`gemini-decision-1`) Branch-Prediction Client
+ * Gemini Decisions API (`gemini-decision-2`) Branch-Prediction Client
  * ===================================================================
  *
  * Uses a single forward-pass POST /v1beta/decisions call (zero output tokens)
  * to score each speculative branch candidate across three typed questions:
- *   1. `worth_speculating` (noul)   -> calibrated P(adopt) in [0.01, 0.99]
+ *   1. `worth_speculating` (noul)   -> calibrated P(adopt) in [0, 1]
  *   2. `execution_lane`    (choice) -> probabilities over auto_build | propose_only | skip
  *   3. `review_tax`        (score)  -> expected human review cost on a 0..3 rubric
  *
@@ -18,7 +18,7 @@
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 
-export const DEFAULT_DECISIONS_MODEL = 'gemini-decision-1';
+export const DEFAULT_DECISIONS_MODEL = 'gemini-decision-2';
 export const DEFAULT_DECISIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 export const DEFAULT_GET_KEY_URL = 'https://aistudio.google.com/apikey';
 export const DEFAULT_KEYCHAIN_SERVICE = 'gemini-api';
@@ -185,7 +185,7 @@ export function formatUnconfiguredDecisionsError(keychainService = DEFAULT_KEYCH
   const svc = isSafeKeychainIdentifier(keychainService)
     ? keychainService.trim()
     : DEFAULT_KEYCHAIN_SERVICE;
-  return `Gemini Decisions API key not configured. Run "speculative-cli.mjs auth set --verify" to store it in OS Keychain (service "${svc}", compatible with gemini-api configure) or set GEMINI_API_KEY to score branches with gemini-decision-1.`;
+  return `Gemini Decisions API key not configured. Run "speculative-cli.mjs auth set --verify" to store it in OS Keychain (service "${svc}", compatible with gemini-api configure) or set GEMINI_API_KEY to score branches with ${DEFAULT_DECISIONS_MODEL}.`;
 }
 
 /**
@@ -970,7 +970,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
 }
 
 /**
- * Sends a minimal 1-question (`worth_speculating`) `gemini-decision-1` health check
+ * Sends a minimal 1-question (`worth_speculating`) `gemini-decision-2` health check
  * using resolved credentials. Never leaks secrets and respects `fetchImpl` injection.
  */
 export async function verifyDecisionsConnection(options = {}) {

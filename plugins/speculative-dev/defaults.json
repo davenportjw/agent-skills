@@ -2,7 +2,7 @@
   "mode": "propose",
   "port": 4778,
   "decisions": {
-    "model": "gemini-decision-1",
+    "model": "gemini-decision-2",
     "baseUrl": "https://generativelanguage.googleapis.com/v1beta/decisions",
     "timeoutMs": 15000,
     "useKeychain": true,

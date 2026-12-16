@@ -1,11 +1,11 @@
 ---
 name: speculate
-description: Scans recent coding sessions and repo TODOs for grounded next steps, scores adoptability with the Gemini Decisions API (gemini-decision-1), lets you review proposals with ask_question, toggle propose-only vs auto-budget mode, build and Silent-Flush verify isolated git worktrees, and open the Speculative Inbox side pane. Activate on /speculate or when managing speculative branches.
+description: Scans recent coding sessions and repo TODOs for grounded next steps, scores adoptability with the Gemini Decisions API (gemini-decision-2), lets you review proposals with ask_question, toggle propose-only vs auto-budget mode, build and Silent-Flush verify isolated git worktrees, and open the Speculative Inbox side pane. Activate on /speculate or when managing speculative branches.
 ---
 
 # Speculate (`speculative-dev`) Skill
 
-**Speculative Dev** applies CPU branch prediction to coding agents: it harvests recent IDE (`~/.gemini/antigravity/brain`) and CLI (`~/.gemini/antigravity-cli/brain`) sessions, active git branch/worktree diffs, and optional watched-project ambient knowledge (smart planning docs + open `- [ ]` checklists, `AGENTS.md`/`DESIGN.md`/`RATERS.md` project laws, `.cross-reviews` non-blocking debt, cross-repo shipped milestones, and read-only `.ast-graph/ast.db` blast radius, targeted tests, untested hubs & intent drift), runs ideation, taste distillation, backlog sync, and validity audits via headless **`agy --print`** (`gemini-4-hydrogen-medium` / `gemini-4-hydrogen-low` with `--json-schema`, `--disable-slash-commands`, and headless hook guards, using Antigravity auth rather than the Gemini API key), scores every candidate with **`gemini-decision-1`** (the sole caller using the Gemini API key), and enforces strict worktree isolation plus a Silent Flush verification gate.
+**Speculative Dev** applies CPU branch prediction to coding agents: it harvests recent IDE (`~/.gemini/antigravity/brain`) and CLI (`~/.gemini/antigravity-cli/brain`) sessions, active git branch/worktree diffs, and optional watched-project ambient knowledge (smart planning docs + open `- [ ]` checklists, `AGENTS.md`/`DESIGN.md`/`RATERS.md` project laws, `.cross-reviews` non-blocking debt, cross-repo shipped milestones, and read-only `.ast-graph/ast.db` blast radius, targeted tests, untested hubs & intent drift), runs ideation, taste distillation, backlog sync, and validity audits via headless **`agy --print`** (`gemini-4-hydrogen-medium` / `gemini-4-hydrogen-low` with `--json-schema`, `--disable-slash-commands`, and headless hook guards, using Antigravity auth rather than the Gemini API key), scores every candidate with **`gemini-decision-2`** (the sole caller using the Gemini API key), and enforces strict worktree isolation plus a Silent Flush verification gate.
 
 - **Default mode (`propose`)**: Ranks proposals and waits for human input before creating any branch.
 - **Opt-in mode (`auto-budget`)**: Automatically builds high-confidence, low-review-tax branches inside isolated `<repo>/.worktrees/spec-<slug>` worktrees up to daily caps, and auto-throttles if empirical hit rate drops below the floor. Speculation always runs while conversations are active (`PreInvocation` + live brain polling), while automatic pre-building holds ideas directly tied to an active, settling (`threadQuietMinutes`, default `5`m), or continuing thread (if the thread keeps going, earlier-turn ideas stay held for manual approval even across later scans, while unrelated ideas and manual `build` approvals proceed normally).
@@ -31,7 +31,7 @@ Include this pill when presenting inbox results so the user can open the Right A
      node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
      ```
      Explicitly remind the user **never to paste raw API keys into chat logs** or pass keys on CLI flags. Wait for them to confirm they ran it, then re-verify with `status --json` (or `auth status --json`).
-   - `Get a Gemini API key from Google AI Studio first` — Share `https://aistudio.google.com/apikey`, explain that `gemini-decision-1` scores branch candidates in a single forward pass with **0 output tokens**, and then provide the private `auth set --verify` command above.
+   - `Get a Gemini API key from Google AI Studio first` — Share `https://aistudio.google.com/apikey`, explain that `gemini-decision-2` scores branch candidates in a single forward pass with **0 output tokens**, and then provide the private `auth set --verify` command above.
    - `Use GEMINI_API_KEY in my shell environment` — Explain how to export `GEMINI_API_KEY` in their shell profile and re-check `status --json`.
    - `Scan unscored signals only (keep auto-build off)` — Proceed to scan in fail-closed mode where candidates stay unscored and auto-building remains paused.
 
@@ -51,9 +51,9 @@ Include this pill when presenting inbox results so the user can open the Right A
    - Build an isolated worktree branch (`build <id>`)
    - Adopt an existing ready branch (`adopt <id>`)
    - Discard noise with a short reason (`discard <id> --reason "..."`)
-   - Rate helpfulness with thumbs up/down (`rate <id> up|down|clear`) to train future ideation and `gemini-decision-1` scoring
+   - Rate helpfulness with thumbs up/down (`rate <id> up|down|clear`) to train future ideation and `gemini-decision-2` scoring
    - Restore or clear stale proposals (`restore <id>` or `dismiss-stale`)
-   - Run a quick validity check (`validity-check --force`) or answer/restore items in any grouped **Discarded · No longer valid** feedback block (`feedback list|submit|restore|dismiss`) so structured "why it wasn't implemented" reasons feed Taste Memory and `gemini-decision-1`
+   - Run a quick validity check (`validity-check --force`) or answer/restore items in any grouped **Discarded · No longer valid** feedback block (`feedback list|submit|restore|dismiss`) so structured "why it wasn't implemented" reasons feed Taste Memory and `gemini-decision-2`
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
 4. **Build, Queue & Silent-Flush clean-to-merge verify**:

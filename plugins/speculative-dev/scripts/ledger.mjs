@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
 import {
+  DEFAULT_DECISIONS_MODEL,
   IDEA_SIZE_CATALOG,
   VALID_IDEA_SIZES,
   computeEmpiricalPrior,
@@ -3976,7 +3977,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     lastScanAt: state.lastScanAt,
     lastScanStatus: state.lastScanStatus,
     lastScanError: state.lastScanError,
-    decisionsModel: auth.model || config.decisions?.model || 'gemini-decision-1',
+    decisionsModel: auth.model || config.decisions?.model || DEFAULT_DECISIONS_MODEL,
     decisionsConfigured: Boolean(auth.apiKey),
     decisionsAuthSource: auth.source,
     decisionsKeychainService: auth.keychainService,

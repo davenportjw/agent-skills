@@ -449,7 +449,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         return { stdout: {}, spawnedScan: false };
       }
       const msg =
-        'Speculative Dev: Connect a Gemini API key in OS Keychain to score follow-ups with gemini-decision-1. Run `/speculate` or open [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).';
+        'Speculative Dev: Connect a Gemini API key in OS Keychain to score follow-ups with gemini-decision-2. Run `/speculate` or open [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).';
       return {
         stdout: {
           injectSteps: [

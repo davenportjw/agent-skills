@@ -86,7 +86,7 @@ function startDecisionsStub(pAdopt = 0.91, lane = 'auto_build', reviewTax = 0.5)
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
-          model: 'gemini-decision-1',
+          model: 'gemini-decision-2',
           answers: {
             worth_speculating: { type: 'noul', noul: pAdopt, confidence: pAdopt },
             execution_lane: {
@@ -405,7 +405,7 @@ test('runSpeculativeScan remembers dropped fingerprints, reuses existing scores 
   const mockFetch = async () => {
     calls += 1;
     const payload = {
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       answers: {
         worth_speculating: { type: 'noul', noul: scoreToReturn, confidence: scoreToReturn },
         execution_lane: {
@@ -510,7 +510,7 @@ test('runSpeculativeScan preserves concurrent discard, history, and mode changes
 
     const makeResp = (score = 0.85) => {
       const payload = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: score, confidence: score },
           execution_lane: {
@@ -581,7 +581,7 @@ test('runSpeculativeScan preserves concurrent discard, history, and mode changes
   }
 });
 
-test('runSpeculativeScan integrates creative ideator with gemini-decision-1, contextHash caching, and worktree brief enrichment', async () => {
+test('runSpeculativeScan integrates creative ideator with gemini-decision-2, contextHash caching, and worktree brief enrichment', async () => {
   const repo = makeTempGitRepo();
   const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ideate-brain-'));
   const cfg = makeTempConfigPaths();
@@ -637,7 +637,7 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
     const decisionsFetchImpl = async () => {
       decisionCalls += 1;
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.89, confidence: 0.89 },
           execution_lane: {
@@ -653,7 +653,7 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-1, con
       return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
     };
 
-    // 1. First scan runs ideator + scores synthesized idea through gemini-decision-1
+    // 1. First scan runs ideator + scores synthesized idea through gemini-decision-2
     const first = await runSpeculativeScan({
       ...cfg,
       workspaceRoot: repo,
@@ -778,7 +778,7 @@ test('Fan-out & reduce flags stale ideas via ideator, deleted branch sweep, and 
 
     const decisionsFetchImpl = async () => {
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
           execution_lane: {
@@ -917,7 +917,7 @@ test('Fan-out & reduce flags stale ideas via ideator, deleted branch sweep, and 
     // 4. Re-scoring a recently restored proposal below drop threshold respects 24h restore grace (no bounce)
     const dropDecisions = async () => {
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.12, confidence: 0.9 },
           execution_lane: {
@@ -1062,7 +1062,7 @@ test('Thumbs up/down ratings toggle cleanly, settle without double-counting, ref
     const decisionsFetch = async (_url, init) => {
       capturedDecisionPrompts.push(JSON.parse(init.body));
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.92, confidence: 0.92 },
           execution_lane: {
@@ -1185,7 +1185,7 @@ test('Exhausting dailyDecisionCalls never clobbers already-scored proposals or r
     const decisionsFetch = async () => {
       apiCalls += 1;
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.82, confidence: 0.82 },
           execution_lane: {
@@ -1382,7 +1382,7 @@ test('Setup preferences (ignoreRepos/focus), manual Pin/Forget rules, and auto-d
     const decisionsFetch = async (_url, init) => {
       decisionPrompts.push(JSON.parse(init.body));
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
           execution_lane: {
@@ -1652,7 +1652,7 @@ test('Watched project dependency graph, cycle detection, doc-sync preservation, 
     const decisionsFetch = async (_url, init) => {
       scoredPrompts.push(JSON.parse(init.body));
       const body = {
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.86, confidence: 0.85 },
           execution_lane: {
@@ -2913,7 +2913,7 @@ test('pruneOrphanedReadyBranches expires deleted ready branches safely, settles 
         ok: true,
         status: 200,
         json: async () => ({
-          model: 'gemini-decision-1',
+          model: 'gemini-decision-2',
           answers: {
             worth_speculating: { type: 'noul', noul: 0.7, confidence: 0.7 },
             execution_lane: { type: 'choice', choice: 'propose_only', confidence: 0.7, probabilities: { auto_build: 0.2, propose_only: 0.7, skip: 0.1 } },

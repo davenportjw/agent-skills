@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
 import {
+  DEFAULT_DECISIONS_MODEL,
   buildDecisionRequest,
   clearKeychainCache,
   computeEmpiricalPrior,
@@ -55,7 +56,7 @@ test('scoreCandidateWithDecisions sends exact /v1beta/decisions wire format and 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.88, confidence: 0.88 },
           execution_lane: {
@@ -78,7 +79,7 @@ test('scoreCandidateWithDecisions sends exact /v1beta/decisions wire format and 
 
   try {
     const res = await scoreCandidateWithDecisions(SAMPLE_CANDIDATE, {
-      config: { baseUrl: mock.url, model: 'gemini-decision-1' },
+      config: { baseUrl: mock.url, model: 'gemini-decision-2' },
       env: { GEMINI_API_KEY: 'test-secret-key' },
       historySummary: {
         adopted: 4,
@@ -90,7 +91,7 @@ test('scoreCandidateWithDecisions sends exact /v1beta/decisions wire format and 
     assert.equal(res.ok, true);
     assert.equal(res.status, 'scored');
     assert.equal(capturedHeaders['x-goog-api-key'], 'test-secret-key');
-    assert.equal(capturedBody.model, 'gemini-decision-1');
+    assert.equal(capturedBody.model, 'gemini-decision-2');
     assert.equal(capturedBody.questions.worth_speculating.type, 'noul');
     assert.equal(capturedBody.questions.execution_lane.type, 'choice');
     assert.equal(capturedBody.questions.review_tax.type, 'score');
@@ -165,7 +166,30 @@ test('parseDecisionResponse rejects malformed payloads and env overrides default
     /worth_speculating\.noul/,
   );
   const req = buildDecisionRequest(SAMPLE_CANDIDATE);
+  assert.equal(req.model, DEFAULT_DECISIONS_MODEL);
+  assert.equal(DEFAULT_DECISIONS_MODEL, 'gemini-decision-2');
   assert.equal(req.input.length, 1);
+
+  const zeroBound = parseDecisionResponse({
+    answers: {
+      worth_speculating: { type: 'noul', noul: 0, confidence: 1 },
+      execution_lane: { type: 'choice', choice: 'skip', confidence: 1 },
+      review_tax: { type: 'score', score: 0, confidence: 1 },
+    },
+  });
+  assert.equal(zeroBound.model, 'gemini-decision-2');
+  assert.equal(zeroBound.pAdopt, 0);
+  assert.equal(zeroBound.worthConfidence, 1);
+
+  const oneBound = parseDecisionResponse({
+    answers: {
+      worth_speculating: { type: 'noul', noul: 1, confidence: 1 },
+      execution_lane: { type: 'choice', choice: 'auto_build', confidence: 1 },
+      review_tax: { type: 'score', score: 0, confidence: 1 },
+    },
+  });
+  assert.equal(oneBound.pAdopt, 1);
+  assert.equal(oneBound.worthConfidence, 1);
 });
 
 test('SPECULATIVE_DEV_DECISIONS_URL env overrides defaults.json baseUrl', async () => {
@@ -173,7 +197,7 @@ test('SPECULATIVE_DEV_DECISIONS_URL env overrides defaults.json baseUrl', async 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.77, confidence: 0.77 },
           execution_lane: { type: 'choice', choice: 'propose_only', confidence: 0.7 },
@@ -704,7 +728,7 @@ test('verifyDecisionsConnection sends 1-question health check, handles errors, a
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         answers: {
           worth_speculating: { type: 'noul', noul: 0.91, confidence: 0.91 },
         },
@@ -722,7 +746,7 @@ test('verifyDecisionsConnection sends 1-question health check, handles errors, a
     });
     assert.equal(okRes.ok, true);
     assert.equal(okRes.source, 'keychain');
-    assert.equal(okRes.model, 'gemini-decision-1');
+    assert.equal(okRes.model, 'gemini-decision-2');
     assert.equal(typeof okRes.latencyMs, 'number');
     assert.equal(okRes.error, '');
     assert.equal(JSON.stringify(okRes).includes(secret), false);

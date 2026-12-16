@@ -66,7 +66,7 @@ function makeAutoDecisionFetch() {
       status: 200,
       async text() {
         return JSON.stringify({
-          model: 'gemini-decision-1',
+          model: 'gemini-decision-2',
           answers: {
             worth_speculating: { noul: 0.93, confidence: 0.93 },
             execution_lane: {

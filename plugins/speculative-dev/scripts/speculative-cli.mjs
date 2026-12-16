@@ -6,7 +6,7 @@
  * Commands:
  *   status                                         Show inbox, mode, and daily budget
  *   auth [status|set|clear]                        Inspect, save, verify, or remove Keychain key
- *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-1
+ *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-2
  *   mode [propose|auto-budget]                     Show or change operating mode
  *   budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]
  *          [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--no-drain]
@@ -471,7 +471,7 @@ function usageText() {
     '  auth set [--service S] [--account A] [--verify]',
     '                                                 Save Gemini API key to OS Keychain (TTY or stdin)',
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
-    '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-1',
+    '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-2',
     '  validity-check [--force] [--quiet]             Audit active proposals & backlog items for validity',
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
     '                                                 Review auto-discarded blocks, explain why, or restore',

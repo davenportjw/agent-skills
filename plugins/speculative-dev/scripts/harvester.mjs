@@ -9,7 +9,7 @@
  *   2. Active git repository signals (recent commits, dirty WIP, TODO/FIXME markers in recently touched files)
  *
  * Filters out subagent noise and produces deduplicated candidate objects ready for
- * calibrated scoring by `gemini-decision-1`.
+ * calibrated scoring by `gemini-decision-2`.
  */
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';

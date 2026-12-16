@@ -2,7 +2,7 @@
   "name": "speculative-dev",
   "displayName": "Speculative Dev — Branch Prediction & Inbox",
   "version": "1.0.0",
-  "description": "Speculative branch prediction for coding agents powered by the Gemini Decisions API (gemini-decision-1). Harvests deferred intent and repo TODOs, scores adoptability with zero output tokens, defaults to Propose-only with an Auto-budget toggle, builds in isolated git worktrees, and silently flushes failing or oversized diffs.",
+  "description": "Speculative branch prediction for coding agents powered by the Gemini Decisions API (gemini-decision-2). Harvests deferred intent and repo TODOs, scores adoptability with zero output tokens, defaults to Propose-only with an Auto-budget toggle, builds in isolated git worktrees, and silently flushes failing or oversized diffs.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Jason Davenport",

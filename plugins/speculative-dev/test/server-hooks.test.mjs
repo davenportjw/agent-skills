@@ -894,7 +894,7 @@ test('CLI auth status/set/clear works safely via piped stdin and shimmed keychai
     assert.equal(parsedStatus.configured, false);
     assert.equal(parsedStatus.source, 'none');
     assert.equal(parsedStatus.keychainService, 'gemini-api');
-    assert.equal(parsedStatus.model, 'gemini-decision-1');
+    assert.equal(parsedStatus.model, 'gemini-decision-2');
     assert.equal(parsedStatus.getKeyUrl, 'https://aistudio.google.com/apikey');
 
     // 3. auth set --verify via piped stdin saves key and runs 1-question verification without echoing secret
@@ -916,7 +916,7 @@ test('CLI auth status/set/clear works safely via piped stdin and shimmed keychai
             status: 200,
             text: async () =>
               JSON.stringify({
-                model: 'gemini-decision-1',
+                model: 'gemini-decision-2',
                 answers: { worth_speculating: { type: 'noul', noul: 0.84 } },
               }),
           };
@@ -954,7 +954,7 @@ test('CLI auth status/set/clear works safely via piped stdin and shimmed keychai
             text: async () =>
               JSON.stringify(
                 sentKeyA === secret
-                  ? { model: 'gemini-decision-1', answers: { worth_speculating: { type: 'noul', noul: 0.9 } } }
+                  ? { model: 'gemini-decision-2', answers: { worth_speculating: { type: 'noul', noul: 0.9 } } }
                   : { error: { message: 'bad key' } },
               ),
           };
@@ -1018,7 +1018,7 @@ test('CLI auth status/set/clear works safely via piped stdin and shimmed keychai
             status: 200,
             text: async () =>
               JSON.stringify({
-                model: 'gemini-decision-1',
+                model: 'gemini-decision-2',
                 answers: { worth_speculating: { type: 'noul', noul: 0.88 } },
               }),
           };
@@ -1522,7 +1522,7 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
     }
     decisionsCalls += 1;
     const payload = {
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       answers: {
         worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
         execution_lane: {
@@ -1817,7 +1817,7 @@ test('Ambient daemon queues a new conversation stop arriving mid-scan when coold
       await new Promise((r) => { releaseFirst = r; });
     }
     const payload = {
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       answers: {
         worth_speculating: { type: 'noul', noul: 0.86, confidence: 0.86 },
         execution_lane: {
@@ -1950,7 +1950,7 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     decisionEntered();
     await new Promise((r) => { releaseSlowDecision = r; });
     const payload = {
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       answers: {
         worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
         execution_lane: {
@@ -2244,7 +2244,7 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       fetchImpl: async () => {
         scan2Calls += 1;
         const payload = {
-          model: 'gemini-decision-1',
+          model: 'gemini-decision-2',
           answers: {
             worth_speculating: { type: 'noul', noul: 0.81, confidence: 0.81 },
             execution_lane: {
@@ -4094,7 +4094,7 @@ test('Ambient daemon removes force:true mid-scan cooldown bypass for both active
       await new Promise((r) => { gateResolve = r; });
     }
     const payload = {
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       answers: {
         worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
         execution_lane: {

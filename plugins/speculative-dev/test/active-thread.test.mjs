@@ -67,7 +67,7 @@ function makeDecisionsFetch(pAdopt = 0.92, lane = 'auto_build', reviewTax = 0.35
   const fetchImpl = async () => {
     calls += 1;
     const payload = {
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       answers: {
         worth_speculating: { type: 'noul', noul: pAdopt, confidence: pAdopt },
         execution_lane: {

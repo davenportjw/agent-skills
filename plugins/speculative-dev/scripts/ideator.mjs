@@ -12,7 +12,7 @@
  *   3. Past adopt/discard calibration history (avoiding already-rejected noise)
  *
  * Every synthesized idea is grounded to a real repository from the snapshot and
- * still passed through `gemini-decision-1` (`decisions-client.mjs`, the only
+ * still passed through `gemini-decision-2` (`decisions-client.mjs`, the only
  * module using the Gemini API key) for calibrated P(adopt) / review-tax gating
  * before entering the inbox.
  */
@@ -285,7 +285,7 @@ export function resolveAgyBinary(ideatorConfig = {}, env = process.env, options 
 }
 
 export function formatUnconfiguredAgyError() {
-  return 'Antigravity CLI (agy) not found. Install and sign in to Antigravity CLI (agy), or set SPECULATIVE_DEV_AGY_BIN, to run ideation, taste distillation, backlog sync, and validity checks (Gemini API key is only used for gemini-decision-1 scoring).';
+  return 'Antigravity CLI (agy) not found. Install and sign in to Antigravity CLI (agy), or set SPECULATIVE_DEV_AGY_BIN, to run ideation, taste distillation, backlog sync, and validity checks (Gemini API key is only used for gemini-decision-2 scoring).';
 }
 
 export function buildAgyChildEnv(env = process.env) {
