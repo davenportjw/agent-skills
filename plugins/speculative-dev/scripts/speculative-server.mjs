@@ -40,7 +40,9 @@ import {
   normalizePreferences,
   readJsonSafe,
   readState,
+  releaseSpawnInflight,
   todayKey,
+  tryClaimSpawnInflight,
 } from './ledger.mjs';
 import {
   addBacklogItem,
@@ -293,6 +295,7 @@ export function createSpeculativeServer(options = {}) {
   let pendingValidityTrigger = null;
   let brainBaselineInitialized = false;
   let lastGlobalAmbientMs = 0;
+  let lastReadyBranchAuditMs = 0;
   let lastValidityMs = 0;
   let lastValidityFailedAtMs = 0;
   let lastValidityFailedStateMtimeMs = 0;
@@ -521,7 +524,11 @@ export function createSpeculativeServer(options = {}) {
     }
   }
 
-  async function executeAmbientScan({ reason = 'ambient', workspaceRoot = '', conversationId = '' } = {}) {
+  async function executeAmbientScan({
+    reason = 'ambient',
+    workspaceRoot = '',
+    conversationId = '',
+  } = {}) {
     if (closed || ambientInFlight) return null;
     ambientInFlight = true;
     ambientState.scanning = true;
@@ -529,6 +536,8 @@ export function createSpeculativeServer(options = {}) {
     const scanKey = `ambient-${++nextScanSeq}`;
     const nowMs = Date.now();
     lastGlobalAmbientMs = nowMs;
+    const inflightTtlMs = 180_000;
+    const claimedGlobalInflight = tryClaimSpawnInflight(statePath, 'scan:global', nowMs, inflightTtlMs);
     const safeWs = resolveSafeOptionalWorkspace(workspaceRoot);
     if (safeWs) lastAmbientRunByKey.set(safeWs, nowMs);
     if (conversationId) lastAmbientRunByConv.set(conversationId, nowMs);
@@ -572,6 +581,9 @@ export function createSpeculativeServer(options = {}) {
       log(`[speculative-dev] ambient scan (${reason}) failed: ${err?.message || err}`);
       return null;
     } finally {
+      if (claimedGlobalInflight) {
+        releaseSpawnInflight(statePath, 'scan:global', nowMs, inflightTtlMs);
+      }
       setScanInFlightTokens(scanKey, 0);
       ambientInFlight = false;
       ambientState.scanning = activeOpKeys.size > 0 || activeScanTokens.size > 0;
@@ -763,25 +775,26 @@ export function createSpeculativeServer(options = {}) {
     const budget = getBudgetSnapshot(state, config);
     if (budget.decisionCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;
 
+    const nowMs = Date.now();
+    const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15) * 60_000);
+
     if (ambientInFlight) {
-      const convPrevMs = conversationId ? lastAmbientRunByConv.get(conversationId) || 0 : 0;
-      if (
-        force ||
-        ((reason === 'stop_hook' || reason === 'active_conversation') &&
-          conversationId &&
-          convPrevMs === 0)
-      ) {
+      if (force) {
         pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force: true };
         return true;
       }
-      if (reason === 'brain_watcher') {
-        pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force: false };
+      if (
+        cooldownMs <= 0 &&
+        (reason === 'brain_watcher' || reason === 'stop_hook' || reason === 'active_conversation')
+      ) {
+        if (!pendingAmbientTrigger?.force) {
+          pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force: false };
+        }
         return true;
       }
+      return false;
     }
 
-    const nowMs = Date.now();
-    const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15) * 60_000);
     if (!force && cooldownMs > 0) {
       const lastScanMs = state.lastScanAt ? Date.parse(state.lastScanAt) : 0;
       const globalLastMs = Math.max(
@@ -808,15 +821,12 @@ export function createSpeculativeServer(options = {}) {
       }
     }
 
-    if (ambientInFlight) {
-      pendingAmbientTrigger = { reason, workspaceRoot, conversationId, force };
-      return true;
-    }
-
     clearTimeout(ambientLaunchTimer);
     ambientLaunchTimer = setTimeout(() => {
       ambientLaunchTimer = null;
-      if (!closed) void executeAmbientScan({ reason, workspaceRoot, conversationId });
+      if (!closed) {
+        void executeAmbientScan({ reason, workspaceRoot, conversationId });
+      }
     }, 60);
     ambientLaunchTimer.unref?.();
     return true;
@@ -911,7 +921,10 @@ export function createSpeculativeServer(options = {}) {
   async function pollBuildsOnce(pollOpts = {}) {
     if (closed || buildPollInFlight) return null;
     const pollNow = pollOpts?.now instanceof Date ? pollOpts.now : undefined;
-    const state = readState(statePath, pollNow || new Date());
+    const effectiveNow = pollNow || new Date();
+    const effectiveNowMs = effectiveNow.getTime();
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    const state = readState(statePath, effectiveNow);
     const userRaw = readJsonSafe(userConfigPath);
     const effectiveMode =
       userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')
@@ -926,7 +939,30 @@ export function createSpeculativeServer(options = {}) {
           p.gate?.heldByActiveThread === true &&
           !p.gate?.threadContinued),
     );
-    if (!hasRelevant) return null;
+    const ttlHours = Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
+    const ttlMs = ttlHours * 3600_000;
+    const hasExpiredTtl =
+      ttlMs > 0 &&
+      state.proposals.some((p) => {
+        if (!p || (p.status !== 'proposed' && p.status !== 'stale') || p.pinned) return false;
+        const anchorMs = Date.parse(
+          (p.status === 'stale' ? p.staleAt : '') || p.restoredAt || p.proposedAt || p.createdAt || p.updatedAt || '',
+        );
+        return Number.isFinite(anchorMs) && effectiveNowMs - anchorMs > ttlMs;
+      });
+    const shouldAuditReadyBranches =
+      Boolean(pollNow) ||
+      lastReadyBranchAuditMs === 0 ||
+      effectiveNowMs - lastReadyBranchAuditMs >= 60_000;
+    const hasAuditableReadyBranch =
+      shouldAuditReadyBranches &&
+      state.proposals.some(
+        (p) => p && p.status === 'ready_branch' && p.build?.branch && (p.build?.repoRoot || p.repoPath),
+      );
+    if (!hasRelevant && !hasExpiredTtl && !hasAuditableReadyBranch) return null;
+    if (hasAuditableReadyBranch) {
+      lastReadyBranchAuditMs = effectiveNowMs;
+    }
     buildPollInFlight = true;
     try {
       const res = await pollActiveBuildsAndDrain({
@@ -938,7 +974,7 @@ export function createSpeculativeServer(options = {}) {
       });
       if (res.changed && !closed) {
         log(
-          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length} dropped=${res.droppedCount || 0} promoted=${res.promoted?.length || 0}`,
+          `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length} dropped=${res.droppedCount || 0} promoted=${res.promoted?.length || 0} prunedReady=${res.prunedReadyCount || 0} expired=${res.expiredCount || 0}`,
         );
         broadcast(res.view);
       }

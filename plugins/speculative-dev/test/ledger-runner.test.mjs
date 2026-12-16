@@ -10,6 +10,7 @@ import {
   archiveDeletedBranchProposals,
   buildFeedbackSummary,
   buildViewPayload,
+  clearProposalsInState,
   emptyState,
   evaluateBacklogGraph,
   expireStaleProposals,
@@ -40,6 +41,7 @@ import {
   pinProposal,
   pollActiveBuildsAndDrain,
   promoteQueuedBuild,
+  pruneOrphanedReadyBranches,
   rateProposal,
   refreshTasteMemory,
   registerBacklogRepo,
@@ -2696,5 +2698,242 @@ test('Test-runner and verification subprocess guards block ambient Antigravity C
     await new Promise((r) => spyServer.close(r));
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('pruneOrphanedReadyBranches expires deleted ready branches safely, settles ratings, and sessionsTracked filters self/stale sessions without monotonic inflation', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-sessions-brain-'));
+  try {
+    const t0 = new Date('2026-12-15T18:00:00.000Z');
+
+    // Create a merged branch commit, merge it into main, and delete the branch (simulating manual merge + cleanup)
+    execFileSync('git', ['checkout', '-b', 'spec/already-merged-branch'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'merged.mjs'), 'export const merged = true;\n');
+    execFileSync('git', ['add', 'merged.mjs'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add merged feature'], { cwd: repo, stdio: 'ignore' });
+    const mergedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    execFileSync('git', ['checkout', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['merge', '--no-ff', '-m', 'merge spec branch', 'spec/already-merged-branch'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['branch', '-d', 'spec/already-merged-branch'], { cwd: repo, stdio: 'ignore' });
+
+    // Create a still-live ready branch
+    execFileSync('git', ['branch', 'spec/still-live-branch'], { cwd: repo, stdio: 'ignore' });
+
+    const st = emptyState(t0);
+    st.proposals = [
+      {
+        id: 'spec_orphan_unmerged',
+        fingerprint: 'fp_orphan_unmerged',
+        title: 'Deleted unmerged ready branch',
+        repoName: 'test-repo',
+        repoPath: repo,
+        status: 'ready_branch',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+        build: {
+          repoRoot: repo,
+          branch: 'spec/deleted-unmerged-branch',
+          worktreePath: path.join(repo, '.worktrees', 'spec-deleted-unmerged-branch'),
+        },
+      },
+      {
+        id: 'spec_orphan_merged',
+        fingerprint: 'fp_orphan_merged',
+        title: 'Manually merged & removed ready branch',
+        repoName: 'test-repo',
+        repoPath: repo,
+        status: 'ready_branch',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+        build: {
+          repoRoot: repo,
+          branch: 'spec/already-merged-branch',
+          worktreePath: path.join(repo, '.worktrees', 'spec-already-merged-branch'),
+          mergeReadiness: { headCommit: mergedSha },
+        },
+      },
+      {
+        id: 'spec_live_branch',
+        fingerprint: 'fp_live_branch',
+        title: 'Live ready branch that still exists',
+        repoName: 'test-repo',
+        repoPath: repo,
+        status: 'ready_branch',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+        build: {
+          repoRoot: repo,
+          branch: 'spec/still-live-branch',
+          worktreePath: path.join(repo, '.worktrees', 'spec-still-live-branch'),
+        },
+      },
+      {
+        id: 'spec_unmounted_repo',
+        fingerprint: 'fp_unmounted_repo',
+        title: 'Ready branch in unmounted repo must fail safe',
+        repoName: 'unmounted',
+        repoPath: '/nonexistent/speculative-unmounted-repo',
+        status: 'ready_branch',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+        build: {
+          repoRoot: '/nonexistent/speculative-unmounted-repo',
+          branch: 'spec/missing-drive-branch',
+          worktreePath: '/nonexistent/speculative-unmounted-repo/.worktrees/spec-missing-drive-branch',
+        },
+      },
+      {
+        id: 'spec_no_branch_meta',
+        fingerprint: 'fp_no_branch_meta',
+        title: 'Synthetic ready branch without build.branch stays intact',
+        repoName: 'test-repo',
+        repoPath: repo,
+        status: 'ready_branch',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+      },
+      {
+        id: 'spec_terminal_old',
+        fingerprint: 'fp_terminal_old',
+        title: 'Already expired proposal with old linked session',
+        repoName: 'test-repo',
+        repoPath: repo,
+        status: 'expired',
+        linkedSessionIds: ['oldterm1', 'oldterm2', 'oldterm3'],
+      },
+    ];
+    st.ratings = [
+      { id: 'spec_orphan_unmerged', title: 'Deleted unmerged ready branch', rating: 'up', settled: false },
+    ];
+    st.stats.thumbsUp = 1;
+    st.stats.unsettledThumbsUp = 1;
+    st.lastScanSessionsCount = 57;
+    st.sessions = [
+      {
+        conversationId: 'sess-self-leak-1111',
+        lastUserInput: 'Speculative task: Epic tournament [Variant A]\n\nWorktree path: /tmp/repo/.worktrees/spec-a',
+        label: 'Speculative task: Epic tournament [Variant A] Worktree…',
+        status: 'idle',
+        lastActivityAt: t0.toISOString(),
+        observedAt: t0.toISOString(),
+      },
+      {
+        conversationId: 'sess-stale-old-2222',
+        lastUserInput: 'Very old session from 10 days ago',
+        label: 'Very old session',
+        status: 'idle',
+        lastActivityAt: new Date(t0.getTime() - 240 * 3600_000).toISOString(),
+        observedAt: new Date(t0.getTime() - 240 * 3600_000).toISOString(),
+      },
+      {
+        conversationId: 'sess-fresh-3333',
+        lastUserInput: 'Current active session',
+        label: 'Current active session',
+        status: 'active',
+        lastActivityAt: t0.toISOString(),
+        observedAt: t0.toISOString(),
+      },
+    ];
+    writeState(st, cfg.statePath);
+
+    // 1. readState strips persisted SELF_SESSION_RE entries automatically; recordSessionObservation rejects new ones
+    const loaded = readState(cfg.statePath, t0);
+    assert.equal(loaded.sessions.some((s) => s.conversationId === 'sess-self-leak-1111'), false);
+    const afterSelfObs = recordSessionObservation(
+      loaded,
+      {
+        conversationId: 'sess-self-new-4444',
+        lastUserInput: 'Speculative task: Another build\n\nWorktree path: /tmp/repo/.worktrees/spec-b',
+        status: 'active',
+      },
+      t0,
+    );
+    assert.equal(afterSelfObs.sessions.some((s) => s.conversationId === 'sess-self-new-4444'), false);
+
+    // 1b. EVEN BEFORE a new scan or clear, buildViewPayload must not let stale lastScanSessionsCount (57) inflate sessionsTracked
+    const viewBeforeScan = buildViewPayload(loaded, loadConfig(cfg), {}, { now: t0 });
+    assert.equal(
+      viewBeforeScan.sessionsTracked,
+      1,
+      'buildViewPayload must ignore inflated stale lastScanSessionsCount when live recent sessions exist',
+    );
+
+    // 2. pruneOrphanedReadyBranches credits manually merged branch as adopted, expires unmerged deleted branch, & settles ratings
+    const pruned = pruneOrphanedReadyBranches(loaded, { now: t0 });
+    assert.equal(pruned.prunedCount, 2);
+    assert.equal(pruned.adoptedCount, 1);
+    assert.equal(pruned.expiredCount, 1);
+    assert.deepEqual(pruned.adoptedIds, ['spec_orphan_merged']);
+    assert.deepEqual(pruned.expiredIds, ['spec_orphan_unmerged']);
+    const pUnmerged = pruned.state.proposals.find((p) => p.id === 'spec_orphan_unmerged');
+    const pMerged = pruned.state.proposals.find((p) => p.id === 'spec_orphan_merged');
+    assert.equal(pUnmerged.status, 'expired');
+    assert.match(pUnmerged.expiredReason, /no longer exist/i);
+    assert.equal(pMerged.status, 'adopted');
+    assert.match(pMerged.resolutionReason, /already merged/i);
+    assert.ok(
+      pruned.state.history.some((h) => h.id === 'spec_orphan_merged' && h.outcome === 'adopted'),
+      'Manually merged ready branch must record an adopted history entry for calibration',
+    );
+    assert.equal(pruned.state.proposals.find((p) => p.id === 'spec_live_branch').status, 'ready_branch');
+    assert.equal(pruned.state.proposals.find((p) => p.id === 'spec_unmounted_repo').status, 'ready_branch');
+    assert.equal(pruned.state.proposals.find((p) => p.id === 'spec_no_branch_meta').status, 'ready_branch');
+    assert.equal(pruned.state.stats.adopted, 1, 'Merged ready branch must earn adoption calibration credit');
+    assert.equal(pruned.state.stats.discarded, 0, 'Orphan pruning must not skew calibration discarded count');
+    assert.equal(pruned.state.stats.expired, 1);
+    assert.equal(pruned.state.stats.unsettledThumbsUp, 0, 'Orphan pruning must settle unsettled ratings');
+
+    // 3. clearProposalsInState resets lastScanSessionsCount, and buildViewPayload ignores stale (>72h) sessions & terminal proposals
+    const cleared = clearProposalsInState(pruned.state, { now: t0 });
+    assert.equal(cleared.state.lastScanSessionsCount, 0);
+    const viewCleared = buildViewPayload(cleared.state, loadConfig(cfg), {}, { now: t0 });
+    assert.equal(viewCleared.sessionsTracked, 1, 'Only the 1 fresh non-self session should count in sessionsTracked');
+
+    // 4. Real scan updates lastScanSessionsCount to actual scanned count (not monotonic high-water mark 57)
+    const txPath = path.join(brainDir, 'sess-real-scan-5555', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(txPath), { recursive: true });
+    fs.writeFileSync(
+      txPath,
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: 'Next we should add schema tests.',
+        created_at: t0.toISOString(),
+      }) + '\n',
+    );
+    const scanRes = await runSpeculativeScan({
+      ...cfg,
+      brainDir,
+      ideator: false,
+      backlog: false,
+      now: t0,
+      env: { GEMINI_API_KEY: 'scan-count-key' },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: 'gemini-decision-1',
+          answers: {
+            worth_speculating: { type: 'noul', noul: 0.7, confidence: 0.7 },
+            execution_lane: { type: 'choice', choice: 'propose_only', confidence: 0.7, probabilities: { auto_build: 0.2, propose_only: 0.7, skip: 0.1 } },
+            review_tax: { type: 'score', score: 1.0, confidence: 0.7 },
+          },
+          usage: { total_input_tokens: 50, total_output_tokens: 0 },
+        }),
+      }),
+    });
+    assert.ok(
+      scanRes.state.lastScanSessionsCount <= 2,
+      `lastScanSessionsCount must drop from stale high-water mark 57, got ${scanRes.state.lastScanSessionsCount}`,
+    );
+    assert.ok(
+      scanRes.view.sessionsTracked <= 2,
+      `sessionsTracked must reflect actual recent sessions (<=2), got ${scanRes.view.sessionsTracked}`,
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
   }
 });

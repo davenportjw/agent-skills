@@ -165,6 +165,10 @@ const SLASH_ONLY_RE = /^\/[a-z0-9:_-]+(?:\s+[a-z0-9:_-]{1,20})?$/i;
 const SELF_SESSION_RE =
   /^\s*(?:#\s*ROLE BANNER|\[speculative-dev:internal-llm\]|You are the \*\*INDEPENDENT OPPOSITE-FAMILY CONTEXT-ZERO VERIFIER\*\*|Speculative task:[\s\S]{0,400}Worktree path:)/i;
 
+export function isSelfSessionText(text) {
+  return SELF_SESSION_RE.test(String(text || ''));
+}
+
 const FILE_REF_RE = /(?:^|[\s(`'"])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
 
 export const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,80}$/;

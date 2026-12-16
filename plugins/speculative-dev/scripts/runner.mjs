@@ -92,6 +92,7 @@ import {
   normalizePreferences,
   normalizeTasteMemory,
   normalizeTokenLimitOverflow,
+  pruneOrphanedReadyBranchesInState,
   rateProposalInState,
   readJsonSafe,
   readState,
@@ -1092,6 +1093,90 @@ function branchExists(repoRoot, branch) {
     stdio: 'ignore',
   });
   return res.status === 0;
+}
+
+function isAccessibleGitRepo(repoRoot) {
+  if (!repoRoot || typeof repoRoot !== 'string' || !fs.existsSync(repoRoot)) return false;
+  const res = spawnSync('git', ['rev-parse', '--git-dir'], {
+    cwd: repoRoot,
+    stdio: 'ignore',
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  return res.status === 0;
+}
+
+function isCommitMergedIntoTarget(repoRoot, sha, baseBranch = '') {
+  const cleanSha = String(sha || '').trim();
+  if (!repoRoot || !cleanSha || !/^[0-9a-f]{7,40}$/i.test(cleanSha)) {
+    return { merged: false, targetLabel: '' };
+  }
+  const baseRefName = String(baseBranch || '').trim().replace(/^refs\/heads\//, '');
+  const targets = [];
+  if (baseRefName && branchExists(repoRoot, baseRefName)) {
+    targets.push({ ref: `refs/heads/${baseRefName}`, label: baseRefName });
+  }
+  targets.push({ ref: 'HEAD', label: baseRefName || 'current branch' });
+  for (const target of targets) {
+    const res = spawnSync('git', ['merge-base', '--is-ancestor', cleanSha, target.ref], {
+      cwd: repoRoot,
+      stdio: 'ignore',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    if (res.status === 0) {
+      return { merged: true, targetLabel: target.label };
+    }
+  }
+  return { merged: false, targetLabel: '' };
+}
+
+/**
+ * Detects `ready_branch` proposals whose local git branch AND worktree directory
+ * are both gone from an accessible repository. When the branch commit is already
+ * merged into its base branch or HEAD, credits it as `adopted`; otherwise expires it.
+ * Never touches proposals lacking `build.branch` or whose repository root is inaccessible.
+ */
+export function pruneOrphanedReadyBranches(state, options = {}) {
+  const proposals = Array.isArray(state?.proposals) ? state.proposals : [];
+  const repoAccessibleCache = new Map();
+  const orphanedEntries = [];
+  for (const p of proposals) {
+    if (!p || p.status !== 'ready_branch') continue;
+    const branch = typeof p.build?.branch === 'string' ? p.build.branch.trim() : '';
+    if (!branch) continue;
+    const repoRoot = String(p.build?.repoRoot || p.repoPath || '').trim();
+    if (!repoRoot) continue;
+    const resolvedRepo = path.resolve(repoRoot);
+    if (!repoAccessibleCache.has(resolvedRepo)) {
+      repoAccessibleCache.set(resolvedRepo, isAccessibleGitRepo(resolvedRepo));
+    }
+    if (!repoAccessibleCache.get(resolvedRepo)) continue;
+    const hasBranch = branchExists(resolvedRepo, branch);
+    const worktreePath =
+      typeof p.build?.worktreePath === 'string' ? p.build.worktreePath.trim() : '';
+    const hasWorktree = Boolean(worktreePath && fs.existsSync(worktreePath));
+    if (hasBranch || hasWorktree) continue;
+    const headSha = p.build?.mergeReadiness?.headCommit || p.build?.headCommit || '';
+    const mergeInfo = isCommitMergedIntoTarget(resolvedRepo, headSha, p.build?.baseBranch || '');
+    orphanedEntries.push({
+      id: p.id,
+      outcome: mergeInfo.merged ? 'adopted' : 'expired',
+      reason: mergeInfo.merged
+        ? `Ready branch "${branch}" was already merged into ${mergeInfo.targetLabel} and removed locally.`
+        : `Ready branch "${branch}" and its worktree no longer exist in repository.`,
+    });
+  }
+  if (orphanedEntries.length === 0) {
+    return {
+      state,
+      prunedIds: [],
+      prunedCount: 0,
+      adoptedIds: [],
+      adoptedCount: 0,
+      expiredIds: [],
+      expiredCount: 0,
+    };
+  }
+  return pruneOrphanedReadyBranchesInState(state, orphanedEntries, { now: options.now });
 }
 
 /**
@@ -4880,6 +4965,38 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     }
   }
 
+  // 4. Maintain inbox hygiene even when daily token budget pauses ambient scans:
+  //    prune orphaned `ready_branch` entries whose branch + worktree are gone, and
+  //    expire unpinned `proposed`/`stale` items past `proposalTtlHours`.
+  let prunedReadyCount = 0;
+  let expiredCount = 0;
+  await withStateMutationLock(statePath, () => {
+    const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    let curState = latest.state;
+    let hygieneChanged = false;
+    if (options.checkDeletedBranches !== false) {
+      const orphanRes = pruneOrphanedReadyBranches(curState, { now });
+      if (orphanRes.prunedCount > 0) {
+        curState = orphanRes.state;
+        prunedReadyCount = orphanRes.prunedCount;
+        hygieneChanged = true;
+      }
+    }
+    const ttlRes = expireStaleProposals(curState, {
+      ttlHours: latest.config.harvester?.proposalTtlHours ?? 48,
+      now,
+    });
+    if (ttlRes.expiredCount > 0) {
+      curState = ttlRes.state;
+      expiredCount = ttlRes.expiredCount;
+      hygieneChanged = true;
+    }
+    if (hygieneChanged) {
+      writeState(curState, statePath);
+      changed = true;
+    }
+  });
+
   const final = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
   return {
     ok: true,
@@ -4888,6 +5005,8 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     drained,
     droppedCount: droppedAutoCount,
     promoted,
+    prunedReadyCount,
+    expiredCount,
     changed,
     state: final.state,
     config: final.config,
@@ -5356,6 +5475,16 @@ export function discardProposal(proposalId, options = {}) {
     };
   }
 
+  // Persist terminal `discarded` status BEFORE removing the worktree/branch so a concurrent
+  // background orphan-prune poll can never observe a half-removed `ready_branch` and mark it expired.
+  const synced = syncBuildTranscriptTokens(state, proposalId, options);
+  const { state: nextState, proposal } = resolveProposalOutcome(synced.state, proposalId, 'discarded', {
+    reason: options.reason || '',
+    tokensUsed: options.tokensUsed,
+    now: options.now,
+  });
+  const saved = writeState(nextState, statePath);
+
   let cleanedWorktree = false;
   if (existing.build?.worktreePath && isSpeculativeWorktreePath(existing.build.worktreePath)) {
     const res = removeSpeculativeWorktree(
@@ -5365,13 +5494,6 @@ export function discardProposal(proposalId, options = {}) {
     );
     cleanedWorktree = res.removed;
   }
-
-  const synced = syncBuildTranscriptTokens(state, proposalId, options);
-  const { state: nextState, proposal } = resolveProposalOutcome(synced.state, proposalId, 'discarded', {
-    reason: options.reason || '',
-    tokensUsed: options.tokensUsed,
-  });
-  const saved = writeState(nextState, statePath);
   return {
     ok: true,
     proposal,
@@ -5728,7 +5850,18 @@ export async function runSpeculativeScan(options = {}) {
   let builtSnapshot = null;
   let discoveredTranscripts = null;
   const liveBranchesByRepo = new Map();
-  const scannedSessionIds = new Set(state.sessions.map((s) => s.conversationId).filter(Boolean));
+  const scanLookbackMs = Math.max(1, Number(config.harvester?.lookbackHours ?? 72)) * 3600_000;
+  const scanNowMs = now.getTime();
+  const scannedSessionIds = new Set(
+    state.sessions
+      .filter((s) => {
+        if (!s?.conversationId) return false;
+        const ts = Date.parse(s.lastActivityAt || s.observedAt || s.startedAt || '');
+        if (!Number.isFinite(ts)) return true;
+        return scanNowMs - ts <= scanLookbackMs;
+      })
+      .map((s) => s.conversationId),
+  );
   const observedSessionsToPersist = new Map();
   const trackObservedSession = (sess) => {
     if (!sess || !sess.conversationId || String(sess.conversationId).trim().length < 12) return;
@@ -6432,11 +6565,9 @@ export async function runSpeculativeScan(options = {}) {
     lastIdeatorContextHash: nextIdeatorContextHash,
     lastIdeatorStatus: nextIdeatorStatus,
     lastIdeatorError: nextIdeatorError,
-    lastScanSessionsCount: Math.max(
-      Number(latest.state.lastScanSessionsCount || 0),
-      scannedSessionIds.size,
-      latest.state.sessions.length,
-    ),
+    lastScanSessionsCount: Array.isArray(options.candidates)
+      ? Number(latest.state.lastScanSessionsCount || 0)
+      : scannedSessionIds.size,
   };
   for (const obs of observedSessionsToPersist.values()) {
     mergedState = recordSessionObservation(mergedState, { ...obs, metadataOnly: true }, now);
@@ -6557,6 +6688,10 @@ export async function runSpeculativeScan(options = {}) {
       { now, extraEntries: staleEntries },
     );
     state = staleRes.state;
+    if (options.checkDeletedBranches !== false) {
+      const orphanReadyRes = pruneOrphanedReadyBranches(state, { now });
+      state = orphanReadyRes.state;
+    }
     const ttlRes = expireStaleProposals(state, {
       ttlHours: latest.config.harvester?.proposalTtlHours ?? 48,
       now,
@@ -7119,9 +7254,13 @@ async function runValidityCheckInner(options = {}) {
   if (checkedProposals === 0 && checkedBacklogItems === 0) {
     const saved = await withStateMutationLock(statePath, () => {
       const latest = loadSyncedStateAndConfig({ ...options, now });
+      let next = latest.state;
+      if (options.checkDeletedBranches !== false) {
+        next = pruneOrphanedReadyBranches(next, { now }).state;
+      }
       return writeState(
         {
-          ...latest.state,
+          ...next,
           lastValidityCheckAt: nowIso,
           lastValidityCheckStatus: 'idle',
           lastValidityCheckError: '',
@@ -7437,6 +7576,10 @@ async function runValidityCheckInner(options = {}) {
           .update(postHashParts.join('\n'))
           .digest('hex');
       }
+    }
+
+    if (options.checkDeletedBranches !== false) {
+      merged = pruneOrphanedReadyBranches(merged, { now }).state;
     }
 
     const saved = writeState(merged, statePath);

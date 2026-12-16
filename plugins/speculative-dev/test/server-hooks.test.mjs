@@ -1685,11 +1685,12 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
     assert.equal(offlineSubStop.spawnedScan, false, 'Subfolder must normalize to repoA git root cooldown');
     assert.equal(scanSpawns().length, 0);
 
-    // 2. Per-workspace cooldown: fallback Stop hook for repo B is NOT blocked by repo A's scan
-    const stopB = await handleHookEvent(
+    // 2. Global cooldown: offline fallback Stop hook for repo B obeys global lastScanAt inside 15m,
+    //    then spawns cleanly once cooldown elapses (preventing cross-repo scan bursts).
+    const stopBInCooldown = await handleHookEvent(
       'stop',
       JSON.stringify({
-        conversationId: 'conv-repo-b',
+        conversationId: 'conv-repo-b-cool',
         lastUserInput: 'Ship the parser cleanup next',
         workspacePaths: [repoB],
       }),
@@ -1703,7 +1704,28 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
         },
       },
     );
-    assert.equal(stopB.spawnedScan, true, 'Repo B must not be blocked by Repo A cooldown');
+    assert.equal(stopBInCooldown.spawnedScan, false, 'Repo B offline Stop hook must obey global scanCooldownMinutes');
+    assert.equal(scanSpawns().length, 0);
+
+    const stopB = await handleHookEvent(
+      'stop',
+      JSON.stringify({
+        conversationId: 'conv-repo-b',
+        lastUserInput: 'Ship the parser cleanup next',
+        workspacePaths: [repoB],
+      }),
+      {
+        ...paths,
+        notify: false,
+        now: new Date(Date.now() + 20 * 60_000),
+        env: { GEMINI_API_KEY: 'ambient-test-key' },
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(stopB.spawnedScan, true, 'Repo B offline Stop hook should spawn once global cooldown elapses');
     assert.equal(scanSpawns().length, 1);
 
     // 3. Brain watcher ignores subagent-only transcripts, then picks up a brand-new user transcript
@@ -1764,8 +1786,12 @@ test('Ambient daemon listener handles Stop hook notify, brain watcher ticks, and
   }
 });
 
-test('Ambient daemon queues a new conversation stop arriving mid-scan instead of dropping it behind minGap', async () => {
+test('Ambient daemon queues a new conversation stop arriving mid-scan when cooldown is disabled (0m)', async () => {
   const paths = makeTempPaths();
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({ harvester: { scanCooldownMinutes: 0 } }),
+  );
   const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-midscan-brain-'));
   const tx1 = path.join(brainDir, 'conv-first', '.system_generated', 'logs', 'transcript.jsonl');
   const tx2 = path.join(brainDir, 'conv-second', '.system_generated', 'logs', 'transcript.jsonl');
@@ -4041,5 +4067,267 @@ test('PreInvocation and Stop hooks skip Keychain reads during cooldown and debou
     }
   } finally {
     fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('Ambient daemon removes force:true mid-scan cooldown bypass for both active_conversation and stop_hook', async () => {
+  const paths = makeTempPaths();
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-burst-brain-'));
+  const writeTx = (convId, text) => {
+    const txPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(txPath), { recursive: true });
+    fs.writeFileSync(
+      txPath,
+      JSON.stringify({ type: 'USER_INPUT', content: text, created_at: new Date().toISOString() }) + '\n',
+    );
+  };
+  writeTx('conv-act-1', 'Next we should add retry backoff to sync.');
+
+  let gateResolve = null;
+  let enteredFirst = null;
+  const firstEnteredPromise = new Promise((r) => { enteredFirst = r; });
+  let decisionCalls = 0;
+  const slowDecisions = async () => {
+    decisionCalls += 1;
+    if (decisionCalls === 1) {
+      enteredFirst();
+      await new Promise((r) => { gateResolve = r; });
+    }
+    const payload = {
+      model: 'gemini-decision-1',
+      answers: {
+        worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
+        execution_lane: {
+          type: 'choice',
+          choice: 'propose_only',
+          confidence: 0.75,
+          probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+        },
+        review_tax: { type: 'score', score: 0.8, confidence: 0.8 },
+      },
+      usage: { total_input_tokens: 60, total_output_tokens: 0 },
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+  };
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    brainDir,
+    ambient: true,
+    ambientPollIntervalMs: 60_000,
+    ambientStartupDelayMs: 60_000,
+    ambientSettleMs: 0,
+    env: { GEMINI_API_KEY: 'burst-test-key' },
+    fetchImpl: slowDecisions,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // 1. Trigger active_conversation scan #1 and hold mid-flight (default 15m cooldown)
+    assert.equal(srv.triggerAmbientScan({ reason: 'active_conversation', conversationId: 'conv-act-1' }), true);
+    await firstEnteredPromise;
+
+    // 2. Parallel active_conversation AND brand-new stop_hook arriving mid-scan MUST NOT bypass 15m cooldown
+    for (const [ev, cid] of [
+      ['pre-invocation', 'conv-act-2'],
+      ['pre-invocation', 'conv-act-3'],
+      ['stop', 'conv-stop-mid-1'],
+      ['stop', 'conv-stop-mid-2'],
+    ]) {
+      writeTx(cid, `Next we should add unit tests for ${cid}.`);
+      const res = await fetch(`${baseUrl}/api/notify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: ev, conversationId: cid, triggerScan: true }),
+      }).then((r) => r.json());
+      assert.equal(res.scanScheduled, false, `${ev} (${cid}) must not force a mid-scan cooldown bypass`);
+    }
+
+    gateResolve();
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+      const st = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (!st.ambient?.scanning) break;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(decisionCalls, 1, 'Strictly 1 scan should run per 15m cooldown window');
+  } finally {
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Hooks skip spawns when daily budget is exhausted, enforce global active cooldown across repos, and pollBuildsOnce prunes orphaned ready branches past token cap', async () => {
+  const paths = makeTempPaths();
+  const repoA = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-hook-repoA-'));
+  const repoB = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-hook-repoB-'));
+  for (const r of [repoA, repoB]) {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: r, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: r, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: r, stdio: 'ignore' });
+    fs.writeFileSync(path.join(r, 'index.js'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: r, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: r, stdio: 'ignore' });
+  }
+
+  try {
+    const t0 = new Date('2026-12-15T15:00:00.000Z');
+    const st = readState(paths.statePath, t0);
+    st.dailyUsage.tokensUsed = 400_000;
+    st.dailyUsage.ideatorTokensUsed = 340_000;
+    st.dailyUsage.decisionTokensUsed = 60_000;
+    st.lastScanAt = new Date(t0.getTime() - 30 * 60_000).toISOString();
+    st.lastValidityCheckAt = new Date(t0.getTime() - 30 * 60_000).toISOString();
+    st.proposals.push(
+      {
+        id: 'spec_old_ttl',
+        fingerprint: 'fp_old_ttl',
+        title: 'Expired proposal past 48h TTL',
+        repoName: 'repoA',
+        repoPath: repoA,
+        status: 'proposed',
+        proposedAt: new Date(t0.getTime() - 50 * 3600_000).toISOString(),
+        createdAt: new Date(t0.getTime() - 50 * 3600_000).toISOString(),
+        updatedAt: new Date(t0.getTime() - 50 * 3600_000).toISOString(),
+      },
+      {
+        id: 'spec_dead_ready',
+        fingerprint: 'fp_dead_ready',
+        title: 'Orphaned ready branch whose git ref & worktree were removed',
+        repoName: 'repoA',
+        repoPath: repoA,
+        status: 'ready_branch',
+        createdAt: new Date(t0.getTime() - 96 * 3600_000).toISOString(),
+        updatedAt: new Date(t0.getTime() - 96 * 3600_000).toISOString(),
+        build: {
+          repoRoot: repoA,
+          branch: 'spec/deleted-orphan-branch',
+          worktreePath: path.join(repoA, '.worktrees', 'spec-deleted-orphan-branch'),
+        },
+      },
+    );
+    writeState(st, paths.statePath);
+
+    // 1. Exhausted daily token budget blocks both scan & validity spawns AND skips Keychain
+    let kcReads = 0;
+    const spawned = [];
+    for (const ev of ['pre-invocation', 'stop']) {
+      const res = await handleHookEvent(
+        ev,
+        JSON.stringify({ conversationId: `conv-exhausted-${ev}`, workspacePaths: [repoA], lastUserInput: 'keep coding' }),
+        {
+          ...paths,
+          notify: false,
+          now: t0,
+          env: {},
+          inflightDebounceMs: 90_000,
+          readKeychainImpl: () => {
+            kcReads += 1;
+            return 'AIzaSyTestBudgetGuard123456';
+          },
+          spawnFn: (...a) => {
+            spawned.push(a);
+            return { on() {}, unref() {} };
+          },
+        },
+      );
+      assert.equal(res.spawnedScan, false, `${ev} must not spawn scan when token budget is exhausted`);
+      assert.equal(res.spawnedValidityCheck, false, `${ev} must not spawn validity-check when token budget is exhausted`);
+    }
+    assert.equal(kcReads, 0, 'Budget-exhausted hooks must skip Keychain reads');
+    assert.equal(spawned.length, 0);
+
+    // 2. Even with token budget exhausted, sidecar pollBuildsOnce prunes orphaned ready_branch & expires 48h TTL items
+    const srv = createSpeculativeServer({
+      ...paths,
+      port: 0,
+      ambient: false,
+      buildPoll: false,
+      env: { GEMINI_API_KEY: 'poll-hygiene-key' },
+    });
+    try {
+      const pollRes = await srv.pollBuildsOnce({ now: t0 });
+      assert.ok(pollRes && pollRes.changed, 'pollBuildsOnce must run hygiene when orphaned ready_branch or expired TTL exists');
+      assert.equal(pollRes.prunedReadyCount, 1);
+      assert.equal(pollRes.expiredCount, 1);
+      const afterPoll = readState(paths.statePath, t0);
+      assert.equal(afterPoll.proposals.find((p) => p.id === 'spec_dead_ready').status, 'expired');
+      assert.equal(afterPoll.proposals.find((p) => p.id === 'spec_old_ttl').status, 'expired');
+    } finally {
+      await srv.close();
+    }
+
+    // 3. Fresh budget: BOTH active (PreInvocation) and stop hooks in repoB obey global lastScanAt from repoA
+    const st2 = readState(paths.statePath, t0);
+    st2.dailyUsage.tokensUsed = 0;
+    st2.lastScanAt = new Date(t0.getTime() - 2 * 60_000).toISOString();
+    st2.lastScanByWorkspace = { [repoA]: new Date(t0.getTime() - 2 * 60_000).toISOString() };
+    writeState(st2, paths.statePath);
+
+    for (const ev of ['pre-invocation', 'stop']) {
+      const repoBHook = await handleHookEvent(
+        ev,
+        JSON.stringify({ conversationId: `conv-${ev}-repoB`, workspacePaths: [repoB], lastUserInput: 'work in repoB' }),
+        {
+          ...paths,
+          notify: false,
+          now: t0,
+          env: {},
+          inflightDebounceMs: 90_000,
+          readKeychainImpl: () => {
+            kcReads += 1;
+            return 'AIzaSyTestBudgetGuard123456';
+          },
+          spawnFn: (...a) => {
+            spawned.push(a);
+            return { on() {}, unref() {} };
+          },
+        },
+      );
+      assert.equal(repoBHook.spawnedScan, false, `${ev} in repoB must respect global lastScanAt cooldown`);
+    }
+    assert.equal(kcReads, 0);
+
+    // 4. Simultaneous offline Stop hooks across repoA and repoB share global inflight lock (only 1 CLI scan spawns)
+    const tPastCooldown = new Date(t0.getTime() + 20 * 60_000);
+    const stopA = await handleHookEvent(
+      'stop',
+      JSON.stringify({ conversationId: 'conv-stop-repoA', workspacePaths: [repoA], lastUserInput: 'done A' }),
+      {
+        ...paths,
+        notify: false,
+        now: tPastCooldown,
+        env: { GEMINI_API_KEY: 'stop-race-key' },
+        inflightDebounceMs: 90_000,
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    const stopB = await handleHookEvent(
+      'stop',
+      JSON.stringify({ conversationId: 'conv-stop-repoB', workspacePaths: [repoB], lastUserInput: 'done B' }),
+      {
+        ...paths,
+        notify: false,
+        now: new Date(tPastCooldown.getTime() + 3_000),
+        env: { GEMINI_API_KEY: 'stop-race-key' },
+        inflightDebounceMs: 90_000,
+        spawnFn: (...a) => {
+          spawned.push(a);
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(stopA.spawnedScan, true);
+    assert.equal(stopB.spawnedScan, false, 'Concurrent stop in repoB 3s later must share global inflight scan debounce');
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(repoB, { recursive: true, force: true });
   }
 });

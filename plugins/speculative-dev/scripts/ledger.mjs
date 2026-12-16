@@ -24,6 +24,7 @@ import {
   hasSubstantiveTechnicalNotes,
   isEphemeralRepoFile,
   isNonBuildableUiShortcut,
+  isSelfSessionText,
   mergeLinkedSessions,
   normalizeLinkedSessionEntry,
   normalizeRepoFilePath,
@@ -639,6 +640,116 @@ export function nextDayKey(now = new Date()) {
   return todayKey(d);
 }
 
+const INFLIGHT_LOCK_STALE_MS = 5_000;
+const INFLIGHT_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepInflightSyncMs(ms) {
+  try {
+    Atomics.wait(INFLIGHT_WAIT_BUF, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback spin
+    }
+  }
+}
+
+function readSpawnInflightMap(statePath) {
+  if (!statePath) return {};
+  const raw = readJsonSafe(`${statePath}.spawn-inflight.json`);
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function withInflightFileLock(statePath, fn) {
+  const lockPath = `${statePath}.spawn-inflight.lock`;
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  let acquired = false;
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, String(process.pid), 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code !== 'EEXIST') throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > INFLIGHT_LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepInflightSyncMs(5);
+    }
+  }
+  if (!acquired) {
+    return undefined;
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore already-removed lock
+    }
+  }
+}
+
+export function tryClaimSpawnInflight(statePath, key, nowMs, debounceMs = 0) {
+  const ttl = Number(debounceMs);
+  if (!statePath || !key || !Number.isFinite(ttl) || ttl <= 0) return true;
+  try {
+    const res = withInflightFileLock(statePath, () => {
+      const map = readSpawnInflightMap(statePath);
+      const ts = Number(map[key]);
+      if (Number.isFinite(ts) && nowMs - ts > -ttl && nowMs - ts < ttl) {
+        return false;
+      }
+      const next = {};
+      const pruneBefore = nowMs - Math.max(ttl * 2, 600_000);
+      for (const [k, v] of Object.entries(map)) {
+        if (Number.isFinite(Number(v)) && Number(v) >= pruneBefore) {
+          next[k] = Number(v);
+        }
+      }
+      next[key] = nowMs;
+      const stampPath = `${statePath}.spawn-inflight.json`;
+      const tmpPath = `${stampPath}.${process.pid}.${nowMs}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(next), 'utf8');
+      fs.renameSync(tmpPath, stampPath);
+      return true;
+    });
+    return res === undefined ? false : res;
+  } catch {
+    return true;
+  }
+}
+
+export function releaseSpawnInflight(statePath, key, claimedAtMs, debounceMs = 0) {
+  const ttl = Number(debounceMs);
+  if (!statePath || !key || !Number.isFinite(ttl) || ttl <= 0) return;
+  try {
+    withInflightFileLock(statePath, () => {
+      const map = readSpawnInflightMap(statePath);
+      if (Number(map[key]) !== claimedAtMs) return;
+      delete map[key];
+      const stampPath = `${statePath}.spawn-inflight.json`;
+      const tmpPath = `${stampPath}.${process.pid}.rel.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(map), 'utf8');
+      fs.renameSync(tmpPath, stampPath);
+    });
+  } catch {
+    // best-effort release on spawn error or scan completion
+  }
+}
+
 export function readJsonSafe(filePath) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return null;
@@ -913,7 +1024,16 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
       typeof parsed.onboardingNotifiedAt === 'string' && parsed.onboardingNotifiedAt.trim()
         ? parsed.onboardingNotifiedAt
         : null,
-    sessions: Array.isArray(parsed.sessions) ? parsed.sessions.slice(-50) : [],
+    sessions: Array.isArray(parsed.sessions)
+      ? parsed.sessions
+          .filter(
+            (s) =>
+              s &&
+              !isSelfSessionText(s.lastUserInput || '') &&
+              !isSelfSessionText(s.label || ''),
+          )
+          .slice(-50)
+      : [],
     lastScanSessionsCount: Math.max(0, Number(parsed.lastScanSessionsCount || 0)),
     proposalsClearedAt:
       typeof parsed.proposalsClearedAt === 'string' && parsed.proposalsClearedAt.trim()
@@ -1067,6 +1187,12 @@ export function proposalLinksToConversation(proposal, conversationId) {
 
 export function recordSessionObservation(state, session, now = new Date()) {
   if (!session || !isSafeConversationId(session.conversationId)) {
+    return state;
+  }
+  if (
+    isSelfSessionText(session.lastUserInput || '') ||
+    isSelfSessionText(session.label || '')
+  ) {
     return state;
   }
   const convId = String(session.conversationId).trim();
@@ -1846,6 +1972,7 @@ export function clearProposalsInState(state, options = {}) {
       lastValidityCheckAt: null,
       lastValidityCheckHash: '',
       lastScanByWorkspace: {},
+      lastScanSessionsCount: 0,
       proposalsClearedAt: nowIso,
       ratings: nextRatings,
       stats,
@@ -1890,7 +2017,7 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
   };
 }
 
-/** Auto-expires unpinned `proposed` / `stale` proposals older than `ttlHours` (default 24h). */
+/** Auto-expires unpinned `proposed` / `stale` proposals older than `ttlHours` (default 48h). */
 export function expireStaleProposals(state, options = {}) {
   const ttlHours = Number(options.ttlHours ?? 48);
   if (!Number.isFinite(ttlHours) || ttlHours <= 0) return { state, expiredIds: [], expiredCount: 0 };
@@ -1905,8 +2032,128 @@ export function expireStaleProposals(state, options = {}) {
     return { ...p, status: 'expired', expiredAt: nowIso, expiredReason: `Auto-expired after ${ttlHours}h TTL`, updatedAt: nowIso };
   });
   if (expiredIds.length === 0) return { state, expiredIds: [], expiredCount: 0 };
+  const expiredSet = new Set(expiredIds);
+  const nextRatings = (Array.isArray(state?.ratings) ? state.ratings : []).map((r) =>
+    r && expiredSet.has(r.id) ? { ...r, settled: true } : r,
+  );
   return {
-    state: { ...state, proposals: nextProposals, stats: { ...state.stats, expired: Number(state.stats?.expired || 0) + expiredIds.length } },
+    state: {
+      ...state,
+      proposals: nextProposals,
+      ratings: nextRatings,
+      stats: {
+        ...state.stats,
+        expired: Number(state.stats?.expired || 0) + expiredIds.length,
+        unsettledThumbsUp: nextRatings.filter((r) => !r.settled && r.rating === 'up').length,
+        unsettledThumbsDown: nextRatings.filter((r) => !r.settled && r.rating === 'down').length,
+      },
+    },
+    expiredIds,
+    expiredCount: expiredIds.length,
+  };
+}
+
+/**
+ * Transitions orphaned `ready_branch` proposals (whose git branch AND worktree directory
+ * are both gone from an accessible repo) to terminal `expired` status without skewing
+ * Beta-Binomial `adopted` / `discarded` hit-rate calibration.
+ */
+export function pruneOrphanedReadyBranchesInState(state, orphanedEntries = [], options = {}) {
+  if (!Array.isArray(orphanedEntries) || orphanedEntries.length === 0) {
+    return {
+      state,
+      prunedIds: [],
+      prunedCount: 0,
+      adoptedIds: [],
+      adoptedCount: 0,
+      expiredIds: [],
+      expiredCount: 0,
+    };
+  }
+  const byId = new Map();
+  for (const entry of orphanedEntries) {
+    const id = typeof entry === 'string' ? entry.trim() : String(entry?.id || entry?.proposalId || '').trim();
+    if (!id) continue;
+    const outcome = typeof entry === 'object' && entry?.outcome === 'adopted' ? 'adopted' : 'expired';
+    const reason =
+      typeof entry === 'object' && typeof entry?.reason === 'string' && entry.reason.trim()
+        ? entry.reason.trim().slice(0, 260)
+        : outcome === 'adopted'
+          ? 'Ready branch was already merged and removed locally.'
+          : 'Ready branch and worktree no longer exist in repository.';
+    byId.set(id, { outcome, reason });
+  }
+  if (byId.size === 0) {
+    return {
+      state,
+      prunedIds: [],
+      prunedCount: 0,
+      adoptedIds: [],
+      adoptedCount: 0,
+      expiredIds: [],
+      expiredCount: 0,
+    };
+  }
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  let curState = state;
+  const adoptedIds = [];
+  const expiredIds = [];
+
+  for (const [id, info] of byId.entries()) {
+    const prop = (Array.isArray(curState?.proposals) ? curState.proposals : []).find(
+      (p) => p && p.id === id && p.status === 'ready_branch',
+    );
+    if (!prop) continue;
+    if (info.outcome === 'adopted') {
+      const resolved = resolveProposalOutcome(curState, id, 'adopted', {
+        reason: info.reason,
+        now,
+      });
+      if (resolved.proposal) {
+        curState = resolved.state;
+        adoptedIds.push(id);
+      }
+    } else {
+      expiredIds.push(id);
+    }
+  }
+
+  if (expiredIds.length > 0) {
+    const expiredSet = new Set(expiredIds);
+    const nextProposals = (Array.isArray(curState?.proposals) ? curState.proposals : []).map((p) => {
+      if (!p || p.status !== 'ready_branch' || !expiredSet.has(p.id)) return p;
+      return {
+        ...p,
+        status: 'expired',
+        expiredAt: nowIso,
+        expiredReason: byId.get(p.id).reason,
+        updatedAt: nowIso,
+      };
+    });
+    const nextRatings = (Array.isArray(curState?.ratings) ? curState.ratings : []).map((r) =>
+      r && expiredSet.has(r.id) ? { ...r, settled: true } : r,
+    );
+    curState = {
+      ...curState,
+      proposals: nextProposals,
+      ratings: nextRatings,
+      stats: {
+        ...curState.stats,
+        expired: Number(curState.stats?.expired || 0) + expiredIds.length,
+        unsettledThumbsUp: nextRatings.filter((r) => !r.settled && r.rating === 'up').length,
+        unsettledThumbsDown: nextRatings.filter((r) => !r.settled && r.rating === 'down').length,
+      },
+    };
+  }
+
+  const prunedIds = [...adoptedIds, ...expiredIds];
+  return {
+    state: curState,
+    prunedIds,
+    prunedCount: prunedIds.length,
+    adoptedIds,
+    adoptedCount: adoptedIds.length,
     expiredIds,
     expiredCount: expiredIds.length,
   };
@@ -3199,13 +3446,17 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
     return { state, proposal: null, alreadyResolved: true, previousStatus: prev.status };
   }
   const tokenEstimate = Number(detail.tokensUsed ?? prev.build?.tokensUsed ?? prev.decision?.usage?.inputTokens ?? 0);
+  const atIso =
+    detail.now instanceof Date && Number.isFinite(detail.now.getTime())
+      ? detail.now.toISOString()
+      : new Date().toISOString();
   const nextProposals = [...state.proposals];
   const updated = {
     ...prev,
     status: outcome,
     resolutionReason: detail.reason || '',
-    resolvedAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    resolvedAt: atIso,
+    updatedAt: atIso,
   };
   delete updated.queue;
   nextProposals[idx] = updated;
@@ -3247,7 +3498,7 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
       lane: prev.decision?.lane ?? null,
       reviewTax: prev.decision?.reviewTax ?? null,
       rating: prev.rating || null,
-      at: new Date().toISOString(),
+      at: atIso,
     },
   ].slice(-100);
 
@@ -3522,6 +3773,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     .map(sanitizeProposalForView);
   const linkedSessionIds = new Set();
   for (const p of state.proposals) {
+    if (!p || TERMINAL_PROPOSAL_STATUSES.has(p.status)) continue;
     if (p.sourceSessionId) linkedSessionIds.add(String(p.sourceSessionId).slice(0, 8));
     if (p.conversationId) linkedSessionIds.add(String(p.conversationId).slice(0, 8));
     if (Array.isArray(p.linkedSessionIds)) {
@@ -3535,12 +3787,24 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       }
     }
   }
-  const sessionsTracked = Math.max(
-    state.sessions.length,
-    Number(state.lastScanSessionsCount || 0),
-    linkedSessionIds.size,
-  );
   const nowMsForView = nowForView.getTime();
+  const sessionLookbackHours = Math.max(1, Number(config.harvester?.lookbackHours ?? 72));
+  const sessionLookbackMs = sessionLookbackHours * 3600_000;
+  const recentSessionsCount = (Array.isArray(state.sessions) ? state.sessions : []).filter((s) => {
+    if (!s || isSelfSessionText(s.lastUserInput || '') || isSelfSessionText(s.label || '')) return false;
+    const ts = Date.parse(s.lastActivityAt || s.observedAt || s.startedAt || '');
+    if (!Number.isFinite(ts)) return true;
+    return nowMsForView - ts <= sessionLookbackMs;
+  }).length;
+  const liveTrackedSessions = Math.max(recentSessionsCount, linkedSessionIds.size);
+  const lastScanMsForView = state.lastScanAt ? Date.parse(state.lastScanAt) : NaN;
+  const scanCountFresh =
+    !Number.isFinite(lastScanMsForView) || nowMsForView - lastScanMsForView <= sessionLookbackMs;
+  const fallbackScanSessions =
+    liveTrackedSessions === 0 && scanCountFresh
+      ? Math.max(0, Number(state.lastScanSessionsCount || 0))
+      : 0;
+  const sessionsTracked = Math.max(liveTrackedSessions, fallbackScanSessions);
   const activeThreadStaleMinutes = Math.max(
     1,
     Number(config.harvester?.activeThreadStaleMinutes ?? 10),

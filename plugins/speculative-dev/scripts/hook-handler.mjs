@@ -41,6 +41,7 @@ import {
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
+  getBudgetSnapshot,
   holdAutoQueuedBuildsForThread,
   isRepoIgnored,
   isSafeConversationId,
@@ -51,6 +52,8 @@ import {
   readJsonSafe,
   readState,
   recordSessionObservation,
+  releaseSpawnInflight,
+  tryClaimSpawnInflight,
   writeState,
 } from './ledger.mjs';
 
@@ -276,8 +279,7 @@ function resolveWorkspaceKey(rawWorkspace) {
 }
 
 const DEFAULT_SPAWN_INFLIGHT_DEBOUNCE_MS = 90_000;
-const INFLIGHT_LOCK_STALE_MS = 5_000;
-const INFLIGHT_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+const GLOBAL_SCAN_INFLIGHT_KEY = 'scan:global';
 
 function resolveInflightDebounceMs(options = {}) {
   if (options.inflightDebounceMs !== undefined) {
@@ -286,119 +288,16 @@ function resolveInflightDebounceMs(options = {}) {
   return typeof options.spawnFn === 'function' ? 0 : DEFAULT_SPAWN_INFLIGHT_DEBOUNCE_MS;
 }
 
-function sleepSyncMs(ms) {
-  try {
-    Atomics.wait(INFLIGHT_WAIT_BUF, 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // fallback spin
-    }
-  }
-}
-
-function readSpawnInflightMap(statePath) {
-  if (!statePath) return {};
-  const raw = readJsonSafe(`${statePath}.spawn-inflight.json`);
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-}
-
-function withInflightFileLock(statePath, fn) {
-  const lockPath = `${statePath}.spawn-inflight.lock`;
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  let acquired = false;
-  for (let attempt = 0; attempt < 150; attempt += 1) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        fs.writeFileSync(fd, String(process.pid), 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err && err.code !== 'EEXIST') throw err;
-      try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > INFLIGHT_LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      sleepSyncMs(5);
-    }
-  }
-  if (!acquired) {
-    return undefined;
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // ignore already-removed lock
-    }
-  }
-}
-
-function tryClaimSpawnInflight(statePath, key, nowMs, debounceMs = 0) {
-  const ttl = Number(debounceMs);
-  if (!statePath || !key || !Number.isFinite(ttl) || ttl <= 0) return true;
-  try {
-    const res = withInflightFileLock(statePath, () => {
-      const map = readSpawnInflightMap(statePath);
-      const ts = Number(map[key]);
-      if (Number.isFinite(ts) && nowMs - ts > -ttl && nowMs - ts < ttl) {
-        return false;
-      }
-      const next = {};
-      const pruneBefore = nowMs - Math.max(ttl * 2, 600_000);
-      for (const [k, v] of Object.entries(map)) {
-        if (Number.isFinite(Number(v)) && Number(v) >= pruneBefore) {
-          next[k] = Number(v);
-        }
-      }
-      next[key] = nowMs;
-      const stampPath = `${statePath}.spawn-inflight.json`;
-      const tmpPath = `${stampPath}.${process.pid}.${nowMs}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(next), 'utf8');
-      fs.renameSync(tmpPath, stampPath);
-      return true;
-    });
-    return res === undefined ? false : res;
-  } catch {
-    return true;
-  }
-}
-
-function releaseSpawnInflight(statePath, key, claimedAtMs, debounceMs = 0) {
-  const ttl = Number(debounceMs);
-  if (!statePath || !key || !Number.isFinite(ttl) || ttl <= 0) return;
-  try {
-    withInflightFileLock(statePath, () => {
-      const map = readSpawnInflightMap(statePath);
-      if (Number(map[key]) !== claimedAtMs) return;
-      delete map[key];
-      const stampPath = `${statePath}.spawn-inflight.json`;
-      const tmpPath = `${stampPath}.${process.pid}.rel.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(map), 'utf8');
-      fs.renameSync(tmpPath, stampPath);
-    });
-  } catch {
-    // best-effort release on spawn error
-  }
-}
-
 function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   const trigger = options.trigger || 'stop';
   if (trigger === 'active') {
     if (config.harvester?.autoScanWhileActive === false) return false;
   } else {
     if (!config.harvester?.autoScanOnStop) return false;
+  }
+  const budget = getBudgetSnapshot(state, config, { now: new Date(nowMs) });
+  if (budget.tokensRemaining <= 0 || budget.decisionCallsRemaining <= 0) {
+    return false;
   }
   const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
   const wsKey = resolveWorkspaceKey(options.workspaceRoot);
@@ -418,18 +317,24 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   } else {
     lastIso = state.lastScanAt;
   }
-  if (lastIso) {
-    const lastMs = Date.parse(lastIso);
-    if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownMin * 60_000) {
-      return false;
+  let lastMs = lastIso ? Date.parse(lastIso) : 0;
+  if (!Number.isFinite(lastMs)) lastMs = 0;
+  if (state.lastScanAt) {
+    const globalMs = Date.parse(state.lastScanAt);
+    if (Number.isFinite(globalMs) && globalMs > lastMs) {
+      lastMs = globalMs;
     }
   }
-  // Atomically claim the 90s slot BEFORE Keychain lookup so parallel sessions
-  // and unconfigured/timed-out Keychains never fork `security` repeatedly.
+  if (lastMs > 0 && nowMs - lastMs < cooldownMin * 60_000) {
+    return false;
+  }
+  // Atomically claim the global 90s slot BEFORE Keychain lookup so parallel sessions
+  // across workspaces and unconfigured/timed-out Keychains never fork `security`
+  // repeatedly or launch simultaneous cross-repo CLI scans.
   if (
     !tryClaimSpawnInflight(
       options.statePath,
-      `scan:${wsKey || '*'}`,
+      GLOBAL_SCAN_INFLIGHT_KEY,
       nowMs,
       options.inflightDebounceMs,
     )
@@ -469,6 +374,10 @@ function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options 
   const intervalMin = Number.isFinite(rawMin) ? Math.max(0, Math.min(180, Math.round(rawMin))) : 10;
   if (intervalMin <= 0) return false;
   if (!hasPendingValidityAuditItems(state, config)) return false;
+  const budget = getBudgetSnapshot(state, config, { now: new Date(nowMs) });
+  if (budget.tokensRemaining <= 0 || budget.ideatorCallsRemaining <= 0) {
+    return false;
+  }
   const lastValidityMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;
   if (Number.isFinite(lastValidityMs) && lastValidityMs > 0 && nowMs - lastValidityMs < intervalMin * 60_000) {
     return false;
@@ -670,7 +579,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
 
     const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
     const inflightDebounceMs = resolveInflightDebounceMs(options);
-    const scanInflightKey = `scan:${resolveWorkspaceKey(info.workspaceRoot) || '*'}`;
+    const scanInflightKey = GLOBAL_SCAN_INFLIGHT_KEY;
     const nowMs = options.now ? now.getTime() : Date.now();
     let spawnedScan = false;
     let spawnedValidityCheck = false;
@@ -808,7 +717,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     // that would bypass the timer.
     const daemonOwnsAmbient = Boolean(notifyRes.notified && notifyRes.ambientListening);
     const inflightDebounceMs = resolveInflightDebounceMs(options);
-    const scanInflightKey = `scan:${resolveWorkspaceKey(info.workspaceRoot) || '*'}`;
+    const scanInflightKey = GLOBAL_SCAN_INFLIGHT_KEY;
     const nowMs = options.now ? now.getTime() : Date.now();
     let spawnedScan = false;
     let spawnedValidityCheck = false;
