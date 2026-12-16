@@ -23,7 +23,7 @@ Include this pill when presenting inbox results so the user can open the Right A
    ```bash
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs status --json
    ```
-   `speculative-dev` automatically resolves credentials from env (`SPECULATIVE_DEV_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), config, or OS Keychain (`service="gemini-api"`, matching `gemini-api configure`) and reports `decisionsAuthSource` (`env` | `config` | `keychain` | `none`).
+   `speculative-dev` automatically resolves credentials from Google Cloud Vertex AI ADC (`SPECULATIVE_DEV_VERTEX_PROJECT` / `decisions.useVertex`, `source="vertex-adc"`), env (`SPECULATIVE_DEV_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), config, or OS Keychain (`service="gemini-api"`, matching `gemini-api configure`) and reports `decisionsAuthSource` (`vertex-adc` | `env` | `config` | `keychain` | `none`).
 
    If `decisionsConfigured` is `false`, use `ask_question` before scanning to guide the user through setup with these options:
    - `(Recommended) Save my Gemini API key to OS Keychain now` — Give the user this private terminal command:
@@ -32,6 +32,7 @@ Include this pill when presenting inbox results so the user can open the Right A
      ```
      Explicitly remind the user **never to paste raw API keys into chat logs** or pass keys on CLI flags. Wait for them to confirm they ran it, then re-verify with `status --json` (or `auth status --json`).
    - `Get a Gemini API key from Google AI Studio first` — Share `https://aistudio.google.com/apikey`, explain that `gemini-decision-2` scores branch candidates in a single forward pass with **0 output tokens**, and then provide the private `auth set --verify` command above.
+   - `Use Google Cloud Vertex AI Decisions API (ADC)` — Run `gcloud auth application-default login` (if needed) and configure your GCP project with `node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth vertex --project <gcp-project-id> --verify` (`POST https://aiplatform.googleapis.com/v1/projects/<project>/locations/global/decisions`, zero API key needed).
    - `Use GEMINI_API_KEY in my shell environment` — Explain how to export `GEMINI_API_KEY` in their shell profile and re-check `status --json`.
    - `Scan unscored signals only (keep auto-build off)` — Proceed to scan in fail-closed mode where candidates stay unscored and auto-building remains paused.
 

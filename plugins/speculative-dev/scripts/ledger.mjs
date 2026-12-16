@@ -3978,9 +3978,12 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     lastScanStatus: state.lastScanStatus,
     lastScanError: state.lastScanError,
     decisionsModel: auth.model || config.decisions?.model || DEFAULT_DECISIONS_MODEL,
-    decisionsConfigured: Boolean(auth.apiKey),
+    decisionsConfigured: Boolean(auth.configured),
     decisionsAuthSource: auth.source,
     decisionsKeychainService: auth.keychainService,
+    ...(auth.vertexProject
+      ? { decisionsVertexProject: auth.vertexProject, decisionsVertexLocation: auth.vertexLocation }
+      : {}),
     budget,
     policy,
     preferences,

@@ -430,9 +430,11 @@ function resolvePaths(options = {}) {
 }
 
 function authOpts(options = {}) {
-  return options && typeof options.readKeychainImpl === 'function'
-    ? { readKeychainImpl: options.readKeychainImpl }
-    : undefined;
+  if (!options || typeof options !== 'object') return undefined;
+  const out = {};
+  if (typeof options.readKeychainImpl === 'function') out.readKeychainImpl = options.readKeychainImpl;
+  if (typeof options.resolveAdcTokenImpl === 'function') out.resolveAdcTokenImpl = options.resolveAdcTokenImpl;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function loadSyncedStateAndConfig(options = {}) {
@@ -6717,8 +6719,8 @@ export async function runSpeculativeScan(options = {}) {
     authOpts(options),
   );
   if (candidates.length === 0) {
-    state.lastScanStatus = auth.apiKey ? 'ok' : 'unconfigured';
-    state.lastScanError = auth.apiKey
+    state.lastScanStatus = auth.configured ? 'ok' : 'unconfigured';
+    state.lastScanError = auth.configured
       ? ''
       : formatUnconfiguredDecisionsError(auth.keychainService);
   } else if (unconfiguredCount > 0 && scoredCount === 0 && reusedScoreCount === 0) {

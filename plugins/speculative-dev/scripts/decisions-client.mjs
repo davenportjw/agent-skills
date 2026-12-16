@@ -15,19 +15,25 @@
  * fails, returns an explicit error status and fails closed for auto-building.
  */
 
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 
 export const DEFAULT_DECISIONS_MODEL = 'gemini-decision-2';
 export const DEFAULT_DECISIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+export const DEFAULT_VERTEX_DECISIONS_LOCATION = 'global';
 export const DEFAULT_GET_KEY_URL = 'https://aistudio.google.com/apikey';
 export const DEFAULT_KEYCHAIN_SERVICE = 'gemini-api';
 export const DEFAULT_KEYCHAIN_CACHE_TTL_MS = 60_000;
 export const DEFAULT_KEYCHAIN_TIMEOUT_MS = 1500;
 export const DEFAULT_KEYCHAIN_WRITE_TIMEOUT_MS = 3000;
+export const DEFAULT_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
 const MAX_KEYCHAIN_CACHE_ENTRIES = 64;
 const keychainCache = new Map();
+const adcTokenCache = new Map();
 
 export const IDEA_SIZE_CATALOG = [
   {
@@ -185,14 +191,277 @@ export function formatUnconfiguredDecisionsError(keychainService = DEFAULT_KEYCH
   const svc = isSafeKeychainIdentifier(keychainService)
     ? keychainService.trim()
     : DEFAULT_KEYCHAIN_SERVICE;
-  return `Gemini Decisions API key not configured. Run "speculative-cli.mjs auth set --verify" to store it in OS Keychain (service "${svc}", compatible with gemini-api configure) or set GEMINI_API_KEY to score branches with ${DEFAULT_DECISIONS_MODEL}.`;
+  return `Gemini Decisions API credentials not configured. Run "speculative-cli.mjs auth set --verify" to store a Gemini API key in OS Keychain (service "${svc}", compatible with gemini-api configure), run "speculative-cli.mjs auth vertex --project <gcp-project-id> --verify" for Google Cloud Vertex AI ADC, or set GEMINI_API_KEY to score branches with ${DEFAULT_DECISIONS_MODEL}.`;
+}
+
+export function isSafeGcpProjectId(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  if (trimmed.includes('..') || /[/?#\\]/.test(trimmed)) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._:-]{1,99}$/.test(trimmed);
+}
+
+export function isSafeGcpLocation(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9-]{1,63}$/.test(trimmed);
+}
+
+export function buildVertexDecisionsUrl(
+  project,
+  location = DEFAULT_VERTEX_DECISIONS_LOCATION,
+) {
+  const proj = typeof project === 'string' ? project.trim() : '';
+  if (!isSafeGcpProjectId(proj)) {
+    throw new Error(`Invalid Google Cloud project ID for Vertex Decisions API: "${project}"`);
+  }
+  const rawLoc = typeof location === 'string' && location.trim()
+    ? location.trim().toLowerCase()
+    : DEFAULT_VERTEX_DECISIONS_LOCATION;
+  if (!isSafeGcpLocation(rawLoc)) {
+    throw new Error(`Invalid Google Cloud location for Vertex Decisions API: "${location}"`);
+  }
+  const host =
+    rawLoc === 'global'
+      ? 'aiplatform.googleapis.com'
+      : `${encodeURIComponent(rawLoc)}-aiplatform.googleapis.com`;
+  return `https://${host}/v1/projects/${encodeURIComponent(proj)}/locations/${encodeURIComponent(rawLoc)}/decisions`;
 }
 
 /**
- * Clears the in-memory OS Keychain lookup cache (for tests and immediate refresh after write/delete).
+ * Clears the in-memory Google Cloud ADC OAuth2 access-token cache.
+ */
+export function clearAdcTokenCache() {
+  adcTokenCache.clear();
+}
+
+/**
+ * Clears the in-memory OS Keychain and Vertex ADC lookup caches (for tests and immediate refresh after write/delete).
  */
 export function clearKeychainCache() {
   keychainCache.clear();
+  adcTokenCache.clear();
+}
+
+function base64UrlEncode(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function resolveDefaultAdcFilePath(env = process.env, platform = process.platform) {
+  const explicit = trimNonEmpty(env?.GOOGLE_APPLICATION_CREDENTIALS);
+  if (explicit) return explicit;
+  if (platform === 'win32') {
+    const appData = trimNonEmpty(env?.APPDATA) || path.join(os.homedir(), 'AppData', 'Roaming');
+    return path.join(appData, 'gcloud', 'application_default_credentials.json');
+  }
+  const clouddir = trimNonEmpty(env?.CLOUDSDK_CONFIG) || path.join(os.homedir(), '.config', 'gcloud');
+  return path.join(clouddir, 'application_default_credentials.json');
+}
+
+/**
+ * Resolves a short-lived Google Cloud Application Default Credentials (ADC) Bearer token
+ * using Node.js built-ins only (zero external npm dependencies):
+ *   1. Explicit env token (`SPECULATIVE_DEV_VERTEX_TOKEN` / `GOOGLE_GENAI_ACCESS_TOKEN`)
+ *   2. ADC JSON file (`GOOGLE_APPLICATION_CREDENTIALS` or `~/.config/gcloud/application_default_credentials.json`)
+ *      supporting both `authorized_user` (OAuth2 refresh token) and `service_account` (RS256 JWT)
+ *   3. Cloud Run / GCE metadata server (`metadata.google.internal`) when `K_SERVICE` / `GCE_METADATA_HOST` is set
+ *   4. `gcloud auth application-default print-access-token` CLI fallback
+ */
+export async function resolveVertexAdcToken({
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  execFileSyncImpl = execFileSync,
+  fsImpl = fs,
+  platform = process.platform,
+  nowMs = Date.now(),
+  timeoutMs = 5000,
+} = {}) {
+  const e = env && typeof env === 'object' ? env : {};
+  const explicitToken =
+    trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_TOKEN) || trimNonEmpty(e.GOOGLE_GENAI_ACCESS_TOKEN);
+  if (explicitToken) {
+    return { ok: true, accessToken: explicitToken, source: 'env-token' };
+  }
+
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const adcPath = resolveDefaultAdcFilePath(e, platform);
+  const cacheKey = `adc:${adcPath}`;
+  const cached = adcTokenCache.get(cacheKey);
+  if (cached && now < cached.expiresAt && cached.accessToken) {
+    return { ok: true, accessToken: cached.accessToken, source: cached.source };
+  }
+
+  const errors = [];
+
+  if (adcPath && typeof fetchImpl === 'function') {
+    let rawJson = '';
+    try {
+      if (fsImpl.existsSync(adcPath)) {
+        rawJson = fsImpl.readFileSync(adcPath, 'utf8');
+      }
+    } catch {
+      rawJson = '';
+    }
+    if (rawJson) {
+      let cred = null;
+      try {
+        cred = JSON.parse(rawJson);
+      } catch {
+        errors.push('Invalid JSON in Google Cloud ADC credentials file');
+      }
+      if (cred && cred.type === 'authorized_user' && cred.client_id && cred.client_secret && cred.refresh_token) {
+        try {
+          const tokenUrl = trimNonEmpty(cred.token_uri) || DEFAULT_OAUTH_TOKEN_URL;
+          const body = new URLSearchParams({
+            client_id: String(cred.client_id),
+            client_secret: String(cred.client_secret),
+            refresh_token: String(cred.refresh_token),
+            grant_type: 'refresh_token',
+          }).toString();
+          const res = await fetchImpl(tokenUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body,
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const txt = await res.text();
+          let parsed = null;
+          try {
+            parsed = txt ? JSON.parse(txt) : null;
+          } catch {
+            parsed = null;
+          }
+          const tok = trimNonEmpty(parsed?.access_token);
+          if (res.ok && tok) {
+            const ttlSec = Math.max(60, Number(parsed?.expires_in || 3600) - 60);
+            adcTokenCache.set(cacheKey, {
+              accessToken: tok,
+              source: 'adc-authorized-user',
+              expiresAt: now + ttlSec * 1000,
+            });
+            return { ok: true, accessToken: tok, source: 'adc-authorized-user' };
+          }
+          const safeMsg = redactSecret(
+            redactSecret(parsed?.error_description || parsed?.error || `HTTP ${res.status}`, String(cred.refresh_token)),
+            String(cred.client_secret),
+          );
+          errors.push(`ADC OAuth refresh failed: ${safeMsg}`);
+        } catch (err) {
+          const safeMsg = redactSecret(
+            redactSecret(err?.message || String(err), String(cred.refresh_token)),
+            String(cred.client_secret),
+          );
+          errors.push(`ADC OAuth refresh error: ${safeMsg}`);
+        }
+      } else if (cred && cred.type === 'service_account' && cred.client_email && cred.private_key) {
+        try {
+          const tokenUrl = trimNonEmpty(cred.token_uri) || DEFAULT_OAUTH_TOKEN_URL;
+          const iat = Math.floor(now / 1000);
+          const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+          const claim = base64UrlEncode(
+            JSON.stringify({
+              iss: cred.client_email,
+              scope: 'https://www.googleapis.com/auth/cloud-platform',
+              aud: tokenUrl,
+              iat,
+              exp: iat + 3600,
+            }),
+          );
+          const signer = crypto.createSign('RSA-SHA256');
+          signer.update(`${header}.${claim}`);
+          signer.end();
+          const sig = base64UrlEncode(signer.sign(cred.private_key));
+          const body = new URLSearchParams({
+            grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+            assertion: `${header}.${claim}.${sig}`,
+          }).toString();
+          const res = await fetchImpl(tokenUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body,
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const txt = await res.text();
+          let parsed = null;
+          try {
+            parsed = txt ? JSON.parse(txt) : null;
+          } catch {
+            parsed = null;
+          }
+          const tok = trimNonEmpty(parsed?.access_token);
+          if (res.ok && tok) {
+            const ttlSec = Math.max(60, Number(parsed?.expires_in || 3600) - 60);
+            adcTokenCache.set(cacheKey, {
+              accessToken: tok,
+              source: 'adc-service-account',
+              expiresAt: now + ttlSec * 1000,
+            });
+            return { ok: true, accessToken: tok, source: 'adc-service-account' };
+          }
+          errors.push(`Service account token exchange failed (HTTP ${res.status})`);
+        } catch (err) {
+          errors.push(`Service account JWT sign/exchange failed: ${err?.message || String(err)}`);
+        }
+      }
+    }
+  }
+
+  if ((trimNonEmpty(e.K_SERVICE) || trimNonEmpty(e.GCE_METADATA_HOST)) && typeof fetchImpl === 'function') {
+    try {
+      const host = trimNonEmpty(e.GCE_METADATA_HOST) || 'metadata.google.internal';
+      const res = await fetchImpl(
+        `http://${host}/computeMetadata/v1/instance/service-accounts/default/token`,
+        {
+          headers: { 'Metadata-Flavor': 'Google' },
+          signal: AbortSignal.timeout(1200),
+        },
+      );
+      const txt = await res.text();
+      const parsed = txt ? JSON.parse(txt) : null;
+      const tok = trimNonEmpty(parsed?.access_token);
+      if (res.ok && tok) {
+        const ttlSec = Math.max(60, Number(parsed?.expires_in || 1800) - 60);
+        adcTokenCache.set(cacheKey, {
+          accessToken: tok,
+          source: 'adc-metadata',
+          expiresAt: now + ttlSec * 1000,
+        });
+        return { ok: true, accessToken: tok, source: 'adc-metadata' };
+      }
+    } catch (err) {
+      errors.push(`Metadata token failed: ${err?.message || String(err)}`);
+    }
+  }
+
+  try {
+    const raw = execFileSyncImpl('gcloud', ['auth', 'application-default', 'print-access-token'], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const tok = trimNonEmpty(typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : '');
+    if (tok) {
+      adcTokenCache.set(cacheKey, {
+        accessToken: tok,
+        source: 'adc-gcloud',
+        expiresAt: now + 30 * 60_000,
+      });
+      return { ok: true, accessToken: tok, source: 'adc-gcloud' };
+    }
+  } catch {
+    // fallback exhausted
+  }
+
+  return {
+    ok: false,
+    accessToken: '',
+    source: 'none',
+    error:
+      errors[0] ||
+      'Google Cloud Application Default Credentials not found. Run "gcloud auth application-default login" or configure an API key via "speculative-cli.mjs auth set --verify".',
+  };
 }
 
 /**
@@ -471,13 +740,15 @@ export function readKeychainSecretCached({
 }
 
 /**
- * Resolves API credentials from env, explicit config, or OS Keychain without leaking secrets.
+ * Resolves Decisions API credentials from env, explicit config, OS Keychain, or
+ * Google Cloud Vertex AI Application Default Credentials (`vertex-adc`) without leaking secrets.
  * Precedence:
- *   1. env.SPECULATIVE_DEV_API_KEY (source: 'env')
- *   2. env.GEMINI_API_KEY          (source: 'env')
- *   3. env.GOOGLE_API_KEY          (source: 'env')
- *   4. config.apiKey               (source: 'config')
- *   5. OS Keychain                 (source: 'keychain')
+ *   1. env.SPECULATIVE_DEV_VERTEX_PROJECT / SPECULATIVE_DEV_USE_VERTEX=1 (source: 'vertex-adc')
+ *   2. env.SPECULATIVE_DEV_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY     (source: 'env')
+ *   3. config.useVertex === true && vertexProject                        (source: 'vertex-adc')
+ *   4. config.apiKey                                                     (source: 'config')
+ *   5. OS Keychain                                                       (source: 'keychain')
+ *   6. config.vertexProject (when useVertex !== false)                   (source: 'vertex-adc')
  */
 export function resolveDecisionsAuth(config = {}, env = process.env, options = {}) {
   const cfg = config && typeof config === 'object' ? config : {};
@@ -500,6 +771,11 @@ export function resolveDecisionsAuth(config = {}, env = process.env, options = {
     ? rawKeychainService.trim()
     : DEFAULT_KEYCHAIN_SERVICE;
 
+  const explicitUrlOverride =
+    trimNonEmpty(e.SPECULATIVE_DEV_DECISIONS_URL) ||
+    (trimNonEmpty(cfg.baseUrl) && trimNonEmpty(cfg.baseUrl) !== DEFAULT_DECISIONS_URL
+      ? trimNonEmpty(cfg.baseUrl)
+      : '');
   const baseUrl =
     trimNonEmpty(e.SPECULATIVE_DEV_DECISIONS_URL) ||
     trimNonEmpty(cfg.baseUrl) ||
@@ -509,17 +785,75 @@ export function resolveDecisionsAuth(config = {}, env = process.env, options = {
     trimNonEmpty(cfg.model) ||
     DEFAULT_DECISIONS_MODEL;
 
+  const envUseVertex = isOptOutFlag(e.SPECULATIVE_DEV_USE_VERTEX);
+  const rawVertexProject =
+    trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_PROJECT) ||
+    (envUseVertex || cfg.useVertex === true
+      ? trimNonEmpty(cfg.vertexProject) ||
+        trimNonEmpty(e.GOOGLE_CLOUD_PROJECT) ||
+        trimNonEmpty(e.GCP_PROJECT_ID) ||
+        trimNonEmpty(e.GCLOUD_PROJECT)
+      : trimNonEmpty(cfg.vertexProject));
+  const vertexProject = isSafeGcpProjectId(rawVertexProject) ? rawVertexProject : '';
+  const rawVertexLocation =
+    trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_LOCATION) ||
+    trimNonEmpty(cfg.vertexLocation) ||
+    DEFAULT_VERTEX_DECISIONS_LOCATION;
+  const vertexLocation = isSafeGcpLocation(rawVertexLocation)
+    ? rawVertexLocation.toLowerCase()
+    : DEFAULT_VERTEX_DECISIONS_LOCATION;
+
+  const makeVertexAuth = () => ({
+    configured: true,
+    authType: 'vertex',
+    apiKey: '',
+    source: 'vertex-adc',
+    baseUrl: explicitUrlOverride || buildVertexDecisionsUrl(vertexProject, vertexLocation),
+    vertexProject,
+    vertexLocation,
+    model,
+    keychainService,
+  });
+
+  if ((envUseVertex || trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_PROJECT)) && vertexProject) {
+    return makeVertexAuth();
+  }
+
   const envKey =
     trimNonEmpty(e.SPECULATIVE_DEV_API_KEY) ||
     trimNonEmpty(e.GEMINI_API_KEY) ||
     trimNonEmpty(e.GOOGLE_API_KEY);
   if (envKey) {
-    return { apiKey: envKey, source: 'env', baseUrl, model, keychainService };
+    return {
+      configured: true,
+      authType: 'api-key',
+      apiKey: envKey,
+      source: 'env',
+      baseUrl,
+      vertexProject: '',
+      vertexLocation: '',
+      model,
+      keychainService,
+    };
+  }
+
+  if (cfg.useVertex === true && vertexProject) {
+    return makeVertexAuth();
   }
 
   const configKey = trimNonEmpty(cfg.apiKey);
   if (configKey) {
-    return { apiKey: configKey, source: 'config', baseUrl, model, keychainService };
+    return {
+      configured: true,
+      authType: 'api-key',
+      apiKey: configKey,
+      source: 'config',
+      baseUrl,
+      vertexProject: '',
+      vertexLocation: '',
+      model,
+      keychainService,
+    };
   }
 
   const keychainDisabled =
@@ -546,11 +880,35 @@ export function resolveDecisionsAuth(config = {}, env = process.env, options = {
     }
     const keychainKey = trimNonEmpty(rawSecret);
     if (keychainKey) {
-      return { apiKey: keychainKey, source: 'keychain', baseUrl, model, keychainService };
+      return {
+        configured: true,
+        authType: 'api-key',
+        apiKey: keychainKey,
+        source: 'keychain',
+        baseUrl,
+        vertexProject: '',
+        vertexLocation: '',
+        model,
+        keychainService,
+      };
     }
   }
 
-  return { apiKey: '', source: 'none', baseUrl, model, keychainService };
+  if (vertexProject && cfg.useVertex !== false) {
+    return makeVertexAuth();
+  }
+
+  return {
+    configured: false,
+    authType: 'none',
+    apiKey: '',
+    source: 'none',
+    baseUrl,
+    vertexProject: '',
+    vertexLocation: '',
+    model,
+    keychainService,
+  };
 }
 
 /**
@@ -896,16 +1254,18 @@ export function parseDecisionResponse(body, latencyMs = 0) {
 }
 
 /**
- * Calls the live Gemini Decisions API (`POST /v1beta/decisions`).
+ * Calls the live Gemini Decisions API (`POST /v1beta/decisions` or Google Cloud Vertex AI
+ * `POST /v1/projects/{project}/locations/{location}/decisions`).
  * Returns `{ ok: true, decision }` or `{ ok: false, status, error }`.
  */
 export async function scoreCandidateWithDecisions(candidate, options = {}) {
-  const { apiKey, baseUrl, model, keychainService } = resolveDecisionsAuth(
+  const auth = resolveDecisionsAuth(
     options.config || {},
     options.env || process.env,
     options,
   );
-  if (!apiKey) {
+  const { apiKey, authType, baseUrl, model, keychainService } = auth;
+  if (!auth.configured) {
     return {
       ok: false,
       status: 'unconfigured',
@@ -918,6 +1278,33 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
     return { ok: false, status: 'error', error: 'Global fetch is unavailable in this Node runtime.' };
   }
 
+  let secretForRedaction = apiKey;
+  const headers = { 'Content-Type': 'application/json' };
+  if (authType === 'vertex') {
+    const resolveAdc =
+      typeof options.resolveAdcTokenImpl === 'function'
+        ? options.resolveAdcTokenImpl
+        : resolveVertexAdcToken;
+    const adcRes = await resolveAdc({
+      env: options.env || process.env,
+      fetchImpl: fetchFn,
+      execFileSyncImpl: options.execFileSyncImpl,
+      platform: options.platform,
+      nowMs: options.nowMs,
+    });
+    if (!adcRes?.ok || !adcRes.accessToken) {
+      return {
+        ok: false,
+        status: 'auth_error',
+        error: adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.',
+      };
+    }
+    headers.Authorization = `Bearer ${adcRes.accessToken}`;
+    secretForRedaction = adcRes.accessToken;
+  } else {
+    headers['x-goog-api-key'] = apiKey;
+  }
+
   const payload = buildDecisionRequest(candidate, options.historySummary, model);
   const timeoutMs = Number(options.config?.timeoutMs) || 15000;
   const controller = new AbortController();
@@ -927,10 +1314,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
   try {
     const res = await fetchFn(baseUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
+      headers,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -944,7 +1328,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
     if (!res.ok) {
       const msg = redactSecret(
         parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
-        apiKey,
+        secretForRedaction,
       );
       return {
         ok: false,
@@ -953,7 +1337,10 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
         error: `Gemini Decisions API failed (${res.status}): ${msg}`,
       };
     }
-    const decision = parseDecisionResponse(parsed, Date.now() - started);
+    const decision = parseDecisionResponse(
+      parsed && !parsed.model ? { ...parsed, model } : parsed,
+      Date.now() - started,
+    );
     return { ok: true, status: 'scored', decision };
   } catch (err) {
     const isAbort = err?.name === 'AbortError';
@@ -962,7 +1349,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
       status: isAbort ? 'timeout' : 'network_error',
       error: isAbort
         ? `Gemini Decisions API timed out after ${timeoutMs}ms`
-        : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), apiKey)}`,
+        : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), secretForRedaction)}`,
     };
   } finally {
     clearTimeout(timer);
@@ -971,26 +1358,42 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
 
 /**
  * Sends a minimal 1-question (`worth_speculating`) `gemini-decision-2` health check
- * using resolved credentials. Never leaks secrets and respects `fetchImpl` injection.
+ * using resolved credentials (API key / Keychain or Google Cloud Vertex AI ADC).
+ * Never leaks secrets and respects `fetchImpl` injection.
  */
 export async function verifyDecisionsConnection(options = {}) {
   let effectiveConfig = options.config || {};
   let effectiveEnv = options.env || process.env;
   if (options.forceKeychain === true) {
-    effectiveConfig = { ...effectiveConfig, apiKey: '', useKeychain: true };
+    effectiveConfig = {
+      ...effectiveConfig,
+      apiKey: '',
+      useKeychain: true,
+      useVertex: false,
+      vertexProject: '',
+    };
     effectiveEnv = { ...effectiveEnv };
     delete effectiveEnv.SPECULATIVE_DEV_API_KEY;
     delete effectiveEnv.GEMINI_API_KEY;
     delete effectiveEnv.GOOGLE_API_KEY;
     delete effectiveEnv.GEMINI_NO_KEYRING;
     delete effectiveEnv.SPECULATIVE_DEV_NO_KEYCHAIN;
+    delete effectiveEnv.SPECULATIVE_DEV_USE_VERTEX;
+    delete effectiveEnv.SPECULATIVE_DEV_VERTEX_PROJECT;
+  } else if (options.forceVertex === true) {
+    effectiveConfig = { ...effectiveConfig, apiKey: '', useKeychain: false, useVertex: true };
+    effectiveEnv = { ...effectiveEnv };
+    delete effectiveEnv.SPECULATIVE_DEV_API_KEY;
+    delete effectiveEnv.GEMINI_API_KEY;
+    delete effectiveEnv.GOOGLE_API_KEY;
   }
-  const { apiKey, source, baseUrl, model, keychainService } = resolveDecisionsAuth(
+  const auth = resolveDecisionsAuth(
     effectiveConfig,
     effectiveEnv,
     options,
   );
-  if (!apiKey) {
+  const { apiKey, authType, source, baseUrl, model, keychainService, vertexProject, vertexLocation } = auth;
+  if (!auth.configured) {
     return {
       ok: false,
       source,
@@ -1009,6 +1412,37 @@ export async function verifyDecisionsConnection(options = {}) {
       latencyMs: 0,
       error: 'Global fetch is unavailable in this Node runtime.',
     };
+  }
+
+  let secretForRedaction = apiKey;
+  const headers = { 'Content-Type': 'application/json' };
+  if (authType === 'vertex') {
+    const resolveAdc =
+      typeof options.resolveAdcTokenImpl === 'function'
+        ? options.resolveAdcTokenImpl
+        : resolveVertexAdcToken;
+    const adcRes = await resolveAdc({
+      env: effectiveEnv,
+      fetchImpl: fetchFn,
+      execFileSyncImpl: options.execFileSyncImpl,
+      platform: options.platform,
+      nowMs: options.nowMs,
+    });
+    if (!adcRes?.ok || !adcRes.accessToken) {
+      return {
+        ok: false,
+        source,
+        model,
+        vertexProject,
+        vertexLocation,
+        latencyMs: 0,
+        error: adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.',
+      };
+    }
+    headers.Authorization = `Bearer ${adcRes.accessToken}`;
+    secretForRedaction = adcRes.accessToken;
+  } else {
+    headers['x-goog-api-key'] = apiKey;
   }
 
   const payload = {
@@ -1039,10 +1473,7 @@ export async function verifyDecisionsConnection(options = {}) {
   try {
     const res = await fetchFn(baseUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
+      headers,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -1057,12 +1488,13 @@ export async function verifyDecisionsConnection(options = {}) {
     if (!res.ok) {
       const msg = redactSecret(
         parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
-        apiKey,
+        secretForRedaction,
       );
       return {
         ok: false,
         source,
         model,
+        ...(vertexProject ? { vertexProject, vertexLocation } : {}),
         latencyMs,
         error: `Gemini Decisions API failed (${res.status}): ${msg}`,
       };
@@ -1073,6 +1505,7 @@ export async function verifyDecisionsConnection(options = {}) {
         ok: false,
         source,
         model: parsed?.model || model,
+        ...(vertexProject ? { vertexProject, vertexLocation } : {}),
         latencyMs,
         error: 'Malformed Gemini Decisions response: missing worth_speculating.noul',
       };
@@ -1081,6 +1514,7 @@ export async function verifyDecisionsConnection(options = {}) {
       ok: true,
       source,
       model: parsed.model || model,
+      ...(vertexProject ? { vertexProject, vertexLocation } : {}),
       latencyMs,
       error: '',
     };
@@ -1090,10 +1524,11 @@ export async function verifyDecisionsConnection(options = {}) {
       ok: false,
       source,
       model,
+      ...(vertexProject ? { vertexProject, vertexLocation } : {}),
       latencyMs: Math.round(Date.now() - started),
       error: isAbort
         ? `Gemini Decisions API timed out after ${timeoutMs}ms`
-        : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), apiKey)}`,
+        : `Gemini Decisions API request failed: ${redactSecret(err?.message || String(err), secretForRedaction)}`,
     };
   } finally {
     clearTimeout(timer);

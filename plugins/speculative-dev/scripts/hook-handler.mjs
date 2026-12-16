@@ -342,7 +342,7 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
     return false;
   }
   const auth = resolveDecisionsAuth(config.decisions, env, options);
-  if (!auth.apiKey) return false;
+  if (!auth.configured) return false;
   return true;
 }
 
@@ -437,7 +437,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         env,
         Object.keys(authOpts).length > 0 ? authOpts : undefined,
       );
-      if (!auth.apiKey) {
+      if (!auth.configured) {
         showOnboardingNotice = true;
         const latestState = readState(statePath, now);
         writeState({ ...latestState, onboardingNotifiedAt: now.toISOString() }, statePath);

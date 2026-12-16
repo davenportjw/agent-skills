@@ -770,7 +770,7 @@ export function createSpeculativeServer(options = {}) {
       env,
       hasAuthOpts ? authOpts : undefined,
     );
-    if (!auth.apiKey) return false;
+    if (!auth.configured) return false;
     const state = readState(statePath);
     const budget = getBudgetSnapshot(state, config);
     if (budget.decisionCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;

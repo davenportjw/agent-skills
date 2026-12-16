@@ -40,9 +40,9 @@ git clone https://github.com/davenportjw/agent-skills.git
 ln -sfn "$(pwd)/agent-skills/plugins/speculative-dev" ~/.gemini/config/plugins/speculative-dev
 ```
 
-### 2. Get a Gemini API Key & Store It in OS Keychain
+### 2. Connect Decisions API (OS Keychain API Key OR Google Cloud Vertex AI ADC)
 
-1. Create or copy a Gemini API key from **Google AI Studio**: https://aistudio.google.com/apikey (`gemini-decision-2` scores each candidate in a single forward pass with **0 output tokens**).
+1. **Option A — Gemini API Key in OS Keychain**: Create or copy a Gemini API key from **Google AI Studio**: https://aistudio.google.com/apikey (`gemini-decision-2` scores each candidate in a single forward pass with **0 output tokens**).
 2. Save and verify the key privately in your OS Keychain (`service="gemini-api"`, compatible with `gemini-api configure`):
 
 ```bash
@@ -51,6 +51,18 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth s
 
 # Or pipe from stdin in scripts (never pass keys via CLI flags)
 printf '%s' "$GEMINI_API_KEY" | node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
+```
+
+3. **Option B — Google Cloud Vertex AI Decisions API (ADC, Zero API Key)**: `gemini-decision-2` is also natively available on Google Cloud Vertex AI (`POST https://aiplatform.googleapis.com/v1/projects/<project>/locations/global/decisions`). Authenticate with `gcloud auth application-default login` (or `GOOGLE_APPLICATION_CREDENTIALS`) and configure your GCP project:
+
+```bash
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth vertex --project <gcp-project-id> --verify
+
+# Or via environment variable (overrides Keychain for that shell):
+SPECULATIVE_DEV_VERTEX_PROJECT=<gcp-project-id> node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs status
+
+# Revert from Vertex AI back to OS Keychain / API key anytime:
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth vertex --clear
 ```
 
 > **Security:** Never paste raw API keys into chat logs, pass them on CLI flags (such as `--key`), or save them in plaintext JSON files. `auth set` stores the secret directly in macOS Keychain (`security add-generic-password -U`) or Linux Secret Service (`secret-tool store` via stdin).

@@ -2891,7 +2891,7 @@
           <h2 id="setup-card-title" class="card-title">Connect Gemini API key</h2>
         </div>
         <p class="setup-desc" id="setup-card-desc">
-          Used only for <code>gemini-decision-2</code> scoring (ideation, taste memory, backlog sync, and validity checks run through Antigravity CLI). Run this in your terminal to save a key to OS Keychain without pasting secrets into chat. Auto-build stays paused until connected.
+          Used only for <code>gemini-decision-2</code> scoring via OS Keychain or Google Cloud Vertex AI ADC (ideation, taste memory, backlog sync, and validity checks run through Antigravity CLI). Run this in your terminal to save a key to OS Keychain without pasting secrets into chat, or run <code>auth vertex --project &lt;id&gt; --verify</code> for Vertex AI. Auto-build stays paused until connected.
         </p>
         <pre class="setup-cmd-box"><code id="setup-command">node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify</code></pre>
         <div class="actions">
@@ -4173,7 +4173,7 @@
     function formatAuthSource(view) {
       if (!view.decisionsConfigured) return 'unconfigured';
       const src = String(view.decisionsAuthSource || '').trim();
-      if (src === 'keychain' || src === 'env' || src === 'config') return src;
+      if (src === 'keychain' || src === 'env' || src === 'config' || src === 'vertex-adc') return src;
       return 'configured';
     }
 

@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_DECISIONS_MODEL,
   buildDecisionRequest,
+  buildVertexDecisionsUrl,
+  clearAdcTokenCache,
   clearKeychainCache,
   computeEmpiricalPrior,
   deleteKeychainSecret,
@@ -13,17 +18,26 @@ import {
   readKeychainSecret,
   readKeychainSecretCached,
   resolveDecisionsAuth,
+  resolveVertexAdcToken,
   scoreCandidateWithDecisions,
   verifyDecisionsConnection,
   writeKeychainSecret,
 } from '../scripts/decisions-client.mjs';
+import { runCli } from '../scripts/speculative-cli.mjs';
 
 function startMockDecisionsServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(async (req, res) => {
       let raw = '';
       for await (const chunk of req) raw += chunk;
-      const body = raw ? JSON.parse(raw) : null;
+      let body = null;
+      if (raw) {
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          body = raw;
+        }
+      }
       handler(req, res, body);
     });
     server.listen(0, '127.0.0.1', () => {
@@ -987,4 +1001,186 @@ test('buildDecisionRequest labels whats-new technical notes, signals missing not
     implementationSketch: '',
   });
   assert.match(withoutNotes.input[0].text, /Technical notes \(what's new\): none provided/);
+});
+
+test('Google Cloud Vertex AI Decisions API (vertex-adc): URL builder, ADC OAuth refresh cache, Bearer scoring, and CLI auth vertex', async () => {
+  clearAdcTokenCache();
+  assert.equal(
+    buildVertexDecisionsUrl('my-gcp-project', 'global'),
+    'https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/decisions',
+  );
+  assert.equal(
+    buildVertexDecisionsUrl('my-gcp-project', 'us-central1'),
+    'https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/decisions',
+  );
+  assert.throws(() => buildVertexDecisionsUrl('../evil', 'global'), /Invalid Google Cloud project ID/);
+  assert.throws(() => buildVertexDecisionsUrl('my-gcp-project', 'bad/loc'), /Invalid Google Cloud location/);
+
+  // Env SPECULATIVE_DEV_VERTEX_PROJECT selects vertex-adc even when keychain would return a key
+  const vertexEnvAuth = resolveDecisionsAuth(
+    {},
+    { SPECULATIVE_DEV_VERTEX_PROJECT: 'demo-proj' },
+    { readKeychainImpl: () => 'keychain-key' },
+  );
+  assert.equal(vertexEnvAuth.configured, true);
+  assert.equal(vertexEnvAuth.authType, 'vertex');
+  assert.equal(vertexEnvAuth.source, 'vertex-adc');
+  assert.equal(vertexEnvAuth.vertexProject, 'demo-proj');
+  assert.equal(vertexEnvAuth.vertexLocation, 'global');
+  assert.equal(
+    vertexEnvAuth.baseUrl,
+    'https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/decisions',
+  );
+
+  // ADC authorized_user JSON refresh token exchange + caching + secret redaction
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-vertex-adc-'));
+  const adcFile = path.join(tmpDir, 'adc.json');
+  const statePath = path.join(tmpDir, 'state.json');
+  const configPath = path.join(tmpDir, 'config.json');
+  let oauthCalls = 0;
+  let capturedVertexHeaders = null;
+  let capturedVertexBody = null;
+
+  const mock = await startMockDecisionsServer((req, res, body) => {
+    if (req.url === '/token') {
+      oauthCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'ya29.MockVertexBearerTokenSecret', expires_in: 3600 }));
+      return;
+    }
+    capturedVertexHeaders = req.headers;
+    capturedVertexBody = body;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    // Vertex AI omits top-level `model` in response body; client fills resolved model
+    res.end(
+      JSON.stringify({
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.91, confidence: 0.91 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'auto_build',
+            confidence: 0.85,
+            probabilities: { auto_build: 0.85, propose_only: 0.12, skip: 0.03 },
+          },
+          review_tax: { type: 'score', score: 0.45, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 210, total_output_tokens: 0 },
+      }),
+    );
+  });
+
+  try {
+    const tokenEndpoint = mock.url.replace('/v1beta/decisions', '/token');
+    fs.writeFileSync(
+      adcFile,
+      JSON.stringify({
+        type: 'authorized_user',
+        client_id: 'cid-123',
+        client_secret: 'csec-super-secret-xyz',
+        refresh_token: '1//rtok-super-secret-abc',
+        token_uri: tokenEndpoint,
+      }),
+    );
+
+    const tok1 = await resolveVertexAdcToken({
+      env: { GOOGLE_APPLICATION_CREDENTIALS: adcFile },
+      nowMs: 1_000_000,
+    });
+    assert.equal(tok1.ok, true);
+    assert.equal(tok1.source, 'adc-authorized-user');
+    assert.equal(tok1.accessToken, 'ya29.MockVertexBearerTokenSecret');
+    assert.equal(oauthCalls, 1);
+
+    // Cached within TTL
+    const tok2 = await resolveVertexAdcToken({
+      env: { GOOGLE_APPLICATION_CREDENTIALS: adcFile },
+      nowMs: 1_060_000,
+    });
+    assert.equal(tok2.accessToken, 'ya29.MockVertexBearerTokenSecret');
+    assert.equal(oauthCalls, 1);
+
+    // Full scoring over Vertex AI Bearer auth
+    const scored = await scoreCandidateWithDecisions(SAMPLE_CANDIDATE, {
+      config: { useVertex: true, vertexProject: 'demo-proj' },
+      env: {
+        GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+        SPECULATIVE_DEV_DECISIONS_URL: mock.url,
+      },
+    });
+    assert.equal(scored.ok, true);
+    assert.equal(scored.decision.model, 'gemini-decision-2');
+    assert.equal(scored.decision.pAdopt, 0.91);
+    assert.equal(capturedVertexHeaders.authorization, 'Bearer ya29.MockVertexBearerTokenSecret');
+    assert.equal(capturedVertexHeaders['x-goog-api-key'], undefined);
+    assert.equal(capturedVertexBody.model, 'gemini-decision-2');
+
+    // CLI `auth vertex --project ... --verify` and `auth status --json` and `auth vertex --clear`
+    let cliOut = '';
+    const vCode = await runCli(
+      [
+        'auth',
+        'vertex',
+        '--project',
+        'demo-proj',
+        '--location',
+        'global',
+        '--verify',
+        '--json',
+        '--state',
+        statePath,
+        '--config',
+        configPath,
+      ],
+      {
+        stdout: (s) => {
+          cliOut += s;
+        },
+        stderr: () => {},
+        env: {
+          GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+          SPECULATIVE_DEV_DECISIONS_URL: mock.url,
+        },
+        notify: false,
+      },
+    );
+    assert.equal(vCode, 0);
+    assert.equal(cliOut.includes('ya29.MockVertexBearerTokenSecret'), false);
+    const parsedV = JSON.parse(cliOut);
+    assert.equal(parsedV.ok, true);
+    assert.equal(parsedV.vertexProject, 'demo-proj');
+    assert.equal(parsedV.verification.source, 'vertex-adc');
+
+    let stOut = '';
+    await runCli(['auth', 'status', '--json', '--state', statePath, '--config', configPath], {
+      stdout: (s) => {
+        stOut += s;
+      },
+      stderr: () => {},
+      env: { GEMINI_NO_KEYRING: '1' },
+      notify: false,
+    });
+    const parsedSt = JSON.parse(stOut);
+    assert.equal(parsedSt.configured, true);
+    assert.equal(parsedSt.source, 'vertex-adc');
+    assert.equal(parsedSt.vertexProject, 'demo-proj');
+
+    let clrOut = '';
+    const clrCode = await runCli(
+      ['auth', 'vertex', '--clear', '--json', '--state', statePath, '--config', configPath],
+      {
+        stdout: (s) => {
+          clrOut += s;
+        },
+        stderr: () => {},
+        env: { GEMINI_NO_KEYRING: '1' },
+        notify: false,
+      },
+    );
+    assert.equal(clrCode, 0);
+    assert.equal(JSON.parse(clrOut).useVertex, false);
+  } finally {
+    clearAdcTokenCache();
+    await mock.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

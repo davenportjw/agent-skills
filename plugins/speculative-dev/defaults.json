@@ -8,6 +8,9 @@
     "useKeychain": true,
     "keychainService": "gemini-api",
     "keychainAccount": "",
+    "useVertex": false,
+    "vertexProject": "",
+    "vertexLocation": "global",
     "minProposeConfidence": 0.45,
     "minAutoConfidence": 0.78,
     "maxAutoReviewTax": 1.25

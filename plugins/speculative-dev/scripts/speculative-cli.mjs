@@ -5,7 +5,7 @@
  *
  * Commands:
  *   status                                         Show inbox, mode, and daily budget
- *   auth [status|set|clear]                        Inspect, save, verify, or remove Keychain key
+ *   auth [status|set|clear|vertex]                 Inspect, save, verify, or configure Keychain / Vertex AI ADC
  *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-2
  *   mode [propose|auto-budget]                     Show or change operating mode
  *   budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]
@@ -39,8 +39,11 @@ import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_GET_KEY_URL,
   DEFAULT_KEYCHAIN_SERVICE,
+  DEFAULT_VERTEX_DECISIONS_LOCATION,
   deleteKeychainSecret,
   inferIdeaSize,
+  isSafeGcpLocation,
+  isSafeGcpProjectId,
   resolveDecisionsAuth,
   verifyDecisionsConnection,
   writeKeychainSecret,
@@ -54,6 +57,7 @@ import {
   normalizeDiscardBlocks,
   readJsonSafe,
   readState,
+  saveUserConfig,
 } from './ledger.mjs';
 import {
   addBacklogItem,
@@ -467,10 +471,12 @@ function usageText() {
     '',
     'Commands:',
     '  status [--branch <name>] [--group-by-branch] Show mode, budget, and active proposals',
-    '  auth status                                    Show Decisions API key configuration status',
+    '  auth status                                    Show Decisions API key / Vertex AI ADC status',
     '  auth set [--service S] [--account A] [--verify]',
     '                                                 Save Gemini API key to OS Keychain (TTY or stdin)',
     '  auth clear [--service S] [--account A]         Remove Gemini API key from OS Keychain',
+    '  auth vertex [--project P] [--location L] [--verify] [--clear]',
+    '                                                 Configure Google Cloud Vertex AI Decisions API (ADC)',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-2',
     '  validity-check [--force] [--quiet]             Audit active proposals & backlog items for validity',
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
@@ -516,6 +522,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   const userConfigPath = flags.config || env.SPECULATIVE_DEV_CONFIG_PATH || DEFAULT_USER_CONFIG_PATH;
   const authOpts = {};
   if (typeof io.readKeychainImpl === 'function') authOpts.readKeychainImpl = io.readKeychainImpl;
+  if (typeof io.resolveAdcTokenImpl === 'function') authOpts.resolveAdcTokenImpl = io.resolveAdcTokenImpl;
   if (typeof io.execFileSyncImpl === 'function') authOpts.execFileSyncImpl = io.execFileSyncImpl;
   if (typeof io.platform === 'string') authOpts.platform = io.platform;
   const hasAuthOpts = Object.keys(authOpts).length > 0;
@@ -527,6 +534,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     agyExecImpl: io.agyExecImpl,
     existsSyncImpl: io.existsSyncImpl,
     readKeychainImpl: io.readKeychainImpl,
+    resolveAdcTokenImpl: io.resolveAdcTokenImpl,
   };
 
   if (flags.help || command === 'help' || command === '-h') {
@@ -562,11 +570,14 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         hasAuthOpts ? authOpts : undefined,
       );
       const payload = {
-        configured: Boolean(auth.apiKey),
+        configured: Boolean(auth.configured),
         source: auth.source,
         keychainService: auth.keychainService,
         model: auth.model,
         getKeyUrl: DEFAULT_GET_KEY_URL,
+        ...(auth.vertexProject
+          ? { vertexProject: auth.vertexProject, vertexLocation: auth.vertexLocation }
+          : {}),
       };
       if (!flags.quiet) {
         if (flags.json) {
@@ -576,12 +587,16 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             'Gemini Decisions API Auth',
             `  Configured: ${payload.configured ? `yes (${payload.source})` : 'no'}`,
             `  Model: ${payload.model}`,
+            ...(auth.vertexProject
+              ? [`  Vertex AI: ${auth.vertexProject} (${auth.vertexLocation})`]
+              : []),
             `  Keychain service: ${payload.keychainService}`,
             `  Get a key: ${payload.getKeyUrl}`,
           ];
           if (!payload.configured) {
             lines.push(
-              '  Setup: node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify',
+              '  Setup (Keychain): node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify',
+              '  Setup (Vertex AI): node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth vertex --project <gcp-project-id> --verify',
             );
           }
           out(lines.join('\n'));
@@ -802,7 +817,139 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       return 0;
     }
 
-    const msg = `Unknown auth subcommand "${sub}". Expected: status, set, or clear.`;
+    if (sub === 'vertex') {
+      if (flags.clear) {
+        saveUserConfig(
+          { decisions: { useVertex: false, vertexProject: '', vertexLocation: DEFAULT_VERTEX_DECISIONS_LOCATION } },
+          userConfigPath,
+        );
+        if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+        if (!flags.quiet) {
+          out(
+            flags.json
+              ? JSON.stringify({ ok: true, cleared: true, useVertex: false }, null, 2)
+              : 'Disabled Google Cloud Vertex AI Decisions mode (reverted to OS Keychain / API key).',
+          );
+        }
+        return 0;
+      }
+
+      if (flags.project === true) {
+        const msg = 'Missing value for --project.';
+        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+        return 1;
+      }
+      if (flags.location === true) {
+        const msg = 'Missing value for --location.';
+        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+        return 1;
+      }
+
+      const rawProject =
+        (typeof flags.project === 'string' && flags.project.trim()) ||
+        (env.SPECULATIVE_DEV_VERTEX_PROJECT || '').trim() ||
+        (env.GOOGLE_CLOUD_PROJECT || '').trim() ||
+        (env.GCP_PROJECT_ID || '').trim() ||
+        (config.decisions?.vertexProject || '').trim();
+      if (!isSafeGcpProjectId(rawProject)) {
+        const msg =
+          'Valid Google Cloud project ID required. Pass --project <gcp-project-id> or set GOOGLE_CLOUD_PROJECT.';
+        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+        return 1;
+      }
+
+      const rawLocation =
+        (typeof flags.location === 'string' && flags.location.trim().toLowerCase()) ||
+        (env.SPECULATIVE_DEV_VERTEX_LOCATION || '').trim().toLowerCase() ||
+        (config.decisions?.vertexLocation || '').trim().toLowerCase() ||
+        DEFAULT_VERTEX_DECISIONS_LOCATION;
+      if (!isSafeGcpLocation(rawLocation)) {
+        const msg = `Invalid Google Cloud location "${rawLocation}".`;
+        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+        return 1;
+      }
+
+      saveUserConfig(
+        {
+          decisions: {
+            useVertex: true,
+            vertexProject: rawProject,
+            vertexLocation: rawLocation,
+          },
+        },
+        userConfigPath,
+      );
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+
+      if (flags.verify) {
+        const verifyRes = await verifyDecisionsConnection({
+          config: {
+            ...(config.decisions || {}),
+            useVertex: true,
+            vertexProject: rawProject,
+            vertexLocation: rawLocation,
+          },
+          env,
+          forceVertex: true,
+          fetchImpl: io.fetchImpl,
+          resolveAdcTokenImpl: io.resolveAdcTokenImpl,
+          execFileSyncImpl: io.execFileSyncImpl,
+          platform: io.platform,
+        });
+        if (!verifyRes.ok) {
+          const payload = {
+            ok: false,
+            saved: true,
+            vertexProject: rawProject,
+            vertexLocation: rawLocation,
+            verification: verifyRes,
+            error: verifyRes.error,
+          };
+          errOut(
+            flags.json
+              ? JSON.stringify(payload, null, 2)
+              : `Saved Vertex AI config (${rawProject}/${rawLocation}), but ADC verification failed: ${verifyRes.error}`,
+          );
+          return 1;
+        }
+        if (!flags.quiet) {
+          out(
+            flags.json
+              ? JSON.stringify(
+                  {
+                    ok: true,
+                    saved: true,
+                    vertexProject: rawProject,
+                    vertexLocation: rawLocation,
+                    verification: verifyRes,
+                  },
+                  null,
+                  2,
+                )
+              : [
+                  `Configured Google Cloud Vertex AI Decisions API (${rawProject}/${rawLocation}).`,
+                  `Verified ${verifyRes.model} via ${verifyRes.source} (${verifyRes.latencyMs}ms).`,
+                ].join('\n'),
+          );
+        }
+        return 0;
+      }
+
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                { ok: true, saved: true, vertexProject: rawProject, vertexLocation: rawLocation },
+                null,
+                2,
+              )
+            : `Configured Google Cloud Vertex AI Decisions API (${rawProject}/${rawLocation}).`,
+        );
+      }
+      return 0;
+    }
+
+    const msg = `Unknown auth subcommand "${sub}". Expected: status, set, clear, or vertex.`;
     errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
     return 1;
   }
