@@ -1114,6 +1114,71 @@ test('Google Cloud Vertex AI Decisions API (vertex-adc): URL builder, ADC OAuth 
     assert.equal(capturedVertexHeaders['x-goog-api-key'], undefined);
     assert.equal(capturedVertexBody.model, 'gemini-decision-2');
 
+    // Failed `auth vertex --verify` MUST NOT overwrite config (preserves working Keychain)
+    let failErr = '';
+    const failCode = await runCli(
+      [
+        'auth',
+        'vertex',
+        '--project',
+        'unreadable-proj',
+        '--verify',
+        '--json',
+        '--state',
+        statePath,
+        '--config',
+        configPath,
+      ],
+      {
+        stdout: () => {},
+        stderr: (s) => {
+          failErr += s;
+        },
+        env: { SPECULATIVE_DEV_DECISIONS_URL: mock.url },
+        resolveAdcTokenImpl: async () => ({ ok: false, accessToken: '', error: 'no ADC' }),
+        notify: false,
+      },
+    );
+    assert.equal(failCode, 1);
+    const parsedFail = JSON.parse(failErr);
+    assert.equal(parsedFail.saved, false);
+    assert.equal(fs.existsSync(configPath), false);
+
+    // CLI `auth vertex --project ... --verify` warns when GEMINI_API_KEY in env overrides Vertex
+    let warnOut = '';
+    const warnCode = await runCli(
+      [
+        'auth',
+        'vertex',
+        '--project',
+        'demo-proj',
+        '--location',
+        'global',
+        '--verify',
+        '--json',
+        '--state',
+        statePath,
+        '--config',
+        configPath,
+      ],
+      {
+        stdout: (s) => {
+          warnOut += s;
+        },
+        stderr: () => {},
+        env: {
+          GEMINI_API_KEY: 'ENV-KEY-OVERRIDE',
+          GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+          SPECULATIVE_DEV_DECISIONS_URL: mock.url,
+        },
+        notify: false,
+      },
+    );
+    assert.equal(warnCode, 0);
+    const parsedWarn = JSON.parse(warnOut);
+    assert.equal(parsedWarn.saved, true);
+    assert.match(parsedWarn.warning, /environment variable.*overrides Google Cloud Vertex AI/i);
+
     // CLI `auth vertex --project ... --verify` and `auth status --json` and `auth vertex --clear`
     let cliOut = '';
     const vCode = await runCli(

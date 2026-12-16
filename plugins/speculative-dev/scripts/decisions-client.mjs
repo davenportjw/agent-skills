@@ -1326,6 +1326,9 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
       parsed = null;
     }
     if (!res.ok) {
+      if (authType === 'vertex' && res.status === 401) {
+        clearAdcTokenCache();
+      }
       const msg = redactSecret(
         parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
         secretForRedaction,
@@ -1386,6 +1389,8 @@ export async function verifyDecisionsConnection(options = {}) {
     delete effectiveEnv.SPECULATIVE_DEV_API_KEY;
     delete effectiveEnv.GEMINI_API_KEY;
     delete effectiveEnv.GOOGLE_API_KEY;
+    delete effectiveEnv.SPECULATIVE_DEV_VERTEX_PROJECT;
+    delete effectiveEnv.SPECULATIVE_DEV_VERTEX_LOCATION;
   }
   const auth = resolveDecisionsAuth(
     effectiveConfig,
@@ -1486,6 +1491,9 @@ export async function verifyDecisionsConnection(options = {}) {
       parsed = null;
     }
     if (!res.ok) {
+      if (authType === 'vertex' && res.status === 401) {
+        clearAdcTokenCache();
+      }
       const msg = redactSecret(
         parsed?.error?.message || text.slice(0, 240) || `HTTP ${res.status}`,
         secretForRedaction,

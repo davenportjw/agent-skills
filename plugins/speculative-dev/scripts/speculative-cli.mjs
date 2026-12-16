@@ -869,6 +869,98 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         return 1;
       }
 
+      const nextDecisionsCfg = {
+        ...(config.decisions || {}),
+        useVertex: true,
+        vertexProject: rawProject,
+        vertexLocation: rawLocation,
+      };
+      const effectiveAuth = resolveDecisionsAuth(
+        nextDecisionsCfg,
+        env,
+        hasAuthOpts ? authOpts : undefined,
+      );
+      let overrideWarning = '';
+      if (effectiveAuth.source === 'env') {
+        overrideWarning =
+          'Note: an environment variable (SPECULATIVE_DEV_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY) currently overrides Google Cloud Vertex AI in this shell.';
+      } else if (
+        effectiveAuth.source === 'vertex-adc' &&
+        (effectiveAuth.vertexProject !== rawProject || effectiveAuth.vertexLocation !== rawLocation)
+      ) {
+        overrideWarning = `Note: environment variable SPECULATIVE_DEV_VERTEX_PROJECT / SPECULATIVE_DEV_VERTEX_LOCATION currently overrides config with ${effectiveAuth.vertexProject}/${effectiveAuth.vertexLocation} in this shell.`;
+      }
+
+      if (flags.verify) {
+        const verifyRes = await verifyDecisionsConnection({
+          config: nextDecisionsCfg,
+          env,
+          forceVertex: true,
+          fetchImpl: io.fetchImpl,
+          resolveAdcTokenImpl: io.resolveAdcTokenImpl,
+          execFileSyncImpl: io.execFileSyncImpl,
+          platform: io.platform,
+        });
+        if (!verifyRes.ok) {
+          const payload = {
+            ok: false,
+            saved: false,
+            vertexProject: rawProject,
+            vertexLocation: rawLocation,
+            verification: verifyRes,
+            ...(overrideWarning ? { warning: overrideWarning } : {}),
+            error: verifyRes.error,
+          };
+          errOut(
+            flags.json
+              ? JSON.stringify(payload, null, 2)
+              : [
+                  `Google Cloud Vertex AI ADC verification failed for ${rawProject}/${rawLocation} (config not modified): ${verifyRes.error}`,
+                  overrideWarning,
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
+          );
+          return 1;
+        }
+        saveUserConfig(
+          {
+            decisions: {
+              useVertex: true,
+              vertexProject: rawProject,
+              vertexLocation: rawLocation,
+            },
+          },
+          userConfigPath,
+        );
+        if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+        if (!flags.quiet) {
+          out(
+            flags.json
+              ? JSON.stringify(
+                  {
+                    ok: true,
+                    saved: true,
+                    vertexProject: rawProject,
+                    vertexLocation: rawLocation,
+                    verification: verifyRes,
+                    ...(overrideWarning ? { warning: overrideWarning } : {}),
+                  },
+                  null,
+                  2,
+                )
+              : [
+                  `Configured Google Cloud Vertex AI Decisions API (${rawProject}/${rawLocation}).`,
+                  `Verified ${verifyRes.model} via ${verifyRes.source} (${verifyRes.latencyMs}ms).`,
+                  overrideWarning,
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
+          );
+        }
+        return 0;
+      }
+
       saveUserConfig(
         {
           decisions: {
@@ -880,70 +972,26 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         userConfigPath,
       );
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
-
-      if (flags.verify) {
-        const verifyRes = await verifyDecisionsConnection({
-          config: {
-            ...(config.decisions || {}),
-            useVertex: true,
-            vertexProject: rawProject,
-            vertexLocation: rawLocation,
-          },
-          env,
-          forceVertex: true,
-          fetchImpl: io.fetchImpl,
-          resolveAdcTokenImpl: io.resolveAdcTokenImpl,
-          execFileSyncImpl: io.execFileSyncImpl,
-          platform: io.platform,
-        });
-        if (!verifyRes.ok) {
-          const payload = {
-            ok: false,
-            saved: true,
-            vertexProject: rawProject,
-            vertexLocation: rawLocation,
-            verification: verifyRes,
-            error: verifyRes.error,
-          };
-          errOut(
-            flags.json
-              ? JSON.stringify(payload, null, 2)
-              : `Saved Vertex AI config (${rawProject}/${rawLocation}), but ADC verification failed: ${verifyRes.error}`,
-          );
-          return 1;
-        }
-        if (!flags.quiet) {
-          out(
-            flags.json
-              ? JSON.stringify(
-                  {
-                    ok: true,
-                    saved: true,
-                    vertexProject: rawProject,
-                    vertexLocation: rawLocation,
-                    verification: verifyRes,
-                  },
-                  null,
-                  2,
-                )
-              : [
-                  `Configured Google Cloud Vertex AI Decisions API (${rawProject}/${rawLocation}).`,
-                  `Verified ${verifyRes.model} via ${verifyRes.source} (${verifyRes.latencyMs}ms).`,
-                ].join('\n'),
-          );
-        }
-        return 0;
-      }
-
       if (!flags.quiet) {
         out(
           flags.json
             ? JSON.stringify(
-                { ok: true, saved: true, vertexProject: rawProject, vertexLocation: rawLocation },
+                {
+                  ok: true,
+                  saved: true,
+                  vertexProject: rawProject,
+                  vertexLocation: rawLocation,
+                  ...(overrideWarning ? { warning: overrideWarning } : {}),
+                },
                 null,
                 2,
               )
-            : `Configured Google Cloud Vertex AI Decisions API (${rawProject}/${rawLocation}).`,
+            : [
+                `Configured Google Cloud Vertex AI Decisions API (${rawProject}/${rawLocation}).`,
+                overrideWarning,
+              ]
+                .filter(Boolean)
+                .join('\n'),
         );
       }
       return 0;

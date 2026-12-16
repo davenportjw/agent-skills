@@ -6448,6 +6448,7 @@ export async function runSpeculativeScan(options = {}) {
         fetchImpl: options.fetchImpl,
         env: options.env,
         readKeychainImpl: options.readKeychainImpl,
+        resolveAdcTokenImpl: options.resolveAdcTokenImpl,
       });
       if (res.ok && res.decision) {
         decision = res.decision;
