@@ -893,6 +893,9 @@ export function normalizeDiscardBlocks(raw = []) {
         typeof blk.dismissedAt === 'string' && blk.dismissedAt.trim()
           ? blk.dismissedAt.trim()
           : null,
+      ...(typeof blk.autoExpiredAt === 'string' && blk.autoExpiredAt.trim()
+        ? { autoExpiredAt: blk.autoExpiredAt.trim() }
+        : {}),
       items,
     });
     if (out.length >= MAX_DISCARD_BLOCKS) break;
@@ -952,6 +955,8 @@ export function emptyState(now = new Date()) {
     lastValidityCheckHash: '',
     lastValidityCheckStatus: 'idle',
     lastValidityCheckError: '',
+    lastRotSweepAt: null,
+    lastRotSweepSummary: '',
     lastScanSessionsCount: 0,
     proposalsClearedAt: null,
     onboardingNotifiedAt: null,
@@ -1051,6 +1056,14 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
         ? parsed.lastValidityCheckStatus.trim()
         : 'idle',
     lastValidityCheckError: typeof parsed.lastValidityCheckError === 'string' ? parsed.lastValidityCheckError : '',
+    lastRotSweepAt:
+      typeof parsed.lastRotSweepAt === 'string' && parsed.lastRotSweepAt.trim()
+        ? parsed.lastRotSweepAt.trim()
+        : null,
+    lastRotSweepSummary:
+      typeof parsed.lastRotSweepSummary === 'string'
+        ? parsed.lastRotSweepSummary.trim().slice(0, 260)
+        : '',
     discardBlocks: normalizeDiscardBlocks(parsed.discardBlocks),
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
@@ -1095,6 +1108,22 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     ? Math.max(0, Math.min(180, Math.round(validityCheckRaw)))
     : 10;
   const validityCheckEnabled = config.harvester?.validityCheckEnabled !== false;
+  const proposalTtlRaw = Number(config.harvester?.proposalTtlHours ?? 48);
+  const proposalTtlHours = Number.isFinite(proposalTtlRaw)
+    ? Math.max(0, Math.min(720, Math.round(proposalTtlRaw)))
+    : 48;
+  const staleTtlRaw = Number(config.harvester?.staleTtlHours ?? 24);
+  const staleTtlHours = Number.isFinite(staleTtlRaw)
+    ? Math.max(0, Math.min(168, Math.round(staleTtlRaw)))
+    : 24;
+  const discardBlockTtlRaw = Number(config.harvester?.discardBlockTtlHours ?? 72);
+  const discardBlockTtlHours = Number.isFinite(discardBlockTtlRaw)
+    ? Math.max(0, Math.min(720, Math.round(discardBlockTtlRaw)))
+    : 72;
+  const rotSweepRaw = Number(config.harvester?.rotSweepMinutes ?? 5);
+  const rotSweepMinutes = Number.isFinite(rotSweepRaw)
+    ? Math.max(0, Math.min(180, Math.round(rotSweepRaw)))
+    : 5;
   const tokensUsed = Number(usage.tokensUsed || 0);
   const ideatorTokensUsed = Number(usage.ideatorTokensUsed || 0);
   const decisionTokensUsed = Number(usage.decisionTokensUsed || 0);
@@ -1140,6 +1169,10 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     threadQuietMinutes,
     validityCheckMinutes,
     validityCheckEnabled,
+    proposalTtlHours,
+    staleTtlHours,
+    discardBlockTtlHours,
+    rotSweepMinutes,
     builderModel: cap.builderModel || 'flash',
   };
 }
@@ -2018,21 +2051,157 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
   };
 }
 
-/** Auto-expires unpinned `proposed` / `stale` proposals older than `ttlHours` (default 48h). */
+/**
+ * Resolves the expiry anchor timestamp (ms) for a proposal.
+ * - For `stale` items: anchored on `staleAt` (fallback `restoredAt`/`proposedAt`/`createdAt`/`updatedAt`).
+ * - For `proposed` items: anchored on the latest of `lastValidatedAt`, `restoredAt`, and `proposedAt`/`createdAt`
+ *   so ideas recently confirmed still valid are never auto-deleted purely on creation clock age.
+ */
+export function resolveProposalExpiryAnchorMs(proposal, nowMs = Date.now()) {
+  if (!proposal || typeof proposal !== 'object') return NaN;
+  const clamp = (ms) => (Number.isFinite(nowMs) ? Math.min(ms, nowMs) : ms);
+  if (proposal.status === 'stale') {
+    const staleIso =
+      parseValidIsoTimestamp(proposal.staleAt) ||
+      parseValidIsoTimestamp(proposal.restoredAt) ||
+      parseValidIsoTimestamp(proposal.proposedAt) ||
+      parseValidIsoTimestamp(proposal.createdAt) ||
+      parseValidIsoTimestamp(proposal.updatedAt);
+    return staleIso ? clamp(Date.parse(staleIso)) : NaN;
+  }
+  const baseIso =
+    parseValidIsoTimestamp(proposal.proposedAt) ||
+    parseValidIsoTimestamp(proposal.createdAt) ||
+    parseValidIsoTimestamp(proposal.updatedAt);
+  const candidates = [
+    parseValidIsoTimestamp(proposal.lastValidatedAt),
+    parseValidIsoTimestamp(proposal.restoredAt),
+    baseIso,
+  ]
+    .filter(Boolean)
+    .map((iso) => Date.parse(iso))
+    .filter((ms) => Number.isFinite(ms))
+    .map(clamp);
+  if (candidates.length === 0) return NaN;
+  return Math.max(...candidates);
+}
+
+/**
+ * Computes validity-centric freshness metadata for a proposal (zero-LLM, deterministic).
+ * Never penalizes code/target file moves — tracks recency of validity confirmation (`lastValidatedAt`)
+ * against `proposalTtlHours` so verified-valid ideas stay fresh.
+ */
+export function computeProposalFreshness(proposal, config = {}, now = new Date()) {
+  const nowMs = (now instanceof Date ? now : new Date(now)).getTime();
+  const lastValidatedAt = parseValidIsoTimestamp(proposal?.lastValidatedAt) || null;
+  const validationCount = Math.max(0, Math.round(Number(proposal?.validationCount || 0)));
+  const ageAnchorIso =
+    parseValidIsoTimestamp(proposal?.restoredAt) ||
+    parseValidIsoTimestamp(proposal?.proposedAt) ||
+    parseValidIsoTimestamp(proposal?.createdAt) ||
+    parseValidIsoTimestamp(proposal?.updatedAt) ||
+    null;
+  const ageAnchorMs = ageAnchorIso ? Date.parse(ageAnchorIso) : NaN;
+  const ageHours = Number.isFinite(ageAnchorMs)
+    ? Number(Math.max(0, (nowMs - ageAnchorMs) / 3600_000).toFixed(2))
+    : 0;
+  const validAnchorMs = resolveProposalExpiryAnchorMs(proposal, nowMs);
+  const unverifiedHours = Number.isFinite(validAnchorMs)
+    ? Number(Math.max(0, (nowMs - validAnchorMs) / 3600_000).toFixed(2))
+    : ageHours;
+
+  if (proposal?.pinned) {
+    return {
+      freshness: 1,
+      freshnessState: 'pinned',
+      ageHours,
+      unverifiedHours,
+      lastValidatedAt,
+      validationCount,
+    };
+  }
+  const ttlRaw = Number(config?.harvester?.proposalTtlHours ?? 48);
+  const ttlHours = Number.isFinite(ttlRaw) ? Math.max(0, ttlRaw) : 48;
+  if (ttlHours <= 0 || proposal?.status !== 'proposed') {
+    return {
+      freshness: 1,
+      freshnessState: 'fresh',
+      ageHours,
+      unverifiedHours,
+      lastValidatedAt,
+      validationCount,
+    };
+  }
+  const ratio = Math.max(0, Math.min(1, unverifiedHours / ttlHours));
+  const freshness = Number(Math.max(0.35, Math.min(1, 1 - 0.65 * ratio)).toFixed(3));
+  const freshnessState =
+    freshness >= 0.75 ? 'fresh' : freshness >= 0.52 ? 'aging' : 'rot_risk';
+  return {
+    freshness,
+    freshnessState,
+    ageHours,
+    unverifiedHours,
+    lastValidatedAt,
+    validationCount,
+  };
+}
+
+/**
+ * Auto-expires unpinned `proposed` items older than `ttlHours` (default 48h)
+ * and unpinned `stale` items older than `staleTtlHours` (defaults to `ttlHours` when omitted).
+ */
 export function expireStaleProposals(state, options = {}) {
-  const ttlHours = Number(options.ttlHours ?? 48);
-  if (!Number.isFinite(ttlHours) || ttlHours <= 0) return { state, expiredIds: [], expiredCount: 0 };
+  const proposedTtlHours = Number(options.ttlHours ?? 48);
+  const staleTtlHours =
+    options.staleTtlHours !== undefined ? Number(options.staleTtlHours) : proposedTtlHours;
+  const hasProposedTtl = Number.isFinite(proposedTtlHours) && proposedTtlHours > 0;
+  const hasStaleTtl = Number.isFinite(staleTtlHours) && staleTtlHours > 0;
+  if (!hasProposedTtl && !hasStaleTtl) {
+    return {
+      state,
+      expiredIds: [],
+      expiredCount: 0,
+      expiredProposedCount: 0,
+      expiredStaleCount: 0,
+    };
+  }
   const now = options.now instanceof Date ? options.now : new Date();
-  const nowMs = now.getTime(), nowIso = now.toISOString(), ttlMs = ttlHours * 3600_000;
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const proposedTtlMs = hasProposedTtl ? proposedTtlHours * 3600_000 : Infinity;
+  const staleTtlMs = hasStaleTtl ? staleTtlHours * 3600_000 : Infinity;
   const expiredIds = [];
+  let expiredProposedCount = 0;
+  let expiredStaleCount = 0;
   const nextProposals = (Array.isArray(state?.proposals) ? state.proposals : []).map((p) => {
     if (!p || (p.status !== 'proposed' && p.status !== 'stale') || p.pinned) return p;
-    const anchorMs = Date.parse((p.status === 'stale' ? p.staleAt : '') || p.restoredAt || p.proposedAt || p.createdAt || p.updatedAt || '');
-    if (!Number.isFinite(anchorMs) || nowMs - anchorMs <= ttlMs) return p;
+    const isStale = p.status === 'stale';
+    const limitMs = isStale ? staleTtlMs : proposedTtlMs;
+    if (!Number.isFinite(limitMs)) return p;
+    const anchorMs = resolveProposalExpiryAnchorMs(p, nowMs);
+    if (!Number.isFinite(anchorMs) || nowMs - anchorMs <= limitMs) return p;
     expiredIds.push(p.id);
-    return { ...p, status: 'expired', expiredAt: nowIso, expiredReason: `Auto-expired after ${ttlHours}h TTL`, updatedAt: nowIso };
+    if (isStale) expiredStaleCount += 1;
+    else expiredProposedCount += 1;
+    return {
+      ...p,
+      status: 'expired',
+      expiredAt: nowIso,
+      expiredReason: isStale
+        ? `Auto-expired stale proposal after ${staleTtlHours}h grace TTL`
+        : `Auto-expired after ${proposedTtlHours}h TTL`,
+      updatedAt: nowIso,
+    };
   });
-  if (expiredIds.length === 0) return { state, expiredIds: [], expiredCount: 0 };
+  if (expiredIds.length === 0) {
+    return {
+      state,
+      expiredIds: [],
+      expiredCount: 0,
+      expiredProposedCount: 0,
+      expiredStaleCount: 0,
+    };
+  }
   const expiredSet = new Set(expiredIds);
   const nextRatings = (Array.isArray(state?.ratings) ? state.ratings : []).map((r) =>
     r && expiredSet.has(r.id) ? { ...r, settled: true } : r,
@@ -2051,6 +2220,190 @@ export function expireStaleProposals(state, options = {}) {
     },
     expiredIds,
     expiredCount: expiredIds.length,
+    expiredProposedCount,
+    expiredStaleCount,
+  };
+}
+
+/**
+ * Auto-dismisses unanswered `discardBlocks` older than `ttlHours` (default 72h)
+ * without counting them as negative discards or deleting restore history.
+ */
+export function expireOldDiscardBlocks(state, options = {}) {
+  const ttlHours = Number(options.ttlHours ?? 72);
+  if (!Number.isFinite(ttlHours) || ttlHours <= 0) {
+    return { state, expiredBlockIds: [], expiredBlockCount: 0, expiredItemCount: 0 };
+  }
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const ttlMs = ttlHours * 3600_000;
+  const blocks = normalizeDiscardBlocks(state?.discardBlocks);
+  const expiredBlockIds = [];
+  let expiredItemCount = 0;
+  const nextBlocks = blocks.map((blk) => {
+    if (blk.dismissedAt) return blk;
+    const pendingItems = (blk.items || []).filter((it) => !it.feedbackAt && !it.restoredAt);
+    if (pendingItems.length === 0) return blk;
+    const createdMs = Date.parse(blk.createdAt || '');
+    if (!Number.isFinite(createdMs) || nowMs - createdMs <= ttlMs) return blk;
+    expiredBlockIds.push(blk.id);
+    expiredItemCount += pendingItems.length;
+    return {
+      ...blk,
+      dismissedAt: nowIso,
+      autoExpiredAt: nowIso,
+    };
+  });
+  if (expiredBlockIds.length === 0) {
+    return { state, expiredBlockIds: [], expiredBlockCount: 0, expiredItemCount: 0 };
+  }
+  return {
+    state: {
+      ...state,
+      discardBlocks: nextBlocks,
+    },
+    expiredBlockIds,
+    expiredBlockCount: expiredBlockIds.length,
+    expiredItemCount,
+  };
+}
+
+/**
+ * Records that active `proposed` items survived a validity check and remain valid.
+ * Intentionally does NOT touch `updatedAt` so `lastValidityCheckHash` stays stable.
+ */
+export function recordProposalValidations(state, validatedProposalIds = [], options = {}) {
+  const idSet = new Set(
+    Array.from(validatedProposalIds || [])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean),
+  );
+  if (idSet.size === 0) {
+    return { state, validatedIds: [], validatedCount: 0 };
+  }
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const validatedIds = [];
+  const nextProposals = (Array.isArray(state?.proposals) ? state.proposals : []).map((p) => {
+    if (!p || p.status !== 'proposed' || !idSet.has(p.id)) return p;
+    validatedIds.push(p.id);
+    return {
+      ...p,
+      lastValidatedAt: nowIso,
+      validationCount: Math.max(0, Math.round(Number(p.validationCount || 0))) + 1,
+    };
+  });
+  if (validatedIds.length === 0) {
+    return { state, validatedIds: [], validatedCount: 0 };
+  }
+  return {
+    state: {
+      ...state,
+      proposals: nextProposals,
+    },
+    validatedIds,
+    validatedCount: validatedIds.length,
+  };
+}
+
+/**
+ * Updates live git merge-rot metadata on `ready_branch` proposals.
+ * Clean branches with `commitsBehind > 0` remain valid and ready; only real merge
+ * conflicts or already-merged branches are flagged.
+ */
+export function updateReadyBranchMergeRotInState(state, rotEntries = [], options = {}) {
+  if (!Array.isArray(rotEntries) || rotEntries.length === 0) {
+    return { state, updatedIds: [], updatedCount: 0, changed: false };
+  }
+  const byId = new Map();
+  for (const entry of rotEntries) {
+    if (!entry || !entry.id) continue;
+    byId.set(String(entry.id).trim(), entry);
+  }
+  if (byId.size === 0) {
+    return { state, updatedIds: [], updatedCount: 0, changed: false };
+  }
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const updatedIds = [];
+  let changed = false;
+  const nextProposals = (Array.isArray(state?.proposals) ? state.proposals : []).map((p) => {
+    if (!p || p.status !== 'ready_branch' || !byId.has(p.id)) return p;
+    const info = byId.get(p.id);
+    const nextStatus = ['clean', 'conflicted', 'already_merged', 'unknown'].includes(info.status)
+      ? info.status
+      : 'unknown';
+    const nextBehind = Number.isFinite(Number(info.commitsBehind))
+      ? Math.max(0, Math.round(Number(info.commitsBehind)))
+      : 0;
+    const nextConflicts = Array.isArray(info.conflictFiles)
+      ? Array.from(new Set(info.conflictFiles.map((f) => String(f || '').trim()).filter(Boolean))).slice(0, 10)
+      : [];
+    const nextBaseBranch = String(info.baseBranch || p.build?.baseBranch || '').trim();
+    const nextBaseTip = String(info.baseTip || '').trim();
+    const prevRot = p.build?.mergeRot || null;
+    const prevConflictsKey = Array.isArray(prevRot?.conflictFiles) ? prevRot.conflictFiles.join('\n') : '';
+    const nextConflictsKey = nextConflicts.join('\n');
+    const isDifferent =
+      !prevRot ||
+      prevRot.status !== nextStatus ||
+      Number(prevRot.commitsBehind || 0) !== nextBehind ||
+      prevConflictsKey !== nextConflictsKey ||
+      String(prevRot.baseTip || '') !== nextBaseTip;
+    const nextMergeRot = {
+      status: nextStatus,
+      commitsBehind: nextBehind,
+      conflictFiles: nextConflicts,
+      baseBranch: nextBaseBranch,
+      baseTip: nextBaseTip,
+      checkedAt: nowIso,
+    };
+    const prevMr = p.build?.mergeReadiness && typeof p.build.mergeReadiness === 'object'
+      ? p.build.mergeReadiness
+      : null;
+    const nextMr = prevMr
+      ? {
+          ...prevMr,
+          ...(nextBaseBranch ? { baseBranch: nextBaseBranch } : {}),
+          ...(nextBaseTip ? { baseTip: nextBaseTip } : {}),
+          mergeable:
+            nextStatus === 'conflicted'
+              ? false
+              : nextStatus === 'clean' || nextStatus === 'already_merged'
+                ? true
+                : prevMr.mergeable,
+          clean:
+            nextStatus === 'conflicted'
+              ? false
+              : nextStatus === 'clean'
+                ? Boolean(prevMr.workingTreeClean !== false && !prevMr.hasConflictMarkers)
+                : prevMr.clean,
+          conflictFiles: nextStatus === 'conflicted' ? nextConflicts : [],
+        }
+      : prevMr;
+    if (isDifferent) {
+      changed = true;
+      updatedIds.push(p.id);
+    }
+    return {
+      ...p,
+      ...(isDifferent ? { updatedAt: nowIso } : {}),
+      build: {
+        ...(p.build || {}),
+        mergeRot: nextMergeRot,
+        ...(nextMr ? { mergeReadiness: nextMr } : {}),
+      },
+    };
+  });
+  return {
+    state: {
+      ...state,
+      proposals: nextProposals,
+    },
+    updatedIds,
+    updatedCount: updatedIds.length,
+    changed,
   };
 }
 
@@ -3684,11 +4037,18 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       parseValidIsoTimestamp(p.proposedAt) ||
       parseValidIsoTimestamp(p.createdAt) ||
       null;
-    const ttlHours = Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
-    const anchorMs = Date.parse((p.status === 'stale' ? p.staleAt : '') || p.restoredAt || proposedAt || p.updatedAt || '');
+    const ttlHours =
+      p.status === 'stale'
+        ? Math.max(0, Number(config.harvester?.staleTtlHours ?? 24))
+        : Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
+    const anchorMs = resolveProposalExpiryAnchorMs({ ...p, proposedAt }, nowForView.getTime());
     const ttlExpiresAt =
       (p.status === 'proposed' || p.status === 'stale') && !p.pinned && ttlHours > 0 && Number.isFinite(anchorMs)
         ? new Date(anchorMs + ttlHours * 3600_000).toISOString()
+        : null;
+    const freshnessMeta =
+      p.status === 'proposed'
+        ? computeProposalFreshness({ ...p, proposedAt }, config, nowForView)
         : null;
     const provenance = resolveProposalProvenance(p, sessionIndex);
     const enrichedSessionIds =
@@ -3704,6 +4064,16 @@ export function buildViewPayload(state, config, env = process.env, options = {})
         : {}),
       pinned: Boolean(p.pinned),
       ...(ttlExpiresAt ? { ttlExpiresAt } : {}),
+      ...(freshnessMeta
+        ? {
+            freshness: freshnessMeta.freshness,
+            freshnessState: freshnessMeta.freshnessState,
+            ageHours: freshnessMeta.ageHours,
+            unverifiedHours: freshnessMeta.unverifiedHours,
+            ...(freshnessMeta.lastValidatedAt ? { lastValidatedAt: freshnessMeta.lastValidatedAt } : {}),
+            ...(freshnessMeta.validationCount > 0 ? { validationCount: freshnessMeta.validationCount } : {}),
+          }
+        : {}),
       proposedAt,
       provenance,
       linkedSessions: provenance.sessions,
@@ -3744,6 +4114,17 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       if (rDiff !== 0) return rDiff;
       if (a.status === 'queued' && b.status === 'queued') {
         return (queuePosById.get(a.id) || 0) - (queuePosById.get(b.id) || 0);
+      }
+      if (a.status === 'proposed' && b.status === 'proposed') {
+        const rankOf = (p) => {
+          const base =
+            (p.gate?.effectivePAdopt ?? p.decision?.pAdopt ?? 0) +
+            (p.rating === 'up' ? 0.08 : p.rating === 'down' ? -0.15 : 0);
+          const f = computeProposalFreshness(p, config, nowForView).freshness;
+          return base * (0.85 + 0.15 * f);
+        };
+        const sDiff = rankOf(b) - rankOf(a);
+        if (Math.abs(sDiff) > 1e-6) return sDiff;
       }
       return 0;
     })
@@ -3830,7 +4211,10 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),
     validityCheckEnabled: budget.validityCheckEnabled,
     validityCheckMinutes: budget.validityCheckMinutes,
-    proposalTtlHours: Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48)),
+    proposalTtlHours: budget.proposalTtlHours,
+    staleTtlHours: budget.staleTtlHours,
+    discardBlockTtlHours: budget.discardBlockTtlHours,
+    rotSweepMinutes: budget.rotSweepMinutes,
     activeThreadStaleMinutes,
     autoScanWhileActive: config.harvester?.autoScanWhileActive !== false,
     ambientPollIntervalSec: Math.max(
@@ -4078,6 +4462,23 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       nextCheckAt: options.ambient?.nextValidityCheckAt || null,
       pendingBlocks: pendingFeedbackBlocks,
       pendingItems: pendingFeedbackItems,
+    },
+    rotTracker: {
+      enabled: budget.rotSweepMinutes > 0,
+      intervalMinutes: budget.rotSweepMinutes,
+      proposalTtlHours: budget.proposalTtlHours,
+      staleTtlHours: budget.staleTtlHours,
+      discardBlockTtlHours: budget.discardBlockTtlHours,
+      lastSweepAt: state.lastRotSweepAt || null,
+      lastSummary: state.lastRotSweepSummary || '',
+      nextSweepAt: options.ambient?.nextRotSweepAt || null,
+      unverifiedProposals: activeProposals.filter((p) => p.status === 'proposed' && !p.lastValidatedAt).length,
+      agingProposals: activeProposals.filter(
+        (p) => p.status === 'proposed' && (p.freshnessState === 'aging' || p.freshnessState === 'rot_risk'),
+      ).length,
+      conflictedReadyBranches: activeProposals.filter(
+        (p) => p.status === 'ready_branch' && p.build?.mergeRot?.status === 'conflicted',
+      ).length,
     },
     sessionsTracked,
     activeThreadsCount,

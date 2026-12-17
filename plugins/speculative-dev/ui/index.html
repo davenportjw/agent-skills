@@ -1072,6 +1072,19 @@
       outline-offset: 1px;
     }
 
+    .field input:user-invalid {
+      border-color: var(--ui-danger);
+    }
+
+    .budget-actions-row {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-block-start: 2px;
+    }
+
     .overflow-fieldset {
       grid-column: 1 / -1;
       border: 1px solid var(--ui-border);
@@ -3183,6 +3196,22 @@
               Validity check (min)
               <input id="cap-validity-interval" name="validityCheckMinutes" type="number" min="0" max="180" required title="Quick backlog validity scan cadence in minutes during active dev (0 = manual only)">
             </label>
+            <label class="field" for="cap-proposal-ttl">
+              Proposal TTL (h)
+              <input id="cap-proposal-ttl" name="proposalTtlHours" type="number" min="0" max="720" required title="Auto-expire unpinned proposals after this many hours (0 = disable)">
+            </label>
+            <label class="field" for="cap-stale-ttl">
+              Stale cleanup (h)
+              <input id="cap-stale-ttl" name="staleTtlHours" type="number" min="0" max="168" required title="Grace period in hours before items flagged stale auto-expire (0 = disable)">
+            </label>
+            <label class="field" for="cap-discard-ttl">
+              Feedback TTL (h)
+              <input id="cap-discard-ttl" name="discardBlockTtlHours" type="number" min="0" max="720" required title="Auto-clear unanswered auto-discard feedback blocks after this many hours (0 = disable)">
+            </label>
+            <label class="field" for="cap-rot-interval">
+              Rot sweep (min)
+              <input id="cap-rot-interval" name="rotSweepMinutes" type="number" min="0" max="180" required title="Zero-LLM staleness cleanup &amp; ready-branch merge check cadence in minutes (0 = manual only)">
+            </label>
             <label class="field" for="cap-diff">
               Max diff lines
               <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
@@ -3201,7 +3230,12 @@
               </div>
               <p id="overflow-policy-help" class="overflow-help">In-flight builds always finish. Manual clicks can still queue for tomorrow.</p>
             </fieldset>
-            <button id="btn-save-budget" type="submit">Save budget</button>
+            <div class="budget-actions-row">
+              <button id="btn-save-budget" type="submit">Save budget</button>
+              <button id="btn-rot-sweep" type="button" title="Run zero-LLM staleness cleanup and ready-branch merge check now">Clean stale items</button>
+              <span id="rot-tracker-meta" class="token-meter-breakdown mono"></span>
+            </div>
+            <p class="overflow-help" style="grid-column: 1 / -1;">Proposals stay alive while validity checks confirm they remain valid. Set any TTL or rot sweep interval to 0 for manual-only cleanup.</p>
           </form>
           <div id="resolved-section" hidden>
             <div class="kv-label" style="margin-bottom: 4px;">Recent outcomes</div>
@@ -3381,7 +3415,7 @@
                 <span class="pill stale">Stale (Review)</span>
                 <span id="hiw-count-stale" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Flagged by the reduce pass, a deleted target branch, or a low re-score. Review the reason and <strong>Restore</strong> (protected for 24 hours) or <strong>Dismiss</strong>.</p>
+              <p class="hiw-tier-desc">Flagged by the reduce pass, a deleted target branch, or a low re-score. Review the reason and <strong>Restore</strong> (protected for 24 hours) or <strong>Dismiss</strong>. The zero-LLM staleness tracker cleans up unverified proposals past Proposal TTL (reset whenever a validity check confirms an idea is still valid), expires untouched stale items after Stale cleanup, clears old unanswered feedback blocks, and audits ready branches for merge conflicts on its configured cadence.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
@@ -4915,6 +4949,13 @@
         const remM = Math.round((Date.parse(proposal.ttlExpiresAt) - Date.now()) / 60000);
         metaItems.push(remM <= 0 ? 'TTL expired' : remM < 60 ? `expires in ${remM}m` : `expires in ${Math.round(remM / 60)}h`);
       }
+      if (proposal.status === 'proposed' && proposal.lastValidatedAt) {
+        metaItems.push(`verified ${formatRelativeTime(proposal.lastValidatedAt)}`);
+      }
+      if (proposal.status === 'proposed' && !proposal.pinned) {
+        if (proposal.freshnessState === 'rot_risk') metaItems.push('needs check');
+        else if (proposal.freshnessState === 'aging') metaItems.push('aging');
+      }
       if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
         metaItems.push('builder finished · no changes');
       }
@@ -4960,7 +5001,15 @@
         btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
         actionButtons.push(btnVerify);
       } else if (proposal.status === 'ready_branch') {
-        const btnAdopt = el('button', { className: 'primary', type: 'button', textContent: 'Adopt' });
+        const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
+        const btnAdopt = el('button', {
+          ...(isConflicted ? {} : { className: 'primary' }),
+          type: 'button',
+          textContent: 'Adopt',
+          ...(isConflicted
+            ? { disabled: true, title: 'Resolve merge conflicts or discard this branch before adopting' }
+            : {}),
+        });
         btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
         actionButtons.push(btnAdopt);
       }
@@ -5000,19 +5049,42 @@
       if (provenanceRow) {
         cardChildren.push(provenanceRow);
       }
-      if (proposal.status === 'ready_branch' && proposal.build?.mergeReadiness?.clean) {
-        const mr = proposal.build.mergeReadiness;
-        const targetBranch = mr.baseBranch || proposal.build.baseBranch || 'base';
-        const nCommits = Number(mr.commitsAhead ?? 1);
-        const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
-        const mergeSummary = [
-          `Clean to merge into ${targetBranch}`,
-          `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
-          shortSha,
-        ]
-          .filter(Boolean)
-          .join(' · ');
-        cardChildren.push(el('div', { className: 'meta-row mono', textContent: mergeSummary }));
+      if (proposal.status === 'ready_branch') {
+        const mr = proposal.build?.mergeReadiness || null;
+        const rot = proposal.build?.mergeRot || null;
+        const targetBranch = rot?.baseBranch || mr?.baseBranch || proposal.build?.baseBranch || 'base';
+        const behind = Number(rot?.commitsBehind || 0);
+        const behindPart = behind > 0 ? `${behind} behind` : '';
+        if (rot?.status === 'conflicted') {
+          const files = Array.isArray(rot.conflictFiles) && rot.conflictFiles.length > 0
+            ? ` (${rot.conflictFiles.slice(0, 3).join(', ')}${rot.conflictFiles.length > 3 ? ` +${rot.conflictFiles.length - 3}` : ''})`
+            : '';
+          cardChildren.push(
+            el('p', {
+              className: 'queue-note error',
+              textContent: `Merge conflict with ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}${files} — rebase or discard before adopting.`,
+            }),
+          );
+        } else if (rot?.status === 'already_merged') {
+          cardChildren.push(
+            el('div', {
+              className: 'meta-row mono',
+              textContent: `Already merged into ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}`,
+            }),
+          );
+        } else if (mr?.clean) {
+          const nCommits = Number(mr.commitsAhead ?? 1);
+          const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
+          const mergeSummary = [
+            `Clean to merge into ${targetBranch}`,
+            `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
+            behindPart,
+            shortSha,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          cardChildren.push(el('div', { className: 'meta-row mono', textContent: mergeSummary }));
+        }
       }
       if (proposal.nonBuildable) {
         cardChildren.push(
@@ -5056,6 +5128,12 @@
       }
       if (originLabel) metaItems.push(originLabel);
       if (proposal.staleAt) metaItems.push(`flagged ${formatRelativeTime(proposal.staleAt)}`);
+      if (!proposal.pinned && proposal.ttlExpiresAt) {
+        const remM = Math.round((Date.parse(proposal.ttlExpiresAt) - Date.now()) / 60000);
+        metaItems.push(
+          remM <= 0 ? 'cleanup due' : remM < 60 ? `cleans up in ${remM}m` : `cleans up in ${Math.round(remM / 60)}h`,
+        );
+      }
 
       const btnRestore = el('button', { type: 'button', textContent: 'Restore' });
       btnRestore.addEventListener('click', () => runProposalAction(proposal.id, 'restore', btnRestore));
@@ -6692,12 +6770,30 @@
         document.getElementById('cap-tokens').value = b.tokensCap ?? 400000;
         document.getElementById('cap-interval').value = b.scanCooldownMinutes ?? 15;
         document.getElementById('cap-validity-interval').value = b.validityCheckMinutes ?? 10;
+        document.getElementById('cap-proposal-ttl').value = b.proposalTtlHours ?? view.policy?.proposalTtlHours ?? 48;
+        document.getElementById('cap-stale-ttl').value = b.staleTtlHours ?? view.policy?.staleTtlHours ?? 24;
+        document.getElementById('cap-discard-ttl').value = b.discardBlockTtlHours ?? view.policy?.discardBlockTtlHours ?? 72;
+        document.getElementById('cap-rot-interval').value = b.rotSweepMinutes ?? view.policy?.rotSweepMinutes ?? 5;
         document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
         const overflowVal = b.tokenLimitOverflow === 'queue_next_day' ? 'queue_next_day' : 'drop';
         const radioDrop = document.getElementById('overflow-drop');
         const radioQueue = document.getElementById('overflow-queue-next-day');
         if (radioDrop) radioDrop.checked = overflowVal === 'drop';
         if (radioQueue) radioQueue.checked = overflowVal === 'queue_next_day';
+      }
+      const rotMetaEl = document.getElementById('rot-tracker-meta');
+      if (rotMetaEl) {
+        const rt = view.rotTracker || {};
+        const metaParts = [];
+        if (rt.lastSweepAt) {
+          metaParts.push(`Last sweep ${formatRelativeTime(rt.lastSweepAt)}${rt.lastSummary ? ` (${rt.lastSummary})` : ''}`);
+        } else {
+          metaParts.push(rt.enabled ? `Auto-sweep every ${rt.intervalMinutes ?? 5}m (0 tokens)` : 'Auto-sweep manual only');
+        }
+        if (Number(rt.conflictedReadyBranches || 0) > 0) {
+          metaParts.push(`${rt.conflictedReadyBranches} merge conflict${rt.conflictedReadyBranches === 1 ? '' : 's'}`);
+        }
+        rotMetaEl.textContent = metaParts.join(' · ');
       }
 
       resolvedList.replaceChildren();
@@ -7557,6 +7653,10 @@
           tokenLimitOverflow: overflowChecked ? overflowChecked.value : 'drop',
           scanCooldownMinutes: Number(document.getElementById('cap-interval').value),
           validityCheckMinutes: Number(document.getElementById('cap-validity-interval').value),
+          proposalTtlHours: Number(document.getElementById('cap-proposal-ttl').value),
+          staleTtlHours: Number(document.getElementById('cap-stale-ttl').value),
+          discardBlockTtlHours: Number(document.getElementById('cap-discard-ttl').value),
+          rotSweepMinutes: Number(document.getElementById('cap-rot-interval').value),
           maxDiffLines: Number(document.getElementById('cap-diff').value),
         });
         budgetDirty = false;
@@ -7578,6 +7678,25 @@
         btn.disabled = false;
       }
     });
+
+    const btnRotSweep = document.getElementById('btn-rot-sweep');
+    if (btnRotSweep) {
+      btnRotSweep.addEventListener('click', async () => {
+        btnRotSweep.disabled = true;
+        const prevText = btnRotSweep.textContent;
+        btnRotSweep.textContent = 'Cleaning...';
+        try {
+          const res = await postJson('/api/rot-sweep', {});
+          if (res.view) renderView(res.view);
+          showFeedback(res.summary || 'All clear — nothing to clean');
+        } catch (err) {
+          showFeedback(err.message || 'Rot sweep failed', true);
+        } finally {
+          btnRotSweep.textContent = prevText;
+          btnRotSweep.disabled = false;
+        }
+      });
+    }
 
     function formatRelativeTime(iso) {
       if (!iso) return 'never';
@@ -7645,6 +7764,8 @@
         );
         const validityEnabled = view.validityCheck?.configEnabled !== false && validityMin > 0;
         parts.push(validityEnabled ? `Validity check: every ${validityMin}m` : 'Validity check: manual only');
+        const rotMin = Number(view.rotTracker?.intervalMinutes ?? ambient.rotSweepMinutes ?? view.budget?.rotSweepMinutes ?? 5);
+        parts.push(rotMin > 0 ? `Rot sweep: every ${rotMin}m` : 'Rot sweep: manual only');
         if (ambient.nextScanEligibleAt) {
           const remMs = Date.parse(ambient.nextScanEligibleAt) - Date.now();
           if (Number.isFinite(remMs) && remMs > 30_000) {
@@ -7657,6 +7778,9 @@
         parts.push(`Last scan ${formatRelativeTime(view.lastScanAt)}`);
         if (view.validityCheck?.lastCheckAt) {
           parts.push(`Last validity check ${formatRelativeTime(view.validityCheck.lastCheckAt)}`);
+        }
+        if (view.rotTracker?.lastSweepAt) {
+          parts.push(`Last rot sweep ${formatRelativeTime(view.rotTracker.lastSweepAt)}`);
         }
         syncStatusEl.title = parts.join(' · ');
       }

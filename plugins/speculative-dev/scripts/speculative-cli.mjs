@@ -81,6 +81,7 @@ import {
   removeBacklogItem,
   restoreDiscardBlockItem,
   restoreProposal,
+  runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
   setSpeculativeMode,
@@ -259,6 +260,16 @@ function printStatus(view, { groupByBranch = false } = {}) {
   if (view.lastScanAt) {
     lines.push(`Last scan: ${view.lastScanAt} (${view.lastScanStatus})`);
   }
+  if (view.rotTracker) {
+    const rt = view.rotTracker;
+    const cadenceLabel = rt.intervalMinutes > 0 ? `sweep every ${rt.intervalMinutes}m` : 'manual only';
+    const conflictNote =
+      rt.conflictedReadyBranches > 0 ? `, ${rt.conflictedReadyBranches} conflicted ready branch${rt.conflictedReadyBranches === 1 ? '' : 'es'}` : '';
+    const lastPart = rt.lastSweepAt ? ` | last sweep: ${rt.lastSweepAt} (${rt.lastSummary || 'ok'})` : '';
+    lines.push(
+      `Rot tracker: proposal TTL ${rt.proposalTtlHours}h, stale TTL ${rt.staleTtlHours}h, feedback TTL ${rt.discardBlockTtlHours}h, ${cadenceLabel}${conflictNote}${lastPart}`,
+    );
+  }
   if (view.lastScanError) {
     lines.push(`Notice: ${view.lastScanError}`);
   }
@@ -283,6 +294,12 @@ function printStatus(view, { groupByBranch = false } = {}) {
         const tax = p.decision ? ` tax=${p.decision.reviewTax.toFixed(2)}` : '';
         const ctxBranch = !shouldGroup && p.branchContext ? ` branch=${p.branchContext}` : '';
         const branch = p.build?.branch ? ` [${p.build.branch}]` : '';
+        const rotTag =
+          p.status === 'ready_branch' && p.build?.mergeRot?.status === 'conflicted'
+            ? ` [merge conflict${p.build.mergeRot.commitsBehind > 0 ? ` · ${p.build.mergeRot.commitsBehind} behind` : ''}]`
+            : p.status === 'ready_branch' && p.build?.mergeRot?.status === 'already_merged'
+              ? ' [already merged]'
+              : '';
         const rateTag = p.rating === 'up' ? ' [up]' : p.rating === 'down' ? ' [down]' : '';
         const heldTag =
           p.status === 'proposed' && p.gate?.heldByActiveThread
@@ -297,7 +314,7 @@ function printStatus(view, { groupByBranch = false } = {}) {
             : p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention'
               ? 'building · needs attention'
               : p.status;
-        lines.push(`${indent}${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${ctxBranch}${branch}  ${p.title}`);
+        lines.push(`${indent}${p.id}  [${statusLabel}] ${sizeTag}${rateTag}${heldTag}${rotTag}  P=${formatPct(pAdopt)} lane=${lane}${tax}${ctxBranch}${branch}  ${p.title}`);
         const proposedLine = formatProposedLineCli(p);
         if (proposedLine) lines.push(`${indent}  ${proposedLine}`);
         if (p.challengeNote) lines.push(`${indent}  Challenge: ${p.challengeNote}`);
@@ -479,12 +496,14 @@ function usageText() {
     '                                                 Configure Google Cloud Vertex AI Decisions API (ADC)',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-2',
     '  validity-check [--force] [--quiet]             Audit active proposals & backlog items for validity',
+    '  rot-sweep [--quiet]                            Run zero-LLM proposal rot & staleness cleanup sweep',
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
     '                                                 Review auto-discarded blocks, explain why, or restore',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
     '  budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
-    '         [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M] [--thread-quiet M] [--no-drain]',
-    '                                                 Show or update daily token limit, overflow policy, concurrency & timers',
+    '         [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M]',
+    '         [--ttl H] [--stale-ttl H] [--discard-ttl H] [--rot-interval M] [--thread-quiet M] [--no-drain]',
+    '                                                 Show or update daily token limit, overflow policy, concurrency, TTLs & timers',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
@@ -1067,6 +1086,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
     if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
     if (flags['validity-interval'] !== undefined) patch.validityCheckMinutes = flags['validity-interval'];
+    if (flags.ttl !== undefined) patch.proposalTtlHours = flags.ttl;
+    if (flags['stale-ttl'] !== undefined) patch.staleTtlHours = flags['stale-ttl'];
+    if (flags['discard-ttl'] !== undefined) patch.discardBlockTtlHours = flags['discard-ttl'];
+    if (flags['rot-interval'] !== undefined) patch.rotSweepMinutes = flags['rot-interval'];
     if (flags['thread-quiet'] !== undefined) patch.threadQuietMinutes = flags['thread-quiet'];
     if (flags.model !== undefined) patch.builderModel = flags.model;
 
@@ -1077,7 +1100,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | Max diff: ${b.maxDiffLines} lines`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -1107,7 +1130,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount, droppedCount }, null, 2)
-            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, tokens=${latestBudget.tokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, maxDiffLines=${latestBudget.maxDiffLines}${extraNote}`,
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, tokens=${latestBudget.tokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m, maxDiffLines=${latestBudget.maxDiffLines}${extraNote}`,
         );
       }
       return 0;
@@ -1133,6 +1156,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 checkedProposals: res.checkedProposals,
                 checkedBacklogItems: res.checkedBacklogItems,
                 discardedCount: res.discardedCount,
+                validatedCount: res.validatedCount || 0,
                 block: res.block,
                 status: res.status,
                 skippedReason: res.skippedReason || '',
@@ -1157,6 +1181,38 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       );
     }
     return res.ok ? 0 : 1;
+  }
+
+  if (command === 'rot-sweep') {
+    const res = await runProposalRotSweep(runnerOpts);
+    if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: res.ok,
+                changed: res.changed,
+                archivedBranchCount: res.archivedBranchCount,
+                prunedReadyCount: res.prunedReadyCount,
+                readyCheckedCount: res.readyCheckedCount,
+                conflictedReadyCount: res.conflictedReadyCount,
+                alreadyMergedReadyCount: res.alreadyMergedReadyCount,
+                expiredProposedCount: res.expiredProposedCount,
+                expiredStaleCount: res.expiredStaleCount,
+                expiredCount: res.expiredCount,
+                expiredDiscardBlocksCount: res.expiredDiscardBlocksCount,
+                expiredDiscardItemsCount: res.expiredDiscardItemsCount,
+                summary: res.summary,
+                view: res.view,
+              },
+              null,
+              2,
+            )
+          : `Rot sweep: ${res.summary}`,
+      );
+    }
+    return 0;
   }
 
   if (command === 'feedback') {
