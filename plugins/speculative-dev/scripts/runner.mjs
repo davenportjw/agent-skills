@@ -1468,10 +1468,39 @@ function applyRotSweepToState(curState, config, options = {}) {
 export async function runProposalRotSweep(options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
   const now = options.now instanceof Date ? options.now : new Date();
+  const nowMs = now.getTime();
   const nowIso = now.toISOString();
+  const force = options.force !== false;
 
   const res = await withStateMutationLock(statePath, () => {
     const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    if (!force) {
+      const rotRaw = Number(latest.config.harvester?.rotSweepMinutes ?? 5);
+      const rotIntervalMin = Number.isFinite(rotRaw) ? Math.max(0, Math.min(180, Math.round(rotRaw))) : 5;
+      const lastRotMs = latest.state.lastRotSweepAt ? Date.parse(latest.state.lastRotSweepAt) : 0;
+      const notDue =
+        rotIntervalMin <= 0 ||
+        (Number.isFinite(lastRotMs) && lastRotMs > 0 && nowMs - lastRotMs < rotIntervalMin * 60_000);
+      if (notDue) {
+        return {
+          skipped: true,
+          saved: latest.state,
+          config: latest.config,
+          changed: false,
+          archivedBranchCount: 0,
+          prunedReadyCount: 0,
+          readyCheckedCount: 0,
+          conflictedReadyCount: 0,
+          alreadyMergedReadyCount: 0,
+          expiredProposedCount: 0,
+          expiredStaleCount: 0,
+          expiredCount: 0,
+          expiredDiscardBlocksCount: 0,
+          expiredDiscardItemsCount: 0,
+          summary: latest.state.lastRotSweepSummary || 'All clear — nothing to clean',
+        };
+      }
+    }
     const sweep = applyRotSweepToState(latest.state, latest.config, {
       now,
       checkDeletedBranches: options.checkDeletedBranches,
@@ -1491,6 +1520,7 @@ export async function runProposalRotSweep(options = {}) {
     }
 
     return {
+      skipped: false,
       saved,
       config: latest.config,
       ...sweep,
@@ -1499,6 +1529,7 @@ export async function runProposalRotSweep(options = {}) {
 
   return {
     ok: true,
+    skipped: Boolean(res.skipped),
     changed: res.changed,
     archivedBranchCount: res.archivedBranchCount,
     prunedReadyCount: res.prunedReadyCount,
@@ -5366,17 +5397,15 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     expiredCount = sweep.expiredCount;
     expiredDiscardBlocksCount = sweep.expiredDiscardBlocksCount;
     conflictedReadyCount = sweep.conflictedReadyCount;
-    if (sweep.changed || !latest.state.lastRotSweepAt) {
-      writeState(
-        {
-          ...sweep.state,
-          lastRotSweepAt: now.toISOString(),
-          lastRotSweepSummary: sweep.summary,
-        },
-        statePath,
-      );
-      if (sweep.changed) changed = true;
-    }
+    writeState(
+      {
+        ...sweep.state,
+        lastRotSweepAt: now.toISOString(),
+        lastRotSweepSummary: sweep.summary,
+      },
+      statePath,
+    );
+    if (sweep.changed) changed = true;
   });
 
   const final = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
@@ -7093,6 +7122,17 @@ export async function runSpeculativeScan(options = {}) {
         now,
       });
       state = expiredBlocksRes.state;
+      if (ttlRes.expiredCount > 0 || expiredBlocksRes.expiredBlockCount > 0) {
+        state = {
+          ...state,
+          lastRotSweepAt: now.toISOString(),
+          lastRotSweepSummary: formatRotSweepSummary({
+            expiredProposedCount: ttlRes.expiredProposedCount || 0,
+            expiredStaleCount: ttlRes.expiredStaleCount || 0,
+            expiredDiscardBlocksCount: expiredBlocksRes.expiredBlockCount || 0,
+          }),
+        };
+      }
     }
     staleMarkedCount = state.proposals.filter(
       (p) => p.status === 'stale' && (prevProposedIds.has(p.id) || preStaleProposedIds.has(p.id)),

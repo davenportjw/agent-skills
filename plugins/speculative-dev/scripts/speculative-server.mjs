@@ -782,9 +782,11 @@ export function createSpeculativeServer(options = {}) {
     try {
       const res = await runProposalRotSweep({
         ...runnerOpts,
+        force,
         checkDeletedBranches: options.checkDeletedBranches,
         checkMergeRot: options.checkMergeRot,
       });
+      if (res.skipped) return res;
       const nowIso = new Date().toISOString();
       lastRotSweepMs = Date.now();
       ambientState.lastRotSweepAt = res.state?.lastRotSweepAt || nowIso;
@@ -969,7 +971,6 @@ export function createSpeculativeServer(options = {}) {
         }
       }
       triggerValidityCheck({ reason: 'cadence' });
-      triggerRotSweep({ reason: 'cadence' });
       void pollBuildsOnce();
       return;
     }
@@ -999,7 +1000,6 @@ export function createSpeculativeServer(options = {}) {
       }
     }
     triggerValidityCheck({ reason: 'cadence' });
-    triggerRotSweep({ reason: 'cadence' });
     void pollBuildsOnce();
   }
 
@@ -1042,7 +1042,7 @@ export function createSpeculativeServer(options = {}) {
         if (!p || (p.status !== 'proposed' && p.status !== 'stale') || p.pinned) return false;
         const limitMs = p.status === 'stale' ? staleTtlMs : ttlMs;
         if (limitMs <= 0) return false;
-        const anchorMs = resolveProposalExpiryAnchorMs(p);
+        const anchorMs = resolveProposalExpiryAnchorMs(p, effectiveNowMs);
         return Number.isFinite(anchorMs) && effectiveNowMs - anchorMs > limitMs;
       });
     const discardBlockTtlHours = Math.max(0, Number(config.harvester?.discardBlockTtlHours ?? 72));
@@ -1057,12 +1057,23 @@ export function createSpeculativeServer(options = {}) {
         const createdMs = Date.parse(blk.createdAt || '');
         return Number.isFinite(createdMs) && effectiveNowMs - createdMs > discardBlockTtlMs;
       });
+    const hasBranchContextProposal =
+      rotSweepDue &&
+      state.proposals.some((p) => p && p.status === 'proposed' && p.branchContext && p.repoPath);
     const hasAuditableReadyBranch =
       rotSweepDue &&
       state.proposals.some(
         (p) => p && p.status === 'ready_branch' && p.build?.branch && (p.build?.repoRoot || p.repoPath),
       );
-    if (!hasRelevant && !hasExpiredTtl && !hasExpiredDiscardBlocks && !hasAuditableReadyBranch) return null;
+    if (
+      !hasRelevant &&
+      !hasExpiredTtl &&
+      !hasExpiredDiscardBlocks &&
+      !hasBranchContextProposal &&
+      !hasAuditableReadyBranch
+    ) {
+      return null;
+    }
     if (hasAuditableReadyBranch) {
       lastReadyBranchAuditMs = effectiveNowMs;
     }
@@ -1114,7 +1125,6 @@ export function createSpeculativeServer(options = {}) {
   }
   if (buildPollIntervalMs > 0) {
     buildPollTimer = setInterval(() => {
-      triggerRotSweep({ reason: 'cadence' });
       void pollBuildsOnce();
     }, buildPollIntervalMs);
     buildPollTimer.unref?.();

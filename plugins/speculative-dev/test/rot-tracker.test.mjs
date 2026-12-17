@@ -152,6 +152,20 @@ test('computeProposalFreshness, recordProposalValidations, and view ranking rewa
   assert.ok(survived);
   assert.equal(survived.freshnessState, 'fresh');
   assert.ok(Date.parse(survived.ttlExpiresAt) > t50h.getTime(), 'ttlExpiresAt must be in the future after recent validation');
+
+  // Future-dated lastValidatedAt (clock skew / corrupt file) is clamped to now so it cannot make a proposal immortal
+  const futureProp = {
+    ...agingUnverified,
+    id: 'spec_future_val',
+    fingerprint: 'fp-future-val',
+    lastValidatedAt: new Date(t50h.getTime() + 365 * 24 * 3600_000).toISOString(),
+  };
+  const futureView = buildViewPayload({ ...emptyState(t50h), proposals: [futureProp] }, config, {}, { now: t50h });
+  assert.equal(
+    futureView.activeProposals[0].ttlExpiresAt,
+    new Date(t50h.getTime() + 24 * 3600_000).toISOString(),
+    'Future lastValidatedAt must clamp to now + proposalTtlHours',
+  );
 });
 
 test('expireStaleProposals enforces shorter staleTtlHours and expireOldDiscardBlocks cleans ancient blocks non-destructively', () => {
@@ -639,16 +653,27 @@ test('HTTP /api/rot-sweep, /api/budget TTL validation, CLI rot-sweep/budget flag
     assert.match(manualStatusLines.join('\n'), /Rot tracker: .*manual only/);
     assert.doesNotMatch(manualStatusLines.join('\n'), /sweep every 0m/);
 
-    // Re-enable cadence (5m): pollBuildsOnce cleans AND records lastRotSweepAt + plain-English summary
+    // Re-enable cadence (5m): overlapping pollBuildsOnce + non-forced runProposalRotSweep must
+    // execute EXACTLY ONCE under the state lock and preserve the full plain-English summary!
     updateSpeculativeBudget({ rotSweepMinutes: 5 }, cfg);
-    const cadencePoll = await srv.pollBuildsOnce({ now: tNow });
-    assert.ok(cadencePoll && cadencePoll.rotSweepRan);
-    assert.equal(cadencePoll.expiredCount, 1);
-    assert.equal(cadencePoll.expiredDiscardBlocksCount, 1);
-    assert.match(cadencePoll.rotSweepSummary, /Expired 1 proposal/);
-    assert.match(cadencePoll.rotSweepSummary, /Cleared 1 old feedback block/);
-    assert.equal(cadencePoll.state.lastRotSweepAt, tNow.toISOString());
-    assert.equal(cadencePoll.state.lastRotSweepSummary, cadencePoll.rotSweepSummary);
+    const [cadencePoll, concurrentCadenceSweep] = await Promise.all([
+      srv.pollBuildsOnce({ now: tNow }),
+      runProposalRotSweep({ ...cfg, force: false, now: new Date(tNow.getTime() + 150) }),
+    ]);
+    const pollWon = Boolean(cadencePoll && cadencePoll.rotSweepRan);
+    const sweepWon = !concurrentCadenceSweep.skipped;
+    assert.equal(
+      Number(pollWon) + Number(sweepWon),
+      1,
+      'Exactly one of the overlapping cadence sweeps must execute; the second must skip cleanly',
+    );
+    const winner = pollWon ? cadencePoll : concurrentCadenceSweep;
+    assert.equal(winner.expiredCount, 1);
+    assert.equal(winner.expiredDiscardBlocksCount, 1);
+    const persistedAfterTick = readState(cfg.statePath, tNow);
+    assert.ok(persistedAfterTick.lastRotSweepAt);
+    assert.match(persistedAfterTick.lastRotSweepSummary, /Expired 1 proposal/);
+    assert.match(persistedAfterTick.lastRotSweepSummary, /Cleared 1 old feedback block/);
 
     // Calling pollBuildsOnce again 1 minute later (inside 5m cadence) skips rot sweep!
     const tPlus1m = new Date(tNow.getTime() + 60_000);

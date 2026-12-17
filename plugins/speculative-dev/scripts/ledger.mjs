@@ -2057,8 +2057,9 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
  * - For `proposed` items: anchored on the latest of `lastValidatedAt`, `restoredAt`, and `proposedAt`/`createdAt`
  *   so ideas recently confirmed still valid are never auto-deleted purely on creation clock age.
  */
-export function resolveProposalExpiryAnchorMs(proposal) {
+export function resolveProposalExpiryAnchorMs(proposal, nowMs = Date.now()) {
   if (!proposal || typeof proposal !== 'object') return NaN;
+  const clamp = (ms) => (Number.isFinite(nowMs) ? Math.min(ms, nowMs) : ms);
   if (proposal.status === 'stale') {
     const staleIso =
       parseValidIsoTimestamp(proposal.staleAt) ||
@@ -2066,7 +2067,7 @@ export function resolveProposalExpiryAnchorMs(proposal) {
       parseValidIsoTimestamp(proposal.proposedAt) ||
       parseValidIsoTimestamp(proposal.createdAt) ||
       parseValidIsoTimestamp(proposal.updatedAt);
-    return staleIso ? Date.parse(staleIso) : NaN;
+    return staleIso ? clamp(Date.parse(staleIso)) : NaN;
   }
   const baseIso =
     parseValidIsoTimestamp(proposal.proposedAt) ||
@@ -2079,7 +2080,8 @@ export function resolveProposalExpiryAnchorMs(proposal) {
   ]
     .filter(Boolean)
     .map((iso) => Date.parse(iso))
-    .filter((ms) => Number.isFinite(ms));
+    .filter((ms) => Number.isFinite(ms))
+    .map(clamp);
   if (candidates.length === 0) return NaN;
   return Math.max(...candidates);
 }
@@ -2103,7 +2105,7 @@ export function computeProposalFreshness(proposal, config = {}, now = new Date()
   const ageHours = Number.isFinite(ageAnchorMs)
     ? Number(Math.max(0, (nowMs - ageAnchorMs) / 3600_000).toFixed(2))
     : 0;
-  const validAnchorMs = resolveProposalExpiryAnchorMs(proposal);
+  const validAnchorMs = resolveProposalExpiryAnchorMs(proposal, nowMs);
   const unverifiedHours = Number.isFinite(validAnchorMs)
     ? Number(Math.max(0, (nowMs - validAnchorMs) / 3600_000).toFixed(2))
     : ageHours;
@@ -2176,7 +2178,7 @@ export function expireStaleProposals(state, options = {}) {
     const isStale = p.status === 'stale';
     const limitMs = isStale ? staleTtlMs : proposedTtlMs;
     if (!Number.isFinite(limitMs)) return p;
-    const anchorMs = resolveProposalExpiryAnchorMs(p);
+    const anchorMs = resolveProposalExpiryAnchorMs(p, nowMs);
     if (!Number.isFinite(anchorMs) || nowMs - anchorMs <= limitMs) return p;
     expiredIds.push(p.id);
     if (isStale) expiredStaleCount += 1;
@@ -4039,7 +4041,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       p.status === 'stale'
         ? Math.max(0, Number(config.harvester?.staleTtlHours ?? 24))
         : Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
-    const anchorMs = resolveProposalExpiryAnchorMs({ ...p, proposedAt });
+    const anchorMs = resolveProposalExpiryAnchorMs({ ...p, proposedAt }, nowForView.getTime());
     const ttlExpiresAt =
       (p.status === 'proposed' || p.status === 'stale') && !p.pinned && ttlHours > 0 && Number.isFinite(anchorMs)
         ? new Date(anchorMs + ttlHours * 3600_000).toISOString()
