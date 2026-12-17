@@ -121,15 +121,37 @@ test('computeProposalFreshness, recordProposalValidations, and view ranking rewa
   assert.equal(valMeta.freshnessState, 'fresh');
   assert.ok(valMeta.freshness >= 0.75);
 
-  // Now that agingUnverified (0.85) was confirmed valid, it jumps back ahead of freshNew (0.82),
-  // while explicitly pinned spec_pinned_old (0.84) keeps full 1.0 freshness at #1.
+  // Now that agingUnverified (0.85) was confirmed valid 5m ago, its unverifiedHours is ~0.08h (freshness ~0.998),
+  // so it regains #1 over pinned 0.84 and fresh 0.82, and its ttlExpiresAt extends 24h from lastValidatedAt!
   const view1 = buildViewPayload(valRes.state, config, {}, { now: t20h5m });
   assert.deepEqual(
     view1.activeProposals.map((p) => p.id),
-    ['spec_pinned_old', 'spec_old_unverified', 'spec_fresh_new'],
+    ['spec_old_unverified', 'spec_pinned_old', 'spec_fresh_new'],
   );
-  assert.equal(view1.activeProposals[1].lastValidatedAt, t20h.toISOString());
+  assert.equal(view1.activeProposals[0].lastValidatedAt, t20h.toISOString());
+  assert.equal(view1.activeProposals[0].ttlExpiresAt, new Date(t20h.getTime() + 24 * 3600_000).toISOString());
   assert.equal(view1.rotTracker.unverifiedProposals, 2);
+
+  // Even 50h after creation (past 24h proposalTtlHours), an item confirmed valid 10m ago MUST NOT auto-expire!
+  const t50h = new Date(t0.getTime() + 50 * 3600_000);
+  const t49h50m = new Date(t50h.getTime() - 10 * 60_000);
+  const validatedAt50h = recordProposalValidations(st0, ['spec_old_unverified'], { now: t49h50m }).state;
+  const exp50h = expireStaleProposals(validatedAt50h, { ttlHours: 24, staleTtlHours: 12, now: t50h });
+  assert.equal(
+    exp50h.expiredIds.includes('spec_old_unverified'),
+    false,
+    'Proposal confirmed valid 10m ago must NOT be auto-expired on creation age',
+  );
+  assert.equal(
+    exp50h.expiredIds.includes('spec_fresh_new'),
+    true,
+    'Unverified proposal past 24h TTL without re-validation still expires',
+  );
+  const view50h = buildViewPayload(exp50h.state, config, {}, { now: t50h });
+  const survived = view50h.activeProposals.find((p) => p.id === 'spec_old_unverified');
+  assert.ok(survived);
+  assert.equal(survived.freshnessState, 'fresh');
+  assert.ok(Date.parse(survived.ttlExpiresAt) > t50h.getTime(), 'ttlExpiresAt must be in the future after recent validation');
 });
 
 test('expireStaleProposals enforces shorter staleTtlHours and expireOldDiscardBlocks cleans ancient blocks non-destructively', () => {
@@ -498,6 +520,8 @@ test('HTTP /api/rot-sweep, /api/budget TTL validation, CLI rot-sweep/budget flag
     assert.equal(rotJson.ok, true);
     assert.equal(rotJson.expiredStaleCount, 1);
     assert.equal(rotJson.expiredDiscardBlocksCount, 1);
+    assert.match(rotJson.summary, /Expired 1 stale item/);
+    assert.match(rotJson.summary, /Cleared 1 old feedback block/);
     assert.equal(rotJson.view.counts.stale, 0);
     assert.equal(rotJson.view.discardBlocks.length, 0);
     assert.ok(rotJson.view.rotTracker.lastSweepAt);
@@ -550,7 +574,7 @@ test('HTTP /api/rot-sweep, /api/budget TTL validation, CLI rot-sweep/budget flag
     assert.equal(code2, 0);
     const cliSweep = JSON.parse(sweepLines.join('\n'));
     assert.equal(cliSweep.ok, true);
-    assert.equal(cliSweep.summary, 'all clean');
+    assert.equal(cliSweep.summary, 'All clear — nothing to clean');
 
     const statusLines = [];
     const code3 = await runCli(['status'], {
@@ -563,10 +587,73 @@ test('HTTP /api/rot-sweep, /api/budget TTL validation, CLI rot-sweep/budget flag
     assert.equal(code3, 0);
     assert.match(statusLines.join('\n'), /Rot tracker: proposal TTL 24h, stale TTL 6h, feedback TTL 36h, sweep every 15m/);
 
-    // 6. triggerRotSweep respects cadence cooldown and rotSweepMinutes=0 disable
+    // 6. triggerRotSweep AND pollBuildsOnce both respect cadence cooldown and rotSweepMinutes=0 (manual only)
     assert.equal(srv.triggerRotSweep({ reason: 'cadence' }), false, 'Inside 15m cooldown window after recent sweep');
     updateSpeculativeBudget({ rotSweepMinutes: 0 }, cfg);
     assert.equal(srv.triggerRotSweep({ reason: 'cadence' }), false, 'Disabled when rotSweepMinutes=0');
+
+    // Seed an old unverified proposal + ancient discard block while rotSweepMinutes=0 -> pollBuildsOnce MUST NOT auto-clean!
+    const tNow = new Date('2026-12-17T12:00:00.000Z');
+    const tOld = new Date(tNow.getTime() - 96 * 3600_000);
+    writeState(
+      {
+        ...readState(cfg.statePath, tNow),
+        lastRotSweepAt: null,
+        proposals: [
+          {
+            id: 'spec_manual_only_keep',
+            fingerprint: 'fp-manual-keep',
+            status: 'proposed',
+            title: 'Should survive automatic poll when rotSweepMinutes=0',
+            proposedAt: tOld.toISOString(),
+            createdAt: tOld.toISOString(),
+          },
+        ],
+        discardBlocks: [
+          {
+            id: 'vblk_manual_keep',
+            createdAt: tOld.toISOString(),
+            trigger: 'cadence',
+            summary: 'Should survive manual-only mode',
+            items: [{ itemId: 'spec_m', kind: 'proposal', title: 'Manual keep', category: 'obsolete_direction', reason: 'Old' }],
+          },
+        ],
+      },
+      cfg.statePath,
+    );
+    const manualPoll = await srv.pollBuildsOnce({ now: tNow });
+    assert.equal(manualPoll, null, 'pollBuildsOnce must not run automatic rot cleanup when rotSweepMinutes=0');
+    const afterManualPoll = readState(cfg.statePath, tNow);
+    assert.equal(afterManualPoll.proposals.find((p) => p.id === 'spec_manual_only_keep').status, 'proposed');
+    assert.equal(afterManualPoll.discardBlocks.find((b) => b.id === 'vblk_manual_keep').dismissedAt, null);
+
+    // CLI status prints "manual only" instead of "sweep every 0m"
+    const manualStatusLines = [];
+    await runCli(['status'], {
+      stdout: (s) => manualStatusLines.push(s),
+      stderr: () => {},
+      notify: false,
+      env: cliEnv,
+      readKeychainImpl: () => null,
+    });
+    assert.match(manualStatusLines.join('\n'), /Rot tracker: .*manual only/);
+    assert.doesNotMatch(manualStatusLines.join('\n'), /sweep every 0m/);
+
+    // Re-enable cadence (5m): pollBuildsOnce cleans AND records lastRotSweepAt + plain-English summary
+    updateSpeculativeBudget({ rotSweepMinutes: 5 }, cfg);
+    const cadencePoll = await srv.pollBuildsOnce({ now: tNow });
+    assert.ok(cadencePoll && cadencePoll.rotSweepRan);
+    assert.equal(cadencePoll.expiredCount, 1);
+    assert.equal(cadencePoll.expiredDiscardBlocksCount, 1);
+    assert.match(cadencePoll.rotSweepSummary, /Expired 1 proposal/);
+    assert.match(cadencePoll.rotSweepSummary, /Cleared 1 old feedback block/);
+    assert.equal(cadencePoll.state.lastRotSweepAt, tNow.toISOString());
+    assert.equal(cadencePoll.state.lastRotSweepSummary, cadencePoll.rotSweepSummary);
+
+    // Calling pollBuildsOnce again 1 minute later (inside 5m cadence) skips rot sweep!
+    const tPlus1m = new Date(tNow.getTime() + 60_000);
+    const insideCadence = await srv.pollBuildsOnce({ now: tPlus1m });
+    assert.equal(insideCadence, null, 'pollBuildsOnce must respect rotSweepMinutes cooldown between sweeps');
   } finally {
     await srv.close();
     fs.rmSync(cfg.dir, { recursive: true, force: true });

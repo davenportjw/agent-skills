@@ -262,11 +262,12 @@ function printStatus(view, { groupByBranch = false } = {}) {
   }
   if (view.rotTracker) {
     const rt = view.rotTracker;
+    const cadenceLabel = rt.intervalMinutes > 0 ? `sweep every ${rt.intervalMinutes}m` : 'manual only';
     const conflictNote =
       rt.conflictedReadyBranches > 0 ? `, ${rt.conflictedReadyBranches} conflicted ready branch${rt.conflictedReadyBranches === 1 ? '' : 'es'}` : '';
     const lastPart = rt.lastSweepAt ? ` | last sweep: ${rt.lastSweepAt} (${rt.lastSummary || 'ok'})` : '';
     lines.push(
-      `Rot tracker: proposal TTL ${rt.proposalTtlHours}h, stale TTL ${rt.staleTtlHours}h, feedback TTL ${rt.discardBlockTtlHours}h, sweep every ${rt.intervalMinutes}m${conflictNote}${lastPart}`,
+      `Rot tracker: proposal TTL ${rt.proposalTtlHours}h, stale TTL ${rt.staleTtlHours}h, feedback TTL ${rt.discardBlockTtlHours}h, ${cadenceLabel}${conflictNote}${lastPart}`,
     );
   }
   if (view.lastScanError) {
@@ -1727,38 +1728,6 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       );
     }
     return res.ok ? 0 : 1;
-  }
-
-  if (command === 'rot-sweep') {
-    const res = await runProposalRotSweep(runnerOpts);
-    if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
-    if (!flags.quiet) {
-      out(
-        flags.json
-          ? JSON.stringify(
-              {
-                ok: res.ok,
-                changed: res.changed,
-                archivedBranchCount: res.archivedBranchCount,
-                prunedReadyCount: res.prunedReadyCount,
-                readyCheckedCount: res.readyCheckedCount,
-                conflictedReadyCount: res.conflictedReadyCount,
-                alreadyMergedReadyCount: res.alreadyMergedReadyCount,
-                expiredProposedCount: res.expiredProposedCount,
-                expiredStaleCount: res.expiredStaleCount,
-                expiredCount: res.expiredCount,
-                expiredDiscardBlocksCount: res.expiredDiscardBlocksCount,
-                expiredDiscardItemsCount: res.expiredDiscardItemsCount,
-                summary: res.summary,
-                view: res.view,
-              },
-              null,
-              2,
-            )
-          : `Rot sweep: ${res.summary}`,
-      );
-    }
-    return 0;
   }
 
   if (command === 'adopt') {

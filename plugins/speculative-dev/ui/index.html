@@ -3235,6 +3235,7 @@
               <button id="btn-rot-sweep" type="button" title="Run zero-LLM staleness cleanup and ready-branch merge check now">Clean stale items</button>
               <span id="rot-tracker-meta" class="token-meter-breakdown mono"></span>
             </div>
+            <p class="overflow-help" style="grid-column: 1 / -1;">Proposals stay alive while validity checks confirm they remain valid. Set any TTL or rot sweep interval to 0 for manual-only cleanup.</p>
           </form>
           <div id="resolved-section" hidden>
             <div class="kv-label" style="margin-bottom: 4px;">Recent outcomes</div>
@@ -3414,7 +3415,7 @@
                 <span class="pill stale">Stale (Review)</span>
                 <span id="hiw-count-stale" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Flagged by the reduce pass, a deleted target branch, or a low re-score. Review the reason and <strong>Restore</strong> (protected for 24 hours) or <strong>Dismiss</strong>.</p>
+              <p class="hiw-tier-desc">Flagged by the reduce pass, a deleted target branch, or a low re-score. Review the reason and <strong>Restore</strong> (protected for 24 hours) or <strong>Dismiss</strong>. The zero-LLM staleness tracker cleans up unverified proposals past Proposal TTL (reset whenever a validity check confirms an idea is still valid), expires untouched stale items after Stale cleanup, clears old unanswered feedback blocks, and audits ready branches for merge conflicts on its configured cadence.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
@@ -4951,6 +4952,10 @@
       if (proposal.status === 'proposed' && proposal.lastValidatedAt) {
         metaItems.push(`verified ${formatRelativeTime(proposal.lastValidatedAt)}`);
       }
+      if (proposal.status === 'proposed' && !proposal.pinned) {
+        if (proposal.freshnessState === 'rot_risk') metaItems.push('needs check');
+        else if (proposal.freshnessState === 'aging') metaItems.push('aging');
+      }
       if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
         metaItems.push('builder finished · no changes');
       }
@@ -4996,7 +5001,15 @@
         btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
         actionButtons.push(btnVerify);
       } else if (proposal.status === 'ready_branch') {
-        const btnAdopt = el('button', { className: 'primary', type: 'button', textContent: 'Adopt' });
+        const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
+        const btnAdopt = el('button', {
+          ...(isConflicted ? {} : { className: 'primary' }),
+          type: 'button',
+          textContent: 'Adopt',
+          ...(isConflicted
+            ? { disabled: true, title: 'Resolve merge conflicts or discard this branch before adopting' }
+            : {}),
+        });
         btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
         actionButtons.push(btnAdopt);
       }
@@ -7675,7 +7688,7 @@
         try {
           const res = await postJson('/api/rot-sweep', {});
           if (res.view) renderView(res.view);
-          showFeedback(`Rot sweep complete: ${res.summary || 'all clean'}`);
+          showFeedback(res.summary || 'All clear — nothing to clean');
         } catch (err) {
           showFeedback(err.message || 'Rot sweep failed', true);
         } finally {

@@ -41,6 +41,7 @@ import {
   readJsonSafe,
   readState,
   releaseSpawnInflight,
+  resolveProposalExpiryAnchorMs,
   todayKey,
   tryClaimSpawnInflight,
 } from './ledger.mjs';
@@ -336,6 +337,16 @@ export function createSpeculativeServer(options = {}) {
     return 0;
   }
 
+  function resolveEffectiveRotSweepMs(state) {
+    const diskRotIso = state?.lastRotSweepAt || state?.rotTracker?.lastSweepAt || null;
+    const diskRotMs = diskRotIso ? Date.parse(diskRotIso) : 0;
+    const validDiskMs = Number.isFinite(diskRotMs) && diskRotMs > 0 ? diskRotMs : 0;
+    if (rotSweepInFlight) {
+      return Math.max(lastRotSweepMs || 0, validDiskMs);
+    }
+    return validDiskMs;
+  }
+
   function buildAmbientSnapshot(state, config) {
     const cooldownMin = Math.max(0, Number(config?.harvester?.scanCooldownMinutes ?? 15));
     const diskLastMs = state?.lastScanAt ? Date.parse(state.lastScanAt) : 0;
@@ -358,13 +369,9 @@ export function createSpeculativeServer(options = {}) {
     const rotSweepMinutes = Number.isFinite(rotSweepRaw)
       ? Math.max(0, Math.min(180, Math.round(rotSweepRaw)))
       : 5;
-    const diskRotMs = state?.lastRotSweepAt ? Date.parse(state.lastRotSweepAt) : 0;
-    const effectiveRotMs = Math.max(
-      lastRotSweepMs || 0,
-      Number.isFinite(diskRotMs) && diskRotMs > 0 ? diskRotMs : 0,
-    );
+    const effectiveRotMs = resolveEffectiveRotSweepMs(state);
     const nextRotSweepAt =
-      ambientState.listening && rotSweepMinutes > 0 && effectiveRotMs > 0
+      (ambientState.listening || buildPollIntervalMs > 0) && rotSweepMinutes > 0 && effectiveRotMs > 0
         ? new Date(effectiveRotMs + rotSweepMinutes * 60_000).toISOString()
         : null;
     return {
@@ -807,11 +814,7 @@ export function createSpeculativeServer(options = {}) {
     const nowMs = Date.now();
     if (!force && intervalMin > 0) {
       const state = readState(statePath);
-      const diskRotMs = state?.lastRotSweepAt ? Date.parse(state.lastRotSweepAt) : 0;
-      const lastMs = Math.max(
-        lastRotSweepMs || 0,
-        Number.isFinite(diskRotMs) && diskRotMs > 0 ? diskRotMs : 0,
-      );
+      const lastMs = resolveEffectiveRotSweepMs(state);
       if (lastMs > 0 && nowMs - lastMs < intervalMin * 60_000) return false;
     }
     clearTimeout(rotSweepLaunchTimer);
@@ -1021,24 +1024,31 @@ export function createSpeculativeServer(options = {}) {
           p.gate?.heldByActiveThread === true &&
           !p.gate?.threadContinued),
     );
+    const rotRaw = Number(config.harvester?.rotSweepMinutes ?? 5);
+    const rotSweepMinutes = Number.isFinite(rotRaw) ? Math.max(0, Math.min(180, Math.round(rotRaw))) : 5;
+    const effectiveRotMs = resolveEffectiveRotSweepMs(state);
+    const rotSweepDue =
+      rotSweepMinutes > 0 &&
+      (effectiveRotMs <= 0 || effectiveNowMs - effectiveRotMs >= rotSweepMinutes * 60_000);
+
     const ttlHours = Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
     const ttlMs = ttlHours * 3600_000;
     const staleTtlHours = Math.max(0, Number(config.harvester?.staleTtlHours ?? 24));
     const staleTtlMs = staleTtlHours * 3600_000;
     const hasExpiredTtl =
+      rotSweepDue &&
       (ttlMs > 0 || staleTtlMs > 0) &&
       state.proposals.some((p) => {
         if (!p || (p.status !== 'proposed' && p.status !== 'stale') || p.pinned) return false;
         const limitMs = p.status === 'stale' ? staleTtlMs : ttlMs;
         if (limitMs <= 0) return false;
-        const anchorMs = Date.parse(
-          (p.status === 'stale' ? p.staleAt : '') || p.restoredAt || p.proposedAt || p.createdAt || p.updatedAt || '',
-        );
+        const anchorMs = resolveProposalExpiryAnchorMs(p);
         return Number.isFinite(anchorMs) && effectiveNowMs - anchorMs > limitMs;
       });
     const discardBlockTtlHours = Math.max(0, Number(config.harvester?.discardBlockTtlHours ?? 72));
     const discardBlockTtlMs = discardBlockTtlHours * 3600_000;
     const hasExpiredDiscardBlocks =
+      rotSweepDue &&
       discardBlockTtlMs > 0 &&
       (Array.isArray(state.discardBlocks) ? state.discardBlocks : []).some((blk) => {
         if (!blk || blk.dismissedAt) return false;
@@ -1047,12 +1057,8 @@ export function createSpeculativeServer(options = {}) {
         const createdMs = Date.parse(blk.createdAt || '');
         return Number.isFinite(createdMs) && effectiveNowMs - createdMs > discardBlockTtlMs;
       });
-    const shouldAuditReadyBranches =
-      Boolean(pollNow) ||
-      lastReadyBranchAuditMs === 0 ||
-      effectiveNowMs - lastReadyBranchAuditMs >= 60_000;
     const hasAuditableReadyBranch =
-      shouldAuditReadyBranches &&
+      rotSweepDue &&
       state.proposals.some(
         (p) => p && p.status === 'ready_branch' && p.build?.branch && (p.build?.repoRoot || p.repoPath),
       );
@@ -1069,6 +1075,11 @@ export function createSpeculativeServer(options = {}) {
         dispatchConversation: options.dispatchConversation,
         minAgeMs: options.buildPollMinAgeMs,
       });
+      if (res.rotSweepRan) {
+        lastRotSweepMs = effectiveNowMs;
+        ambientState.lastRotSweepAt = res.state?.lastRotSweepAt || effectiveNow.toISOString();
+        ambientState.lastRotSweepSummary = res.rotSweepSummary || '';
+      }
       if (res.changed && !closed) {
         log(
           `[speculative-dev] build poll: verified=${res.verified.length} drained=${res.drained.length} dropped=${res.droppedCount || 0} promoted=${res.promoted?.length || 0} prunedReady=${res.prunedReadyCount || 0} expired=${res.expiredCount || 0}`,

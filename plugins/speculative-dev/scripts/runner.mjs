@@ -1299,11 +1299,169 @@ export function auditReadyBranchMergeRot(state, options = {}) {
   };
 }
 
+function formatRotSweepSummary({
+  expiredProposedCount = 0,
+  expiredStaleCount = 0,
+  archivedBranchCount = 0,
+  prunedReadyCount = 0,
+  expiredDiscardBlocksCount = 0,
+  readyCheckedCount = 0,
+  conflictedReadyCount = 0,
+  alreadyMergedReadyCount = 0,
+} = {}) {
+  const parts = [];
+  if (expiredProposedCount > 0 || expiredStaleCount > 0) {
+    const expBits = [];
+    if (expiredProposedCount > 0) {
+      expBits.push(`${expiredProposedCount} proposal${expiredProposedCount === 1 ? '' : 's'}`);
+    }
+    if (expiredStaleCount > 0) {
+      expBits.push(`${expiredStaleCount} stale item${expiredStaleCount === 1 ? '' : 's'}`);
+    }
+    parts.push(`Expired ${expBits.join(' and ')}`);
+  }
+  if (archivedBranchCount > 0) {
+    parts.push(`Archived ${archivedBranchCount} deleted-branch idea${archivedBranchCount === 1 ? '' : 's'}`);
+  }
+  if (prunedReadyCount > 0) {
+    parts.push(`Pruned ${prunedReadyCount} missing ready branch${prunedReadyCount === 1 ? '' : 'es'}`);
+  }
+  if (expiredDiscardBlocksCount > 0) {
+    parts.push(`Cleared ${expiredDiscardBlocksCount} old feedback block${expiredDiscardBlocksCount === 1 ? '' : 's'}`);
+  }
+  if (conflictedReadyCount > 0) {
+    parts.push(`${conflictedReadyCount} ready branch${conflictedReadyCount === 1 ? ' has' : 'es have'} merge conflicts`);
+  }
+  if (alreadyMergedReadyCount > 0) {
+    parts.push(`${alreadyMergedReadyCount} ready branch${alreadyMergedReadyCount === 1 ? '' : 'es'} already merged`);
+  }
+  if (parts.length === 0) {
+    if (readyCheckedCount > 0) {
+      return `Checked ${readyCheckedCount} ready branch${readyCheckedCount === 1 ? '' : 'es'} (all clean)`;
+    }
+    return 'All clear — nothing to clean';
+  }
+  return parts.join(' · ');
+}
+
+function applyRotSweepToState(curState, config, options = {}) {
+  const now = options.now instanceof Date ? options.now : new Date();
+  let nextState = curState;
+  let changed = false;
+
+  let archivedBranchCount = 0;
+  if (options.checkDeletedBranches !== false) {
+    const liveBranchesByRepo = new Map();
+    const repoPaths = new Set();
+    for (const p of nextState.proposals || []) {
+      if (p && p.status === 'proposed' && p.branchContext && p.repoPath) {
+        repoPaths.add(path.resolve(p.repoPath));
+      }
+    }
+    for (const repoPath of repoPaths) {
+      if (!isAccessibleGitRepo(repoPath)) continue;
+      const branches = listLiveGitBranches(repoPath);
+      if (branches && branches.size > 0) {
+        liveBranchesByRepo.set(repoPath, branches);
+      }
+    }
+    if (liveBranchesByRepo.size > 0) {
+      const archived = archiveDeletedBranchProposals(nextState, liveBranchesByRepo, { now });
+      if (archived.archivedIds.length > 0) {
+        nextState = archived.state;
+        archivedBranchCount = archived.archivedIds.length;
+        changed = true;
+      }
+    }
+  }
+
+  let prunedReadyCount = 0;
+  if (options.checkDeletedBranches !== false) {
+    const orphanRes = pruneOrphanedReadyBranches(nextState, { now });
+    if (orphanRes.prunedCount > 0) {
+      nextState = orphanRes.state;
+      prunedReadyCount = orphanRes.prunedCount;
+      changed = true;
+    }
+  }
+
+  let readyCheckedCount = 0;
+  let conflictedReadyCount = 0;
+  let alreadyMergedReadyCount = 0;
+  if (options.checkMergeRot !== false) {
+    const rotRes = auditReadyBranchMergeRot(nextState, { now });
+    readyCheckedCount = rotRes.checkedCount;
+    conflictedReadyCount = rotRes.conflictedCount;
+    alreadyMergedReadyCount = rotRes.alreadyMergedCount;
+    if (rotRes.changed) {
+      nextState = rotRes.state;
+      changed = true;
+    } else if (rotRes.checkedCount > 0) {
+      nextState = rotRes.state;
+    }
+  }
+
+  const proposalTtlHours = config.harvester?.proposalTtlHours ?? 48;
+  const staleTtlHours = config.harvester?.staleTtlHours ?? 24;
+  const ttlRes = expireStaleProposals(nextState, {
+    ttlHours: proposalTtlHours,
+    staleTtlHours,
+    now,
+  });
+  const expiredProposedCount = ttlRes.expiredProposedCount || 0;
+  const expiredStaleCount = ttlRes.expiredStaleCount || 0;
+  const expiredCount = ttlRes.expiredCount || 0;
+  if (expiredCount > 0) {
+    nextState = ttlRes.state;
+    changed = true;
+  }
+
+  const discardBlockTtlHours = config.harvester?.discardBlockTtlHours ?? 72;
+  const blockRes = expireOldDiscardBlocks(nextState, {
+    ttlHours: discardBlockTtlHours,
+    now,
+  });
+  const expiredDiscardBlocksCount = blockRes.expiredBlockCount || 0;
+  const expiredDiscardItemsCount = blockRes.expiredItemCount || 0;
+  if (expiredDiscardBlocksCount > 0) {
+    nextState = blockRes.state;
+    changed = true;
+  }
+
+  const summary = formatRotSweepSummary({
+    expiredProposedCount,
+    expiredStaleCount,
+    archivedBranchCount,
+    prunedReadyCount,
+    expiredDiscardBlocksCount,
+    readyCheckedCount,
+    conflictedReadyCount,
+    alreadyMergedReadyCount,
+  });
+
+  return {
+    state: nextState,
+    changed,
+    archivedBranchCount,
+    prunedReadyCount,
+    readyCheckedCount,
+    conflictedReadyCount,
+    alreadyMergedReadyCount,
+    expiredProposedCount,
+    expiredStaleCount,
+    expiredCount,
+    expiredDiscardBlocksCount,
+    expiredDiscardItemsCount,
+    summary,
+  };
+}
+
 /**
  * Deterministic zero-LLM proposal rot & staleness sweep:
  *  1. Archives `proposed` items whose target `branchContext` was deleted/merged.
  *  2. Prunes orphaned `ready_branch` entries and audits remaining ready branches for merge conflicts.
- *  3. Expires unpinned `proposed` items past `proposalTtlHours` and `stale` items past `staleTtlHours`.
+ *  3. Expires unpinned `proposed` items past `proposalTtlHours` (anchored on latest validity check)
+ *     and `stale` items past `staleTtlHours`.
  *  4. Auto-dismisses unanswered `discardBlocks` older than `discardBlockTtlHours` (non-destructively).
  * Never consumes AGY quota or Gemini API calls, and never discards valid ideas merely because files moved.
  */
@@ -1314,113 +1472,19 @@ export async function runProposalRotSweep(options = {}) {
 
   const res = await withStateMutationLock(statePath, () => {
     const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
-    let curState = latest.state;
-    const config = latest.config;
-    let changed = false;
-
-    let archivedBranchCount = 0;
-    if (options.checkDeletedBranches !== false) {
-      const liveBranchesByRepo = new Map();
-      const repoPaths = new Set();
-      for (const p of curState.proposals || []) {
-        if (p && p.status === 'proposed' && p.branchContext && p.repoPath) {
-          repoPaths.add(path.resolve(p.repoPath));
-        }
-      }
-      for (const repoPath of repoPaths) {
-        if (!isAccessibleGitRepo(repoPath)) continue;
-        const branches = listLiveGitBranches(repoPath);
-        if (branches && branches.size > 0) {
-          liveBranchesByRepo.set(repoPath, branches);
-        }
-      }
-      if (liveBranchesByRepo.size > 0) {
-        const archived = archiveDeletedBranchProposals(curState, liveBranchesByRepo, { now });
-        if (archived.archivedIds.length > 0) {
-          curState = archived.state;
-          archivedBranchCount = archived.archivedIds.length;
-          changed = true;
-        }
-      }
-    }
-
-    let prunedReadyCount = 0;
-    if (options.checkDeletedBranches !== false) {
-      const orphanRes = pruneOrphanedReadyBranches(curState, { now });
-      if (orphanRes.prunedCount > 0) {
-        curState = orphanRes.state;
-        prunedReadyCount = orphanRes.prunedCount;
-        changed = true;
-      }
-    }
-
-    let readyCheckedCount = 0;
-    let conflictedReadyCount = 0;
-    let alreadyMergedReadyCount = 0;
-    if (options.checkMergeRot !== false) {
-      const rotRes = auditReadyBranchMergeRot(curState, { now });
-      readyCheckedCount = rotRes.checkedCount;
-      conflictedReadyCount = rotRes.conflictedCount;
-      alreadyMergedReadyCount = rotRes.alreadyMergedCount;
-      if (rotRes.changed) {
-        curState = rotRes.state;
-        changed = true;
-      } else if (rotRes.checkedCount > 0) {
-        curState = rotRes.state;
-      }
-    }
-
-    const proposalTtlHours = config.harvester?.proposalTtlHours ?? 48;
-    const staleTtlHours = config.harvester?.staleTtlHours ?? 24;
-    const ttlRes = expireStaleProposals(curState, {
-      ttlHours: proposalTtlHours,
-      staleTtlHours,
+    const sweep = applyRotSweepToState(latest.state, latest.config, {
       now,
+      checkDeletedBranches: options.checkDeletedBranches,
+      checkMergeRot: options.checkMergeRot,
     });
-    const expiredProposedCount = ttlRes.expiredProposedCount || 0;
-    const expiredStaleCount = ttlRes.expiredStaleCount || 0;
-    const expiredCount = ttlRes.expiredCount || 0;
-    if (expiredCount > 0) {
-      curState = ttlRes.state;
-      changed = true;
-    }
-
-    const discardBlockTtlHours = config.harvester?.discardBlockTtlHours ?? 72;
-    const blockRes = expireOldDiscardBlocks(curState, {
-      ttlHours: discardBlockTtlHours,
-      now,
-    });
-    const expiredDiscardBlocksCount = blockRes.expiredBlockCount || 0;
-    const expiredDiscardItemsCount = blockRes.expiredItemCount || 0;
-    if (expiredDiscardBlocksCount > 0) {
-      curState = blockRes.state;
-      changed = true;
-    }
-
-    const summaryParts = [];
-    if (expiredProposedCount > 0 || expiredStaleCount > 0) {
-      summaryParts.push(`expired=${expiredProposedCount}p+${expiredStaleCount}s`);
-    }
-    if (archivedBranchCount > 0) summaryParts.push(`archivedBranches=${archivedBranchCount}`);
-    if (prunedReadyCount > 0) summaryParts.push(`prunedReady=${prunedReadyCount}`);
-    if (expiredDiscardBlocksCount > 0) {
-      summaryParts.push(`expiredBlocks=${expiredDiscardBlocksCount}(${expiredDiscardItemsCount} items)`);
-    }
-    if (readyCheckedCount > 0) {
-      summaryParts.push(
-        `readyBranches=${readyCheckedCount}(${conflictedReadyCount} conflicted${alreadyMergedReadyCount > 0 ? `, ${alreadyMergedReadyCount} merged` : ''})`,
-      );
-    }
-    const summary = summaryParts.length > 0 ? summaryParts.join(' ') : 'all clean';
-
-    const shouldPersist = changed || options.persistTimestamp !== false;
-    let saved = curState;
+    const shouldPersist = sweep.changed || options.persistTimestamp !== false;
+    let saved = sweep.state;
     if (shouldPersist) {
       saved = writeState(
         {
-          ...curState,
+          ...sweep.state,
           lastRotSweepAt: nowIso,
-          lastRotSweepSummary: summary,
+          lastRotSweepSummary: sweep.summary,
         },
         statePath,
       );
@@ -1428,19 +1492,8 @@ export async function runProposalRotSweep(options = {}) {
 
     return {
       saved,
-      config,
-      changed,
-      archivedBranchCount,
-      prunedReadyCount,
-      readyCheckedCount,
-      conflictedReadyCount,
-      alreadyMergedReadyCount,
-      expiredProposedCount,
-      expiredStaleCount,
-      expiredCount,
-      expiredDiscardBlocksCount,
-      expiredDiscardItemsCount,
-      summary,
+      config: latest.config,
+      ...sweep,
     };
   });
 
@@ -5277,55 +5330,52 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     }
   }
 
-  // 4. Maintain inbox hygiene even when daily token budget pauses ambient scans:
-  //    prune orphaned `ready_branch` entries, audit live merge-rot, expire unpinned
-  //    `proposed`/`stale` items past their TTLs, and expire old unanswered `discardBlocks`.
+  // 4. Maintain inbox hygiene on the configured `rotSweepMinutes` cadence (zero-LLM, runs
+  //    even when daily token budget pauses ambient scans). Respects `rotSweepMinutes === 0`
+  //    (manual-only) and records `lastRotSweepAt` + plain-English `lastRotSweepSummary`.
   let prunedReadyCount = 0;
   let expiredCount = 0;
   let expiredDiscardBlocksCount = 0;
   let conflictedReadyCount = 0;
+  let rotSweepRan = false;
+  let rotSweepSummary = '';
   await withStateMutationLock(statePath, () => {
     const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
-    let curState = latest.state;
-    let hygieneChanged = false;
-    if (options.checkDeletedBranches !== false) {
-      const orphanRes = pruneOrphanedReadyBranches(curState, { now });
-      if (orphanRes.prunedCount > 0) {
-        curState = orphanRes.state;
-        prunedReadyCount = orphanRes.prunedCount;
-        hygieneChanged = true;
-      }
+    const rotRaw = Number(latest.config.harvester?.rotSweepMinutes ?? 5);
+    const rotIntervalMin = Number.isFinite(rotRaw) ? Math.max(0, Math.min(180, Math.round(rotRaw))) : 5;
+    if (!options.forceRotSweep && rotIntervalMin <= 0) {
+      return;
     }
-    if (options.checkMergeRot !== false) {
-      const rotRes = auditReadyBranchMergeRot(curState, { now });
-      conflictedReadyCount = rotRes.conflictedCount;
-      if (rotRes.changed) {
-        curState = rotRes.state;
-        hygieneChanged = true;
-      }
+    const lastRotMs = latest.state.lastRotSweepAt ? Date.parse(latest.state.lastRotSweepAt) : 0;
+    const isDue =
+      options.forceRotSweep === true ||
+      !Number.isFinite(lastRotMs) ||
+      lastRotMs <= 0 ||
+      now.getTime() - lastRotMs >= rotIntervalMin * 60_000;
+    if (!isDue) {
+      return;
     }
-    const ttlRes = expireStaleProposals(curState, {
-      ttlHours: latest.config.harvester?.proposalTtlHours ?? 48,
-      staleTtlHours: latest.config.harvester?.staleTtlHours ?? 24,
+    const sweep = applyRotSweepToState(latest.state, latest.config, {
       now,
+      checkDeletedBranches: options.checkDeletedBranches,
+      checkMergeRot: options.checkMergeRot,
     });
-    if (ttlRes.expiredCount > 0) {
-      curState = ttlRes.state;
-      expiredCount = ttlRes.expiredCount;
-      hygieneChanged = true;
-    }
-    const blockRes = expireOldDiscardBlocks(curState, {
-      ttlHours: latest.config.harvester?.discardBlockTtlHours ?? 72,
-      now,
-    });
-    if (blockRes.expiredBlockCount > 0) {
-      curState = blockRes.state;
-      expiredDiscardBlocksCount = blockRes.expiredBlockCount;
-      hygieneChanged = true;
-    }
-    if (hygieneChanged) {
-      writeState(curState, statePath);
-      changed = true;
+    rotSweepRan = true;
+    rotSweepSummary = sweep.summary;
+    prunedReadyCount = sweep.prunedReadyCount;
+    expiredCount = sweep.expiredCount;
+    expiredDiscardBlocksCount = sweep.expiredDiscardBlocksCount;
+    conflictedReadyCount = sweep.conflictedReadyCount;
+    if (sweep.changed || !latest.state.lastRotSweepAt) {
+      writeState(
+        {
+          ...sweep.state,
+          lastRotSweepAt: now.toISOString(),
+          lastRotSweepSummary: sweep.summary,
+        },
+        statePath,
+      );
+      if (sweep.changed) changed = true;
     }
   });
 
@@ -5341,6 +5391,8 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     expiredCount,
     expiredDiscardBlocksCount,
     conflictedReadyCount,
+    rotSweepRan,
+    rotSweepSummary,
     changed,
     state: final.state,
     config: final.config,
@@ -7027,17 +7079,21 @@ export async function runSpeculativeScan(options = {}) {
       const orphanReadyRes = pruneOrphanedReadyBranches(state, { now });
       state = orphanReadyRes.state;
     }
-    const ttlRes = expireStaleProposals(state, {
-      ttlHours: latest.config.harvester?.proposalTtlHours ?? 48,
-      staleTtlHours: latest.config.harvester?.staleTtlHours ?? 24,
-      now,
-    });
-    state = ttlRes.state;
-    const expiredBlocksRes = expireOldDiscardBlocks(state, {
-      ttlHours: latest.config.harvester?.discardBlockTtlHours ?? 72,
-      now,
-    });
-    state = expiredBlocksRes.state;
+    const rotScanRaw = Number(latest.config.harvester?.rotSweepMinutes ?? 5);
+    const rotScanEnabled = Number.isFinite(rotScanRaw) ? rotScanRaw > 0 : true;
+    if (rotScanEnabled) {
+      const ttlRes = expireStaleProposals(state, {
+        ttlHours: latest.config.harvester?.proposalTtlHours ?? 48,
+        staleTtlHours: latest.config.harvester?.staleTtlHours ?? 24,
+        now,
+      });
+      state = ttlRes.state;
+      const expiredBlocksRes = expireOldDiscardBlocks(state, {
+        ttlHours: latest.config.harvester?.discardBlockTtlHours ?? 72,
+        now,
+      });
+      state = expiredBlocksRes.state;
+    }
     staleMarkedCount = state.proposals.filter(
       (p) => p.status === 'stale' && (prevProposedIds.has(p.id) || preStaleProposedIds.has(p.id)),
     ).length;

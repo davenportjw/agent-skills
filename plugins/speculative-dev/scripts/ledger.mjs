@@ -2052,9 +2052,42 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
 }
 
 /**
+ * Resolves the expiry anchor timestamp (ms) for a proposal.
+ * - For `stale` items: anchored on `staleAt` (fallback `restoredAt`/`proposedAt`/`createdAt`/`updatedAt`).
+ * - For `proposed` items: anchored on the latest of `lastValidatedAt`, `restoredAt`, and `proposedAt`/`createdAt`
+ *   so ideas recently confirmed still valid are never auto-deleted purely on creation clock age.
+ */
+export function resolveProposalExpiryAnchorMs(proposal) {
+  if (!proposal || typeof proposal !== 'object') return NaN;
+  if (proposal.status === 'stale') {
+    const staleIso =
+      parseValidIsoTimestamp(proposal.staleAt) ||
+      parseValidIsoTimestamp(proposal.restoredAt) ||
+      parseValidIsoTimestamp(proposal.proposedAt) ||
+      parseValidIsoTimestamp(proposal.createdAt) ||
+      parseValidIsoTimestamp(proposal.updatedAt);
+    return staleIso ? Date.parse(staleIso) : NaN;
+  }
+  const baseIso =
+    parseValidIsoTimestamp(proposal.proposedAt) ||
+    parseValidIsoTimestamp(proposal.createdAt) ||
+    parseValidIsoTimestamp(proposal.updatedAt);
+  const candidates = [
+    parseValidIsoTimestamp(proposal.lastValidatedAt),
+    parseValidIsoTimestamp(proposal.restoredAt),
+    baseIso,
+  ]
+    .filter(Boolean)
+    .map((iso) => Date.parse(iso))
+    .filter((ms) => Number.isFinite(ms));
+  if (candidates.length === 0) return NaN;
+  return Math.max(...candidates);
+}
+
+/**
  * Computes validity-centric freshness metadata for a proposal (zero-LLM, deterministic).
- * Never penalizes code/target file moves — tracks only age against TTL and recency of
- * validity confirmation (`lastValidatedAt`).
+ * Never penalizes code/target file moves — tracks recency of validity confirmation (`lastValidatedAt`)
+ * against `proposalTtlHours` so verified-valid ideas stay fresh.
  */
 export function computeProposalFreshness(proposal, config = {}, now = new Date()) {
   const nowMs = (now instanceof Date ? now : new Date(now)).getTime();
@@ -2070,8 +2103,7 @@ export function computeProposalFreshness(proposal, config = {}, now = new Date()
   const ageHours = Number.isFinite(ageAnchorMs)
     ? Number(Math.max(0, (nowMs - ageAnchorMs) / 3600_000).toFixed(2))
     : 0;
-  const validAnchorIso = lastValidatedAt || ageAnchorIso;
-  const validAnchorMs = validAnchorIso ? Date.parse(validAnchorIso) : NaN;
+  const validAnchorMs = resolveProposalExpiryAnchorMs(proposal);
   const unverifiedHours = Number.isFinite(validAnchorMs)
     ? Number(Math.max(0, (nowMs - validAnchorMs) / 3600_000).toFixed(2))
     : ageHours;
@@ -2098,8 +2130,7 @@ export function computeProposalFreshness(proposal, config = {}, now = new Date()
       validationCount,
     };
   }
-  const effectiveHours = Math.min(ageHours, unverifiedHours * 0.7 + ageHours * 0.3);
-  const ratio = Math.max(0, Math.min(1, effectiveHours / ttlHours));
+  const ratio = Math.max(0, Math.min(1, unverifiedHours / ttlHours));
   const freshness = Number(Math.max(0.35, Math.min(1, 1 - 0.65 * ratio)).toFixed(3));
   const freshnessState =
     freshness >= 0.75 ? 'fresh' : freshness >= 0.52 ? 'aging' : 'rot_risk';
@@ -2145,9 +2176,7 @@ export function expireStaleProposals(state, options = {}) {
     const isStale = p.status === 'stale';
     const limitMs = isStale ? staleTtlMs : proposedTtlMs;
     if (!Number.isFinite(limitMs)) return p;
-    const anchorMs = Date.parse(
-      (isStale ? p.staleAt : '') || p.restoredAt || p.proposedAt || p.createdAt || p.updatedAt || '',
-    );
+    const anchorMs = resolveProposalExpiryAnchorMs(p);
     if (!Number.isFinite(anchorMs) || nowMs - anchorMs <= limitMs) return p;
     expiredIds.push(p.id);
     if (isStale) expiredStaleCount += 1;
@@ -4010,7 +4039,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       p.status === 'stale'
         ? Math.max(0, Number(config.harvester?.staleTtlHours ?? 24))
         : Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
-    const anchorMs = Date.parse((p.status === 'stale' ? p.staleAt : '') || p.restoredAt || proposedAt || p.updatedAt || '');
+    const anchorMs = resolveProposalExpiryAnchorMs({ ...p, proposedAt });
     const ttlExpiresAt =
       (p.status === 'proposed' || p.status === 'stale') && !p.pinned && ttlHours > 0 && Number.isFinite(anchorMs)
         ? new Date(anchorMs + ttlHours * 3600_000).toISOString()
