@@ -6963,7 +6963,7 @@ export async function runSpeculativeScan(options = {}) {
     autoQueued,
     state,
     config: latest.config,
-    view: buildViewPayload(state, latest.config, options.env, { ...authOpts(options), now }),
+    view: buildViewPayload(state, latest.config, options.env, { ...authOpts(options), now: options.now || new Date() }),
   };
 }
 

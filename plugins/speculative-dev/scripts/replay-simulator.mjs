@@ -33,7 +33,9 @@ export function createSpeculativeReplaySimulator(options = {}) {
   if (!fs.existsSync(defaultsPath)) fs.writeFileSync(defaultsPath, '{}\n', 'utf8');
   if (options.userConfig) saveUserConfig(options.userConfig, userConfigPath);
 
-  let clockMs = Date.parse(options.startAt || '2026-12-16T10:00:00.000Z');
+  let clockMs = options.startAt
+    ? (options.startAt instanceof Date ? options.startAt.getTime() : Date.parse(options.startAt))
+    : new Date(2026, 11, 16, 12, 0, 0, 0).getTime();
   const env = { GEMINI_API_KEY: 'sim-replay-key', ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19999', ANTIGRAVITY_CSRF_TOKEN: 'sim-csrf', ...(options.env || {}) };
   const conversationStates = new Map();
   const spawns = [];

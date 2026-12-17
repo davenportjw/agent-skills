@@ -2941,10 +2941,9 @@ test('pruneOrphanedReadyBranches expires deleted ready branches safely, settles 
 
 test('Deterministic speculative replay simulator verifies multi-turn transcript deltas, cooldowns, hook-budget exhaustion, token attribution, and orphaned-branch pruning', async () => {
   const sim = createSpeculativeReplaySimulator({
-    startAt: '2026-12-16T10:00:00.000Z',
     userConfig: {
       mode: 'auto-budget',
-      budget: { dailyDecisionCalls: 10, dailyTokenEstimateCap: 1500, maxConcurrentBuilds: 2 },
+      budget: { dailyDecisionCalls: 2, dailyTokenEstimateCap: 1500, maxConcurrentBuilds: 2 },
       harvester: { autoScanWhileActive: true, autoScanOnStop: true, scanCooldownMinutes: 15, threadQuietMinutes: 5 },
     },
   });
@@ -3034,6 +3033,17 @@ test('Deterministic speculative replay simulator verifies multi-turn transcript 
     assert.equal(postRollover.budget.tokensUsed, 0);
     assert.equal(postRollover.budget.decisionCallsUsed, 0);
     assert.equal(postRollover.state.stats.lifetimeTokensUsed, lifetimeBeforeRollover);
+
+    // 7. Exhausting dailyDecisionCalls independently of token cap also blocks hook spawns past cooldown
+    saveUserConfig({ budget: { dailyDecisionCalls: 1, dailyTokenEstimateCap: 1500, maxConcurrentBuilds: 2 } }, sim.userConfigPath);
+    const txB = sim.appendTranscriptDelta('conv-replay-beta-2222', [
+      { type: 'USER_INPUT', content: 'Later we should also add circuit breaker metrics.' },
+    ]);
+    const scanDay2 = await sim.runScan();
+    assert.equal(scanDay2.scoredCount, 1);
+    sim.advanceMinutes(16);
+    const hDecExhausted = await sim.fireHook('stop', { conversationId: 'conv-replay-beta-2222', transcriptPath: txB.transcriptPath, fullyIdle: true });
+    assert.equal(hDecExhausted.spawnedScan, false, 'Exhausted dailyDecisionCalls must block Stop hook spawn even with tokens remaining');
   } finally {
     sim.cleanup();
   }
