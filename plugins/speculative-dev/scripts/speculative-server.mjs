@@ -69,6 +69,7 @@ import {
   removeBacklogItem,
   restoreDiscardBlockItem,
   restoreProposal,
+  runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
   setSpeculativeMode,
@@ -284,12 +285,15 @@ export function createSpeculativeServer(options = {}) {
     lastTriggerReason: '',
     lastScanSummary: '',
     lastValiditySummary: '',
+    lastRotSweepAt: null,
+    lastRotSweepSummary: '',
   };
 
   let closed = false;
   let ambientInFlight = false;
   let validityInFlight = false;
   let activeValidityPromise = null;
+  let rotSweepInFlight = false;
   let buildPollInFlight = false;
   let pendingAmbientTrigger = null;
   let pendingValidityTrigger = null;
@@ -297,6 +301,7 @@ export function createSpeculativeServer(options = {}) {
   let lastGlobalAmbientMs = 0;
   let lastReadyBranchAuditMs = 0;
   let lastValidityMs = 0;
+  let lastRotSweepMs = 0;
   let lastValidityFailedAtMs = 0;
   let lastValidityFailedStateMtimeMs = 0;
   let nextScanSeq = 0;
@@ -349,12 +354,27 @@ export function createSpeculativeServer(options = {}) {
       ambientState.listening && validityEnabled && validityIntervalMin > 0 && effectiveValidityMs > 0
         ? new Date(effectiveValidityMs + validityIntervalMin * 60_000).toISOString()
         : null;
+    const rotSweepRaw = Number(config?.harvester?.rotSweepMinutes ?? 5);
+    const rotSweepMinutes = Number.isFinite(rotSweepRaw)
+      ? Math.max(0, Math.min(180, Math.round(rotSweepRaw)))
+      : 5;
+    const diskRotMs = state?.lastRotSweepAt ? Date.parse(state.lastRotSweepAt) : 0;
+    const effectiveRotMs = Math.max(
+      lastRotSweepMs || 0,
+      Number.isFinite(diskRotMs) && diskRotMs > 0 ? diskRotMs : 0,
+    );
+    const nextRotSweepAt =
+      ambientState.listening && rotSweepMinutes > 0 && effectiveRotMs > 0
+        ? new Date(effectiveRotMs + rotSweepMinutes * 60_000).toISOString()
+        : null;
     return {
       ...ambientState,
       scanCooldownMinutes: cooldownMin,
       nextScanEligibleAt,
       validityCheckMinutes: validityIntervalMin,
       nextValidityCheckAt,
+      rotSweepMinutes,
+      nextRotSweepAt,
       uiHash: getUiHash(),
       serverBootId,
     };
@@ -398,7 +418,13 @@ export function createSpeculativeServer(options = {}) {
           nextCheckAt: ambientSnap.nextValidityCheckAt,
         }
       : view.validityCheck;
-    return { ...view, budget, validityCheck, ambient: ambientSnap };
+    const rotTracker = view.rotTracker
+      ? {
+          ...view.rotTracker,
+          nextSweepAt: ambientSnap.nextRotSweepAt,
+        }
+      : view.rotTracker;
+    return { ...view, budget, validityCheck, rotTracker, ambient: ambientSnap };
   }
 
   function computeDiskSig() {
@@ -743,6 +769,60 @@ export function createSpeculativeServer(options = {}) {
     return true;
   }
 
+  async function executeRotSweep({ reason = 'cadence', force = false } = {}) {
+    if (closed || rotSweepInFlight) return null;
+    rotSweepInFlight = true;
+    try {
+      const res = await runProposalRotSweep({
+        ...runnerOpts,
+        checkDeletedBranches: options.checkDeletedBranches,
+        checkMergeRot: options.checkMergeRot,
+      });
+      const nowIso = new Date().toISOString();
+      lastRotSweepMs = Date.now();
+      ambientState.lastRotSweepAt = res.state?.lastRotSweepAt || nowIso;
+      ambientState.lastRotSweepSummary = res.summary || '';
+      if (!closed && (res.changed || force)) {
+        log(`[speculative-dev] rot sweep (${reason}): ${res.summary}`);
+        broadcast(res.view);
+      }
+      return res;
+    } catch (err) {
+      log(`[speculative-dev] rot sweep (${reason}) failed: ${err?.message || err}`);
+      return null;
+    } finally {
+      rotSweepInFlight = false;
+    }
+  }
+
+  function triggerRotSweep({ reason = 'cadence', force = false } = {}) {
+    if (closed) return false;
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    const rawInterval = Number(config.harvester?.rotSweepMinutes ?? 5);
+    const intervalMin = Number.isFinite(rawInterval)
+      ? Math.max(0, Math.min(180, Math.round(rawInterval)))
+      : 5;
+    if (!force && intervalMin <= 0) return false;
+    if (rotSweepInFlight) return false;
+    const nowMs = Date.now();
+    if (!force && intervalMin > 0) {
+      const state = readState(statePath);
+      const diskRotMs = state?.lastRotSweepAt ? Date.parse(state.lastRotSweepAt) : 0;
+      const lastMs = Math.max(
+        lastRotSweepMs || 0,
+        Number.isFinite(diskRotMs) && diskRotMs > 0 ? diskRotMs : 0,
+      );
+      if (lastMs > 0 && nowMs - lastMs < intervalMin * 60_000) return false;
+    }
+    clearTimeout(rotSweepLaunchTimer);
+    rotSweepLaunchTimer = setTimeout(() => {
+      rotSweepLaunchTimer = null;
+      if (!closed) void executeRotSweep({ reason, force });
+    }, 60);
+    rotSweepLaunchTimer.unref?.();
+    return true;
+  }
+
   function triggerAmbientScan({
     reason = 'ambient',
     workspaceRoot = '',
@@ -886,6 +966,7 @@ export function createSpeculativeServer(options = {}) {
         }
       }
       triggerValidityCheck({ reason: 'cadence' });
+      triggerRotSweep({ reason: 'cadence' });
       void pollBuildsOnce();
       return;
     }
@@ -915,6 +996,7 @@ export function createSpeculativeServer(options = {}) {
       }
     }
     triggerValidityCheck({ reason: 'cadence' });
+    triggerRotSweep({ reason: 'cadence' });
     void pollBuildsOnce();
   }
 
@@ -941,14 +1023,29 @@ export function createSpeculativeServer(options = {}) {
     );
     const ttlHours = Math.max(0, Number(config.harvester?.proposalTtlHours ?? 48));
     const ttlMs = ttlHours * 3600_000;
+    const staleTtlHours = Math.max(0, Number(config.harvester?.staleTtlHours ?? 24));
+    const staleTtlMs = staleTtlHours * 3600_000;
     const hasExpiredTtl =
-      ttlMs > 0 &&
+      (ttlMs > 0 || staleTtlMs > 0) &&
       state.proposals.some((p) => {
         if (!p || (p.status !== 'proposed' && p.status !== 'stale') || p.pinned) return false;
+        const limitMs = p.status === 'stale' ? staleTtlMs : ttlMs;
+        if (limitMs <= 0) return false;
         const anchorMs = Date.parse(
           (p.status === 'stale' ? p.staleAt : '') || p.restoredAt || p.proposedAt || p.createdAt || p.updatedAt || '',
         );
-        return Number.isFinite(anchorMs) && effectiveNowMs - anchorMs > ttlMs;
+        return Number.isFinite(anchorMs) && effectiveNowMs - anchorMs > limitMs;
+      });
+    const discardBlockTtlHours = Math.max(0, Number(config.harvester?.discardBlockTtlHours ?? 72));
+    const discardBlockTtlMs = discardBlockTtlHours * 3600_000;
+    const hasExpiredDiscardBlocks =
+      discardBlockTtlMs > 0 &&
+      (Array.isArray(state.discardBlocks) ? state.discardBlocks : []).some((blk) => {
+        if (!blk || blk.dismissedAt) return false;
+        const hasPending = (blk.items || []).some((it) => !it.feedbackAt && !it.restoredAt);
+        if (!hasPending) return false;
+        const createdMs = Date.parse(blk.createdAt || '');
+        return Number.isFinite(createdMs) && effectiveNowMs - createdMs > discardBlockTtlMs;
       });
     const shouldAuditReadyBranches =
       Boolean(pollNow) ||
@@ -959,7 +1056,7 @@ export function createSpeculativeServer(options = {}) {
       state.proposals.some(
         (p) => p && p.status === 'ready_branch' && p.build?.branch && (p.build?.repoRoot || p.repoPath),
       );
-    if (!hasRelevant && !hasExpiredTtl && !hasAuditableReadyBranch) return null;
+    if (!hasRelevant && !hasExpiredTtl && !hasExpiredDiscardBlocks && !hasAuditableReadyBranch) return null;
     if (hasAuditableReadyBranch) {
       lastReadyBranchAuditMs = effectiveNowMs;
     }
@@ -991,6 +1088,7 @@ export function createSpeculativeServer(options = {}) {
   let ambientPollTimer = null;
   let ambientLaunchTimer = null;
   let validityLaunchTimer = null;
+  let rotSweepLaunchTimer = null;
   let buildPollTimer = null;
   if (ambientEnabled) {
     log(
@@ -1005,6 +1103,7 @@ export function createSpeculativeServer(options = {}) {
   }
   if (buildPollIntervalMs > 0) {
     buildPollTimer = setInterval(() => {
+      triggerRotSweep({ reason: 'cadence' });
       void pollBuildsOnce();
     }, buildPollIntervalMs);
     buildPollTimer.unref?.();
@@ -1710,11 +1809,44 @@ export function createSpeculativeServer(options = {}) {
           checkedProposals: result.checkedProposals,
           checkedBacklogItems: result.checkedBacklogItems,
           discardedCount: result.discardedCount,
+          validatedCount: result.validatedCount || 0,
           block: result.block,
           status: result.status,
           skippedReason: result.skippedReason || '',
           error: result.error || '',
           view: result.view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/rot-sweep') {
+        await readJsonBody(req);
+        clearTimeout(rotSweepLaunchTimer);
+        rotSweepLaunchTimer = null;
+        const result = await runProposalRotSweep({
+          ...runnerOpts,
+          checkDeletedBranches: options.checkDeletedBranches,
+          checkMergeRot: options.checkMergeRot,
+        });
+        lastRotSweepMs = Date.now();
+        ambientState.lastRotSweepAt = result.state?.lastRotSweepAt || new Date().toISOString();
+        ambientState.lastRotSweepSummary = result.summary || '';
+        const view = broadcast(result.view);
+        sendJson(res, 200, {
+          ok: true,
+          changed: result.changed,
+          archivedBranchCount: result.archivedBranchCount,
+          prunedReadyCount: result.prunedReadyCount,
+          readyCheckedCount: result.readyCheckedCount,
+          conflictedReadyCount: result.conflictedReadyCount,
+          alreadyMergedReadyCount: result.alreadyMergedReadyCount,
+          expiredProposedCount: result.expiredProposedCount,
+          expiredStaleCount: result.expiredStaleCount,
+          expiredCount: result.expiredCount,
+          expiredDiscardBlocksCount: result.expiredDiscardBlocksCount,
+          expiredDiscardItemsCount: result.expiredDiscardItemsCount,
+          summary: result.summary,
+          view,
         });
         return;
       }
@@ -1832,6 +1964,9 @@ export function createSpeculativeServer(options = {}) {
         lastValidityFailedAtMs = 0;
         lastValidityFailedStateMtimeMs = 0;
         ambientState.lastValidityCheckAt = null;
+        lastRotSweepMs = 0;
+        ambientState.lastRotSweepAt = null;
+        ambientState.lastRotSweepSummary = '';
         const view = broadcast(result.view);
         sendJson(res, 200, {
           ok: true,
@@ -2261,6 +2396,7 @@ export function createSpeculativeServer(options = {}) {
     clearTimeout(ambientStartupTimer);
     clearTimeout(ambientLaunchTimer);
     clearTimeout(validityLaunchTimer);
+    clearTimeout(rotSweepLaunchTimer);
     clearInterval(ambientPollTimer);
     clearInterval(buildPollTimer);
     clearInterval(statTimer);
@@ -2298,6 +2434,7 @@ export function createSpeculativeServer(options = {}) {
     ambientState,
     triggerAmbientScan,
     triggerValidityCheck,
+    triggerRotSweep,
     pollBrainActivity,
     pollBuildsOnce,
     close: () =>

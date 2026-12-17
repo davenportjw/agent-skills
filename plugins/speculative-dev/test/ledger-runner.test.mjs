@@ -942,6 +942,8 @@ test('Fan-out & reduce flags stale ideas via ideator, deleted branch sweep, and 
     assert.equal(dropInsideGrace.view.activeProposals.some((p) => p.id === propA.id), true);
 
     // 4b. After the 24h grace window expires, a drop re-score moves it to stale
+    // Keep staleTtlHours=48 here so propB stays in stale past +25h for the batch-dismiss check below.
+    saveUserConfig({ harvester: { staleTtlHours: 48 } }, cfg.userConfigPath);
     const after25h = new Date(Date.now() + 25 * 3600 * 1000);
     const dropAfterGrace = await runSpeculativeScan({
       ...cfg,

@@ -96,10 +96,11 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth c
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode propose
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs mode auto-budget
 
-# Tune concurrency, daily token limit, overflow policy (drop | queue_next_day), ambient scan timer, validity check cadence & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis; --validity-interval 0 disables automatic validity checks)
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --tokens 400000 --overflow drop --decisions 200 --ideator 24 --interval 15 --validity-interval 10 --thread-quiet 5 --max-diff 250
+# Tune concurrency, daily token limit, overflow policy (drop | queue_next_day), ambient scan timer, validity check cadence, rot/TTL windows & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis; --validity-interval 0 or --rot-interval 0 disables automatic checks)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --tokens 400000 --overflow drop --decisions 200 --ideator 24 --interval 15 --validity-interval 10 --ttl 48 --stale-ttl 24 --discard-ttl 72 --rot-interval 5 --thread-quiet 5 --max-diff 250
 
-# Periodic quick validity scan & grouped auto-discarded feedback blocks (feeds Taste Memory & scoring)
+# Periodic quick validity scan, zero-LLM proposal rot sweep & grouped auto-discarded feedback blocks
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs rot-sweep
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs validity-check --force
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback list
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs feedback list --all
