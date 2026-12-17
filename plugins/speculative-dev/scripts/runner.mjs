@@ -6309,6 +6309,7 @@ export async function runSpeculativeScan(options = {}) {
       lookbackHours: config.harvester?.lookbackHours,
       maxSessions: config.harvester?.maxSessionsPerScan,
       maxCandidates,
+      nowMs: now.getTime(),
       transcripts: options.transcripts,
       excludeFingerprints,
       ignoreRepos: prefs.ignoreRepos,
@@ -6345,6 +6346,7 @@ export async function runSpeculativeScan(options = {}) {
         trackedSessions: state.sessions,
         lookbackHours: config.harvester?.lookbackHours,
         maxSessionsContext: config.ideator?.maxSessionsContext ?? 8,
+        nowMs: now.getTime(),
         transcripts: options.transcripts,
         focusRepos: prefs.focusRepos,
         ignoreRepos: prefs.ignoreRepos,
@@ -6493,6 +6495,7 @@ export async function runSpeculativeScan(options = {}) {
             trackedSessions: state.sessions,
             lookbackHours: config.harvester?.lookbackHours,
             maxSessions: config.harvester?.maxSessionsPerScan,
+            nowMs: now.getTime(),
           });
           discoveredTranscripts = discovered;
           for (const d of discovered) {
@@ -7394,7 +7397,7 @@ export async function runSpeculativeScan(options = {}) {
     autoQueued,
     state,
     config: latest.config,
-    view: buildViewPayload(state, latest.config, options.env, authOpts(options)),
+    view: buildViewPayload(state, latest.config, options.env, { ...authOpts(options), now: options.now || new Date() }),
   };
 }
 
