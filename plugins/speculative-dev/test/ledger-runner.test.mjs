@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { harvestCandidates, listLiveGitBranches, makeCandidate } from '../scripts/harvester.mjs';
+import { createSpeculativeReplaySimulator } from '../scripts/replay-simulator.mjs';
 import {
   archiveDeletedBranchProposals,
   buildFeedbackSummary,
@@ -2935,5 +2936,105 @@ test('pruneOrphanedReadyBranches expires deleted ready branches safely, settles 
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
     fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Deterministic speculative replay simulator verifies multi-turn transcript deltas, cooldowns, hook-budget exhaustion, token attribution, and orphaned-branch pruning', async () => {
+  const sim = createSpeculativeReplaySimulator({
+    startAt: '2026-12-16T10:00:00.000Z',
+    userConfig: {
+      mode: 'auto-budget',
+      budget: { dailyDecisionCalls: 10, dailyTokenEstimateCap: 1500, maxConcurrentBuilds: 2 },
+      harvester: { autoScanWhileActive: true, autoScanOnStop: true, scanCooldownMinutes: 15, threadQuietMinutes: 5 },
+    },
+  });
+  try {
+    const convA = 'conv-replay-alpha-1111';
+    const txA = sim.appendTranscriptDelta(convA, [
+      { type: 'USER_INPUT', content: 'Add retry guards. Later we should also add timeout configuration tests.', input_tokens: 120, output_tokens: 30, cache_read_tokens: 5000 },
+      { type: 'PLANNER_RESPONSE', content: 'Added retry guards.' },
+    ]);
+    assert.equal(txA.usage.totalTokens, 150);
+
+    // 1. PreInvocation marks active (turnSeq 1) and spawns scan; Stop 10s later is debounced by global inflight lock
+    const h1 = await sim.fireHook('pre-invocation', { conversationId: convA, transcriptPath: txA.transcriptPath, lastUserInput: 'Add retry guards' });
+    assert.equal(h1.spawnedScan, true);
+    sim.advanceMs(10_000);
+    const h2 = await sim.fireHook('stop', { conversationId: convA, transcriptPath: txA.transcriptPath, fullyIdle: true });
+    assert.equal(h2.spawnedScan, false, 'Inflight debounce must block Stop scan 10s after PreInvocation');
+    assert.equal(sim.snapshot().state.sessions.find((s) => s.conversationId === convA)?.turnSeq, 1);
+
+    // 2. Run scan while thread is within 5m quiet window -> scored, held (not built yet), exact decision tokens
+    const scan1 = await sim.runScan();
+    assert.equal(scan1.scoredCount, 1);
+    assert.equal(scan1.autoBuiltCount, 0);
+    assert.equal(scan1.state.dailyUsage.decisionCalls, 1);
+    assert.equal(scan1.state.dailyUsage.decisionTokensUsed, 100);
+    const propA = scan1.state.proposals.find((p) => p.title.toLowerCase().includes('timeout configuration'));
+    assert.ok(propA && propA.gate?.heldByActiveThread);
+
+    // 3. Advance past 5m quiet window -> pollBuilds promotes & dispatches builder; Turn 2 hook inside 15m cooldown skips spawn & bumps turnSeq
+    sim.advanceMinutes(6);
+    const poll1 = await sim.pollBuilds();
+    assert.equal(poll1.promoted.length, 1);
+    const builderId = poll1.promoted[0].conversationId;
+    assert.equal(builderId, 'sim-builder-1');
+    const promptEst = poll1.state.proposals.find((p) => p.id === propA.id).build.promptTokensEstimate;
+    assert.equal(poll1.state.dailyUsage.buildTokensUsed, promptEst);
+    assert.equal(poll1.state.dailyUsage.tokensUsed, 100 + promptEst);
+
+    sim.advanceMinutes(1);
+    sim.appendTranscriptDelta(convA, [{ type: 'USER_INPUT', content: 'Now check edge cases.', input_tokens: 80, output_tokens: 20, cache_read_tokens: 9000 }]);
+    const h3 = await sim.fireHook('pre-invocation', { conversationId: convA, transcriptPath: txA.transcriptPath, lastUserInput: 'Now check edge cases.' });
+    assert.equal(h3.spawnedScan, false, 'Global 15m scan cooldown must suppress Turn 2 active hook spawn');
+    assert.equal(sim.snapshot().state.sessions.find((s) => s.conversationId === convA)?.turnSeq, 2);
+
+    // 4. Builder transcript delta excludes cache_read_tokens & syncs monotonically across ticks
+    sim.appendTranscriptDelta(builderId, [
+      { type: 'PLANNER_RESPONSE', content: 'Step 1', input_tokens: promptEst + 250, output_tokens: 150, cache_read_tokens: 12000 },
+    ], { includeWorkspace: false });
+    const poll2 = await sim.pollBuilds();
+    assert.equal(poll2.state.dailyUsage.buildTokensUsed, promptEst + 400);
+    assert.equal(poll2.state.dailyUsage.tokensUsed, 100 + promptEst + 400);
+    const poll3 = await sim.pollBuilds();
+    assert.equal(poll3.state.dailyUsage.tokensUsed, poll2.state.dailyUsage.tokensUsed, 'Re-poll with no delta adds 0 tokens');
+
+    // 5. Exhaust token budget, advance past cooldown -> Stop hook skips spawn, yet pollBuilds still prunes orphaned ready_branch
+    sim.appendTranscriptDelta(builderId, [
+      { type: 'PLANNER_RESPONSE', content: 'Step 2', input_tokens: 1000, output_tokens: 200, cache_read_tokens: 20000 },
+    ], { includeWorkspace: false });
+    await sim.pollBuilds();
+    sim.advanceMinutes(16);
+    const preStopSnap = sim.snapshot();
+    assert.equal(preStopSnap.budget.tokenLimitReached, true);
+    const hExhausted = await sim.fireHook('stop', { conversationId: convA, transcriptPath: txA.transcriptPath, fullyIdle: true });
+    assert.equal(hExhausted.spawnedScan, false, 'Exhausted token budget must block hook spawn even after cooldown');
+
+    const withOrphan = sim.snapshot().state;
+    withOrphan.proposals.push({
+      id: 'spec_sim_orphan',
+      fingerprint: 'fp_sim_orphan',
+      title: 'Deleted ready branch during exhaustion',
+      repoPath: sim.repoRoot,
+      status: 'ready_branch',
+      build: { repoRoot: sim.repoRoot, branch: 'spec/deleted-sim-branch', worktreePath: path.join(sim.repoRoot, '.worktrees', 'spec-deleted-sim-branch') },
+    });
+    fs.writeFileSync(sim.statePath, JSON.stringify(withOrphan));
+    const pollOrphan = await sim.pollBuilds();
+    assert.equal(pollOrphan.prunedReadyCount, 1);
+    assert.equal(pollOrphan.state.proposals.find((p) => p.id === 'spec_sim_orphan')?.status, 'expired');
+    const lifetimeBeforeRollover = pollOrphan.state.stats.lifetimeTokensUsed;
+    assert.ok(lifetimeBeforeRollover > 1500);
+
+    // 6. Local day rollover resets daily hook/token budget while preserving lifetimeTokensUsed and re-enables Stop spawn
+    sim.advanceMinutes(24 * 60);
+    const hRollover = await sim.fireHook('stop', { conversationId: convA, transcriptPath: txA.transcriptPath, fullyIdle: true });
+    assert.equal(hRollover.spawnedScan, true, 'Next-day rollover must restore daily hook budget');
+    const postRollover = sim.snapshot();
+    assert.equal(postRollover.budget.tokensUsed, 0);
+    assert.equal(postRollover.budget.decisionCallsUsed, 0);
+    assert.equal(postRollover.state.stats.lifetimeTokensUsed, lifetimeBeforeRollover);
+  } finally {
+    sim.cleanup();
   }
 });
