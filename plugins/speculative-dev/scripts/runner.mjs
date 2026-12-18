@@ -7160,7 +7160,7 @@ export async function runSpeculativeScan(options = {}) {
     state.lastScanStatus = auth.configured ? 'ok' : 'unconfigured';
     state.lastScanError = auth.configured
       ? ''
-      : formatUnconfiguredDecisionsError(auth.keychainService);
+      : auth.error || formatUnconfiguredDecisionsError(auth.keychainService);
   } else if (unconfiguredCount > 0 && scoredCount === 0 && reusedScoreCount === 0) {
     state.lastScanStatus = 'unconfigured';
     state.lastScanError = firstError;
