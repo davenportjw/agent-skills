@@ -1,0 +1,76 @@
+# AGY Fleet (`agy-fleet`)
+
+A zero-dependency Go binary and Antigravity plugin for delegating `agy` coding, testing, and build tasks to macOS and Linux worker nodes across your Tailscale tailnet.
+
+## Features
+
+- **Single Zero-Dependency Go Binary (`CGO_ENABLED=0`):** Pure Go standard library. Cross-compiles cleanly to `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`.
+- **Automatic Repo Cloning & Hybrid Git Sync:**
+  - **Origin Fast Path:** Workers with `gh`/SSH auth clone/fetch a persistent bare mirror at `~/.agy-fleet/repos/<owner>/<repo>.git`.
+  - **Zero-Creds / Unpushed-Commits Fallback:** Coordinator queries worker refs and uploads an incremental `git bundle` directly over Tailscale—no GitHub credentials required on workers, and works with private repos, local-only repos, and unpushed local commits (`--include-dirty` even carries uncommitted diffs).
+  - **Delta Bundle Collection:** `agy-fleet collect <job-id>` downloads only the worker's new commits (`baseSha..HEAD`) and imports them as a real local branch `fleet/<job-id>`.
+- **Per-Job Worktree Isolation:** Concurrent jobs on the same worker run in separate worktrees (`~/.agy-fleet/worktrees/<job-id>` on branch `fleet/<job-id>`).
+- **Dual Control Plane (MCP + Reactive CLI):**
+  - **MCP Server (`agy-fleet mcp`):** Fast discovery, job listing, status, async dispatch, continue, collect, cancel, and cleanup.
+  - **CLI (`agy-fleet dispatch ... --wait`):** Streams SSE progress and integrates with Antigravity's background task reactive wakeups for long-running or parallel fan-out jobs without polling.
+- **Tailscale-First Security:**
+  - Refuses to start unauthenticated and refuses wildcard `0.0.0.0` binds unless explicitly overridden.
+  - Supports shared bearer token (`~/.agy-fleet/config.json` / `worker.json`, mode `0600`) and `tailscale serve` loopback `Tailscale-User-Login` verification.
+  - Rejects setup scripts unless explicitly enabled (`--allow-setup-scripts`).
+
+## Quick Start
+
+### 1. Build locally & install plugin
+
+```bash
+cd plugins/agy-fleet
+./scripts/build.sh
+ln -sfn "$(pwd)" ~/.gemini/config/plugins/agy-fleet
+```
+
+### 2. Initialize coordinator fleet token
+
+```bash
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet config init
+```
+
+### 3. Bootstrap a Tailscale worker (macOS or Linux)
+
+Ensure `agy` is installed and signed in on the worker (`agy login`), then run from your coordinator machine:
+
+```bash
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet bootstrap my-linux-box \
+  --tags linux,docker \
+  --max-jobs 2
+```
+
+Add `--serve` to bind `127.0.0.1` and expose TLS via `tailscale serve --bg 7420`.
+
+### 4. Verify workers & dispatch a job
+
+```bash
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet workers
+
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet dispatch \
+  --worker auto \
+  --repo /path/to/repo \
+  --prompt "Run the full test suite, fix any failures, and commit your fixes." \
+  --dangerously-skip-permissions \
+  --wait \
+  --collect
+```
+
+## Architecture
+
+- `cmd/agy-fleet/main.go` — Unified CLI entrypoint (`worker`, `mcp`, `workers`, `dispatch`, `continue`, `wait`, `status`, `jobs`, `logs`, `cancel`, `collect`, `cleanup`, `push`, `bootstrap`, `config`).
+- `internal/worker/` — HTTP + SSE daemon, auth middleware, per-repo locks, concurrency semaphore, detached process-group `agy -p --output-format stream-json` runner, worktree TTL GC, and `launchd`/`systemd` service installer.
+- `internal/gitops/` — Bare repo mirror sync, incremental delta git bundles, worktree lifecycle, auto-commit finalization, and local branch collection.
+- `internal/tailscale/` — `tailscale status --json` peer discovery and Tailscale IP/MagicDNS URL resolution.
+- `internal/client/` — Coordinator HTTP/SSE client and capability-aware auto-scheduler.
+- `internal/mcp/` — Pure stdlib JSON-RPC 2.0 stdio MCP server.
+
+## Running Tests
+
+```bash
+go test -race -v ./...
+```

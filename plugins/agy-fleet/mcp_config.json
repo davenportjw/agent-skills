@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agy-fleet": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "P=\"$HOME/.gemini/config/plugins/agy-fleet\"; B=\"$P/bin/agy-fleet\"; if [ ! -x \"$B\" ]; then \"$P/scripts/build.sh\" >&2; fi; exec \"$B\" mcp"
+      ]
+    }
+  }
+}

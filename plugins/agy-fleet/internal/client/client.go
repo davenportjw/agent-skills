@@ -1,0 +1,613 @@
+package client
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"agy-fleet/internal/config"
+	"agy-fleet/internal/gitops"
+	"agy-fleet/internal/tailscale"
+	"agy-fleet/internal/types"
+)
+
+type APIError struct {
+	Status int
+	Code   string
+	Msg    string
+}
+
+func (e *APIError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("worker HTTP %d (%s): %s", e.Status, e.Code, e.Msg)
+	}
+	return fmt.Sprintf("worker HTTP %d: %s", e.Status, e.Msg)
+}
+
+type Client struct {
+	cfg        *config.CoordinatorConfig
+	httpClient *http.Client
+}
+
+func New(cfg *config.CoordinatorConfig) *Client {
+	return &Client{
+		cfg: cfg,
+		httpClient: &http.Client{
+			Timeout: 60 * time.Second,
+		},
+	}
+}
+
+func (c *Client) tokenFor(workerName string) string {
+	for _, w := range c.cfg.Workers {
+		if strings.EqualFold(w.Name, workerName) && w.Token != "" {
+			return w.Token
+		}
+	}
+	return c.cfg.Token
+}
+
+func (c *Client) doJSON(ctx context.Context, method, baseURL, path, token string, body any, out any) error {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(baseURL, "/")+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return parseAPIError(resp)
+	}
+	if out != nil && resp.StatusCode != http.StatusNoContent {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+func parseAPIError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	var er types.ErrorResponse
+	if json.Unmarshal(raw, &er) == nil && er.Error != "" {
+		return &APIError{Status: resp.StatusCode, Code: er.Code, Msg: er.Error}
+	}
+	return &APIError{Status: resp.StatusCode, Msg: strings.TrimSpace(string(raw))}
+}
+
+// ProbeHealth queries GET /health with a short timeout.
+func (c *Client) ProbeHealth(ctx context.Context, baseURL, token string) (*types.HealthResponse, error) {
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var h types.HealthResponse
+	if err := c.doJSON(pctx, http.MethodGet, baseURL, "/health", token, nil, &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+type candidateWorker struct {
+	name        string
+	urls        []string
+	token       string
+	tailscaleIP string
+	dnsName     string
+	online      bool
+}
+
+// DiscoverWorkers merges statically configured workers with online Tailscale peers and probes /health in parallel.
+func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
+	candidates := make(map[string]*candidateWorker)
+	addCandidate := func(cw candidateWorker) {
+		key := strings.ToLower(cw.name)
+		if existing, ok := candidates[key]; ok {
+			existing.urls = appendUnique(existing.urls, cw.urls...)
+			if existing.token == "" {
+				existing.token = cw.token
+			}
+			if existing.tailscaleIP == "" {
+				existing.tailscaleIP = cw.tailscaleIP
+			}
+			if existing.dnsName == "" {
+				existing.dnsName = cw.dnsName
+			}
+			existing.online = existing.online || cw.online
+			return
+		}
+		candidates[key] = &cw
+	}
+
+	// 1. Static worker entries from ~/.agy-fleet/config.json.
+	for _, w := range c.cfg.Workers {
+		tok := w.Token
+		if tok == "" {
+			tok = c.cfg.Token
+		}
+		addCandidate(candidateWorker{
+			name:   w.Name,
+			urls:   []string{strings.TrimRight(w.URL, "/")},
+			token:  tok,
+			online: true,
+		})
+	}
+
+	// 2. Dynamic Tailscale peer discovery.
+	if st, err := tailscale.GetStatus(ctx); err == nil {
+		port := c.cfg.DefaultPort
+		if port <= 0 {
+			port = types.DefaultPort
+		}
+		for _, peer := range st.Peer {
+			if c.cfg.TailscaleTag != "" && !peer.HasTag(c.cfg.TailscaleTag) {
+				continue
+			}
+			if !c.cfg.ShouldDiscoverAllPeers() && c.cfg.TailscaleTag == "" {
+				continue
+			}
+			name := strings.TrimSpace(peer.HostName)
+			if name == "" {
+				name = strings.Split(peer.CleanDNSName(), ".")[0]
+			}
+			if name == "" {
+				continue
+			}
+			addCandidate(candidateWorker{
+				name:        name,
+				urls:        tailscale.CandidateURLs(peer, port),
+				token:       c.tokenFor(name),
+				tailscaleIP: peer.IPv4(),
+				dnsName:     peer.CleanDNSName(),
+				online:      peer.Online,
+			})
+		}
+	}
+
+	results := make([]types.WorkerInfo, 0, len(candidates))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, cand := range candidates {
+		cw := cand
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			info := types.WorkerInfo{
+				Name:        cw.name,
+				TailscaleIP: cw.tailscaleIP,
+				DNSName:     cw.dnsName,
+				Online:      cw.online,
+			}
+			if len(cw.urls) > 0 {
+				info.URL = cw.urls[0]
+			}
+			if !cw.online {
+				info.Error = "offline in tailscale"
+				mu.Lock()
+				results = append(results, info)
+				mu.Unlock()
+				return
+			}
+			var lastErr error
+			for _, u := range cw.urls {
+				h, err := c.ProbeHealth(ctx, u, cw.token)
+				if err == nil {
+					info.URL = u
+					info.Reachable = true
+					info.Health = h
+					if h.Name != "" {
+						info.Name = h.Name
+					}
+					lastErr = nil
+					break
+				}
+				lastErr = err
+			}
+			if lastErr != nil {
+				info.Error = lastErr.Error()
+			}
+			mu.Lock()
+			results = append(results, info)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Reachable != results[j].Reachable {
+			return results[i].Reachable
+		}
+		return strings.ToLower(results[i].Name) < strings.ToLower(results[j].Name)
+	})
+	return results
+}
+
+// SelectWorker chooses either a named worker or the best available worker matching tags/OS/repo affinity.
+func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []string, requiredOS, repoKey string) (*types.WorkerInfo, error) {
+	workers := c.DiscoverWorkers(ctx)
+	if name != "" && !strings.EqualFold(name, "auto") {
+		for i := range workers {
+			w := &workers[i]
+			if strings.EqualFold(w.Name, name) || strings.EqualFold(w.DNSName, name) || w.TailscaleIP == name || strings.EqualFold(w.URL, name) {
+				if !w.Reachable {
+					return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
+				}
+				return w, nil
+			}
+		}
+		// Allow direct URL target even if not in config/Tailscale status.
+		if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
+			h, err := c.ProbeHealth(ctx, name, c.cfg.Token)
+			if err != nil {
+				return nil, fmt.Errorf("direct worker %s unreachable: %w", name, err)
+			}
+			return &types.WorkerInfo{Name: h.Name, URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Health: h}, nil
+		}
+		return nil, fmt.Errorf("worker %q not found (run `agy-fleet workers` to see discovered nodes)", name)
+	}
+
+	var best *types.WorkerInfo
+	bestScore := -1_000_000
+	for i := range workers {
+		w := &workers[i]
+		if !w.Reachable || w.Health == nil || !w.Health.AgyAvailable {
+			continue
+		}
+		if requiredOS != "" && !strings.EqualFold(w.Health.OS, requiredOS) {
+			continue
+		}
+		if !hasAllTags(w.Health, requiredTags) {
+			continue
+		}
+		freeSlots := w.Health.MaxConcurrentJobs - w.Health.ActiveJobs
+		if freeSlots <= 0 {
+			continue
+		}
+		score := freeSlots*100 + w.Health.CPUs
+		if repoKey != "" {
+			for _, cached := range w.Health.CachedRepos {
+				if cached == repoKey {
+					score += 50
+					break
+				}
+			}
+		}
+		if w.Health.GPU != "" {
+			score += 5
+		}
+		if score > bestScore {
+			bestScore = score
+			best = w
+		}
+	}
+	if best == nil {
+		return nil, errors.New("no reachable worker with free capacity matches the requested constraints")
+	}
+	return best, nil
+}
+
+func hasAllTags(h *types.HealthResponse, req []string) bool {
+	if len(req) == 0 {
+		return true
+	}
+	have := make(map[string]bool)
+	have[strings.ToLower(h.OS)] = true
+	have[strings.ToLower(h.Arch)] = true
+	if h.GPU != "" {
+		have["gpu"] = true
+	}
+	for _, t := range h.Tags {
+		have[strings.ToLower(strings.TrimSpace(t))] = true
+	}
+	for _, r := range req {
+		r = strings.ToLower(strings.TrimSpace(r))
+		if r == "" {
+			continue
+		}
+		if !have[r] {
+			return false
+		}
+	}
+	return true
+}
+
+// SyncRepo ensures the worker's bare mirror contains repo.HeadSHA via origin or incremental git bundle.
+func (c *Client) SyncRepo(ctx context.Context, w *types.WorkerInfo, repo *gitops.LocalRepoInfo, mode string) (string, error) {
+	if mode == "" {
+		mode = c.cfg.DefaultSyncMode
+		if mode == "" {
+			mode = "auto"
+		}
+	}
+	tok := c.tokenFor(w.Name)
+
+	tryOrigin := func() error {
+		if repo.RemoteURL == "" {
+			return errors.New("local repo has no origin remote")
+		}
+		var resp types.SyncResponse
+		return c.doJSON(ctx, http.MethodPost, w.URL, "/repos/"+repo.RepoKey+"/sync", tok, types.SyncOriginRequest{
+			RemoteURL: repo.RemoteURL,
+			BaseSHA:   repo.HeadSHA,
+		}, &resp)
+	}
+
+	syncBundle := func() (string, error) {
+		var refs types.RepoRefsResponse
+		if err := c.doJSON(ctx, http.MethodGet, w.URL, "/repos/"+repo.RepoKey+"/refs", tok, nil, &refs); err != nil {
+			return "", fmt.Errorf("query worker refs: %w", err)
+		}
+		bundlePath, skipped, err := gitops.CreateLocalBundle(ctx, repo.RootDir, repo.HeadSHA, refs.SHAs)
+		if err != nil {
+			return "", err
+		}
+		if skipped {
+			return "cached", nil
+		}
+		defer os.Remove(bundlePath)
+
+		f, err := os.Open(bundlePath)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+
+		syncURL := fmt.Sprintf("%s/repos/%s/sync?base_sha=%s", strings.TrimRight(w.URL, "/"), repo.RepoKey, url.QueryEscape(repo.HeadSHA))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, syncURL, f)
+		if err != nil {
+			return "", err
+		}
+		if fi, statErr := f.Stat(); statErr == nil {
+			req.ContentLength = fi.Size()
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		uploadClient := &http.Client{Timeout: 10 * time.Minute}
+		resp, err := uploadClient.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("upload bundle: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return "", parseAPIError(resp)
+		}
+		return "bundle", nil
+	}
+
+	switch strings.ToLower(mode) {
+	case "origin":
+		if err := tryOrigin(); err != nil {
+			return "", err
+		}
+		return "origin", nil
+	case "bundle":
+		return syncBundle()
+	case "auto":
+		if w.Health != nil && w.Health.OriginGitAuth && repo.RemoteURL != "" && repo.HeadOnOrigin {
+			if err := tryOrigin(); err == nil {
+				return "origin", nil
+			}
+		}
+		return syncBundle()
+	default:
+		return "", fmt.Errorf("unknown sync mode %q (expected auto, origin, or bundle)", mode)
+	}
+}
+
+func (c *Client) CreateJob(ctx context.Context, w *types.WorkerInfo, req types.CreateJobRequest) (*types.JobRecord, error) {
+	var rec types.JobRecord
+	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs", c.tokenFor(w.Name), req, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *Client) ContinueJob(ctx context.Context, w *types.WorkerInfo, jobID string, req types.ContinueJobRequest) (*types.JobRecord, error) {
+	var rec types.JobRecord
+	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/continue", c.tokenFor(w.Name), req, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *Client) GetJob(ctx context.Context, w *types.WorkerInfo, jobID string) (*types.JobRecord, error) {
+	var rec types.JobRecord
+	if err := c.doJSON(ctx, http.MethodGet, w.URL, "/jobs/"+url.PathEscape(jobID), c.tokenFor(w.Name), nil, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *Client) ListJobs(ctx context.Context, w *types.WorkerInfo) ([]types.JobRecord, error) {
+	var resp struct {
+		Jobs []types.JobRecord `json:"jobs"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, w.URL, "/jobs", c.tokenFor(w.Name), nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Jobs, nil
+}
+
+func (c *Client) CancelJob(ctx context.Context, w *types.WorkerInfo, jobID string) (*types.JobRecord, error) {
+	var rec types.JobRecord
+	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/cancel", c.tokenFor(w.Name), nil, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *Client) DeleteJob(ctx context.Context, w *types.WorkerInfo, jobID string) error {
+	return c.doJSON(ctx, http.MethodDelete, w.URL, "/jobs/"+url.PathEscape(jobID), c.tokenFor(w.Name), nil, nil)
+}
+
+func (c *Client) PushJob(ctx context.Context, w *types.WorkerInfo, jobID, remoteURL, branch string) error {
+	return c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/push", c.tokenFor(w.Name), types.PushRequest{
+		RemoteURL: remoteURL,
+		Branch:    branch,
+	}, nil)
+}
+
+// FindJobWorker resolves a jobID across all reachable workers when no worker name was given.
+func (c *Client) FindJobWorker(ctx context.Context, workerName, jobID string) (*types.WorkerInfo, *types.JobRecord, error) {
+	if workerName != "" {
+		w, err := c.SelectWorker(ctx, workerName, nil, "", "")
+		if err != nil {
+			return nil, nil, err
+		}
+		rec, err := c.GetJob(ctx, w, jobID)
+		return w, rec, err
+	}
+	workers := c.DiscoverWorkers(ctx)
+	for i := range workers {
+		w := &workers[i]
+		if !w.Reachable {
+			continue
+		}
+		rec, err := c.GetJob(ctx, w, jobID)
+		if err == nil {
+			return w, rec, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("job %q not found on any reachable worker", jobID)
+}
+
+// CollectJob downloads a job's delta bundle and imports it into localRepoDir under targetBranch.
+func (c *Client) CollectJob(ctx context.Context, w *types.WorkerInfo, jobID, localRepoDir, targetBranch string) (*gitops.CollectSummary, error) {
+	rec, err := c.GetJob(ctx, w, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if targetBranch == "" {
+		targetBranch = rec.Branch
+	}
+
+	bundleURL := strings.TrimRight(w.URL, "/") + "/jobs/" + url.PathEscape(jobID) + "/bundle"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bundleURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if tok := c.tokenFor(w.Name); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	dlClient := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := dlClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return &gitops.CollectSummary{Branch: targetBranch, HeadSHA: rec.BaseSHA, HasCommits: false}, nil
+	}
+	if resp.StatusCode >= 400 {
+		return nil, parseAPIError(resp)
+	}
+
+	tmpFile, err := os.CreateTemp("", "agy-fleet-collect-*.bundle")
+	if err != nil {
+		return nil, err
+	}
+	bundlePath := tmpFile.Name()
+	defer os.Remove(bundlePath)
+	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	_ = tmpFile.Close()
+
+	return gitops.ImportResultBundle(ctx, localRepoDir, bundlePath, targetBranch, rec.BaseSHA)
+}
+
+// WaitForJob streams SSE events (calling onEvent if non-nil) until the job reaches a terminal state.
+// If the SSE connection drops transiently, it falls back to polling GetJob until terminal.
+func (c *Client) WaitForJob(ctx context.Context, w *types.WorkerInfo, jobID string, onEvent func([]byte)) (*types.JobRecord, error) {
+	streamURL := strings.TrimRight(w.URL, "/") + "/jobs/" + url.PathEscape(jobID) + "/events"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+	if err == nil {
+		if tok := c.tokenFor(w.Name); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		streamClient := &http.Client{Timeout: 0}
+		if resp, err := streamClient.Do(req); err == nil {
+			func() {
+				defer resp.Body.Close()
+				if resp.StatusCode >= 400 {
+					return
+				}
+				reader := bufio.NewReaderSize(resp.Body, 64*1024)
+				for {
+					line, readErr := reader.ReadBytes('\n')
+					if len(line) > 0 {
+						trimmed := bytes.TrimSpace(line)
+						if bytes.HasPrefix(trimmed, []byte("data: ")) {
+							payload := bytes.TrimPrefix(trimmed, []byte("data: "))
+							if onEvent != nil {
+								onEvent(payload)
+							}
+						}
+					}
+					if readErr != nil {
+						return
+					}
+				}
+			}()
+		}
+	}
+
+	// Verify final status (or continue polling if SSE dropped early).
+	for {
+		rec, err := c.GetJob(ctx, w, jobID)
+		if err != nil {
+			return nil, err
+		}
+		if rec.Status.IsTerminal() {
+			return rec, nil
+		}
+		select {
+		case <-ctx.Done():
+			return rec, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func appendUnique(dst []string, vals ...string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, s := range dst {
+		seen[s] = true
+	}
+	for _, v := range vals {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
