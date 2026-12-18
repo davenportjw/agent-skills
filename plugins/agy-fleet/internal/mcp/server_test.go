@@ -69,9 +69,9 @@ func TestMCPProtocolAndFleetWorkersTool(t *testing.T) {
 		t.Fatalf("unexpected protocolVersion: %v", res["protocolVersion"])
 	}
 
-	// Verify tools/list contains fleet_workers, fleet_dispatch, fleet_collect.
-	if !strings.Contains(lines[1], `"fleet_workers"`) || !strings.Contains(lines[1], `"fleet_dispatch"`) || !strings.Contains(lines[1], `"fleet_collect"`) {
-		t.Fatalf("tools/list missing expected tools: %s", lines[1])
+	// Verify tools/list contains fleet_workers, fleet_dispatch, fleet_collect and capability selector params.
+	if !strings.Contains(lines[1], `"fleet_workers"`) || !strings.Contains(lines[1], `"fleet_dispatch"`) || !strings.Contains(lines[1], `"fleet_collect"`) || !strings.Contains(lines[1], `"min_memory_mb"`) || !strings.Contains(lines[1], `"gpu"`) {
+		t.Fatalf("tools/list missing expected tools/fields: %s", lines[1])
 	}
 
 	// Verify fleet_workers found mcp-worker as reachable and did not leak Tailscale peers.

@@ -137,6 +137,7 @@ type candidateWorker struct {
 	token       string
 	tailscaleIP string
 	dnsName     string
+	peerTags    []string
 	online      bool
 	trusted     bool
 }
@@ -235,6 +236,7 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 					token:       tok,
 					tailscaleIP: peer.IPv4(),
 					dnsName:     peer.CleanDNSName(),
+					peerTags:    peer.CapabilityTags(),
 					online:      peer.Online,
 					trusted:     tagMatched,
 				})
@@ -257,6 +259,7 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 				Source:      cw.source,
 				TailscaleIP: cw.tailscaleIP,
 				DNSName:     cw.dnsName,
+				PeerTags:    cw.peerTags,
 				Online:      cw.online,
 				Trusted:     cw.trusted,
 				AuthToken:   cw.token,
@@ -319,6 +322,15 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 
 // SelectWorker chooses either a named trusted worker or the best available trusted worker matching tags/OS/repo affinity.
 func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []string, requiredOS, repoKey string) (*types.WorkerInfo, error) {
+	return c.SelectWorkerWithSelector(ctx, types.WorkerSelector{Name: name, Tags: requiredTags, OS: requiredOS}, repoKey)
+}
+
+// SelectWorkerWithSelector chooses either a named trusted worker or the best available trusted worker matching hardware/capability constraints.
+func (c *Client) SelectWorkerWithSelector(ctx context.Context, sel types.WorkerSelector, repoKey string) (*types.WorkerInfo, error) {
+	if sel.MinMemoryMB < 0 {
+		return nil, errors.New("min_memory_mb must be non-negative")
+	}
+	name, requiredTags := sel.Name, sel.Tags
 	workers := c.DiscoverWorkers(ctx)
 	if name != "" && !strings.EqualFold(name, "auto") {
 		matchesName := func(w *types.WorkerInfo) bool {
@@ -342,6 +354,9 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 			if !w.Reachable {
 				return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
 			}
+			if err := matchesSelector(w, sel); err != nil {
+				return nil, err
+			}
 			return w, nil
 		}
 		// 2. Next check trusted tagged peers.
@@ -352,6 +367,9 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 			}
 			if !w.Reachable {
 				return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
+			}
+			if err := matchesSelector(w, sel); err != nil {
+				return nil, err
 			}
 			return w, nil
 		}
@@ -369,7 +387,11 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 			if err != nil {
 				return nil, fmt.Errorf("direct worker %s unreachable: %w", name, err)
 			}
-			return &types.WorkerInfo{Name: h.Name, Source: "direct", URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Trusted: true, AuthToken: c.cfg.Token, Health: h}, nil
+			w := &types.WorkerInfo{Name: h.Name, Source: "direct", URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Trusted: true, AuthToken: c.cfg.Token, Health: h}
+			if err := matchesSelector(w, sel); err != nil {
+				return nil, err
+			}
+			return w, nil
 		}
 		return nil, fmt.Errorf("worker %q not found (run `agy-fleet workers` to see configured/tagged nodes)", name)
 	}
@@ -385,10 +407,7 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 		if w.Source == "tag" && w.AuthToken == "" && strings.HasPrefix(w.URL, "http://") {
 			continue
 		}
-		if requiredOS != "" && !strings.EqualFold(w.Health.OS, requiredOS) {
-			continue
-		}
-		if !hasAllTags(w.Health, requiredTags) {
+		if matchesSelector(w, sel) != nil {
 			continue
 		}
 		freeSlots := w.Health.MaxConcurrentJobs - w.Health.ActiveJobs
@@ -404,8 +423,18 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 				}
 			}
 		}
-		if w.Health.GPU != "" {
-			score += 5
+		wantsGPU := sel.RequireGPU
+		for _, t := range requiredTags {
+			if strings.EqualFold(t, "gpu") || strings.EqualFold(t, "metal") || strings.EqualFold(t, "nvidia") {
+				wantsGPU = true
+				break
+			}
+		}
+		hasGPU := w.Health.GPU != "" || w.Health.Metal
+		if wantsGPU && hasGPU {
+			score += 50
+		} else if !wantsGPU && hasGPU {
+			score -= 5000
 		}
 		if score > bestScore {
 			bestScore = score
@@ -418,18 +447,50 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 	return best, nil
 }
 
-func hasAllTags(h *types.HealthResponse, req []string) bool {
+func matchesSelector(w *types.WorkerInfo, sel types.WorkerSelector) error {
+	if w.Health == nil {
+		return fmt.Errorf("worker %q has no health probe", w.Name)
+	}
+	if sel.OS != "" && !strings.EqualFold(w.Health.OS, sel.OS) {
+		return fmt.Errorf("worker %q OS %q does not match --os %q", w.Name, w.Health.OS, sel.OS)
+	}
+	if sel.RequireGPU && w.Health.GPU == "" && !w.Health.Metal {
+		return fmt.Errorf("worker %q does not satisfy --gpu", w.Name)
+	}
+	if sel.MinMemoryMB > 0 && w.Health.MemoryMB < sel.MinMemoryMB {
+		return fmt.Errorf("worker %q memory %d MB is below --min-memory-mb %d", w.Name, w.Health.MemoryMB, sel.MinMemoryMB)
+	}
+	if !hasAllTags(w, sel.Tags) {
+		return fmt.Errorf("worker %q does not satisfy required tags %v", w.Name, sel.Tags)
+	}
+	return nil
+}
+
+func hasAllTags(w *types.WorkerInfo, req []string) bool {
 	if len(req) == 0 {
 		return true
 	}
+	h := w.Health
 	have := make(map[string]bool)
 	have[strings.ToLower(h.OS)] = true
 	have[strings.ToLower(h.Arch)] = true
-	if h.GPU != "" {
+	if h.GPU != "" || h.Metal {
 		have["gpu"] = true
 	}
-	for _, t := range h.Tags {
-		have[strings.ToLower(strings.TrimSpace(t))] = true
+	gpuLower := strings.ToLower(h.GPU)
+	if h.Metal || strings.Contains(gpuLower, "metal") {
+		have["metal"] = true
+	}
+	for _, tok := range strings.FieldsFunc(gpuLower, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
+		switch tok {
+		case "nvidia", "rtx", "geforce", "tesla", "quadro", "a100", "h100", "l4":
+			have["nvidia"] = true
+		}
+	}
+	for _, list := range [][]string{h.Tags, h.Toolchains, w.PeerTags} {
+		for _, t := range list {
+			have[strings.ToLower(strings.TrimSpace(t))] = true
+		}
 	}
 	for _, r := range req {
 		r = strings.ToLower(strings.TrimSpace(r))

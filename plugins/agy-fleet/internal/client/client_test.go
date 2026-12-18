@@ -204,10 +204,10 @@ func TestTaggedPeerNeverCollectsStaticPerWorkerToken(t *testing.T) {
 	const globalSecret = "agyf_GLOBAL_FLEET_TOKEN"
 
 	for _, tc := range []struct {
-		name           string
-		peerHostName   string
-		healthName     string
-		staticDown     bool
+		name         string
+		peerHostName string
+		healthName   string
+		staticDown   bool
 	}{
 		{name: "T6_hostname_collision_static_down", peerHostName: "w2", healthName: "w2", staticDown: true},
 		{name: "T7_spoofed_health_name", peerHostName: "other-host", healthName: "w2", staticDown: false},
@@ -336,5 +336,47 @@ func TestTaggedPeerWithoutGlobalTokenNotAutoSelectedOverHTTP(t *testing.T) {
 	})
 	if w, err := cl.SelectWorker(context.Background(), "auto", nil, "", ""); err == nil {
 		t.Fatalf("expected auto selection to skip plain-HTTP tagged peer when global token is empty, got %+v", w)
+	}
+}
+
+func TestSelectWorkerWithSelectorCapabilities(t *testing.T) {
+	t.Setenv("AGY_FLEET_TAILSCALE_BIN", "/nonexistent/tailscale")
+	mkSrv := func(h types.HealthResponse) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(h)
+		}))
+	}
+	cpuSrv := mkSrv(types.HealthResponse{Status: "ok", Name: "cpu-linux", OS: "linux", Arch: "amd64", CPUs: 8, MemoryMB: 16384, Toolchains: []string{"go", "docker"}, AgyAvailable: true, MaxConcurrentJobs: 2})
+	defer cpuSrv.Close()
+	// Give GPU node 24 CPUs (3x cpu-linux) to verify GPU conservation beats raw core count.
+	gpuSrv := mkSrv(types.HealthResponse{Status: "ok", Name: "mac-metal", OS: "darwin", Arch: "arm64", CPUs: 24, MemoryMB: 32768, GPU: "Apple M3 Max (Metal)", Metal: true, Toolchains: []string{"go", "godot"}, AgyAvailable: true, MaxConcurrentJobs: 2})
+	defer gpuSrv.Close()
+
+	cl := client.New(&config.CoordinatorConfig{
+		Token:            "tok",
+		DiscoverAllPeers: config.BoolPtr(false),
+		Workers: []config.StaticWorkerEntry{
+			{Name: "cpu-linux", URL: cpuSrv.URL},
+			{Name: "mac-metal", URL: gpuSrv.URL},
+		},
+	})
+	ctx := context.Background()
+
+	w, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{RequireGPU: true, MinMemoryMB: 20000, Tags: []string{"metal", "godot"}}, "")
+	if err != nil || w.Name != "mac-metal" {
+		t.Fatalf("expected mac-metal for GPU+godot selector, got (%+v, %v)", w, err)
+	}
+	w, err = cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{Tags: []string{"go"}}, "")
+	if err != nil || w.Name != "cpu-linux" {
+		t.Fatalf("expected 8-core cpu-linux to conserve 24-core GPU node, got (%+v, %v)", w, err)
+	}
+	if _, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{Name: "cpu-linux", RequireGPU: true}, ""); err == nil {
+		t.Fatal("expected named cpu-linux to be rejected when RequireGPU is true")
+	}
+	if _, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{MinMemoryMB: -5}, ""); err == nil {
+		t.Fatal("expected negative min_memory_mb to be rejected")
+	}
+	if _, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{MinMemoryMB: 999999}, ""); err == nil {
+		t.Fatal("expected error when min_memory_mb exceeds all workers")
 	}
 }
