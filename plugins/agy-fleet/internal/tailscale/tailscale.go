@@ -82,6 +82,23 @@ func (p Peer) HasTag(tag string) bool {
 	return false
 }
 
+// CapabilityTags returns normalized OS and ACL capability tags for the peer.
+func (p Peer) CapabilityTags() []string {
+	var tags []string
+	if osName := strings.ToLower(strings.TrimSpace(p.OS)); osName != "" {
+		if osName == "macos" {
+			osName = "darwin"
+		}
+		tags = append(tags, osName)
+	}
+	for _, t := range p.Tags {
+		if clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(t), "tag:")); clean != "" {
+			tags = append(tags, clean)
+		}
+	}
+	return tags
+}
+
 // GetStatus shells out to `tailscale status --json`.
 func GetStatus(ctx context.Context) (*Status, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)

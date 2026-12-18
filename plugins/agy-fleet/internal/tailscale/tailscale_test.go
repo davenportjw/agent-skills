@@ -12,8 +12,12 @@ func TestTailscaleHelpers(t *testing.T) {
 		HostName:     "linux-gpu",
 		DNSName:      "linux-gpu.tail1234.ts.net.",
 		TailscaleIPs: []string{"fd7a:115c:a1e0::1", "100.88.1.5"},
-		Tags:         []string{"tag:agy-worker"},
+		OS:           "Linux",
+		Tags:         []string{"tag:agy-worker", "tag:gpu"},
 		Online:       true,
+	}
+	if caps := p.CapabilityTags(); len(caps) != 3 || caps[0] != "linux" || caps[1] != "agy-worker" || caps[2] != "gpu" {
+		t.Fatalf("unexpected CapabilityTags(): %v", caps)
 	}
 	if got := p.IPv4(); got != "100.88.1.5" {
 		t.Fatalf("IPv4() = %q, want 100.88.1.5", got)

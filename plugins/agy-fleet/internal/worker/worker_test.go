@@ -83,11 +83,19 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &healthResp); err != nil {
 		t.Fatal(err)
 	}
-	if !healthResp.AuthRequired || healthResp.OS != "" || healthResp.CPUs != 0 || len(healthResp.CachedRepos) != 0 {
+	if !healthResp.AuthRequired || healthResp.OS != "" || healthResp.CPUs != 0 || healthResp.Metal || len(healthResp.Toolchains) != 0 || len(healthResp.CachedRepos) != 0 {
 		t.Fatalf("unauthenticated /health leaked extra metadata: %+v", healthResp)
 	}
-	if strings.Contains(rec.Body.String(), "started_at") || strings.Contains(rec.Body.String(), `"os"`) {
+	if strings.Contains(rec.Body.String(), "started_at") || strings.Contains(rec.Body.String(), `"os"`) || strings.Contains(rec.Body.String(), `"toolchains"`) {
 		t.Fatalf("unauthenticated /health included zero-valued fields: %s", rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var authHealth types.HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &authHealth); err != nil || authHealth.OS == "" || len(authHealth.Toolchains) == 0 {
+		t.Fatalf("authenticated /health missing capability probes: %+v (%v)", authHealth, err)
 	}
 
 	// 1. Missing auth on /jobs -> 401

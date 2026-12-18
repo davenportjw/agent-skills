@@ -33,6 +33,8 @@ type probeCache struct {
 	agyAvailable  bool
 	originGitAuth bool
 	gpu           string
+	metal         bool
+	toolchains    []string
 	memMB         int64
 }
 
@@ -148,7 +150,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	agyVer, agyOK, gitAuth, gpu, memMB := s.cachedProbe(r.Context())
+	agyVer, agyOK, gitAuth, gpu, metal, toolchains, memMB := s.cachedProbe(r.Context())
 	host, _ := os.Hostname()
 	diskFreeGB := diskFree(s.cfg.DataDir)
 
@@ -162,7 +164,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		MemoryMB:          memMB,
 		DiskFreeGB:        diskFreeGB,
 		GPU:               gpu,
+		Metal:             metal,
 		Tags:              s.cfg.Tags,
+		Toolchains:        toolchains,
 		AgyVersion:        agyVer,
 		AgyAvailable:      agyOK,
 		OriginGitAuth:     gitAuth,
@@ -177,11 +181,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) cachedProbe(ctx context.Context) (string, bool, bool, string, int64) {
+func (s *Server) cachedProbe(ctx context.Context) (string, bool, bool, string, bool, []string, int64) {
 	s.probe.mu.Lock()
 	defer s.probe.mu.Unlock()
 	if time.Since(s.probe.checkedAt) < 60*time.Second && !s.probe.checkedAt.IsZero() {
-		return s.probe.agyVersion, s.probe.agyAvailable, s.probe.originGitAuth, s.probe.gpu, s.probe.memMB
+		return s.probe.agyVersion, s.probe.agyAvailable, s.probe.originGitAuth, s.probe.gpu, s.probe.metal, s.probe.toolchains, s.probe.memMB
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -207,11 +211,30 @@ func (s *Server) cachedProbe(ctx context.Context) (string, bool, bool, string, i
 		s.probe.originGitAuth = false
 	}
 
-	// Detect GPU (NVIDIA or Apple Silicon).
+	// Detect GPU (NVIDIA or Apple Silicon), Metal support, and available toolchains.
 	s.probe.gpu = detectGPU(cctx)
+	s.probe.metal = (runtime.GOOS == "darwin" && runtime.GOARCH == "arm64") || strings.Contains(strings.ToLower(s.probe.gpu), "metal")
+	s.probe.toolchains = detectToolchains(cctx)
 	s.probe.memMB = detectMemoryMB(cctx)
 	s.probe.checkedAt = time.Now()
-	return s.probe.agyVersion, s.probe.agyAvailable, s.probe.originGitAuth, s.probe.gpu, s.probe.memMB
+	return s.probe.agyVersion, s.probe.agyAvailable, s.probe.originGitAuth, s.probe.gpu, s.probe.metal, s.probe.toolchains, s.probe.memMB
+}
+
+func detectToolchains(ctx context.Context) []string {
+	hasCLT := runtime.GOOS != "darwin" || exec.CommandContext(ctx, "xcode-select", "-p").Run() == nil
+	var found []string
+	for _, tc := range []struct{ bin, tag string }{
+		{"go", "go"}, {"node", "node"}, {"python3", "python"}, {"cargo", "cargo"},
+		{"docker", "docker"}, {"godot", "godot"}, {"playwright", "playwright"}, {"ffmpeg", "ffmpeg"},
+	} {
+		if p, err := exec.LookPath(tc.bin); err == nil {
+			if runtime.GOOS == "darwin" && strings.HasPrefix(p, "/usr/bin/") && !hasCLT {
+				continue
+			}
+			found = append(found, tc.tag)
+		}
+	}
+	return found
 }
 
 func detectGPU(ctx context.Context) string {

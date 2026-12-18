@@ -225,6 +225,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Worker                     string   `json:"worker"`
 			Tags                       []string `json:"tags"`
 			OS                         string   `json:"os"`
+			GPU                        bool     `json:"gpu"`
+			MinMemoryMB                int64    `json:"min_memory_mb"`
 			RepoPath                   string   `json:"repo_path"`
 			Prompt                     string   `json:"prompt"`
 			SyncMode                   string   `json:"sync_mode"`
@@ -253,7 +255,13 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
-		w, err := cl.SelectWorker(ctx, args.Worker, args.Tags, args.OS, repoInfo.RepoKey)
+		w, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{
+			Name:        args.Worker,
+			Tags:        args.Tags,
+			OS:          args.OS,
+			RequireGPU:  args.GPU,
+			MinMemoryMB: args.MinMemoryMB,
+		}, repoInfo.RepoKey)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
@@ -442,8 +450,10 @@ func toolDefs() []toolDefinition {
 					"prompt":                       map[string]any{"type": "string", "description": "Self-contained task brief for the remote agy worker."},
 					"repo_path":                    map[string]any{"type": "string", "description": "Path to the local git repo (defaults to current working directory)."},
 					"worker":                       map[string]any{"type": "string", "description": "Worker name, URL, or 'auto' (default)."},
-					"tags":                         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Required worker capability tags (e.g. ['linux', 'gpu'])."},
+					"tags":                         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Required worker capability tags (e.g. ['linux', 'gpu', 'metal', 'godot'])."},
 					"os":                           map[string]any{"type": "string", "description": "Required worker OS ('linux' or 'darwin')."},
+					"gpu":                          map[string]any{"type": "boolean", "description": "Require a worker with GPU or Apple Metal acceleration."},
+					"min_memory_mb":                map[string]any{"type": "integer", "description": "Minimum worker memory in MiB."},
 					"sync_mode":                    map[string]any{"type": "string", "enum": []string{"auto", "origin", "bundle"}, "description": "Repo sync mode (default: auto)."},
 					"include_dirty":                map[string]any{"type": "boolean", "description": "Apply uncommitted tracked local diff on top of the remote worktree."},
 					"model":                        map[string]any{"type": "string"},

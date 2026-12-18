@@ -44,7 +44,9 @@ type HealthResponse struct {
 	MemoryMB          int64     `json:"memory_mb,omitempty"`
 	DiskFreeGB        int64     `json:"disk_free_gb,omitempty"`
 	GPU               string    `json:"gpu,omitempty"`
+	Metal             bool      `json:"metal,omitempty"`
 	Tags              []string  `json:"tags,omitempty"`
+	Toolchains        []string  `json:"toolchains,omitempty"`
 	AgyVersion        string    `json:"agy_version,omitempty"`
 	AgyAvailable      bool      `json:"agy_available,omitempty"`
 	OriginGitAuth     bool      `json:"origin_git_auth,omitempty"`
@@ -175,6 +177,15 @@ type ErrorResponse struct {
 	Code  string `json:"code,omitempty"`
 }
 
+// WorkerSelector specifies capability constraints when routing a job.
+type WorkerSelector struct {
+	Name        string   `json:"name,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	OS          string   `json:"os,omitempty"`
+	RequireGPU  bool     `json:"require_gpu,omitempty"`
+	MinMemoryMB int64    `json:"min_memory_mb,omitempty"`
+}
+
 // WorkerInfo combines discovery metadata with a live health probe.
 type WorkerInfo struct {
 	Name        string          `json:"name"`
@@ -183,6 +194,7 @@ type WorkerInfo struct {
 	URL         string          `json:"url"`
 	TailscaleIP string          `json:"tailscale_ip,omitempty"`
 	DNSName     string          `json:"dns_name,omitempty"`
+	PeerTags    []string        `json:"peer_tags,omitempty"`
 	Online      bool            `json:"online"`
 	Reachable   bool            `json:"reachable"`
 	Trusted     bool            `json:"trusted"`

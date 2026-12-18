@@ -315,10 +315,13 @@ func runListWorkers(ctx context.Context, args []string) error {
 			jobsCol = fmt.Sprintf("%d/%d", h.ActiveJobs, h.MaxConcurrentJobs)
 		}
 		gpu := h.GPU
-		if gpu == "" {
+		if gpu == "" && h.Metal {
+			gpu = "Metal"
+		} else if gpu == "" {
 			gpu = "-"
 		}
-		tags := strings.Join(h.Tags, ",")
+		allTags := append(append([]string(nil), h.Tags...), h.Toolchains...)
+		tags := strings.Join(allTags, ",")
 		if tags == "" {
 			tags = "-"
 		}
@@ -343,6 +346,8 @@ func runDispatch(ctx context.Context, args []string) error {
 	workerName := fs.String("worker", "auto", "Worker name, URL, or 'auto'")
 	tagsCSV := fs.String("tags", "", "Required capability tags (comma-separated)")
 	reqOS := fs.String("os", "", "Required worker OS (linux|darwin)")
+	reqGPU := fs.Bool("gpu", false, "Require GPU or Metal acceleration")
+	minMemMB := fs.Int64("min-memory-mb", 0, "Minimum worker memory in MiB")
 	repoDir := fs.String("repo", ".", "Local git repository path")
 	prompt := fs.String("prompt", "", "Task prompt for the remote agy worker")
 	promptFile := fs.String("prompt-file", "", "Read task prompt from file")
@@ -389,7 +394,13 @@ func runDispatch(ctx context.Context, args []string) error {
 	}
 
 	cl := client.New(cfg)
-	w, err := cl.SelectWorker(ctx, *workerName, splitCSV(*tagsCSV), *reqOS, repoInfo.RepoKey)
+	w, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{
+		Name:        *workerName,
+		Tags:        splitCSV(*tagsCSV),
+		OS:          *reqOS,
+		RequireGPU:  *reqGPU,
+		MinMemoryMB: *minMemMB,
+	}, repoInfo.RepoKey)
 	if err != nil {
 		return err
 	}
