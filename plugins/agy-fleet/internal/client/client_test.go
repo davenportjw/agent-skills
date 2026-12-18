@@ -311,3 +311,30 @@ func TestTaggedPeerNeverCollectsStaticPerWorkerToken(t *testing.T) {
 		})
 	}
 }
+
+func TestTaggedPeerWithoutGlobalTokenNotAutoSelectedOverHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(types.HealthResponse{
+			Status:            "ok",
+			Name:              "tagged-no-tok",
+			OS:                "linux",
+			Arch:              "amd64",
+			CPUs:              4,
+			AgyAvailable:      true,
+			MaxConcurrentJobs: 2,
+		})
+	}))
+	defer srv.Close()
+
+	peerHost, peerPort := parsePort(t, srv.URL)
+	setupTaggedFakeTailscale(t, "tagged-no-tok", peerHost, "tag:agy-worker")
+
+	cl := client.New(&config.CoordinatorConfig{
+		Token:        "", // No global token configured
+		DefaultPort:  peerPort,
+		TailscaleTag: "tag:agy-worker",
+	})
+	if w, err := cl.SelectWorker(context.Background(), "auto", nil, "", ""); err == nil {
+		t.Fatalf("expected auto selection to skip plain-HTTP tagged peer when global token is empty, got %+v", w)
+	}
+}

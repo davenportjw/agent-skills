@@ -270,12 +270,22 @@ func runListWorkers(ctx context.Context, args []string) error {
 		fmt.Println("No workers found. Run `agy-fleet bootstrap <tailscale-host>` or `agy-fleet config add-worker <name> <url>`.")
 		return nil
 	}
+	staticNames := make(map[string]bool)
+	for _, w := range workers {
+		if w.Source == "static" {
+			staticNames[strings.ToLower(w.Name)] = true
+		}
+	}
+	var shadowed []string
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tSOURCE\tTRUST\tSTATE\tOS/ARCH\tJOBS\tGPU\tTAGS\tORIGIN_GIT\tURL")
 	for _, w := range workers {
 		source := w.Source
 		if source == "" {
 			source = "-"
+		}
+		if w.Source == "tag" && staticNames[strings.ToLower(w.Name)] {
+			shadowed = append(shadowed, w.Name)
 		}
 		trust := "untrusted"
 		if w.Trusted {
@@ -293,6 +303,8 @@ func runListWorkers(ctx context.Context, args []string) error {
 		state := "ready"
 		if w.Trusted && h.AuthRequired && h.OS == "" {
 			state = "auth_failed"
+		} else if w.Source == "tag" && w.AuthToken == "" && strings.HasPrefix(w.URL, "http://") {
+			state = "no_token"
 		}
 		osArch := "-"
 		if h.OS != "" || h.Arch != "" {
@@ -313,7 +325,13 @@ func runListWorkers(ctx context.Context, args []string) error {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%v\t%s\n",
 			w.Name, source, trust, state, osArch, jobsCol, gpu, tags, h.OriginGitAuth, w.URL)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, name := range shadowed {
+		fmt.Fprintf(os.Stderr, "note: static worker %q takes precedence over the tagged peer with the same name; target the tagged peer by DNS name or Tailscale IP.\n", name)
+	}
+	return nil
 }
 
 func runDispatch(ctx context.Context, args []string) error {

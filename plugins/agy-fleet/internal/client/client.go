@@ -381,6 +381,10 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 		if !w.Reachable || !w.Trusted || w.Health == nil || !w.Health.AgyAvailable {
 			continue
 		}
+		// In tag mode over plain HTTP without a global token, do not auto-dispatch unauthenticated code/prompts.
+		if w.Source == "tag" && w.AuthToken == "" && strings.HasPrefix(w.URL, "http://") {
+			continue
+		}
 		if requiredOS != "" && !strings.EqualFold(w.Health.OS, requiredOS) {
 			continue
 		}

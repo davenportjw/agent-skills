@@ -16,7 +16,7 @@ A zero-dependency Go binary and Antigravity plugin for delegating `agy` coding, 
 - **Tailscale-First Security:**
   - Refuses to start unauthenticated and refuses wildcard `0.0.0.0` binds unless explicitly overridden.
   - Supports per-worker or shared bearer tokens (`~/.agy-fleet/config.json` / `worker.json`, mode `0600`) and `tailscale serve` loopback `Tailscale-User-Login` verification.
-  - Discovery defaults to **explicitly trusted workers** (registered via `bootstrap`/`config add-worker` or matched by an ACL-controlled `tailscale_tag` in `~/.agy-fleet/config.json`). Opt-in `discover_all_peers: true` only lists other tailnet peers as untrusted and never sends them bearer tokens or routes `--worker auto` to them.
+  - Discovery defaults to **explicitly trusted workers** (registered via `bootstrap`/`config add-worker` with isolated per-worker tokens, or matched by an ACL-controlled `tailscale_tag` in `~/.agy-fleet/config.json`). In `tailscale_tag` mode, any node carrying that tag is trusted with the global fleet token, repo bundles, and prompts—restrict `tagOwners` in your Tailscale ACLs, or prefer `bootstrap` static entries for per-worker token isolation. Opt-in `discover_all_peers: true` only lists other tailnet peers as untrusted and never sends them bearer tokens or routes `--worker auto` to them.
   - Rejects setup scripts unless explicitly enabled (`--allow-setup-scripts`).
 
 ## Quick Start
