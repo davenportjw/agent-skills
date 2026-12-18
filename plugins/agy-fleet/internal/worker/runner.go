@@ -436,6 +436,10 @@ func (m *Manager) ContinueJob(jobID string, req types.ContinueJobRequest) (*type
 }
 
 func (m *Manager) CancelJob(jobID string) (*types.JobRecord, error) {
+	return m.cancelJobWithReason(jobID, "cancelled by coordinator")
+}
+
+func (m *Manager) cancelJobWithReason(jobID, reason string) (*types.JobRecord, error) {
 	m.mu.RLock()
 	jr, ok := m.jobs[jobID]
 	m.mu.RUnlock()
@@ -449,7 +453,7 @@ func (m *Manager) CancelJob(jobID string) (*types.JobRecord, error) {
 	running := jr.running
 	if running {
 		jr.record.Status = types.JobStatusCancelled
-		jr.record.Error = "cancelled by coordinator"
+		jr.record.Error = reason
 		jr.record.UpdatedAt = time.Now().UTC()
 	}
 	snap := jr.record
@@ -521,7 +525,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	m.mu.RUnlock()
 
 	for _, id := range runningIDs {
-		_, _ = m.CancelJob(id)
+		_, _ = m.cancelJobWithReason(id, "cancelled: worker shutdown")
 	}
 
 	done := make(chan struct{})

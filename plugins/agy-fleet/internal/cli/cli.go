@@ -271,8 +271,12 @@ func runListWorkers(ctx context.Context, args []string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tTRUST\tSTATE\tOS/ARCH\tJOBS\tGPU\tTAGS\tORIGIN_GIT\tURL")
+	fmt.Fprintln(tw, "NAME\tSOURCE\tTRUST\tSTATE\tOS/ARCH\tJOBS\tGPU\tTAGS\tORIGIN_GIT\tURL")
 	for _, w := range workers {
+		source := w.Source
+		if source == "" {
+			source = "-"
+		}
 		trust := "untrusted"
 		if w.Trusted {
 			trust = "trusted"
@@ -282,10 +286,14 @@ func runListWorkers(ctx context.Context, args []string) error {
 			if !w.Online {
 				state = "offline"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t-\t-\t-\t-\t-\t%s (%s)\n", w.Name, trust, state, w.URL, w.Error)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\t%s (%s)\n", w.Name, source, trust, state, w.URL, w.Error)
 			continue
 		}
 		h := w.Health
+		state := "ready"
+		if w.Trusted && h.AuthRequired && h.OS == "" {
+			state = "auth_failed"
+		}
 		osArch := "-"
 		if h.OS != "" || h.Arch != "" {
 			osArch = h.OS + "/" + h.Arch
@@ -302,8 +310,8 @@ func runListWorkers(ctx context.Context, args []string) error {
 		if tags == "" {
 			tags = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\tready\t%s\t%s\t%s\t%s\t%v\t%s\n",
-			w.Name, trust, osArch, jobsCol, gpu, tags, h.OriginGitAuth, w.URL)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%v\t%s\n",
+			w.Name, source, trust, state, osArch, jobsCol, gpu, tags, h.OriginGitAuth, w.URL)
 	}
 	return tw.Flush()
 }

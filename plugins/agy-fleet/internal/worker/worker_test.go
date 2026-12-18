@@ -86,6 +86,9 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	if !healthResp.AuthRequired || healthResp.OS != "" || healthResp.CPUs != 0 || len(healthResp.CachedRepos) != 0 {
 		t.Fatalf("unauthenticated /health leaked extra metadata: %+v", healthResp)
 	}
+	if strings.Contains(rec.Body.String(), "started_at") || strings.Contains(rec.Body.String(), `"os"`) {
+		t.Fatalf("unauthenticated /health included zero-valued fields: %s", rec.Body.String())
+	}
 
 	// 1. Missing auth on /jobs -> 401
 	req = httptest.NewRequest(http.MethodGet, "/jobs", nil)
@@ -678,7 +681,7 @@ sleep 60
 	srv.Manager().Shutdown(shutCtx)
 
 	rec, ok := srv.Manager().GetJob(job.JobID)
-	if !ok || !rec.Status.IsTerminal() {
-		t.Fatalf("expected job to be terminal after Shutdown, got %+v", rec)
+	if !ok || !rec.Status.IsTerminal() || !strings.Contains(rec.Error, "worker shutdown") {
+		t.Fatalf("expected job to be terminal with worker shutdown reason, got %+v", rec)
 	}
 }

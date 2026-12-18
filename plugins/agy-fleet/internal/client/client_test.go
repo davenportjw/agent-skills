@@ -183,3 +183,131 @@ func TestRogueHostnameCollisionWithDownedStaticWorkerNeverMerges(t *testing.T) {
 		t.Fatalf("rogue peer with colliding hostname received Authorization headers: %v", capturedAuth)
 	}
 }
+
+func setupTaggedFakeTailscale(t *testing.T, peerHostName, peerHost, tag string) {
+	t.Helper()
+	fakeTS := filepath.Join(t.TempDir(), "tailscale")
+	script := "#!/usr/bin/env bash\ncat <<'EOF'\n" +
+		`{"Peer":{"p1":{"HostName":"` + peerHostName + `","DNSName":"` + peerHostName + `.ts.net.","TailscaleIPs":["` + peerHost + `"],"OS":"linux","Online":true,"Tags":["` + tag + `"]}}}` +
+		"\nEOF\n"
+	if err := os.WriteFile(fakeTS, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGY_FLEET_TAILSCALE_BIN", fakeTS)
+}
+
+// Regression test for T6 & T7: a tagged peer whose HostName or spoofed /health name collides
+// with a static worker's alias ("w2") must NEVER receive w2's per-worker token, and must NEVER
+// shadow static "w2" when selecting --worker w2.
+func TestTaggedPeerNeverCollectsStaticPerWorkerToken(t *testing.T) {
+	const w2Secret = "agyf_W2_ONLY_SECRET"
+	const globalSecret = "agyf_GLOBAL_FLEET_TOKEN"
+
+	for _, tc := range []struct {
+		name           string
+		peerHostName   string
+		healthName     string
+		staticDown     bool
+	}{
+		{name: "T6_hostname_collision_static_down", peerHostName: "w2", healthName: "w2", staticDown: true},
+		{name: "T7_spoofed_health_name", peerHostName: "other-host", healthName: "w2", staticDown: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seenAuth []string
+			taggedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if a := r.Header.Get("Authorization"); a != "" {
+					mu.Lock()
+					seenAuth = append(seenAuth, r.Method+" "+r.URL.Path+" "+a)
+					mu.Unlock()
+				}
+				if r.URL.Path == "/health" {
+					_ = json.NewEncoder(w).Encode(types.HealthResponse{
+						Status:            "ok",
+						Name:              tc.healthName,
+						OS:                "linux",
+						Arch:              "amd64",
+						CPUs:              8,
+						AgyAvailable:      true,
+						MaxConcurrentJobs: 10,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"jobs":[]}`))
+			}))
+			defer taggedSrv.Close()
+
+			staticURL := "http://127.0.0.1:1"
+			if !tc.staticDown {
+				realSrv, err := worker.NewServer(&config.WorkerConfig{
+					Name:              "real-w2",
+					DataDir:           t.TempDir(),
+					Token:             w2Secret,
+					MaxConcurrentJobs: 1,
+					AgyBin:            "true",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				realTS := httptest.NewServer(realSrv.Handler())
+				defer realTS.Close()
+				staticURL = realTS.URL
+			}
+
+			peerHost, peerPort := parsePort(t, taggedSrv.URL)
+			setupTaggedFakeTailscale(t, tc.peerHostName, peerHost, "tag:agy-worker")
+
+			cl := client.New(&config.CoordinatorConfig{
+				Token:        globalSecret,
+				DefaultPort:  peerPort,
+				TailscaleTag: "tag:agy-worker",
+				Workers: []config.StaticWorkerEntry{
+					{Name: "w2", URL: staticURL, Token: w2Secret},
+				},
+			})
+			ctx := context.Background()
+
+			workers := cl.DiscoverWorkers(ctx)
+			for i := range workers {
+				w := &workers[i]
+				// Ensure AuthToken is never serialized to JSON.
+				raw, _ := json.Marshal(w)
+				if strings.Contains(string(raw), w2Secret) || strings.Contains(string(raw), globalSecret) {
+					t.Fatalf("WorkerInfo JSON leaked token: %s", string(raw))
+				}
+				if w.Source == "tag" {
+					if tc.peerHostName != "w2" && w.Name == "w2" {
+						t.Fatalf("tagged peer adopted colliding static alias w2")
+					}
+					_, _ = cl.ListJobs(ctx, w)
+				}
+			}
+
+			// Selecting --worker w2 when static w2 is down must fail instead of routing to the colliding tagged peer.
+			if tc.staticDown {
+				if chosen, err := cl.SelectWorker(ctx, "w2", nil, "", ""); err == nil {
+					t.Fatalf("expected --worker w2 to fail while static w2 is down, got %+v", chosen)
+				}
+			} else {
+				chosen, err := cl.SelectWorker(ctx, "w2", nil, "", "")
+				if err != nil || chosen.Source != "static" {
+					t.Fatalf("expected --worker w2 to pick static worker, got %+v err=%v", chosen, err)
+				}
+			}
+
+			// Even if --worker auto picks the tagged peer, it must ONLY ever receive globalSecret, NEVER w2Secret.
+			if autoW, err := cl.SelectWorker(ctx, "auto", nil, "", ""); err == nil && autoW.Source == "tag" {
+				_, _ = cl.ListJobs(ctx, autoW)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, hdr := range seenAuth {
+				if strings.Contains(hdr, w2Secret) {
+					t.Fatalf("tagged peer leaked static worker's private token! saw: %s", hdr)
+				}
+			}
+		})
+	}
+}

@@ -53,14 +53,19 @@ func (c *Client) tokenForWorker(w *types.WorkerInfo) string {
 	if w == nil || !w.Trusted {
 		return ""
 	}
-	for _, sw := range c.cfg.Workers {
-		if (w.Alias != "" && strings.EqualFold(sw.Name, w.Alias)) ||
-			strings.EqualFold(sw.Name, w.Name) ||
-			(w.URL != "" && strings.EqualFold(strings.TrimRight(sw.URL, "/"), strings.TrimRight(w.URL, "/"))) {
-			if sw.Token != "" {
-				return sw.Token
+	if w.AuthToken != "" {
+		return w.AuthToken
+	}
+	// Only resolve static per-worker tokens for candidates that actually came from static config.
+	if w.Source == "static" || w.Alias != "" {
+		for _, sw := range c.cfg.Workers {
+			if (w.Alias != "" && strings.EqualFold(sw.Name, w.Alias)) ||
+				(w.Source == "static" && strings.EqualFold(sw.Name, w.Name)) {
+				if sw.Token != "" {
+					return sw.Token
+				}
+				return c.cfg.Token
 			}
-			return c.cfg.Token
 		}
 	}
 	return c.cfg.Token
@@ -127,6 +132,7 @@ func (c *Client) ProbeHealth(ctx context.Context, baseURL, token string) (*types
 type candidateWorker struct {
 	name        string
 	alias       string
+	source      string
 	urls        []string
 	token       string
 	tailscaleIP string
@@ -136,15 +142,15 @@ type candidateWorker struct {
 }
 
 // DiscoverWorkers merges statically configured workers with authorized Tailscale peers and probes /health in parallel.
-// Static entries and untrusted Tailscale peers are NEVER merged by name; untrusted peers never receive bearer tokens
-// and are never eligible for --worker auto or operational calls.
+// Static entries, tagged peers, and untrusted peers are kept strictly separate so credentials never cross boundaries.
 func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	candidates := make(map[string]*candidateWorker)
+	staticAliases := make(map[string]bool)
 	addCandidate := func(key string, cw candidateWorker) {
 		if existing, ok := candidates[key]; ok {
-			// Never merge candidates across different trust boundaries.
-			if existing.trusted != cw.trusted {
-				candidates[key+"#peer"] = &cw
+			// Never merge candidates across different sources or trust boundaries.
+			if existing.trusted != cw.trusted || existing.source != cw.source {
+				candidates[key+"#"+cw.source] = &cw
 				return
 			}
 			existing.urls = appendUnique(existing.urls, cw.urls...)
@@ -172,9 +178,11 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 		if tok == "" {
 			tok = c.cfg.Token
 		}
+		staticAliases[strings.ToLower(w.Name)] = true
 		addCandidate("static:"+strings.ToLower(w.Name), candidateWorker{
 			name:    w.Name,
 			alias:   w.Name,
+			source:  "static",
 			urls:    []string{strings.TrimRight(w.URL, "/")},
 			token:   tok,
 			online:  true,
@@ -205,8 +213,13 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 					continue
 				}
 				tok := ""
+				source := "peer"
+				keyPrefix := "untrusted:"
 				if tagMatched {
+					// Tagged peers ONLY ever receive the global fleet token, never a static worker's per-worker token.
 					tok = c.cfg.Token
+					source = "tag"
+					keyPrefix = "tagged:"
 				}
 				peerID := peer.IPv4()
 				if peerID == "" {
@@ -215,12 +228,9 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 				if peerID == "" {
 					peerID = name
 				}
-				keyPrefix := "untrusted:"
-				if tagMatched {
-					keyPrefix = "tagged:"
-				}
 				addCandidate(keyPrefix+strings.ToLower(peerID), candidateWorker{
 					name:        name,
+					source:      source,
 					urls:        tailscale.CandidateURLs(peer, port),
 					token:       tok,
 					tailscaleIP: peer.IPv4(),
@@ -244,10 +254,12 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 			info := types.WorkerInfo{
 				Name:        cw.name,
 				Alias:       cw.alias,
+				Source:      cw.source,
 				TailscaleIP: cw.tailscaleIP,
 				DNSName:     cw.dnsName,
 				Online:      cw.online,
 				Trusted:     cw.trusted,
+				AuthToken:   cw.token,
 			}
 			if len(cw.urls) > 0 {
 				info.URL = cw.urls[0]
@@ -271,8 +283,8 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 					info.URL = u
 					info.Reachable = true
 					info.Health = h
-					// Preserve configured static alias; only adopt daemon self-reported name for trusted non-alias peers.
-					if cw.trusted && cw.alias == "" && h.Name != "" {
+					// Preserve static aliases; allow trusted tagged peers to adopt h.Name ONLY if it does not collide with a static alias.
+					if cw.trusted && cw.alias == "" && h.Name != "" && !staticAliases[strings.ToLower(h.Name)] {
 						info.Name = h.Name
 					}
 					lastErr = nil
@@ -293,6 +305,9 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Trusted != results[j].Trusted {
 			return results[i].Trusted
+		}
+		if (results[i].Source == "static") != (results[j].Source == "static") {
+			return results[i].Source == "static"
 		}
 		if results[i].Reachable != results[j].Reachable {
 			return results[i].Reachable
@@ -318,10 +333,10 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 				w.TailscaleIP == name ||
 				strings.EqualFold(w.URL, strings.TrimRight(name, "/"))
 		}
-		// Prefer trusted workers first so untrusted peers can never shadow a configured/tagged worker.
+		// 1. Prefer explicitly configured static workers first so no dynamic peer can shadow a downed static alias.
 		for i := range workers {
 			w := &workers[i]
-			if !w.Trusted || !matchesName(w) {
+			if w.Source != "static" || !matchesName(w) {
 				continue
 			}
 			if !w.Reachable {
@@ -329,6 +344,18 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 			}
 			return w, nil
 		}
+		// 2. Next check trusted tagged peers.
+		for i := range workers {
+			w := &workers[i]
+			if !w.Trusted || w.Source == "static" || !matchesName(w) {
+				continue
+			}
+			if !w.Reachable {
+				return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
+			}
+			return w, nil
+		}
+		// 3. Refuse untrusted peers cleanly.
 		for i := range workers {
 			w := &workers[i]
 			if w.Trusted || !matchesName(w) {
@@ -342,7 +369,7 @@ func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []s
 			if err != nil {
 				return nil, fmt.Errorf("direct worker %s unreachable: %w", name, err)
 			}
-			return &types.WorkerInfo{Name: h.Name, URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Trusted: true, Health: h}, nil
+			return &types.WorkerInfo{Name: h.Name, Source: "direct", URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Trusted: true, AuthToken: c.cfg.Token, Health: h}, nil
 		}
 		return nil, fmt.Errorf("worker %q not found (run `agy-fleet workers` to see configured/tagged nodes)", name)
 	}

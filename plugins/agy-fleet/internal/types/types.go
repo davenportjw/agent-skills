@@ -37,24 +37,24 @@ func (s JobStatus) IsTerminal() bool {
 type HealthResponse struct {
 	Status            string    `json:"status"`
 	Name              string    `json:"name"`
-	Hostname          string    `json:"hostname"`
-	OS                string    `json:"os"`
-	Arch              string    `json:"arch"`
-	CPUs              int       `json:"cpus"`
+	Hostname          string    `json:"hostname,omitempty"`
+	OS                string    `json:"os,omitempty"`
+	Arch              string    `json:"arch,omitempty"`
+	CPUs              int       `json:"cpus,omitempty"`
 	MemoryMB          int64     `json:"memory_mb,omitempty"`
 	DiskFreeGB        int64     `json:"disk_free_gb,omitempty"`
 	GPU               string    `json:"gpu,omitempty"`
 	Tags              []string  `json:"tags,omitempty"`
 	AgyVersion        string    `json:"agy_version,omitempty"`
-	AgyAvailable      bool      `json:"agy_available"`
-	OriginGitAuth     bool      `json:"origin_git_auth"`
-	AllowSetupScripts bool      `json:"allow_setup_scripts"`
-	MaxConcurrentJobs int       `json:"max_concurrent_jobs"`
-	ActiveJobs        int       `json:"active_jobs"`
+	AgyAvailable      bool      `json:"agy_available,omitempty"`
+	OriginGitAuth     bool      `json:"origin_git_auth,omitempty"`
+	AllowSetupScripts bool      `json:"allow_setup_scripts,omitempty"`
+	MaxConcurrentJobs int       `json:"max_concurrent_jobs,omitempty"`
+	ActiveJobs        int       `json:"active_jobs,omitempty"`
 	CachedRepos       []string  `json:"cached_repos,omitempty"`
 	AuthRequired      bool      `json:"auth_required,omitempty"`
-	StartedAt         time.Time `json:"started_at"`
-	Version           string    `json:"version"`
+	StartedAt         time.Time `json:"started_at,omitzero"`
+	Version           string    `json:"version,omitempty"`
 }
 
 // RepoRefsResponse is returned by GET /repos/{key}/refs.
@@ -179,12 +179,14 @@ type ErrorResponse struct {
 type WorkerInfo struct {
 	Name        string          `json:"name"`
 	Alias       string          `json:"alias,omitempty"`
+	Source      string          `json:"source,omitempty"`
 	URL         string          `json:"url"`
 	TailscaleIP string          `json:"tailscale_ip,omitempty"`
 	DNSName     string          `json:"dns_name,omitempty"`
 	Online      bool            `json:"online"`
 	Reachable   bool            `json:"reachable"`
 	Trusted     bool            `json:"trusted"`
+	AuthToken   string          `json:"-"`
 	Error       string          `json:"error,omitempty"`
 	Health      *HealthResponse `json:"health,omitempty"`
 }
