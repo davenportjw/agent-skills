@@ -56,7 +56,7 @@ Every run automatically creates an immutable, git-clean bundle (auto-excluded vi
   runs/<review_id>/
     manifest.json                 # Author/verifier models & conversation:// IDs, git SHA, parent_review_id, verdict, product_used, tokens
     brief.md                      # Exact Context-Zero intake sent (proves zero narrative leak)
-    diff.patch                    # Filtered unified diff of tracked changes plus non-generated untracked files (generated/lockfiles excluded; binary, invalid-UTF-8, oversized, and secret-like untracked files noted without raw payload)
+    diff.patch                    # Filtered unified diff of tracked changes plus non-generated untracked files (generated/lockfiles excluded; binary, invalid-UTF-8, oversized, and secret-like untracked files by path or key/token content noted without raw payload)
     review.md                     # Verifier report + Live Product Verification ledger
     raw.json                      # Raw agy JSON envelope
     evidence/                     # Screenshots (*.png), Playwright probes (*.mjs), CLI/HTTP logs (*.log)

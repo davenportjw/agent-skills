@@ -165,6 +165,26 @@ export function isSecretUntrackedPath(relPath = '') {
   return false;
 }
 
+const PRIVATE_KEY_HEADER_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-[23]:/;
+const GCP_SERVICE_ACCOUNT_RE = /"type"\s{0,16}:\s{0,16}"service_account"/;
+const GCP_ADC_USER_RE = /"type"\s{0,16}:\s{0,16}"authorized_user"/;
+const OAUTH_SECRET_FIELD_RE = /"(?:refresh_token|client_secret)"\s{0,16}:\s{0,16}"[^"\r\n]{8,2048}"/;
+const SECRET_TOKEN_PREFIX_RE =
+  /(?:^|[^A-Za-z0-9_])(?:(?:sk|rk)[-_](?:live|proj)[-_][A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|A[KS]IA[0-9A-Z]{16}(?:$|[^A-Z0-9])|xox[baprs]-[A-Za-z0-9-]{10,})/;
+
+/**
+ * True when an untracked UTF-8 file contains a high-confidence private key header,
+ * GCP credential payload (e.g. an arbitrarily named service-account JSON), or live token prefix.
+ */
+export function hasSecretUntrackedContent(text = '') {
+  const s = typeof text === 'string' ? text : '';
+  if (!s) return false;
+  if (PRIVATE_KEY_HEADER_RE.test(s) || GCP_SERVICE_ACCOUNT_RE.test(s) || SECRET_TOKEN_PREFIX_RE.test(s)) {
+    return true;
+  }
+  return GCP_ADC_USER_RE.test(s) && OAUTH_SECRET_FIELD_RE.test(s);
+}
+
 export function normalizeFamily(raw = '') {
   const s = String(raw).trim().toLowerCase();
   if (s === 'gemini' || s === 'google' || s.startsWith('gemini-') || s.startsWith('hydrogen-')) return 'gemini';
@@ -424,11 +444,11 @@ function buildUntrackedDiffEntry(relPath, absPath, remainingDiffBytes) {
   const totalCapKb = Math.round(MAX_UNTRACKED_DIFF_BYTES / 1024);
   const isSecret = isSecretUntrackedPath(relPath);
 
-  const makeSecretEntry = (lines, label = `${lines}`) => ({
+  const makeSecretEntry = (lines, label = `${lines}`, reason = 'possible secret') => ({
     lines,
-    patch: formatOmittedUntrackedPatch(header, bPath, 'possible secret'),
+    patch: formatOmittedUntrackedPatch(header, bPath, reason),
     patchBytes: 0,
-    statLine: ` ${displayPath} (new, untracked) | ${label} (omitted: possible secret)`,
+    statLine: ` ${displayPath} (new, untracked) | ${label} (omitted: ${reason})`,
   });
 
   const makeBinaryEntry = (sizeBytes) => ({
@@ -502,6 +522,9 @@ function buildUntrackedDiffEntry(relPath, absPath, remainingDiffBytes) {
     text = UTF8_FATAL_DECODER.decode(buf);
   } catch {
     return makeBinaryEntry(actualSize);
+  }
+  if (hasSecretUntrackedContent(text)) {
+    return makeSecretEntry(lines, `${lines}`, 'possible secret content');
   }
 
   const sizeKb = Math.ceil(actualSize / 1024);

@@ -13,6 +13,7 @@ import {
   inferFamilyFromModel,
   isGeneratedDiffPath,
   isSecretUntrackedPath,
+  hasSecretUntrackedContent,
   selectTierForChange,
   parseDurationMs,
   runCommandInOwnProcessGroup,
@@ -384,6 +385,45 @@ test('getGitContext omits untracked secret-file contents from diff.patch and bri
     assert.equal(brief.includes(sentinel), false);
     assert.equal(patch.includes(sentinel), false);
     assert.equal(dryRaw.includes(sentinel), false);
+
+    // Arbitrarily named untracked files carrying private keys, GCP service-account/ADC JSON, or live token prefixes are also omitted by content.
+    const pemMarker = ['-----BEGIN ', 'RSA PRIVATE KEY-----'].join('');
+    const saType = ['"type"', ': ', '"service_account"'].join('');
+    const adcType = ['"type"', ':"authorized_user"'].join('');
+    const tokenRand = crypto.randomBytes(20).toString('hex');
+    const contentSentinel = crypto.randomBytes(12).toString('hex');
+    fs.mkdirSync(path.join(tmp, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'config', 'myproj-1a2b3c.json'), `{\n  ${saType},\n  "project_id": "${contentSentinel}"\n}\n`);
+    fs.writeFileSync(path.join(tmp, 'config', 'adc-copy.json'), `{${adcType},"refresh_token":"${contentSentinel}"}\n`);
+    fs.writeFileSync(path.join(tmp, 'config', 'late-key.txt'), `${'x'.repeat(25_000)}\n${pemMarker}\n${contentSentinel}\n`);
+    fs.writeFileSync(path.join(tmp, 'config', 'live-tok.txt'), `${['sk', 'live', tokenRand].join('-')}\n`);
+    fs.writeFileSync(path.join(tmp, 'config', 'public-cert.txt'), '-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0B\n');
+    fs.writeFileSync(path.join(tmp, 'config', 'normal-user.json'), `{${adcType},"name":"alice"}\n`);
+
+    assert.equal(hasSecretUntrackedContent(fs.readFileSync(script, 'utf8')), false);
+    assert.equal(hasSecretUntrackedContent(['PuTTY-User-Key-File', '3: ssh-rsa'].join('-')), true);
+    assert.equal(hasSecretUntrackedContent(['AIza', tokenRand.slice(0, 35)].join('')), true);
+    assert.equal(hasSecretUntrackedContent(['AKIA', tokenRand.slice(0, 16).toUpperCase()].join('')), true);
+    assert.equal(hasSecretUntrackedContent(['sk', 'ant', tokenRand].join('-')), true);
+
+    const dry2 = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [script, 'run', '--repo', tmp, '--author-family', 'gemini', '--model', 'opus-5.5-low', '--prompt', 'check2', '--dry-run'],
+        { encoding: 'utf8' },
+      ),
+    );
+    const brief2 = fs.readFileSync(dry2.manifest.brief_md, 'utf8');
+    const patch2 = fs.readFileSync(path.join(dry2.manifest.run_dir, 'diff.patch'), 'utf8');
+    assert.equal(patch2.includes(contentSentinel), false);
+    assert.equal(brief2.includes(contentSentinel), false);
+    assert.equal(patch2.includes(tokenRand), false);
+    assert.equal(brief2.includes(tokenRand), false);
+    assert.ok(patch2.includes('diff --git a/config/myproj-1a2b3c.json b/config/myproj-1a2b3c.json'));
+    assert.ok(patch2.includes('# [omitted from diff.patch: possible secret content; inspect directly on disk]'));
+    assert.ok(dry2.manifest.diff_metrics.changed_files.includes('config/myproj-1a2b3c.json'));
+    assert.ok(patch2.includes('+-----BEGIN PUBLIC KEY-----\n'));
+    assert.ok(patch2.includes(`+{${adcType},"name":"alice"}\n`));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
