@@ -13,7 +13,7 @@ Deploy an isolated **opposite-family frontier challenger** (Claude Opus challeng
 
 ## 1. Canonical Invocation (`cross-review.mjs`)
 
-Always launch standalone cross-family reviews via the bundled runner (which discovers live opposite-family models via `agy models`, suppresses Thinking Arcade / `ast-graph` / Speculative Dev hooks, filters generated `dist/`/`*.map`/lockfile noise out of `diff.patch`, omits `--sandbox` so local servers/Playwright/Flutter can run, reaps the verifier's entire POSIX process group on exit/timeout so probe servers never leak, enforces read-only repo cleanliness, and persists artifacts + lineage):
+Always launch standalone cross-family reviews via the bundled runner (which discovers live opposite-family models via `agy models`, suppresses Thinking Arcade / `ast-graph` / Speculative Dev hooks, filters generated `dist/`/`*.map`/lockfile noise out of `diff.patch` while including non-generated untracked files, omits `--sandbox` so local servers/Playwright/Flutter can run, reaps the verifier's entire POSIX process group on exit/timeout so probe servers never leak, enforces read-only repo cleanliness, and persists artifacts + lineage):
 
 ```bash
 node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs run \
@@ -56,7 +56,7 @@ Every run automatically creates an immutable, git-clean bundle (auto-excluded vi
   runs/<review_id>/
     manifest.json                 # Author/verifier models & conversation:// IDs, git SHA, parent_review_id, verdict, product_used, tokens
     brief.md                      # Exact Context-Zero intake sent (proves zero narrative leak)
-    diff.patch                    # Filtered git diff of tracked changes (generated/lockfiles excluded; untracked files still count toward auto-tier sizing)
+    diff.patch                    # Filtered unified diff of tracked changes plus non-generated untracked files (generated/lockfiles excluded; binary, invalid-UTF-8, oversized, and secret-like untracked files noted without raw payload)
     review.md                     # Verifier report + Live Product Verification ledger
     raw.json                      # Raw agy JSON envelope
     evidence/                     # Screenshots (*.png), Playwright probes (*.mjs), CLI/HTTP logs (*.log)

@@ -8,6 +8,7 @@ import { isWorkspaceFilesystemClean } from '../src/candidate-files.js';
 import { AstGraphDatabase, AstGraphIndexer, WebCompilerAdapter } from '../src/index.js';
 import {
   DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB,
+  drainStdin,
   handleHookInvocation,
   resolveBackgroundMaxOldSpaceMb,
 } from '../src/hook-handler.js';
@@ -425,15 +426,106 @@ describe('hook cold builds and lock contention', () => {
       else process.env.AST_GRAPH_DISABLE_HOOKS = prev;
     }
 
-    if (fs.existsSync(path.resolve(__dirname, '..', 'dist', 'hook-handler.js'))) {
+    const distHook = path.resolve(__dirname, '..', 'dist', 'hook-handler.js');
+    if (fs.existsSync(distHook)) {
       const { execFileSync } = await import('node:child_process');
-      const out = execFileSync(
-        process.execPath,
-        ['--no-warnings', path.resolve(__dirname, '..', 'dist', 'hook-handler.js'), 'pre-tool-use'],
-        { encoding: 'utf8', env: { ...process.env, AST_GRAPH_DISABLE_HOOKS: '1' } },
-      );
+      const out = execFileSync(process.execPath, ['--no-warnings', distHook, 'pre-tool-use'], {
+        encoding: 'utf8',
+        input: '',
+        env: { ...process.env, AST_GRAPH_DISABLE_HOOKS: '1' },
+      });
       expect(JSON.parse(out.trim())).toEqual({ decision: 'allow' });
       expect(fs.existsSync(path.join(repo, '.ast-graph'))).toBe(false);
+
+      // Large (> 64 KB pipe buffer) stdin payload must be drained completely without EPIPE.
+      const largePayload = JSON.stringify({
+        workspacePaths: [repo],
+        toolCall: { name: 'write_file', args: { Content: 'x'.repeat(1024 * 1024) } },
+      });
+      const largeResult = await new Promise<{ code: number | null; stdout: string; stdinErrors: string[] }>(
+        (resolve) => {
+          const child = spawn(process.execPath, ['--no-warnings', distHook, 'pre-tool-use'], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...process.env, AST_GRAPH_DISABLE_HOOKS: '1' },
+          });
+          children.push(child);
+          const stdinErrors: string[] = [];
+          let stdout = '';
+          child.stdin.on('error', (err) => stdinErrors.push(err.message));
+          child.stdout.on('data', (chunk) => {
+            stdout += String(chunk);
+          });
+          child.on('close', (code) => resolve({ code, stdout, stdinErrors }));
+          child.stdin.end(largePayload);
+        },
+      );
+      expect(largeResult.stdinErrors).toEqual([]);
+      expect(largeResult.code).toBe(0);
+      expect(JSON.parse(largeResult.stdout.trim())).toEqual({ decision: 'allow' });
+      expect(fs.existsSync(path.join(repo, '.ast-graph'))).toBe(false);
+
+      // An open, unclosed stdin pipe must still hit the idle timeout and exit cleanly without hanging.
+      const started = Date.now();
+      const openPipeResult = await new Promise<{ code: number | null; stdout: string; elapsedMs: number }>(
+        (resolve) => {
+          const child = spawn(process.execPath, ['--no-warnings', distHook, 'post-tool-use'], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...process.env, AST_GRAPH_DISABLE_HOOKS: '1', CLAUDE_PROJECT_DIR: repo },
+          });
+          children.push(child);
+          let stdout = '';
+          child.stdout.on('data', (chunk) => {
+            stdout += String(chunk);
+          });
+          child.on('close', (code) => {
+            child.stdin.destroy();
+            resolve({ code, stdout, elapsedMs: Date.now() - started });
+          });
+        },
+      );
+      expect(openPipeResult.code).toBe(0);
+      expect(openPipeResult.elapsedMs).toBeLessThan(2000);
+      expect(JSON.parse(openPipeResult.stdout.trim())).toEqual({ continue: true });
+    }
+  });
+
+  it('drainStdin handles TTY, ended, idle, and continuously streaming inputs within bounds', async () => {
+    const { PassThrough } = await import('node:stream');
+
+    // Already ended stream returns immediately.
+    const ended = new PassThrough();
+    ended.end();
+    ended.resume();
+    await new Promise((r) => ended.once('end', r));
+    await drainStdin(ended, 500, 1000);
+
+    // TTY stream returns immediately without waiting.
+    const ttyLike = Object.assign(new PassThrough(), { isTTY: true });
+    const ttyStart = Date.now();
+    await drainStdin(ttyLike, 500, 1000);
+    expect(Date.now() - ttyStart).toBeLessThan(150);
+
+    // Continuous stream stops at maxTotalMs, pauses/unrefs, and tolerates a late error.
+    let unrefCalled = false;
+    const noisy = Object.assign(new PassThrough(), {
+      unref: () => {
+        unrefCalled = true;
+      },
+    });
+    const ticker = setInterval(() => {
+      if (!noisy.destroyed) noisy.write('chunk');
+    }, 10);
+    try {
+      const start = Date.now();
+      await drainStdin(noisy, 60, 120);
+      const elapsed = Date.now() - start;
+      expect(elapsed).toBeGreaterThanOrEqual(90);
+      expect(elapsed).toBeLessThan(500);
+      expect(unrefCalled).toBe(true);
+      expect(() => noisy.emit('error', new Error('late pipe error'))).not.toThrow();
+    } finally {
+      clearInterval(ticker);
+      noisy.destroy();
     }
   });
 });

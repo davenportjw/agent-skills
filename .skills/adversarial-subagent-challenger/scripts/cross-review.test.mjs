@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
+  MAX_UNTRACKED_DIFF_BYTES,
+  UNTRACKED_LINE_COUNT_MAX_BYTES,
   parseAgyModelsOutput,
   selectOppositeModel,
   inferFamilyFromModel,
   isGeneratedDiffPath,
+  isSecretUntrackedPath,
   selectTierForChange,
   parseDurationMs,
   runCommandInOwnProcessGroup,
@@ -201,6 +205,185 @@ test('getGitContext excludes dist/, *.map, and lockfiles from diffPatch/diffMetr
     assert.ok(bigCtx.diffMetrics.lines > 400, `expected >400 lines, got ${bigCtx.diffMetrics.lines}`);
     assert.equal(selectTierForChange({ diffMetrics: bigCtx.diffMetrics }).tier, 'lib');
     assert.equal(bigCtx.diffMetrics.excluded_generated_files, 4);
+    assert.ok(bigCtx.diffPatch.includes('diff --git a/src/engine.ts b/src/engine.ts'));
+    assert.match(bigCtx.diffPatch, /omitted from diff\.patch:.*per-file cap/);
+    assert.ok(bigCtx.diffPatch.length < UNTRACKED_LINE_COUNT_MAX_BYTES);
+    assert.equal(bigCtx.diffPatch.includes('new-bundle.js'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('getGitContext includes non-generated untracked files in diffPatch and diffStat across edge cases', () => {
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-untracked-'));
+  const cleanTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-apply-'));
+  try {
+    const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' });
+    git(tmp, 'init', '-q');
+    git(cleanTarget, 'init', '-q');
+
+    // Unborn HEAD: brand-new untracked text files, executable, empty, spaces/quotes, and no trailing newline.
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src', 'one.ts'), 'export const one = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'src', 'no-nl.ts'), 'line1\nline2');
+    fs.writeFileSync(path.join(tmp, 'src', 'empty.ts'), '');
+    fs.writeFileSync(path.join(tmp, 'src', 'hello world.ts'), 'export const msg = "hi";\n');
+    fs.writeFileSync(path.join(tmp, 'src', 'quote"name.ts'), 'export const q = true;\n');
+    fs.writeFileSync(path.join(tmp, 'src', 'run.sh'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(tmp, 'dist-ignored.min.js'), 'minified();\n');
+
+    const unbornCtx = getGitContext(tmp, 'HEAD');
+    assert.equal(unbornCtx.head, null);
+    assert.equal(unbornCtx.diffMetrics.tracked_files, 0);
+    assert.equal(unbornCtx.diffMetrics.untracked_files, 6);
+    assert.equal(unbornCtx.diffMetrics.lines, 7); // 1 + 2 + 0 + 1 + 1 + 2
+    assert.equal(unbornCtx.diffMetrics.excluded_generated_files, 1);
+    assert.ok(unbornCtx.diffPatch.includes('@@ -0,0 +1 @@\n+export const one = 1;\n'));
+    assert.ok(unbornCtx.diffPatch.includes('@@ -0,0 +1,2 @@\n+line1\n+line2\n\\ No newline at end of file\n'));
+    assert.ok(unbornCtx.diffPatch.includes('diff --git a/src/empty.ts b/src/empty.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/empty.ts\n'));
+    assert.ok(unbornCtx.diffPatch.includes('diff --git "a/src/quote\\"name.ts" "b/src/quote\\"name.ts"'));
+    assert.ok(unbornCtx.diffPatch.includes('new file mode 100755'));
+    assert.equal(unbornCtx.diffPatch.includes('dist-ignored.min.js'), false);
+    assert.ok(unbornCtx.diffStat.includes('Untracked (non-generated):'));
+    assert.ok(unbornCtx.diffStat.includes('src/one.ts (new, untracked) | 1 +'));
+
+    // Generated unified diff applies cleanly via git apply --check on an empty repo without mutating tmp.
+    const patchFile = path.join(tmp, '.cross-reviews-test.patch');
+    fs.writeFileSync(patchFile, unbornCtx.diffPatch, 'utf8');
+    try {
+      git(cleanTarget, 'apply', '--check', patchFile);
+    } finally {
+      fs.unlinkSync(patchFile);
+    }
+    assert.equal(git(tmp, 'diff', '--cached'), '');
+
+    // Commit a baseline, then add a single untracked binary (NUL past 4096 but within 8000 bytes) and check dry-run writes diff.patch.
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# hi\n');
+    git(tmp, 'add', 'README.md');
+    git(tmp, '-c', 'user.email=v@x', '-c', 'user.name=v', 'commit', '-qm', 'init');
+    const binBuf = Buffer.alloc(6000, 0x41);
+    binBuf[5000] = 0x00;
+    fs.writeFileSync(path.join(tmp, 'src', 'blob.dat'), binBuf);
+
+    const binCtx = getGitContext(tmp, 'HEAD');
+    assert.ok(binCtx.diffPatch.includes('Binary files /dev/null and b/src/blob.dat differ'));
+    assert.equal(binCtx.diffPatch.includes('\0'), false);
+    assert.ok(binCtx.diffStat.includes('src/blob.dat (new, untracked) | Bin 0 -> 6000 bytes'));
+
+    // Dry-run on an untracked-only diff writes diff.patch on disk and keeps diffStat/diffPatch wired.
+    const dryRaw = execFileSync(
+      process.execPath,
+      [script, 'run', '--repo', tmp, '--author-family', 'gemini', '--model', 'opus-5.5-low', '--prompt', 'add helper', '--dry-run'],
+      { encoding: 'utf8' },
+    );
+    const dry = JSON.parse(dryRaw);
+    const writtenDiff = fs.readFileSync(path.join(dry.manifest.run_dir, 'diff.patch'), 'utf8');
+    assert.ok(writtenDiff.includes('+export const one = 1;'));
+    assert.ok(writtenDiff.includes('Binary files /dev/null and b/src/blob.dat differ'));
+
+    // Total untracked diff budget cap (MAX_UNTRACKED_DIFF_BYTES) omits excess files cleanly without dropping metrics.
+    const chunk = 'a'.repeat(100) + '\n';
+    const perFile = chunk.repeat(Math.floor((UNTRACKED_LINE_COUNT_MAX_BYTES - 1024) / chunk.length));
+    for (let i = 1; i <= 5; i++) {
+      fs.writeFileSync(path.join(tmp, 'src', `bulk-${i}.txt`), perFile);
+    }
+    const cappedCtx = getGitContext(tmp, 'HEAD');
+    assert.equal(cappedCtx.diffMetrics.untracked_files, 12); // 6 original + blob.dat + 5 bulk files
+    assert.match(cappedCtx.diffPatch, /omitted from diff\.patch:.*total untracked diff cap/);
+    assert.ok(Buffer.byteLength(cappedCtx.diffPatch, 'utf8') < MAX_UNTRACKED_DIFF_BYTES + 16 * 1024);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(cleanTarget, { recursive: true, force: true });
+  }
+});
+
+test('getGitContext omits untracked secret-file contents from diff.patch and brief.md and treats invalid UTF-8 as binary', () => {
+  for (const secretPath of [
+    '.env',
+    '.env.local',
+    '.envrc',
+    'apps/web/prod.env',
+    'certs/server.pem',
+    'tls.key',
+    'cert.p12',
+    'cert.pfx',
+    'id_rsa',
+    'id_ed25519',
+    'id_ed25519_work',
+    'credentials.json',
+    'client_secret_abc.json',
+    'secrets.yaml',
+    'gcp-service-account.json',
+    '.npmrc',
+    '.netrc',
+    '.pypirc',
+    'terraform.tfvars',
+    'prod.tfvars.json',
+    'secrets/token.txt',
+  ]) {
+    assert.equal(isSecretUntrackedPath(secretPath), true, `expected secret: ${secretPath}`);
+  }
+  for (const safePath of [
+    '.env.example',
+    '.env.sample',
+    '.env.template',
+    'src/secret-validator.ts',
+    'src/credentials.ts',
+    'test/secret.test.ts',
+    'docs/secrets.md',
+    'src/secrets/loader.ts',
+  ]) {
+    assert.equal(isSecretUntrackedPath(safePath), false, `expected non-secret: ${safePath}`);
+  }
+
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-secret-'));
+  try {
+    const git = (...a) => execFileSync('git', ['-C', tmp, ...a], { encoding: 'utf8' });
+    git('init', '-q');
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# hi\n');
+    git('add', 'README.md');
+    git('-c', 'user.email=v@x', '-c', 'user.name=v', 'commit', '-qm', 'init');
+
+    const sentinel = crypto.randomBytes(12).toString('hex');
+    fs.writeFileSync(path.join(tmp, '.env'), `API_KEY=${sentinel}\nOTHER=val\n`);
+    fs.writeFileSync(path.join(tmp, '.env.example'), 'API_KEY=your_key_here\n');
+    fs.writeFileSync(path.join(tmp, 'credentials.json'), `{"token":"${sentinel}"}\n`);
+    fs.writeFileSync(path.join(tmp, 'server.pem'), `-----BEGIN PRIVATE KEY-----\n${sentinel}\n`);
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src', 'secret-validator.ts'), 'export const ok = true;\n');
+    fs.writeFileSync(path.join(tmp, 'src', 'bad-utf8.txt'), Buffer.from([0xff, 0xfe, 0x20, 0x62, 0x61, 0x64]));
+
+    const ctx = getGitContext(tmp, 'HEAD');
+    // Secret files still count toward tier metrics (2 + 1 + 2 = 5 lines, plus 1 + 1 + 1 binary = 8 total).
+    assert.equal(ctx.diffMetrics.untracked_files, 6);
+    assert.equal(ctx.diffMetrics.lines, 8);
+    assert.ok(ctx.diffMetrics.changed_files.includes('.env'));
+    assert.equal(ctx.diffPatch.includes(sentinel), false);
+    assert.equal(ctx.diffStat.includes(sentinel), false);
+    assert.ok(ctx.diffPatch.includes('diff --git a/.env b/.env'));
+    assert.ok(ctx.diffPatch.includes('# [omitted from diff.patch: possible secret; inspect directly on disk]'));
+    assert.ok(ctx.diffStat.includes('.env (new, untracked) | 2 (omitted: possible secret)'));
+    // Safe template & source code remain visible in diffPatch.
+    assert.ok(ctx.diffPatch.includes('+API_KEY=your_key_here\n'));
+    assert.ok(ctx.diffPatch.includes('+export const ok = true;\n'));
+    // Invalid UTF-8 is treated as binary rather than lossily emitting replacement characters.
+    assert.ok(ctx.diffPatch.includes('Binary files /dev/null and b/src/bad-utf8.txt differ'));
+    assert.equal(ctx.diffPatch.includes('\uFFFD'), false);
+
+    // Dry-run brief.md and diff.patch must never contain the secret sentinel.
+    const dryRaw = execFileSync(
+      process.execPath,
+      [script, 'run', '--repo', tmp, '--author-family', 'gemini', '--model', 'opus-5.5-low', '--prompt', 'check', '--dry-run'],
+      { encoding: 'utf8' },
+    );
+    const dry = JSON.parse(dryRaw);
+    const brief = fs.readFileSync(dry.manifest.brief_md, 'utf8');
+    const patch = fs.readFileSync(path.join(dry.manifest.run_dir, 'diff.patch'), 'utf8');
+    assert.equal(brief.includes(sentinel), false);
+    assert.equal(patch.includes(sentinel), false);
+    assert.equal(dryRaw.includes(sentinel), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

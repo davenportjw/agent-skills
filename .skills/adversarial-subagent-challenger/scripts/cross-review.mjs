@@ -36,7 +36,9 @@ export const QUICK_TIER_MAX_LINES = 80;
 export const MEDIUM_TIER_MAX_FILES = 10;
 export const MEDIUM_TIER_MAX_LINES = 400;
 const INLINE_DIFF_MAX_CHARS = 12_000;
-const UNTRACKED_LINE_COUNT_MAX_BYTES = 512 * 1024;
+export const UNTRACKED_LINE_COUNT_MAX_BYTES = 512 * 1024;
+export const MAX_UNTRACKED_DIFF_BYTES = 2 * 1024 * 1024;
+const BINARY_PROBE_BYTES = 8000;
 
 export const GENERATED_DIFF_EXCLUDES = [
   ':(exclude,glob)dist/**',
@@ -136,6 +138,31 @@ export function isGeneratedDiffPath(relPath = '') {
     GENERATED_STATIC_ASSET_RE.test(norm) ||
     LOCKFILE_RE.test(norm)
   );
+}
+
+const SAFE_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template|schema|defaults?)$/i;
+const SECRET_FILE_BASENAME_RE =
+  /^(?:\.env.*|\.npmrc|\.yarnrc\.yml|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockercfg|kubeconfig|id_(?:rsa|ed25519|ecdsa|dsa)[^/]*|master\.key|.*service[-_]?account.*\.json)$/i;
+const SECRET_FILE_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|tfvars(?:\.json)?|env)$/i;
+const SECRET_FILE_PATH_RE = /(?:^|\/)(?:\.docker\/config\.json|\.kube\/config|\.aws\/credentials|\.gcp\/.*credentials.*\.json)$/i;
+const SECRET_KEYWORD_RE = /(?:secret|credential)/i;
+const SECRET_DIR_RE = /(?:^|\/)(?:secrets?|credentials?)\//i;
+const CODE_OR_DOC_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|kts|rb|php|c|h|cc|cpp|hpp|cs|swift|zig|lua|sh|bash|zsh|ps1|sql|graphql|proto|md|rst|adoc|html?|css|scss|less|vue|svelte|astro|templ|tf|hcl|dockerfile)$/i;
+
+/** True for untracked secret/credential files whose raw contents must never be copied into diff.patch or brief.md. */
+export function isSecretUntrackedPath(relPath = '') {
+  const norm = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return false;
+  const base = path.posix.basename(norm);
+  if (SAFE_ENV_TEMPLATE_RE.test(base)) return false;
+  if (SECRET_FILE_BASENAME_RE.test(base) || SECRET_FILE_EXT_RE.test(base) || SECRET_FILE_PATH_RE.test(norm)) {
+    return true;
+  }
+  if (!CODE_OR_DOC_EXT_RE.test(base) && (SECRET_KEYWORD_RE.test(base) || SECRET_DIR_RE.test(norm))) {
+    return true;
+  }
+  return false;
 }
 
 export function normalizeFamily(raw = '') {
@@ -356,28 +383,165 @@ function hashFileSafe(absPath) {
   }
 }
 
-function countTextLinesSafe(absPath) {
+function formatDiffSide(prefix, relPath) {
+  const combined = `${prefix}${relPath}`;
+  if (!/[\t\n\r"\\]/.test(relPath)) return combined;
+  const escaped = combined
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\t/g, '\\t')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r');
+  return `"${escaped}"`;
+}
+
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function formatOmittedUntrackedPatch(header, bPath, reason) {
+  return `${header}--- /dev/null\n+++ ${bPath}\n# [omitted from diff.patch: ${reason}; inspect directly on disk]\n`;
+}
+
+/**
+ * Inspects a single non-generated untracked regular file without mutating the git index,
+ * returning its line count (matching tier-sizing rules), unified diff patch entry, and stat line.
+ * Secret-like, binary, invalid-UTF-8, and oversized files are noted without copying raw payloads.
+ */
+function buildUntrackedDiffEntry(relPath, absPath, remainingDiffBytes) {
+  let st;
   try {
-    const st = fs.lstatSync(absPath);
-    if (!st.isFile() || st.size === 0) return 0;
-    // Oversized untracked files must push the tier up rather than rounding down to 0 lines.
-    if (st.size > UNTRACKED_LINE_COUNT_MAX_BYTES) {
-      return Math.max(MEDIUM_TIER_MAX_LINES + 1, Math.ceil(st.size / 40));
-    }
-    const buf = fs.readFileSync(absPath);
-    const probeLen = Math.min(buf.length, 4096);
-    for (let i = 0; i < probeLen; i++) {
-      if (buf[i] === 0) return Math.max(1, Math.ceil(st.size / 256)); // non-zero weight for binary files
-    }
-    let lines = 1;
-    for (let i = 0; i < buf.length; i++) {
-      if (buf[i] === 10) lines += 1;
-    }
-    if (buf[buf.length - 1] === 10) lines -= 1;
-    return lines;
+    st = fs.lstatSync(absPath);
   } catch {
-    return 0;
+    return null;
   }
+  if (!st.isFile()) return null;
+
+  const mode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
+  const aPath = formatDiffSide('a/', relPath);
+  const bPath = formatDiffSide('b/', relPath);
+  const displayPath = /[\t\n\r]/.test(relPath) ? JSON.stringify(relPath) : relPath;
+  const header = `diff --git ${aPath} ${bPath}\nnew file mode ${mode}\n`;
+  const perFileCapKb = Math.round(UNTRACKED_LINE_COUNT_MAX_BYTES / 1024);
+  const totalCapKb = Math.round(MAX_UNTRACKED_DIFF_BYTES / 1024);
+  const isSecret = isSecretUntrackedPath(relPath);
+
+  const makeSecretEntry = (lines, label = `${lines}`) => ({
+    lines,
+    patch: formatOmittedUntrackedPatch(header, bPath, 'possible secret'),
+    patchBytes: 0,
+    statLine: ` ${displayPath} (new, untracked) | ${label} (omitted: possible secret)`,
+  });
+
+  const makeBinaryEntry = (sizeBytes) => ({
+    lines: Math.max(1, Math.ceil(sizeBytes / 256)), // non-zero weight for binary files
+    patch: `${header}Binary files /dev/null and ${bPath} differ\n`,
+    patchBytes: 0,
+    statLine: ` ${displayPath} (new, untracked) | Bin 0 -> ${sizeBytes} bytes`,
+  });
+
+  const makeEmptyEntry = () =>
+    isSecret
+      ? makeSecretEntry(0)
+      : {
+          lines: 0,
+          patch: `${header}--- /dev/null\n+++ ${bPath}\n`,
+          patchBytes: 0,
+          statLine: ` ${displayPath} (new, untracked) | 0`,
+        };
+
+  const makeOversizedEntry = (sizeBytes) => {
+    const estLines = Math.max(MEDIUM_TIER_MAX_LINES + 1, Math.ceil(sizeBytes / 40));
+    if (isSecret) return makeSecretEntry(estLines, `~${estLines}`);
+    const sizeKb = Math.ceil(sizeBytes / 1024);
+    return {
+      lines: estLines,
+      patch: formatOmittedUntrackedPatch(header, bPath, `untracked file is ${sizeKb} KB (> ${perFileCapKb} KB per-file cap)`),
+      patchBytes: 0,
+      statLine: ` ${displayPath} (new, untracked, ${sizeKb} KB) | ~${estLines} (omitted: > ${perFileCapKb} KB)`,
+    };
+  };
+
+  if (st.size === 0) return makeEmptyEntry();
+  // Oversized untracked files must push the tier up rather than rounding down to 0 lines,
+  // and stay out of diff.patch so a huge untracked file cannot bloat the review bundle.
+  if (st.size > UNTRACKED_LINE_COUNT_MAX_BYTES) return makeOversizedEntry(st.size);
+
+  let buf;
+  try {
+    buf = fs.readFileSync(absPath);
+  } catch {
+    return null;
+  }
+  const actualSize = buf.length;
+  if (actualSize === 0) return makeEmptyEntry();
+  if (actualSize > UNTRACKED_LINE_COUNT_MAX_BYTES) return makeOversizedEntry(actualSize);
+
+  const probeLen = Math.min(actualSize, BINARY_PROBE_BYTES);
+  let hasNul = false;
+  for (let i = 0; i < probeLen; i++) {
+    if (buf[i] === 0) {
+      hasNul = true;
+      break;
+    }
+  }
+  if (hasNul) {
+    const bin = makeBinaryEntry(actualSize);
+    return isSecret ? makeSecretEntry(bin.lines, `Bin 0 -> ${actualSize} bytes`) : bin;
+  }
+
+  let lines = 1;
+  for (let i = 0; i < actualSize; i++) {
+    if (buf[i] === 10) lines += 1;
+  }
+  if (buf[actualSize - 1] === 10) lines -= 1;
+
+  // Never decode or copy secret-like untracked file contents; count lines only for tier sizing.
+  if (isSecret) return makeSecretEntry(lines);
+
+  let text;
+  try {
+    text = UTF8_FATAL_DECODER.decode(buf);
+  } catch {
+    return makeBinaryEntry(actualSize);
+  }
+
+  const sizeKb = Math.ceil(actualSize / 1024);
+  if (actualSize + lines > remainingDiffBytes) {
+    return {
+      lines,
+      patch: formatOmittedUntrackedPatch(header, bPath, `untracked file is ${sizeKb} KB (would exceed ${totalCapKb} KB total untracked diff cap)`),
+      patchBytes: 0,
+      statLine: ` ${displayPath} (new, untracked, ${sizeKb} KB) | ${lines} (omitted: total cap)`,
+    };
+  }
+
+  const hasTrailingNewline = text.endsWith('\n');
+  const body = hasTrailingNewline ? text.slice(0, -1) : text;
+  const fileLines = body.split('\n');
+  const hunkHeader = fileLines.length === 1 ? '@@ -0,0 +1 @@' : `@@ -0,0 +1,${fileLines.length} @@`;
+  const parts = [`${header}--- /dev/null\n+++ ${bPath}\n${hunkHeader}\n`];
+  for (const line of fileLines) {
+    parts.push(`+${line}\n`);
+  }
+  if (!hasTrailingNewline) {
+    parts.push('\\ No newline at end of file\n');
+  }
+  const patch = parts.join('');
+  const patchBytes = Buffer.byteLength(patch, 'utf8');
+  if (patchBytes > remainingDiffBytes) {
+    return {
+      lines,
+      patch: formatOmittedUntrackedPatch(header, bPath, `untracked file is ${sizeKb} KB (would exceed ${totalCapKb} KB total untracked diff cap)`),
+      patchBytes: 0,
+      statLine: ` ${displayPath} (new, untracked, ${sizeKb} KB) | ${lines} (omitted: total cap)`,
+    };
+  }
+
+  return {
+    lines,
+    patch,
+    patchBytes,
+    statLine: ` ${displayPath} (new, untracked) | ${lines} ${'+'.repeat(Math.min(lines, 20))}`,
+  };
 }
 
 function parseNumstatZ(raw = '') {
@@ -487,21 +651,43 @@ export function getGitContext(repoRoot, diffBase = 'HEAD') {
   const trackedSet = new Set(included.map((e) => e.file));
   let insertions = included.reduce((acc, e) => acc + e.insertions, 0);
   const deletions = included.reduce((acc, e) => acc + e.deletions, 0);
-  const extraUntracked = untrackedFiles.filter((f) => !trackedSet.has(f));
+  const extraUntracked = untrackedFiles.filter((f) => !trackedSet.has(f)).sort();
+  const presentUntracked = [];
+  const untrackedPatches = [];
+  const untrackedStatLines = [];
+  let untrackedDiffBytes = 0;
   for (const rel of extraUntracked) {
-    insertions += countTextLinesSafe(path.join(repoRoot, rel));
+    const entry = buildUntrackedDiffEntry(
+      rel,
+      path.join(repoRoot, rel),
+      Math.max(0, MAX_UNTRACKED_DIFF_BYTES - untrackedDiffBytes),
+    );
+    if (!entry) continue;
+    presentUntracked.push(rel);
+    insertions += entry.lines;
+    untrackedPatches.push(entry.patch);
+    untrackedStatLines.push(entry.statLine);
+    untrackedDiffBytes += entry.patchBytes;
+  }
+  if (untrackedPatches.length > 0) {
+    const prefix = diffPatch ? (diffPatch.endsWith('\n') ? diffPatch : `${diffPatch}\n`) : '';
+    diffPatch = `${prefix}${untrackedPatches.join('')}`;
+  }
+  if (untrackedStatLines.length > 0) {
+    const untrackedBlock = `Untracked (non-generated):\n${untrackedStatLines.join('\n')}`;
+    diffStat = diffStat ? `${diffStat.trimEnd()}\n\n${untrackedBlock}\n` : `${untrackedBlock}\n`;
   }
   const allExcludedPaths = [...new Set([...excluded.map((e) => e.file), ...untrackedExcluded])].sort();
   const diffMetrics = {
-    files: included.length + extraUntracked.length,
+    files: included.length + presentUntracked.length,
     tracked_files: included.length,
-    untracked_files: extraUntracked.length,
+    untracked_files: presentUntracked.length,
     insertions,
     deletions,
     lines: insertions + deletions,
     excluded_generated_files: allExcludedPaths.length,
     excluded_paths: allExcludedPaths,
-    changed_files: [...included.map((e) => e.file), ...extraUntracked].sort(),
+    changed_files: [...included.map((e) => e.file), ...presentUntracked].sort(),
   };
 
   return { isRepo: true, branch, head, statusPorcelain, fileFingerprints, diffStat, diffPatch, diffMetrics };
@@ -707,7 +893,7 @@ ${parentReview.reviewText.slice(0, 8000)}
 
   const buildScopeSection = (heading, allowInlineDiff) => {
     const scopeParts = [heading];
-    if (diffStat) scopeParts.push(`**git diff --stat (generated/lockfiles excluded):**\n\`\`\`\n${diffStat.trim()}\n\`\`\``);
+    if (diffStat) scopeParts.push(`**Diff stat (generated/lockfiles excluded):**\n\`\`\`\n${diffStat.trim()}\n\`\`\``);
     if (excludedGeneratedFiles > 0) {
       scopeParts.push(
         `_${excludedGeneratedFiles} generated/lockfile path(s) (dist/, build/, *.map, minified assets, lockfiles) were excluded from the diff snapshot; do not waste turns auditing generated output unless investigating a build defect._`,

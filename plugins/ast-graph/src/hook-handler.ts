@@ -920,6 +920,58 @@ async function readStdin(timeoutMs = 250): Promise<string> {
   });
 }
 
+/**
+ * Discards incoming hook stdin without buffering so a caller writing a large payload (> 64 KB)
+ * does not hit EPIPE when hooks exit early under `AST_GRAPH_DISABLE_HOOKS`.
+ */
+export async function drainStdin(
+  stream: NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    readableEnded?: boolean;
+    destroyed?: boolean;
+    pause?: () => unknown;
+    unref?: () => void;
+  } = process.stdin,
+  idleTimeoutMs = 250,
+  maxTotalMs = 2000,
+): Promise<void> {
+  if (stream.isTTY || stream.readableEnded || stream.destroyed) {
+    return;
+  }
+  const safeIdleMs = Math.max(0, idleTimeoutMs);
+  const safeMaxMs = Math.max(safeIdleMs, maxTotalMs);
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (timedOut: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(idleTimer);
+      clearTimeout(maxTimer);
+      stream.removeListener('data', onData);
+      stream.removeListener('end', onDone);
+      stream.removeListener('close', onDone);
+      stream.removeListener('error', onDone);
+      if (timedOut) {
+        if (stream.listenerCount('error') === 0) stream.on('error', () => {});
+        stream.pause?.();
+        stream.unref?.();
+      }
+      resolve();
+    };
+    const onData = () => {
+      // Discard chunk without retaining memory; keep draining while data is actively flowing.
+      idleTimer.refresh();
+    };
+    const onDone = () => finish(false);
+    const idleTimer = setTimeout(() => finish(true), safeIdleMs);
+    const maxTimer = setTimeout(() => finish(true), safeMaxMs);
+    stream.on('data', onData);
+    stream.on('end', onDone);
+    stream.on('close', onDone);
+    stream.on('error', onDone);
+  });
+}
+
 const isMain = (() => {
   if (!process.argv[1]) return false;
   if (
@@ -951,16 +1003,20 @@ if (isMain) {
     process.stdout.write(fallback);
   };
   if (isHooksDisabled()) {
-    emitFallback();
-    process.exit(0);
+    drainStdin()
+      .catch(() => {})
+      .finally(() => {
+        emitFallback();
+      });
+  } else {
+    readStdin()
+      .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background' }))
+      .then((result) => {
+        process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+      })
+      .catch(() => {
+        // Never block the harness on an indexing failure; queries will surface real errors.
+        emitFallback();
+      });
   }
-  readStdin()
-    .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background' }))
-    .then((result) => {
-      process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
-    })
-    .catch(() => {
-      // Never block the harness on an indexing failure; queries will surface real errors.
-      emitFallback();
-    });
 }

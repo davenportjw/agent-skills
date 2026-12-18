@@ -80,4 +80,15 @@ export declare function buildDelegationBriefOverwrite(parsed: ParsedHookInput, f
  * the harness-compatible stdout JSON response alongside timing telemetry.
  */
 export declare function handleHookInvocation(eventTypeArg: string, rawStdinJson: string, options?: HookInvocationOptions): Promise<HookResult>;
+/**
+ * Discards incoming hook stdin without buffering so a caller writing a large payload (> 64 KB)
+ * does not hit EPIPE when hooks exit early under `AST_GRAPH_DISABLE_HOOKS`.
+ */
+export declare function drainStdin(stream?: NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    readableEnded?: boolean;
+    destroyed?: boolean;
+    pause?: () => unknown;
+    unref?: () => void;
+}, idleTimeoutMs?: number, maxTotalMs?: number): Promise<void>;
 //# sourceMappingURL=hook-handler.d.ts.map
