@@ -14,6 +14,8 @@ import path from 'node:path';
 import {
   buildTargetedTestCommand,
   buildTargetedTestCommandsBatched,
+  evaluateBuildStructuralRisk,
+  getAstGraphStatus,
   getFileLanguageFamily,
   isSafeTargetedTestCommand,
   isTestFilePath,
@@ -198,12 +200,18 @@ function extractMentionedTestFiles(text, repoPath = '', existingFiles = []) {
   return out;
 }
 
-function listWorktreeChangedFiles(worktreePath, baseCommit = '') {
+function listWorktreeChangedFiles(worktreePath, baseCommit = '', options = {}) {
   if (!worktreePath || !fs.existsSync(worktreePath)) return [];
+  const includeOldRenames = options.includeOldRenames === true;
   const out = new Set();
   const addPath = (raw) => {
-    const clean = String(raw || '')
-      .trim()
+    const trimmed = String(raw || '').trim();
+    if (includeOldRenames && trimmed.includes(' -> ')) {
+      const [oldP, newP] = trimmed.split(' -> ');
+      addPath(oldP); addPath(newP);
+      return;
+    }
+    const clean = trimmed
       .replace(/^.* -> /, '')
       .replace(/^"|"$/g, '');
     if (!clean || clean === BRIEF_FILENAME) return;
@@ -230,7 +238,8 @@ function listWorktreeChangedFiles(worktreePath, baseCommit = '') {
     out.add(clean);
   };
   try {
-    const diffOut = runGit(worktreePath, ['diff', '--name-only', baseCommit || 'HEAD']);
+    const diffArgs = includeOldRenames ? ['diff', '--no-renames', '--name-only', baseCommit || 'HEAD'] : ['diff', '--name-only', baseCommit || 'HEAD'];
+    const diffOut = runGit(worktreePath, diffArgs);
     for (const line of diffOut.split(/\r?\n/)) addPath(line);
   } catch {
     // ignore
@@ -1727,8 +1736,26 @@ function flushWorktreeResult(repoRoot, worktreePath, branch, fields) {
   };
 }
 
+function collectWorktreeChangedLineRanges(worktreePath, baseCommit = '', side = 'old') {
+  const ranges = new Map(), res = runGitSpawn(worktreePath, ['diff', '--no-renames', '--no-color', '--unified=0', baseCommit || 'HEAD']);
+  if (res.status !== 0 || !res.stdout) return ranges;
+  let oldF = '', curF = '';
+  const re = side === 'new' ? /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/ : /^@@ -(\d+)(?:,(\d+))? \+/;
+  for (const line of String(res.stdout).split(/\r?\n/)) {
+    if (line.startsWith('--- ')) { const r = line.slice(4).trim(); oldF = r === '/dev/null' ? '' : normalizeRelRepoPath(r.replace(/^a\//, '')); }
+    else if (line.startsWith('+++ ')) { const r = line.slice(4).trim(); curF = r === '/dev/null' ? oldF : normalizeRelRepoPath(r.replace(/^b\//, '')); }
+    else if (curF && line.startsWith('@@ ')) {
+      const m = line.match(re); if (!m) continue;
+      const s = Number(m[1]), c = m[2] === undefined ? 1 : Number(m[2]);
+      if (Number.isFinite(s) && s >= 0) (ranges.get(curF) || ranges.set(curF, []).get(curF)).push(c > 0 ? [s, s + c - 1] : [s + 0.5, s + 0.5]);
+    }
+  }
+  return ranges;
+}
+
 function prepareWorktreeVerification(worktreePath, options = {}) {
-  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
+  const baseMaxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
+  let maxDiffLines = baseMaxDiffLines;
   const rawCommands = Array.isArray(options.testCommands)
     ? options.testCommands
     : typeof options.testCommand === 'string' && options.testCommand.trim()
@@ -1799,7 +1826,8 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
   restoreOutOfScopeGeneratedSidecars(worktreePath, targetFiles);
 
   const diffLines = countChangedLines(worktreePath, baseCommit);
-  const hasAnyFileChanges = diffLines > 0 || listWorktreeChangedFiles(worktreePath, baseCommit).length > 0;
+  const changedFiles = listWorktreeChangedFiles(worktreePath, baseCommit, { includeOldRenames: true });
+  const hasAnyFileChanges = diffLines > 0 || changedFiles.length > 0;
   if (!hasAnyFileChanges && options.allowEmptyDiff !== true) {
     return {
       earlyResult: {
@@ -1813,12 +1841,27 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
       },
     };
   }
+  let structuralRisk = null;
+  if (options.astRiskGate !== false) {
+    const astRoot = getAstGraphStatus(worktreePath).available ? worktreePath : (repoRoot && getAstGraphStatus(repoRoot).available ? repoRoot : '');
+    if (astRoot) {
+      structuralRisk = evaluateBuildStructuralRisk(astRoot, changedFiles, { baseMaxDiffLines, worktreePath, changedLineRanges: collectWorktreeChangedLineRanges(worktreePath, baseCommit, astRoot === worktreePath ? 'new' : 'old'), noCache: true });
+      if (structuralRisk) maxDiffLines = structuralRisk.effectiveMaxDiffLines;
+    }
+  }
+  if (structuralRisk?.blocked) {
+    return { earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, { reason: `${structuralRisk.reason}; flushed worktree.`, diffLines, maxDiffLines, structuralRisk }) };
+  }
   if (diffLines > maxDiffLines) {
+    const capDesc = structuralRisk
+      ? `risk-weighted cap (${maxDiffLines}, base=${baseMaxDiffLines}, risk=${structuralRisk.riskLevel})`
+      : `maxDiffLines cap (${maxDiffLines})`;
     return {
       earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, {
-        reason: `Diff size (${diffLines} lines) exceeded maxDiffLines cap (${maxDiffLines}); flushed worktree.`,
+        reason: `Diff size (${diffLines} lines) exceeded ${capDesc}; flushed worktree.`,
         diffLines,
         maxDiffLines,
+        ...(structuralRisk ? { structuralRisk } : {}),
       }),
     };
   }
@@ -1852,12 +1895,13 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
       diffLines,
       preSnapshot,
       targetFiles,
+      structuralRisk,
     },
   };
 }
 
 function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
-  const { repoRoot, branch, baseBranch, baseCommit, maxDiffLines, testCommands, diffLines, preSnapshot, targetFiles } = ctx;
+  const { repoRoot, branch, baseBranch, baseCommit, maxDiffLines, testCommands, diffLines, preSnapshot, targetFiles, structuralRisk } = ctx;
   const { testExitCode, testOutput } = testMeta;
 
   if (testCommands.length > 0) {
@@ -2092,6 +2136,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
       testExitCode,
       testOutput,
       mergeReadiness,
+      ...(structuralRisk ? { structuralRisk } : {}),
     });
   }
 
@@ -2112,6 +2157,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     testOutput,
     flushed: false,
     mergeReadiness,
+    ...(structuralRisk ? { structuralRisk } : {}),
   };
 }
 
@@ -2585,6 +2631,12 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
   }
   if (typeof patch.builderModel === 'string' && patch.builderModel.trim()) {
     sanitized.builderModel = patch.builderModel.trim();
+  }
+  if (patch.astRiskGate !== undefined) {
+    if (typeof patch.astRiskGate !== 'boolean') {
+      throw new Error(`Invalid budget value for astRiskGate: ${patch.astRiskGate} (expected boolean)`);
+    }
+    sanitized.astRiskGate = patch.astRiskGate;
   }
 
   const harvesterPatch = {};
@@ -5482,6 +5534,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         verifyReason: verification.reason,
         autoVerifyDeferredReason: '',
         ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
+        ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
       },
     };
     const nextProposals = [...state.proposals];
@@ -5512,6 +5565,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
             verifyReason: verification.reason,
             autoVerifyDeferredReason: '',
             ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
+            ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
           },
         }
       : p,
@@ -5589,6 +5643,7 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     autoCommit: options.autoCommit,
     testTimeoutMs: options.testTimeoutMs,
     allowEmptyDiff: options.allowEmptyDiff,
+    astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
     env: options.env,
   });
 
@@ -5671,6 +5726,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     autoCommit: options.autoCommit,
     testTimeoutMs: options.testTimeoutMs,
     allowEmptyDiff: options.allowEmptyDiff,
+    astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
     env: options.env,
   });
 

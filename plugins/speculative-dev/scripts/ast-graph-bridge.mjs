@@ -1135,6 +1135,7 @@ export function queryAstBlastAndTests(repoPath, targetFiles = [], options = {}) 
   const status = getAstGraphStatus(repoPath, options);
   if (!status.available) return null;
 
+  const maxTargetFiles = Math.max(8, Math.min(200, Number(options.maxTargetFiles ?? 8)));
   const cleanFiles = [];
   const seenFiles = new Set();
   for (const raw of Array.isArray(targetFiles) ? targetFiles : []) {
@@ -1144,7 +1145,7 @@ export function queryAstBlastAndTests(repoPath, targetFiles = [], options = {}) 
     if (!isSafeRepoRelPath(clean)) continue;
     seenFiles.add(clean);
     cleanFiles.push(clean);
-    if (cleanFiles.length >= 8) break;
+    if (cleanFiles.length >= maxTargetFiles) break;
   }
   if (cleanFiles.length === 0) return null;
 
@@ -1458,4 +1459,106 @@ export function queryAstBlastAndTests(repoPath, targetFiles = [], options = {}) 
       // ignore
     }
   }
+}
+
+function hasWorktreeTestEvidence(wt, testFiles, name) {
+  if (!wt || !name || name.length < 2 || !testFiles.length) return false;
+  const re = new RegExp(`\\b${escapeRegExp(name)}\\b`);
+  return testFiles.some((tf) => {
+    if (!isSafeRepoRelPath(tf, wt)) return false;
+    try {
+      const p = path.join(wt, tf), st = fs.statSync(p);
+      if (!st.isFile() || st.size <= 0 || st.size > 524288) return false;
+      const stripRe = getFileLanguageFamily(tf) === 'python' ? /#.*$/gm : /\/\*[\s\S]*?\*\/|(^|[^:])\/\/.*$/gm;
+      return re.test(fs.readFileSync(p, 'utf8').replace(stripRe, '$1'));
+    } catch { return false; }
+  });
+}
+
+function inspectChangedSymbolsRisk(db, schema, repoPath, sourceFiles, testFiles, options) {
+  const kPh = BLAST_TARGET_KINDS.map(() => '?').join(','), fPh = sourceFiles.map(() => '?').join(',');
+  const sql = schema.hasNormalized
+    ? `SELECT n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.complexity, s.sid FROM nodes n JOIN symbol_ids s ON s.id = n.id WHERE n.file_path IN (${fPh}) AND n.kind IN (${kPh}) ORDER BY n.complexity DESC`
+    : `SELECT id, name, kind, file_path, start_line, end_line, complexity FROM nodes WHERE file_path IN (${fPh}) AND kind IN (${kPh}) ORDER BY complexity DESC`;
+  const rows = db.prepare(sql).all(...sourceFiles, ...BLAST_TARGET_KINDS);
+  if (!rows.length) return { symbols: [], truncated: false };
+
+  const rangesByFile = options.changedLineRanges instanceof Map ? options.changedLineRanges : null;
+  const byFile = new Map();
+  for (const r of rows) (byFile.get(r.file_path) || byFile.set(r.file_path, []).get(r.file_path)).push(r);
+  const targets = [];
+  for (const [fp, syms] of byFile) {
+    const rs = rangesByFile?.get(fp);
+    targets.push(...(rs?.length ? syms.filter((s) => rs.some(([a, b]) => Number(s.end_line || s.start_line) >= a && Number(s.start_line) <= b)) : syms));
+  }
+  if (!targets.length) return { symbols: [], truncated: false };
+
+  const dbTests = new Map();
+  for (const { file_path: fp } of db.prepare('SELECT DISTINCT file_path FROM nodes').all()) {
+    if (fp && !isIgnoredArtifactPath(fp) && isTestFilePath(fp)) (dbTests.get(getFileLanguageFamily(fp)) || dbTests.set(getFileLanguageFamily(fp), []).get(getFileLanguageFamily(fp))).push(fp);
+  }
+  const km = schema.hasNormalized ? loadEdgeKindMap(db) : null;
+  const cKinds = km ? BLAST_EDGE_KINDS.map((k) => km.get(k)).filter((v) => v !== undefined) : [];
+  const tKinds = km ? ['TESTS_SYMBOL', 'TESTS_FILE'].map((k) => km.get(k)).filter((v) => v !== undefined) : [];
+  const hasTestStmt = schema.hasNormalized ? (tKinds.length ? db.prepare(`SELECT 1 FROM edge_rows WHERE dst_sid = ? AND kid IN (${tKinds.map(() => '?').join(',')}) LIMIT 1`) : null) : db.prepare("SELECT 1 FROM edges WHERE dst_id = ? AND kind IN ('TESTS_SYMBOL', 'TESTS_FILE') LIMIT 1");
+  const callerStmt = schema.hasNormalized ? (cKinds.length ? db.prepare(`SELECT DISTINCT e.src_sid AS cid, sn.file_path FROM edge_rows e JOIN symbol_ids ss ON ss.sid = e.src_sid JOIN nodes sn ON sn.id = ss.id WHERE e.dst_sid = ? AND e.kid IN (${cKinds.map(() => '?').join(',')}) LIMIT 250`) : null) : db.prepare("SELECT DISTINCT e.src_id AS cid, sn.file_path FROM edges e JOIN nodes sn ON sn.id = e.src_id WHERE e.dst_id = ? AND e.kind IN ('CALLS', 'REFERENCES', 'CALLS_ROUTE') LIMIT 250");
+  const fc = new Map(), dc = new Map();
+  const symbols = targets.slice(0, 200).map((sym) => {
+    const key = schema.hasNormalized ? sym.sid : sym.id, cLang = getFileLanguageFamily(sym.file_path);
+    const cRows = callerStmt ? (schema.hasNormalized ? callerStmt.all(key, ...cKinds) : callerStmt.all(key)) : [];
+    let calledByTest = false;
+    const prodCallers = new Set();
+    for (const r of cRows) {
+      if (!r.file_path || isIgnoredArtifactPath(r.file_path) || (sym.kind !== 'RouteEndpoint' && cLang !== 'other' && getFileLanguageFamily(r.file_path) !== cLang)) continue;
+      if (isTestFilePath(r.file_path)) calledByTest = true;
+      else if (r.file_path !== sym.file_path) prodCallers.add(r.cid);
+    }
+    const edgeTested = Boolean(hasTestStmt && (schema.hasNormalized ? hasTestStmt.get(key, ...tKinds) : hasTestStmt.get(key)));
+    const isTested = edgeTested || calledByTest || hasFileLevelTestEvidence(repoPath, sym.file_path, sym.name, dbTests, fc, dc) || hasWorktreeTestEvidence(options.worktreePath, testFiles, sym.name);
+    const fanIn = prodCallers.size, complexity = Math.max(1, Number(sym.complexity || 1));
+    return { name: sym.name, kind: sym.kind, filePath: sym.file_path, startLine: Number(sym.start_line || 1), endLine: Number(sym.end_line || sym.start_line || 1), fanIn, complexity, isTested, riskScore: fanIn * complexity };
+  });
+  return { symbols, truncated: targets.length > 200 };
+}
+
+/** Evaluates structural blast radius, untested hubs, and risk-weighted diff budget via `.ast-graph/ast.db`. */
+export function evaluateBuildStructuralRisk(repoPath, changedFiles = [], options = {}) {
+  if (!getAstGraphStatus(repoPath, options).available) return null;
+  const cleanFiles = Array.from(new Set((Array.isArray(changedFiles) ? changedFiles : []).map((r) => String(r || '').trim().replace(/^\.\//, '')).filter((c) => c && !isIgnoredArtifactPath(c) && isSafeRepoRelPath(c))));
+  if (!cleanFiles.length) return null;
+
+  const baseMaxDiffLines = Math.max(1, Math.round(Number(options.baseMaxDiffLines ?? options.maxDiffLines ?? 250) || 250));
+  const testFiles = cleanFiles.filter((f) => isTestFilePath(f));
+  const sourceFiles = cleanFiles.filter((f) => !isTestFilePath(f));
+  const fileTruncated = sourceFiles.length > 150;
+  let truncated = fileTruncated, symTruncated = false;
+  const evalFiles = sourceFiles.slice(0, 150);
+  const blast = evalFiles.length ? queryAstBlastAndTests(repoPath, [...evalFiles, ...testFiles], { noCache: options.noCache, callerLimit: options.callerLimit, maxTargetFiles: 180 }) : null;
+
+  let symbols = [];
+  const db = evalFiles.length ? openAstDbReadOnly(repoPath, options) : null;
+  if (db) {
+    try {
+      const schema = inspectDbSchema(db);
+      if (schema.hasNormalized || schema.hasLegacy) {
+        const res = inspectChangedSymbolsRisk(db, schema, repoPath, evalFiles, testFiles, options);
+        symbols = res.symbols; if (res.truncated) { truncated = true; symTruncated = true; }
+      }
+    } catch { symbols = []; } finally { try { db.close(); } catch { /* ignore */ } }
+  }
+
+  const untestedHubs = symbols.filter((s) => !s.isTested && s.fanIn >= 2 && (s.riskScore >= 16 || s.fanIn >= 8)).sort((a, b) => b.riskScore - a.riskScore);
+  const callers = blast?.blastRadius?.callers ?? 0, affectedFiles = blast?.blastRadius?.affectedFiles ?? 0;
+  const riskLevel = blast?.blastRadius?.riskLevel ?? 'low';
+  const hasAnyTests = symbols.length > 0 ? symbols.every((s) => s.isTested) : ((blast?.coveringTestFiles?.length ?? 0) > 0 || testFiles.length > 0);
+  const hasCodeSource = evalFiles.some((f) => getFileLanguageFamily(f) !== 'other');
+  const blocked = truncated || untestedHubs.length > 0 || (riskLevel === 'high' && !hasAnyTests);
+  const reason = truncated ? `AST blast-radius gate failed closed (${symTruncated ? '>200 symbols' : `${sourceFiles.length} changed files`} exceeds cap)`
+    : untestedHubs.length ? `AST blast-radius gate blocked risky mutation to untested hub ${untestedHubs[0].name} (fanIn=${untestedHubs[0].fanIn}, complexity=${untestedHubs[0].complexity}, risk=${untestedHubs[0].riskScore})`
+    : blocked ? `AST blast-radius gate blocked high-risk untested change (${blast?.blastRadius?.summary || `${callers} callers`})`
+    : blast?.blastRadius?.summary || '0 external callers (isolated leaf)';
+  const multiplier = blocked ? 0.5 : (callers === 0 && affectedFiles === 0) ? (hasCodeSource ? 2.0 : 1.0) : riskLevel === 'low' ? (hasAnyTests ? 1.5 : 1.0) : riskLevel === 'medium' ? (hasAnyTests ? 1.0 : 0.6) : 0.5;
+  const effectiveMaxDiffLines = Math.max(baseMaxDiffLines < 10 ? 1 : 10, Math.round(baseMaxDiffLines * multiplier));
+  const riskScore = callers * 3 + affectedFiles * 4 + (untestedHubs.length ? Math.max(30, untestedHubs[0].riskScore) : 0) + (!hasAnyTests && callers > 0 ? 15 : 0);
+  return { available: true, blocked, riskLevel, riskScore, multiplier, baseMaxDiffLines, effectiveMaxDiffLines, callers, affectedFiles, hasAnyTests, untestedHubs: untestedHubs.slice(0, 5), reason };
 }
