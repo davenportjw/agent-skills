@@ -787,10 +787,17 @@
       font-weight: 600;
     }
 
+    .token-meters-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 8px;
+    }
+
     .token-meter {
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
+      display: grid;
+      grid-template-rows: 1fr auto auto;
+      align-items: start;
+      gap: 6px;
       padding: 8px 10px;
       border-radius: 8px;
       background: var(--ui-subtle);
@@ -805,31 +812,52 @@
       font-size: 11.5px;
     }
 
+    .token-meter-sub {
+      font-weight: 400;
+      color: var(--ui-muted);
+      margin-inline-start: 4px;
+    }
+
     .token-meter-val {
       font-weight: 600;
       font-variant-numeric: tabular-nums;
       color: var(--ui-fg);
     }
 
-    .token-bar-track {
-      height: 6px;
+    .token-progress {
+      appearance: none;
+      border: 0 solid;
+      overflow: clip;
+      display: block;
+      inline-size: 100%;
+      block-size: 6px;
       border-radius: 999px;
       background: var(--ui-border);
-      overflow: hidden;
+      --token-bar-color: var(--ui-accent);
     }
 
-    .token-bar-fill {
-      height: 100%;
+    .token-progress[data-level="warn"] {
+      --token-bar-color: var(--ui-warn);
+    }
+
+    .token-progress[data-level="err"] {
+      --token-bar-color: var(--ui-err);
+    }
+
+    .token-progress::-webkit-progress-bar {
+      background: transparent;
+    }
+
+    .token-progress::-webkit-progress-value {
+      background: var(--token-bar-color);
       border-radius: 999px;
-      background: var(--ui-accent);
+      transition: inline-size 0.25s;
     }
 
-    .token-bar-fill[data-level="warn"] {
-      background: var(--ui-warn);
-    }
-
-    .token-bar-fill[data-level="err"] {
-      background: var(--ui-err);
+    .token-progress::-moz-progress-bar {
+      background: var(--token-bar-color);
+      border-radius: 999px;
+      transition: inline-size 0.25s;
     }
 
     .token-meter-breakdown {
@@ -2895,7 +2923,7 @@
       <div class="summary-bar">
         <span id="mode-summary">Propose only: reviews ideas before touching code</span>
         <span class="mono">
-          <span id="budget-inline">0/2 running · 0 builds today · 0/200 decisions · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">~0/400k tok</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+          <span id="budget-inline">0/2 running · 0 builds · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">AGY ~0/~400k</span> · <span id="decision-tokens-inline" class="tokens-inline">Decisions ~0/~200k (0/200 calls)</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
         </span>
       </div>
 
@@ -3160,15 +3188,23 @@
       <details id="budget-panel" class="panel" data-detail-key="budget-settings" open>
         <summary>Budget &amp; calibration</summary>
         <div class="detail-body">
-          <div id="token-meter" class="token-meter">
-            <div class="token-meter-head">
-              <span class="kv-label">Speculation tokens today (approx)</span>
-              <span id="token-meter-val" class="token-meter-val mono">~0 / ~400k tok (0%)</span>
+          <div class="token-meters-grid">
+            <div id="token-meter" class="token-meter">
+              <div class="token-meter-head">
+                <span id="token-meter-label" class="kv-label">AGY <span class="token-meter-sub">subscription</span></span>
+                <span id="token-meter-val" class="token-meter-val mono">~0 / ~400k tok (0%)</span>
+              </div>
+              <progress id="token-bar-fill" class="token-progress" max="100" value="0" aria-labelledby="token-meter-label"></progress>
+              <div id="token-meter-breakdown" class="token-meter-breakdown mono">Ideation ~0 · Builds ~0 · Lifetime ~0</div>
             </div>
-            <div class="token-bar-track">
-              <div id="token-bar-fill" class="token-bar-fill" style="width: 0%;"></div>
+            <div id="decision-token-meter" class="token-meter">
+              <div class="token-meter-head">
+                <span id="decision-token-meter-label" class="kv-label">Decisions API <span class="token-meter-sub">billed spend</span></span>
+                <span id="decision-token-meter-val" class="token-meter-val mono">~0 / ~200k tok (0%)</span>
+              </div>
+              <progress id="decision-token-bar-fill" class="token-progress" max="100" value="0" aria-labelledby="decision-token-meter-label"></progress>
+              <div id="decision-token-meter-breakdown" class="token-meter-breakdown mono">0/200 calls · Lifetime ~0</div>
             </div>
-            <div id="token-meter-breakdown" class="token-meter-breakdown mono">Ideation ~0 · Scoring ~0 · Builds ~0 · Lifetime ~0</div>
           </div>
           <div class="kv-grid" id="calibration-grid"></div>
           <form id="budget-form" class="budget-form">
@@ -3177,16 +3213,20 @@
               <input id="cap-concurrent" name="maxConcurrentBuilds" type="number" min="1" max="16" required>
             </label>
             <label class="field" for="cap-tokens">
-              Daily token limit
-              <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="50000000" step="10000" required>
-            </label>
-            <label class="field" for="cap-decisions">
-              Decision calls
-              <input id="cap-decisions" name="dailyDecisionCalls" type="number" min="0" max="5000" required>
+              AGY token limit
+              <input id="cap-tokens" name="dailyTokenEstimateCap" type="number" min="0" max="50000000" step="10000" required title="Daily Antigravity subscription token cap (ideation, checks, and speculative builds)">
             </label>
             <label class="field" for="cap-ideator">
               Ideation calls
               <input id="cap-ideator" name="dailyIdeatorCalls" type="number" min="0" max="500" required>
+            </label>
+            <label class="field" for="cap-decision-tokens">
+              Decision token limit
+              <input id="cap-decision-tokens" name="dailyDecisionTokenCap" type="number" min="0" max="50000000" step="10000" required title="Daily billed Decisions API token cap (gemini-decision-2)">
+            </label>
+            <label class="field" for="cap-decisions">
+              Decision calls
+              <input id="cap-decisions" name="dailyDecisionCalls" type="number" min="0" max="5000" required>
             </label>
             <label class="field" for="cap-interval">
               Scan interval (min)
@@ -3217,7 +3257,7 @@
               <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
             </label>
             <fieldset class="overflow-fieldset">
-              <legend>When token limit is hit</legend>
+              <legend>When AGY token limit is hit</legend>
               <div class="overflow-options">
                 <div class="overflow-option">
                   <input id="overflow-drop" name="tokenLimitOverflow" type="radio" value="drop" aria-describedby="overflow-policy-help" checked>
@@ -3228,7 +3268,7 @@
                   <label for="overflow-queue-next-day">Queue for next day</label>
                 </div>
               </div>
-              <p id="overflow-policy-help" class="overflow-help">In-flight builds always finish. Manual clicks can still queue for tomorrow.</p>
+              <p id="overflow-policy-help" class="overflow-help">In-flight builds always finish. Manual clicks can still queue for tomorrow. Decisions API scoring uses its own separate cap.</p>
             </fieldset>
             <div class="budget-actions-row">
               <button id="btn-save-budget" type="submit">Save budget</button>
@@ -3358,7 +3398,7 @@
             <span id="hiw-judge-pill" class="pill mono">0/200 decisions · Prior 50%</span>
           </div>
           <ul class="hiw-bullets">
-            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored with your Gemini API key (the only step that uses the API key) on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save budget.</li>
+            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored with <code>gemini-decision-2</code> via OS Keychain API key or Google Cloud Vertex AI ADC (the only step with billed API spend, tracked under its own daily call and token cap) on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save spend.</li>
             <li><strong>Calibration &amp; re-ranking:</strong> Raw P(adopt) blends with your Beta-Binomial empirical prior (from past Adopted/Discarded/Flushed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
             <li><strong>Reduce &amp; consolidation:</strong> Active proposals are audited against new commits, live branches, and each other. Shipped work, deleted branches, overlapping duplicates, and low re-scores move to <strong>Stale ideas to review</strong> (never silently deleted) where you can <strong>Restore</strong> (24-hour grace) or <strong>Dismiss</strong>.</li>
             <li><strong>Periodic quick validity scan:</strong> Every <span id="hiw-validity-min">10</span> minutes during active development (or on demand via <strong>Check validity</strong>), a lightweight audit checks all active Inbox proposals and watched-project backlog items against live commits and branches, auto-discarding no-longer-valid items into a grouped <strong>Discarded · No longer valid</strong> feedback block where you can <strong>Restore</strong> (24-hour grace) or tag why they weren't implemented.</li>
@@ -3397,7 +3437,7 @@
                 <span class="pill queued">Queued</span>
                 <span id="hiw-count-queued" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Waiting for one of <span id="hiw-max-concurrent">2</span> concurrent build slots or tomorrow's daily token reset. In-flight builds always finish even after the token limit is hit; overflow either drops back to the inbox or queues for next day based on your Budget setting. Manual approvals run first (FIFO) ahead of Auto-budget overflow.</p>
+              <p class="hiw-tier-desc">Waiting for one of <span id="hiw-max-concurrent">2</span> concurrent build slots or tomorrow's daily AGY token reset. In-flight builds always finish even after the AGY token limit is hit; overflow either drops back to the inbox or queues for next day based on your Budget setting. Manual approvals run first (FIFO) ahead of Auto-budget overflow.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
@@ -3407,7 +3447,7 @@
               <p class="hiw-tier-desc">Ideas waiting for review in the active inbox (everything stops here in <strong>Propose only</strong> mode).</p>
               <ul class="hiw-tier-rules">
                 <li><strong>Propose floor:</strong> calibrated P(adopt) &ge; <span id="hiw-min-propose">45%</span> and lane not skip.</li>
-                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
+                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily AGY token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
               </ul>
             </div>
             <div class="hiw-tier-row">
@@ -3437,7 +3477,7 @@
           Setup preferences, structured <strong>Discarded · No longer valid</strong> feedback ("why it wasn't implemented" reason chips and optional notes), and auto-distilled <strong>Taste memory</strong> rules (refreshed every few signals or on demand, with Pin and Forget controls) steer both ideation and <code>gemini-decision-2</code> scoring. Thumbs up/down ratings nudge your empirical prior and block downvoted proposals from auto-building, while adopting or discarding settles calibration.
         </p>
         <div class="hiw-footer">
-          <span id="hiw-tokens-pill" class="mono hiw-muted">Speculation tokens today: ~0 / ~400k</span>
+          <span id="hiw-tokens-pill" class="mono hiw-muted">AGY today: ~0/~400k · Decisions today: ~0/~200k (0/200 calls)</span>
           <button id="btn-back-inbox" type="button">Back to inbox</button>
         </div>
       </article>
@@ -3521,6 +3561,7 @@
     const modeSummary = document.getElementById('mode-summary');
     const budgetInline = document.getElementById('budget-inline');
     const tokensInline = document.getElementById('tokens-inline');
+    const decisionTokensInline = document.getElementById('decision-tokens-inline');
     const authSource = document.getElementById('auth-source');
     const setupCard = document.getElementById('setup-card');
     const btnCheckKey = document.getElementById('btn-check-key');
@@ -3587,6 +3628,9 @@
     const tokenMeterVal = document.getElementById('token-meter-val');
     const tokenBarFill = document.getElementById('token-bar-fill');
     const tokenMeterBreakdown = document.getElementById('token-meter-breakdown');
+    const decisionTokenMeterVal = document.getElementById('decision-token-meter-val');
+    const decisionTokenBarFill = document.getElementById('decision-token-bar-fill');
+    const decisionTokenMeterBreakdown = document.getElementById('decision-token-meter-breakdown');
     const calibrationGrid = document.getElementById('calibration-grid');
     const budgetForm = document.getElementById('budget-form');
     const resolvedSection = document.getElementById('resolved-section');
@@ -6504,32 +6548,73 @@
       const queuedBuilds = Number(b.queuedBuilds ?? view.counts?.queued ?? 0);
       const queuePart = queuedBuilds > 0 ? ` · ${queuedBuilds} queued` : '';
       budgetInline.textContent =
-        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} builds today${queuePart} · ${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
+        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} builds${queuePart} · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
 
-      const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
-      const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
-      const tokCap = Number(b.tokensCap ?? 400000);
-      const tokenLimitReached = Boolean(b.tokenLimitReached) || Number(b.tokensRemaining ?? (tokCap - tokTotal)) <= 0;
-      const tokPct = tokCap > 0 ? Math.min(100, Math.round((tokTotal / tokCap) * 100)) : tokenLimitReached ? 100 : 0;
-      const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
-      const cappedInlineSuffix = tokenLimitReached ? ' · limit' : '';
-      tokensInline.textContent = `${formatTokensApprox(tokTotal)}/${formatTokensApprox(tokCap)} tok${liveSuffix}${cappedInlineSuffix}`;
-      tokensInline.dataset.live = inFlightTok > 0 ? 'true' : 'false';
-      tokensInline.dataset.capped = tokenLimitReached ? 'true' : 'false';
-      tokensInline.title = `Approximate speculation tokens today: Ideation ${formatTokensApprox(b.ideatorTokensUsed)}, Scoring ${formatTokensApprox(b.decisionTokensUsed)}, Builds ${formatTokensApprox(b.buildTokensUsed)}, Lifetime ${formatTokensApprox(b.lifetimeTokensUsed)} · On limit: ${b.tokenLimitOverflow === 'queue_next_day' ? 'Queue for next day' : 'Drop overflow'}`;
+      const inFlightAgyTok = Math.max(0, Number(b.agyInFlightTokensApprox ?? b.inFlightTokensApprox ?? 0));
+      const agyTokTotal = Number(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.agyTokensUsed ?? b.tokensUsed ?? 0);
+      const agyTokCap = Number(b.agyTokensCap ?? b.tokensCap ?? 400000);
+      const agyLimitReached =
+        Boolean(b.agyTokenLimitReached ?? b.tokenLimitReached) ||
+        Number(b.agyTokensRemaining ?? b.tokensRemaining ?? (agyTokCap - agyTokTotal)) <= 0;
+      const agyPct = agyTokCap > 0 ? Math.min(100, Math.round((agyTokTotal / agyTokCap) * 100)) : agyLimitReached ? 100 : 0;
+      const agyLiveSuffix = inFlightAgyTok > 0 ? ` (+${formatTokensCompact(inFlightAgyTok)} live)` : '';
+      const agyCappedInlineSuffix = agyLimitReached ? ' (limit)' : '';
+      const agyLifetime = Number(b.lifetimeAgyTokensUsed ?? b.lifetimeTokensUsed ?? 0);
+      tokensInline.textContent = `AGY ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${agyLiveSuffix}${agyCappedInlineSuffix}`;
+      tokensInline.dataset.live = inFlightAgyTok > 0 ? 'true' : 'false';
+      tokensInline.dataset.capped = agyLimitReached ? 'true' : 'false';
+      tokensInline.title = `Antigravity subscription tokens today: Ideation ${formatTokensApprox(b.ideatorTokensUsed)}, Builds ${formatTokensApprox(b.buildTokensUsed)}, Lifetime ${formatTokensApprox(agyLifetime)} · On limit: ${b.tokenLimitOverflow === 'queue_next_day' ? 'Queue for next day' : 'Drop overflow'}`;
 
-      const cappedMeterNote = tokenLimitReached
+      const agyCappedMeterNote = agyLimitReached
         ? runningBuilds > 0
           ? ` · Limit reached (finishing ${runningBuilds} in-flight)`
           : ' · Limit reached'
         : '';
-      tokenMeterVal.textContent = `${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)} tok (${tokPct}%)${liveSuffix}${cappedMeterNote}`;
-      tokenBarFill.style.width = `${tokPct}%`;
-      if (tokenLimitReached || tokPct >= 95) tokenBarFill.dataset.level = 'err';
-      else if (tokPct >= 75) tokenBarFill.dataset.level = 'warn';
+      tokenMeterVal.textContent = `${formatTokensApprox(agyTokTotal)} / ${formatTokensApprox(agyTokCap)} tok (${agyPct}%)${agyLiveSuffix}${agyCappedMeterNote}`;
+      tokenBarFill.value = agyPct;
+      if (agyLimitReached || agyPct >= 95) tokenBarFill.dataset.level = 'err';
+      else if (agyPct >= 75) tokenBarFill.dataset.level = 'warn';
       else delete tokenBarFill.dataset.level;
       tokenMeterBreakdown.textContent =
-        `Ideation ${formatTokensApprox(b.ideatorTokensUsed)} · Scoring ${formatTokensApprox(b.decisionTokensUsed)} · Builds ${formatTokensApprox(b.buildTokensUsed)} · Lifetime ${formatTokensApprox(b.lifetimeTokensUsed)}`;
+        `Ideation ${formatTokensApprox(b.ideatorTokensUsed)} · Builds ${formatTokensApprox(b.buildTokensUsed)} · Lifetime ${formatTokensApprox(agyLifetime)}`;
+
+      const inFlightDecTok = Math.max(0, Number(b.decisionInFlightTokensApprox || 0));
+      const decTokTotal = Number(b.decisionTokensApproxTotal ?? b.decisionTokensUsed ?? 0);
+      const decTokCap = Number(b.decisionTokensCap ?? 200000);
+      const decCallsUsed = Number(b.decisionCallsUsed ?? 0);
+      const decCallsCap = Number(b.decisionCallsCap ?? 200);
+      const decTokenLimitReached =
+        Boolean(b.decisionTokenLimitReached) ||
+        Number(b.decisionTokensRemaining ?? (decTokCap - decTokTotal)) <= 0;
+      const decCallsLimitReached =
+        Number(b.decisionCallsRemaining ?? (decCallsCap - decCallsUsed)) <= 0;
+      const decExhausted = Boolean(b.decisionBudgetExhausted) || decTokenLimitReached || decCallsLimitReached;
+      const decPct = decTokCap > 0 ? Math.min(100, Math.round((decTokTotal / decTokCap) * 100)) : decTokenLimitReached ? 100 : 0;
+      const decLiveSuffix = inFlightDecTok > 0 ? ` (+${formatTokensCompact(inFlightDecTok)} live)` : '';
+      const decCallsInline = decExhausted
+        ? `(${decCallsUsed}/${decCallsCap} calls, limit)`
+        : `(${decCallsUsed}/${decCallsCap} calls)`;
+      const decLifetime = Number(b.lifetimeDecisionTokensUsed ?? b.decisionTokensUsed ?? 0);
+      if (decisionTokensInline) {
+        decisionTokensInline.textContent = `Decisions ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)} ${decCallsInline}${decLiveSuffix}`;
+        decisionTokensInline.dataset.live = inFlightDecTok > 0 ? 'true' : 'false';
+        decisionTokensInline.dataset.capped = decExhausted ? 'true' : 'false';
+        decisionTokensInline.title = `Decisions API billed spend today (${view.decisionsModel || 'gemini-decision-2'}): ${formatTokensApprox(decTokTotal)} / ${formatTokensApprox(decTokCap)} tok · ${decCallsUsed}/${decCallsCap} calls · Lifetime ${formatTokensApprox(decLifetime)}`;
+      }
+      if (decisionTokenMeterVal && decisionTokenBarFill && decisionTokenMeterBreakdown) {
+        const decCappedNote = decTokenLimitReached
+          ? ' · Token limit reached'
+          : decCallsLimitReached
+            ? ' · Call cap reached'
+            : '';
+        decisionTokenMeterVal.textContent = `${formatTokensApprox(decTokTotal)} / ${formatTokensApprox(decTokCap)} tok (${decPct}%)${decLiveSuffix}${decCappedNote}`;
+        decisionTokenBarFill.value = decPct;
+        if (decExhausted || decPct >= 95) decisionTokenBarFill.dataset.level = 'err';
+        else if (decPct >= 75) decisionTokenBarFill.dataset.level = 'warn';
+        else delete decisionTokenBarFill.dataset.level;
+        decisionTokenMeterBreakdown.textContent =
+          `${decCallsUsed}/${decCallsCap} calls · Lifetime ${formatTokensApprox(decLifetime)}`;
+      }
 
       const sourceText = formatAuthSource(view);
       authSource.textContent = sourceText;
@@ -6772,8 +6857,10 @@
       if (!budgetDirty) {
         document.getElementById('cap-concurrent').value = b.maxConcurrentBuilds ?? 2;
         document.getElementById('cap-decisions').value = b.decisionCallsCap ?? 200;
+        const capDecisionTokensEl = document.getElementById('cap-decision-tokens');
+        if (capDecisionTokensEl) capDecisionTokensEl.value = b.decisionTokensCap ?? 200000;
         document.getElementById('cap-ideator').value = b.ideatorCallsCap ?? 24;
-        document.getElementById('cap-tokens').value = b.tokensCap ?? 400000;
+        document.getElementById('cap-tokens').value = b.agyTokensCap ?? b.tokensCap ?? 400000;
         document.getElementById('cap-interval').value = b.scanCooldownMinutes ?? 15;
         document.getElementById('cap-validity-interval').value = b.validityCheckMinutes ?? 10;
         document.getElementById('cap-proposal-ttl').value = b.proposalTtlHours ?? view.policy?.proposalTtlHours ?? 48;
@@ -6903,10 +6990,14 @@
       const counts = view.counts || {};
       const policy = view.policy || {};
       const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
-      const inFlightTok = Math.max(0, Number(b.inFlightTokensApprox || 0));
-      const tokTotal = Number(b.tokensApproxTotal ?? b.tokensUsed ?? 0);
-      const tokCap = Number(b.tokensCap ?? 400000);
-      const liveSuffix = inFlightTok > 0 ? ` (+${formatTokensCompact(inFlightTok)} live)` : '';
+      const inFlightAgyTok = Math.max(0, Number(b.agyInFlightTokensApprox ?? b.inFlightTokensApprox ?? 0));
+      const agyTokTotal = Number(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.agyTokensUsed ?? b.tokensUsed ?? 0);
+      const agyTokCap = Number(b.agyTokensCap ?? b.tokensCap ?? 400000);
+      const agyLiveSuffix = inFlightAgyTok > 0 ? ` (+${formatTokensCompact(inFlightAgyTok)} live)` : '';
+      const inFlightDecTok = Math.max(0, Number(b.decisionInFlightTokensApprox || 0));
+      const decTokTotal = Number(b.decisionTokensApproxTotal ?? b.decisionTokensUsed ?? 0);
+      const decTokCap = Number(b.decisionTokensCap ?? 200000);
+      const decLiveSuffix = inFlightDecTok > 0 ? ` (+${formatTokensCompact(inFlightDecTok)} live)` : '';
 
       const cooldownMin = Number(policy.scanCooldownMinutes ?? b.scanCooldownMinutes ?? 15);
       const sessionsCount = Number(view.sessionsTracked ?? 0);
@@ -6926,9 +7017,9 @@
           ? `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${watchedCount} project${watchedCount === 1 ? '' : 's'} (${readyBacklog} ready) · ${listenLabel}`
           : `${sessionsCount} chat${sessionsCount === 1 ? '' : 's'} · ${listenLabel}`;
       hiwFanoutPill.textContent =
-        `${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideation · ${formatTokensApprox(b.ideatorTokensUsed)} tok`;
+        `${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideation · ${formatTokensApprox(b.ideatorTokensUsed)} AGY tok`;
       hiwJudgePill.textContent =
-        `${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · Prior ${formatPct(cal.posteriorMean)}`;
+        `${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} decisions · ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)} tok · Prior ${formatPct(cal.posteriorMean)}`;
       const readyCount = Number(counts.readyBranches ?? 0);
       const buildingCount = Number(counts.building ?? 0);
       const queuedCount = Number(counts.queued ?? 0);
@@ -6953,7 +7044,7 @@
       hiwFeedbackPill.textContent =
         `${stats.thumbsUp ?? 0} up / ${stats.thumbsDown ?? 0} down · ${memRules.length} rule${memRules.length === 1 ? '' : 's'}${pinnedRules > 0 ? ` (${pinnedRules} pinned)` : ''} · ${cal.resolved ?? 0} resolved · ${pendingFeedbackItems} awaiting feedback`;
       hiwTokensPill.textContent =
-        `Speculation tokens today: ${formatTokensApprox(tokTotal)} / ${formatTokensApprox(tokCap)}${liveSuffix}`;
+        `AGY today: ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${agyLiveSuffix} · Decisions today: ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)}${decLiveSuffix} (${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200} calls)`;
 
       // Keep policy thresholds synchronized with live config
       if (hiwFlowIngestSub) {
@@ -7654,6 +7745,7 @@
         const res = await postJson('/api/budget', {
           maxConcurrentBuilds: Number(document.getElementById('cap-concurrent').value),
           dailyDecisionCalls: Number(document.getElementById('cap-decisions').value),
+          dailyDecisionTokenCap: Number(document.getElementById('cap-decision-tokens').value),
           dailyIdeatorCalls: Number(document.getElementById('cap-ideator').value),
           dailyTokenEstimateCap: Number(document.getElementById('cap-tokens').value),
           tokenLimitOverflow: overflowChecked ? overflowChecked.value : 'drop',

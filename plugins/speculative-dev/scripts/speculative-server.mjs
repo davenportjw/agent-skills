@@ -279,6 +279,8 @@ export function createSpeculativeServer(options = {}) {
     scanning: false,
     validityChecking: false,
     inFlightTokensApprox: 0,
+    inFlightAgyTokensApprox: 0,
+    inFlightDecisionTokensApprox: 0,
     pollIntervalMs: ambientPollIntervalMs,
     lastCheckAt: null,
     lastAmbientScanAt: null,
@@ -308,17 +310,38 @@ export function createSpeculativeServer(options = {}) {
   let nextScanSeq = 0;
   const activeOpKeys = new Set();
   const activeScanTokens = new Map();
+  const activeScanDecisionTokens = new Map();
   const seenTranscriptMtimes = new Map();
   const lastAmbientRunByKey = new Map();
   const lastAmbientRunByConv = new Map();
 
-  function setScanInFlightTokens(scanKey, approxTokens) {
-    const val = Math.max(0, Math.round(Number(approxTokens) || 0));
-    if (val > 0) activeScanTokens.set(scanKey, val);
+  function setScanInFlightTokens(scanKey, progressOrTokens) {
+    let agyVal = 0;
+    let decVal = 0;
+    if (progressOrTokens && typeof progressOrTokens === 'object') {
+      const hasSplit =
+        progressOrTokens.approxAgyTokens !== undefined ||
+        progressOrTokens.approxDecisionTokens !== undefined;
+      if (hasSplit) {
+        agyVal = Math.max(0, Math.round(Number(progressOrTokens.approxAgyTokens) || 0));
+        decVal = Math.max(0, Math.round(Number(progressOrTokens.approxDecisionTokens) || 0));
+      } else {
+        agyVal = Math.max(0, Math.round(Number(progressOrTokens.approxTokens) || 0));
+      }
+    } else {
+      agyVal = Math.max(0, Math.round(Number(progressOrTokens) || 0));
+    }
+    if (agyVal > 0) activeScanTokens.set(scanKey, agyVal);
     else activeScanTokens.delete(scanKey);
-    let total = 0;
-    for (const v of activeScanTokens.values()) total += v;
-    ambientState.inFlightTokensApprox = total;
+    if (decVal > 0) activeScanDecisionTokens.set(scanKey, decVal);
+    else activeScanDecisionTokens.delete(scanKey);
+    let agyTotal = 0;
+    for (const v of activeScanTokens.values()) agyTotal += v;
+    let decTotal = 0;
+    for (const v of activeScanDecisionTokens.values()) decTotal += v;
+    ambientState.inFlightAgyTokensApprox = agyTotal;
+    ambientState.inFlightTokensApprox = agyTotal;
+    ambientState.inFlightDecisionTokensApprox = decTotal;
   }
 
   function resolveEffectiveValidityMs(state) {
@@ -396,7 +419,9 @@ export function createSpeculativeServer(options = {}) {
     }
     return buildViewPayload(state, config, env, {
       ...(hasAuthOpts ? authOpts : {}),
-      inFlightTokensApprox: ambientState.inFlightTokensApprox,
+      inFlightTokensApprox: ambientState.inFlightAgyTokensApprox,
+      agyInFlightTokensApprox: ambientState.inFlightAgyTokensApprox,
+      decisionInFlightTokensApprox: ambientState.inFlightDecisionTokensApprox,
       ambient: buildAmbientSnapshot(state, config),
     });
   }
@@ -404,17 +429,37 @@ export function createSpeculativeServer(options = {}) {
   function withAmbient(view) {
     if (!view || typeof view !== 'object') return getFreshView();
     const config = loadConfig({ userConfigPath, defaultsPath });
-    const inFlight = Math.max(0, Math.round(Number(ambientState.inFlightTokensApprox || 0)));
+    const inFlightAgy = Math.max(0, Math.round(Number(ambientState.inFlightAgyTokensApprox || 0)));
+    const inFlightDecision = Math.max(0, Math.round(Number(ambientState.inFlightDecisionTokensApprox || 0)));
+    const agyUsed = Number(view.budget?.agyTokensUsed ?? view.budget?.tokensUsed ?? 0);
+    const decUsed = Number(view.budget?.decisionTokensUsed || 0);
+    const baseLifeAgy =
+      view.stats?.lifetimeAgyTokensUsed !== undefined
+        ? Number(view.stats.lifetimeAgyTokensUsed || 0)
+        : Math.max(agyUsed, Math.max(0, Number(view.stats?.lifetimeTokensUsed || 0) - decUsed));
+    const baseLifeDec =
+      view.stats?.lifetimeDecisionTokensUsed !== undefined
+        ? Number(view.stats.lifetimeDecisionTokensUsed || 0)
+        : decUsed;
     const budget = view.budget
       ? {
           ...view.budget,
-          inFlightTokensApprox: inFlight,
-          tokensApproxTotal: Number(view.budget.tokensUsed || 0) + inFlight,
+          inFlightTokensApprox: inFlightAgy,
+          agyInFlightTokensApprox: inFlightAgy,
+          decisionInFlightTokensApprox: inFlightDecision,
+          tokensApproxTotal: agyUsed + inFlightAgy,
+          agyTokensApproxTotal: agyUsed + inFlightAgy,
+          decisionTokensApproxTotal: decUsed + inFlightDecision,
+          lifetimeAgyTokensUsed: Math.max(agyUsed, baseLifeAgy) + inFlightAgy,
+          lifetimeDecisionTokensUsed: Math.max(decUsed, baseLifeDec) + inFlightDecision,
           lifetimeTokensUsed:
             Math.max(
-              Number(view.budget.tokensUsed || 0),
+              agyUsed + decUsed,
               Number(view.stats?.lifetimeTokensUsed || 0),
-            ) + inFlight,
+              baseLifeAgy + baseLifeDec,
+            ) +
+            inFlightAgy +
+            inFlightDecision,
         }
       : view.budget;
     const ambientSnap = buildAmbientSnapshot(view, config);
@@ -598,8 +643,8 @@ export function createSpeculativeServer(options = {}) {
         brainDir: options.brainDir,
         reuseExistingScores: true,
         dispatchConversation: options.dispatchConversation,
-        onProgress: ({ approxTokens } = {}) => {
-          setScanInFlightTokens(scanKey, approxTokens);
+        onProgress: (evt = {}) => {
+          setScanInFlightTokens(scanKey, evt);
           if (sseClients.size > 0 && !closed) broadcast(getFreshView());
         },
       });
@@ -619,7 +664,8 @@ export function createSpeculativeServer(options = {}) {
       }
       setScanInFlightTokens(scanKey, 0);
       ambientInFlight = false;
-      ambientState.scanning = activeOpKeys.size > 0 || activeScanTokens.size > 0;
+      ambientState.scanning =
+        activeOpKeys.size > 0 || activeScanTokens.size > 0 || activeScanDecisionTokens.size > 0;
       if (sseClients.size > 0 && !closed) broadcast(getFreshView());
       if (pendingAmbientTrigger && !closed) {
         const next = pendingAmbientTrigger;
@@ -679,8 +725,8 @@ export function createSpeculativeServer(options = {}) {
           workspaceRoot,
           force,
           trigger: reason,
-          onProgress: ({ approxTokens } = {}) => {
-            setScanInFlightTokens(scanKey, approxTokens);
+          onProgress: (evt = {}) => {
+            setScanInFlightTokens(scanKey, evt);
             if (sseClients.size > 0 && !closed) broadcast(getFreshView());
           },
         });
@@ -752,7 +798,7 @@ export function createSpeculativeServer(options = {}) {
 
     if (!force) {
       const budget = getBudgetSnapshot(state, config);
-      if (budget.ideatorCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;
+      if (budget.ideatorCallsRemaining <= 0 || budget.agyTokensRemaining <= 0) return false;
     }
 
     const nowMs = Date.now();
@@ -858,7 +904,7 @@ export function createSpeculativeServer(options = {}) {
     if (!auth.configured) return false;
     const state = readState(statePath);
     const budget = getBudgetSnapshot(state, config);
-    if (budget.decisionCallsRemaining <= 0 || budget.tokensRemaining <= 0) return false;
+    if (budget.decisionBudgetExhausted) return false;
 
     const nowMs = Date.now();
     const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15) * 60_000);
@@ -1498,15 +1544,19 @@ export function createSpeculativeServer(options = {}) {
         try {
           result = await refreshTasteMemory({
             ...runnerOpts,
-            onProgress: ({ approxTokens } = {}) => {
-              setScanInFlightTokens(scanKey, approxTokens);
+            onProgress: (evt = {}) => {
+              setScanInFlightTokens(scanKey, evt);
               if (sseClients.size > 0 && !closed) broadcast(getFreshView());
             },
           });
         } finally {
           activeOpKeys.delete(scanKey);
           setScanInFlightTokens(scanKey, 0);
-          ambientState.scanning = ambientInFlight || activeOpKeys.size > 0 || activeScanTokens.size > 0;
+          ambientState.scanning =
+            ambientInFlight ||
+            activeOpKeys.size > 0 ||
+            activeScanTokens.size > 0 ||
+            activeScanDecisionTokens.size > 0;
         }
         if (!result.ok) {
           const status =
@@ -1632,15 +1682,19 @@ export function createSpeculativeServer(options = {}) {
           result = await syncRepoBacklog(targetRepo, {
             ...runnerOpts,
             force: Boolean(body.force),
-            onProgress: ({ approxTokens } = {}) => {
-              setScanInFlightTokens(scanKey, approxTokens);
+            onProgress: (evt = {}) => {
+              setScanInFlightTokens(scanKey, evt);
               if (sseClients.size > 0 && !closed) broadcast(getFreshView());
             },
           });
         } finally {
           activeOpKeys.delete(scanKey);
           setScanInFlightTokens(scanKey, 0);
-          ambientState.scanning = ambientInFlight || activeOpKeys.size > 0 || activeScanTokens.size > 0;
+          ambientState.scanning =
+            ambientInFlight ||
+            activeOpKeys.size > 0 ||
+            activeScanTokens.size > 0 ||
+            activeScanDecisionTokens.size > 0;
         }
         if (!result.ok) {
           const status =
@@ -1793,15 +1847,19 @@ export function createSpeculativeServer(options = {}) {
             reuseExistingScores: body.rescoreExisting === true ? false : true,
             autoBuild: body.autoBuild,
             dispatchConversation: body.dispatchConversation,
-            onProgress: ({ approxTokens } = {}) => {
-              setScanInFlightTokens(scanKey, approxTokens);
+            onProgress: (evt = {}) => {
+              setScanInFlightTokens(scanKey, evt);
               if (sseClients.size > 0 && !closed) broadcast(getFreshView());
             },
           });
         } finally {
           activeOpKeys.delete(scanKey);
           setScanInFlightTokens(scanKey, 0);
-          ambientState.scanning = ambientInFlight || activeOpKeys.size > 0 || activeScanTokens.size > 0;
+          ambientState.scanning =
+            ambientInFlight ||
+            activeOpKeys.size > 0 ||
+            activeScanTokens.size > 0 ||
+            activeScanDecisionTokens.size > 0;
         }
         const view = broadcast(result.view);
         sendJson(res, 200, {

@@ -272,15 +272,18 @@ function printStatus(view, { groupByBranch = false } = {}) {
       : '';
   const serviceName = view.decisionsKeychainService || 'gemini-api';
   const b = view.budget || {};
-  const tokTotal = b.tokensApproxTotal ?? b.tokensUsed ?? 0;
-  const tokBreakdown = `ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}`;
+  const agyTokTotal = b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed ?? 0;
+  const agyTokCap = b.agyTokensCap ?? b.tokensCap ?? 400000;
+  const agyBreakdown = `ideation ${formatTokensApprox(b.ideatorTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}`;
+  const decTokTotal = b.decisionTokensApproxTotal ?? b.decisionTokensUsed ?? 0;
+  const decTokCap = b.decisionTokensCap ?? 200000;
   const runningCount = b.runningBuilds ?? view.counts?.building ?? 0;
   const maxConcurrent = b.maxConcurrentBuilds ?? view.policy?.maxConcurrentBuilds ?? 2;
   const queuedCount = b.queuedBuilds ?? view.counts?.queued ?? 0;
   const lines = [
     `Speculative Dev (${view.mode})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : view.decisionsAuthError || `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), decisions ${b.decisionCallsUsed}/${b.decisionCallsCap}, ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, tokens ${formatTokensApprox(tokTotal)}/${formatTokensApprox(b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${tokBreakdown}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, max diff ${b.maxDiffLines} lines`,
+    `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, AGY tokens ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${agyBreakdown}), Decisions API ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls${b.decisionCallsRemaining <= 0 ? ' [call cap reached]' : ''}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, max diff ${b.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale${(view.counts.pendingFeedbackItems ?? 0) > 0 ? `, ${view.counts.pendingFeedbackItems} awaiting feedback` : ''}`,
   ];
   if (queuedCount > 0 && view.buildQueue?.waitingReason) {
@@ -434,7 +437,8 @@ function printStats(view) {
     `  Ratings: ${s.thumbsUp || 0} up / ${s.thumbsDown || 0} down`,
     `  Empirical prior: ${formatPct(c.posteriorMean)} (hit rate: ${formatPct(c.observedHitRate)}, resolved: ${c.resolved || 0})`,
     `  Decisions calls total: ${s.decisionCallsTotal || 0}`,
-    `  Speculation tokens today (approx): ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)} / ${formatTokensApprox(b.tokensCap)} (ideation=${formatTokensApprox(b.ideatorTokensUsed)}, scoring=${formatTokensApprox(b.decisionTokensUsed)}, builds=${formatTokensApprox(b.buildTokensUsed)}, lifetime=${formatTokensApprox(b.lifetimeTokensUsed)})`,
+    `  AGY tokens today (subscription, approx): ${formatTokensApprox(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed)} / ${formatTokensApprox(b.agyTokensCap ?? b.tokensCap)} (ideation=${formatTokensApprox(b.ideatorTokensUsed)}, builds=${formatTokensApprox(b.buildTokensUsed)}, lifetime=${formatTokensApprox(b.lifetimeAgyTokensUsed ?? b.lifetimeTokensUsed)})`,
+    `  Decisions API tokens today (billed, approx): ${formatTokensApprox(b.decisionTokensApproxTotal ?? b.decisionTokensUsed)} / ${formatTokensApprox(b.decisionTokensCap ?? 200000)} (calls=${b.decisionCallsUsed ?? 0}/${b.decisionCallsCap ?? 200}, lifetime=${formatTokensApprox(b.lifetimeDecisionTokensUsed ?? b.decisionTokensUsed)})`,
     `  Outcome tokens today: adopted=${b.tokensAdopted || 0}, wasted=${b.tokensWasted || 0}`,
   ].join('\n');
 }
@@ -535,10 +539,10 @@ function usageText() {
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
     '                                                 Review auto-discarded blocks, explain why, or restore',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
-    '  budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
+    '  budget [--tokens N] [--decision-tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
     '         [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M]',
     '         [--ttl H] [--stale-ttl H] [--discard-ttl H] [--rot-interval M] [--thread-quiet M] [--no-drain]',
-    '                                                 Show or update daily token limit, overflow policy, concurrency, TTLs & timers',
+    '                                                 Show or update AGY & Decisions token limits, overflow policy, concurrency, TTLs & timers',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
@@ -1108,8 +1112,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     // Legacy `--builds` flag is ignored gracefully (daily build count cap replaced by daily token limit).
     if (flags.concurrent !== undefined) patch.maxConcurrentBuilds = flags.concurrent;
     if (flags.decisions !== undefined) patch.dailyDecisionCalls = flags.decisions;
+    if (flags['decision-tokens'] !== undefined) patch.dailyDecisionTokenCap = flags['decision-tokens'];
     if (flags.ideator !== undefined) patch.dailyIdeatorCalls = flags.ideator;
     if (flags.tokens !== undefined) patch.dailyTokenEstimateCap = flags.tokens;
+    else if (flags['agy-tokens'] !== undefined) patch.dailyTokenEstimateCap = flags['agy-tokens'];
     const rawOverflow = flags.overflow !== undefined ? flags.overflow : flags['on-limit'];
     if (rawOverflow !== undefined) patch.tokenLimitOverflow = rawOverflow;
     if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
@@ -1129,7 +1135,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Decisions: ${b.decisionCallsUsed}/${b.decisionCallsCap} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | Tokens: ${formatTokensApprox(b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, scoring ${formatTokensApprox(b.decisionTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Max diff: ${b.maxDiffLines} lines`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | AGY tokens: ${formatTokensApprox(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.agyTokensCap ?? b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Decisions API: ${formatTokensApprox(b.decisionTokensApproxTotal ?? b.decisionTokensUsed)}/${formatTokensApprox(b.decisionTokensCap ?? 200000)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Max diff: ${b.maxDiffLines} lines`,
         );
       }
       return 0;
@@ -1159,7 +1165,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount, droppedCount }, null, 2)
-            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, tokens=${latestBudget.tokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m, maxDiffLines=${latestBudget.maxDiffLines}${extraNote}`,
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, agyTokens=${latestBudget.tokensCap}, decisionTokens=${latestBudget.decisionTokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m, maxDiffLines=${latestBudget.maxDiffLines}${extraNote}`,
         );
       }
       return 0;

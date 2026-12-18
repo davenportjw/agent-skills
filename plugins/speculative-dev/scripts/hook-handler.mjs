@@ -296,7 +296,7 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
     if (!config.harvester?.autoScanOnStop) return false;
   }
   const budget = getBudgetSnapshot(state, config, { now: new Date(nowMs) });
-  if (budget.tokensRemaining <= 0 || budget.decisionCallsRemaining <= 0) {
+  if (budget.decisionBudgetExhausted) {
     return false;
   }
   const cooldownMin = Number(config.harvester?.scanCooldownMinutes ?? 15);
@@ -375,7 +375,7 @@ function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options 
   if (intervalMin <= 0) return false;
   if (!hasPendingValidityAuditItems(state, config)) return false;
   const budget = getBudgetSnapshot(state, config, { now: new Date(nowMs) });
-  if (budget.tokensRemaining <= 0 || budget.ideatorCallsRemaining <= 0) {
+  if (budget.agyTokensRemaining <= 0 || budget.ideatorCallsRemaining <= 0) {
     return false;
   }
   const lastValidityMs = state.lastValidityCheckAt ? Date.parse(state.lastValidityCheckAt) : 0;

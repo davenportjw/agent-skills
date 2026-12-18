@@ -410,11 +410,12 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /id="cap-ideator"/);
     assert.match(html, /id="cap-interval"/);
     assert.match(html, /id="cap-tokens"/);
+    assert.match(html, /id="cap-decision-tokens"/);
     assert.doesNotMatch(html, /id="cap-builds"/);
     assert.match(html, /id="overflow-drop"/);
     assert.match(html, /id="overflow-queue-next-day"/);
     assert.match(html, /aria-describedby="overflow-policy-help"/);
-    assert.match(html, /When token limit is hit/);
+    assert.match(html, /When AGY token limit is hit/);
     assert.match(html, /Queue for tomorrow/);
     assert.match(html, /id="prefs-setup-card"/);
     assert.match(html, /id="taste-panel"/);
@@ -429,7 +430,11 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.match(html, /id="known-repos-datalist"/);
     assert.match(html, /id="stale-section"/);
     assert.match(html, /id="tokens-inline"/);
+    assert.match(html, /id="decision-tokens-inline"/);
     assert.match(html, /id="token-meter"/);
+    assert.match(html, /id="decision-token-meter"/);
+    assert.match(html, /<progress id="token-bar-fill"/);
+    assert.match(html, /<progress id="decision-token-bar-fill"/);
     assert.match(html, /Technical notes & scoring/);
     assert.match(html, /Dismiss all/);
     assert.match(html, /rate-btn/);
@@ -2043,6 +2048,7 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     const beforeEtag = (beforeStateResp.headers.get('etag') || '').replace(/"/g, '');
     const beforeState = await beforeStateResp.json();
     assert.equal(beforeState.budget.inFlightTokensApprox, 0);
+    assert.equal(beforeState.budget.decisionInFlightTokensApprox, 0);
 
     const scanPromise = fetch(`${baseUrl}/api/scan`, {
       method: 'POST',
@@ -2050,26 +2056,38 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       body: '{}',
     }).then((r) => r.json());
 
-    await decisionEnteredPromise;
-    const liveStateResp = await fetch(`${baseUrl}/api/state?etag=${encodeURIComponent(beforeEtag)}`);
-    const liveState = await liveStateResp.json();
-    assert.equal(liveState.unchanged, undefined, 'In-flight token tick must invalidate ETag');
-    assert.equal(liveState.ambient.scanning, true);
-    assert.ok(
-      liveState.budget.inFlightTokensApprox > 0,
-      'In-flight approximate speculation tokens should be > 0 mid-scan',
-    );
-    assert.equal(
-      liveState.budget.tokensApproxTotal,
-      liveState.budget.tokensUsed + liveState.budget.inFlightTokensApprox,
-    );
-
-    releaseSlowDecision();
-    const scanDone = await scanPromise;
+    let scanDone;
+    try {
+      await decisionEnteredPromise;
+      const liveStateResp = await fetch(`${baseUrl}/api/state?etag=${encodeURIComponent(beforeEtag)}`);
+      const liveState = await liveStateResp.json();
+      assert.equal(liveState.unchanged, undefined, 'In-flight token tick must invalidate ETag');
+      assert.equal(liveState.ambient.scanning, true);
+      assert.ok(
+        liveState.budget.decisionInFlightTokensApprox > 0,
+        'In-flight approximate Decisions API tokens should be > 0 mid-scan',
+      );
+      assert.equal(
+        liveState.budget.decisionTokensApproxTotal,
+        liveState.budget.decisionTokensUsed + liveState.budget.decisionInFlightTokensApprox,
+      );
+      assert.equal(
+        liveState.budget.agyInFlightTokensApprox,
+        0,
+        'Scoring-only scan should keep AGY in-flight tokens at 0',
+      );
+    } finally {
+      releaseSlowDecision();
+    }
+    scanDone = await scanPromise;
     assert.equal(scanDone.ok, true);
     assert.equal(scanDone.view.budget.inFlightTokensApprox, 0);
+    assert.equal(scanDone.view.budget.decisionInFlightTokensApprox, 0);
     assert.equal(scanDone.view.budget.decisionTokensUsed, 240);
-    assert.equal(scanDone.view.budget.tokensUsed, 240);
+    assert.equal(scanDone.view.budget.agyTokensUsed, 0);
+    assert.equal(scanDone.view.budget.tokensUsed, 0);
+    assert.equal(scanDone.view.budget.lifetimeDecisionTokensUsed, 240);
+    assert.equal(scanDone.view.budget.lifetimeAgyTokensUsed, 0);
     assert.equal(scanDone.view.budget.lifetimeTokensUsed, 240);
     assert.ok(
       scanDone.view.sessionsTracked >= 1,
@@ -2111,7 +2129,8 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
       0,
     );
     assert.match(statusTxt, /Stale ideas to review:/);
-    assert.match(statusTxt, /~240\/~400k/);
+    assert.match(statusTxt, /AGY tokens ~0\/~400k/);
+    assert.match(statusTxt, /Decisions API ~240\/~200k/);
     assert.match(statusTxt, /scan interval 15m/);
 
     let restoreOut = '';
@@ -4177,8 +4196,8 @@ test('Hooks skip spawns when daily budget is exhausted, enforce global active co
     const t0 = new Date('2026-12-15T15:00:00.000Z');
     const st = readState(paths.statePath, t0);
     st.dailyUsage.tokensUsed = 400_000;
-    st.dailyUsage.ideatorTokensUsed = 340_000;
-    st.dailyUsage.decisionTokensUsed = 60_000;
+    st.dailyUsage.ideatorTokensUsed = 400_000;
+    st.dailyUsage.decisionTokensUsed = 200_000;
     st.lastScanAt = new Date(t0.getTime() - 30 * 60_000).toISOString();
     st.lastValidityCheckAt = new Date(t0.getTime() - 30 * 60_000).toISOString();
     st.proposals.push(
@@ -4263,6 +4282,8 @@ test('Hooks skip spawns when daily budget is exhausted, enforce global active co
     // 3. Fresh budget: BOTH active (PreInvocation) and stop hooks in repoB obey global lastScanAt from repoA
     const st2 = readState(paths.statePath, t0);
     st2.dailyUsage.tokensUsed = 0;
+    st2.dailyUsage.ideatorTokensUsed = 0;
+    st2.dailyUsage.decisionTokensUsed = 0;
     st2.lastScanAt = new Date(t0.getTime() - 2 * 60_000).toISOString();
     st2.lastScanByWorkspace = { [repoA]: new Date(t0.getTime() - 2 * 60_000).toISOString() };
     writeState(st2, paths.statePath);

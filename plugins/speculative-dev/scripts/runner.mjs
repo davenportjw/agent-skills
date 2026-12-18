@@ -2556,14 +2556,20 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
   // Legacy `dailySpeculativeBuilds` is intentionally ignored (retired in favor of unified daily token limit).
   const numericFields = [
     ['dailyDecisionCalls', 0, 5000],
+    ['dailyDecisionTokenCap', 0, 50_000_000],
     ['dailyIdeatorCalls', 0, 500],
     ['maxConcurrentBuilds', 1, 16],
     ['dailyTokenEstimateCap', 0, 50_000_000],
     ['maxDiffLines', 10, 5000],
   ];
+  const parseStrictNumeric = (raw) => {
+    if (typeof raw === 'number') return raw;
+    if (typeof raw === 'string' && raw.trim() !== '') return Number(raw);
+    return NaN;
+  };
   for (const [key, min, max] of numericFields) {
-    if (patch[key] !== undefined && patch[key] !== null && patch[key] !== '') {
-      const n = Number(patch[key]);
+    if (patch[key] !== undefined) {
+      const n = parseStrictNumeric(patch[key]);
       if (!Number.isFinite(n) || n < min || n > max) {
         throw new Error(`Invalid budget value for ${key}: ${patch[key]} (expected ${min}..${max})`);
       }
@@ -2588,12 +2594,8 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
   }
 
   const harvesterPatch = {};
-  if (
-    patch.scanCooldownMinutes !== undefined &&
-    patch.scanCooldownMinutes !== null &&
-    patch.scanCooldownMinutes !== ''
-  ) {
-    const mins = Number(patch.scanCooldownMinutes);
+  if (patch.scanCooldownMinutes !== undefined) {
+    const mins = parseStrictNumeric(patch.scanCooldownMinutes);
     if (!Number.isFinite(mins) || mins < 0 || mins > 180) {
       throw new Error(
         `Invalid scan interval for scanCooldownMinutes: ${patch.scanCooldownMinutes} (expected 0..180 minutes)`,
@@ -2601,12 +2603,8 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     }
     harvesterPatch.scanCooldownMinutes = Math.round(mins);
   }
-  if (
-    patch.threadQuietMinutes !== undefined &&
-    patch.threadQuietMinutes !== null &&
-    patch.threadQuietMinutes !== ''
-  ) {
-    const mins = Number(patch.threadQuietMinutes);
+  if (patch.threadQuietMinutes !== undefined) {
+    const mins = parseStrictNumeric(patch.threadQuietMinutes);
     if (!Number.isFinite(mins) || mins < 0 || mins > 120) {
       throw new Error(
         `Invalid quiet window for threadQuietMinutes: ${patch.threadQuietMinutes} (expected 0..120 minutes)`,
@@ -2614,12 +2612,8 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     }
     harvesterPatch.threadQuietMinutes = Math.round(mins);
   }
-  if (
-    patch.validityCheckMinutes !== undefined &&
-    patch.validityCheckMinutes !== null &&
-    patch.validityCheckMinutes !== ''
-  ) {
-    const mins = Number(patch.validityCheckMinutes);
+  if (patch.validityCheckMinutes !== undefined) {
+    const mins = parseStrictNumeric(patch.validityCheckMinutes);
     if (!Number.isFinite(mins) || mins < 0 || mins > 180) {
       throw new Error(
         `Invalid validity check interval for validityCheckMinutes: ${patch.validityCheckMinutes} (expected 0..180 minutes)`,
@@ -2635,33 +2629,29 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     }
     harvesterPatch.validityCheckEnabled = patch.validityCheckEnabled;
   }
-  if (patch.proposalTtlHours !== undefined && patch.proposalTtlHours !== null && patch.proposalTtlHours !== '') {
-    const hrs = Number(patch.proposalTtlHours);
+  if (patch.proposalTtlHours !== undefined) {
+    const hrs = parseStrictNumeric(patch.proposalTtlHours);
     if (!Number.isFinite(hrs) || hrs < 0 || hrs > 720) {
       throw new Error(`Invalid proposalTtlHours: ${patch.proposalTtlHours} (expected 0..720 hours)`);
     }
     harvesterPatch.proposalTtlHours = Math.round(hrs);
   }
-  if (patch.staleTtlHours !== undefined && patch.staleTtlHours !== null && patch.staleTtlHours !== '') {
-    const hrs = Number(patch.staleTtlHours);
+  if (patch.staleTtlHours !== undefined) {
+    const hrs = parseStrictNumeric(patch.staleTtlHours);
     if (!Number.isFinite(hrs) || hrs < 0 || hrs > 168) {
       throw new Error(`Invalid staleTtlHours: ${patch.staleTtlHours} (expected 0..168 hours)`);
     }
     harvesterPatch.staleTtlHours = Math.round(hrs);
   }
-  if (
-    patch.discardBlockTtlHours !== undefined &&
-    patch.discardBlockTtlHours !== null &&
-    patch.discardBlockTtlHours !== ''
-  ) {
-    const hrs = Number(patch.discardBlockTtlHours);
+  if (patch.discardBlockTtlHours !== undefined) {
+    const hrs = parseStrictNumeric(patch.discardBlockTtlHours);
     if (!Number.isFinite(hrs) || hrs < 0 || hrs > 720) {
       throw new Error(`Invalid discardBlockTtlHours: ${patch.discardBlockTtlHours} (expected 0..720 hours)`);
     }
     harvesterPatch.discardBlockTtlHours = Math.round(hrs);
   }
-  if (patch.rotSweepMinutes !== undefined && patch.rotSweepMinutes !== null && patch.rotSweepMinutes !== '') {
-    const mins = Number(patch.rotSweepMinutes);
+  if (patch.rotSweepMinutes !== undefined) {
+    const mins = parseStrictNumeric(patch.rotSweepMinutes);
     if (!Number.isFinite(mins) || mins < 0 || mins > 180) {
       throw new Error(`Invalid rotSweepMinutes: ${patch.rotSweepMinutes} (expected 0..180 minutes)`);
     }
@@ -2808,11 +2798,11 @@ export async function refreshTasteMemory(options = {}) {
       error: 'Daily ideation call cap reached; raise Ideation calls under Budget & calibration to refresh memory.',
     };
   }
-  if (budget.tokensRemaining <= 0) {
+  if (budget.agyTokensRemaining <= 0) {
     return {
       ok: false,
       code: 'BUDGET_EXHAUSTED',
-      error: 'Daily token cap reached; raise Token cap under Budget & calibration to refresh memory.',
+      error: 'Daily AGY token limit reached; raise AGY token limit under Budget & calibration to refresh memory.',
     };
   }
   const mem = normalizeTasteMemory(initialState.tasteMemory, 0);
@@ -2893,6 +2883,7 @@ export async function refreshTasteMemory(options = {}) {
     stats: {
       ...applied.state.stats,
       ideatorCallsTotal: Number(applied.state.stats.ideatorCallsTotal || 0) + 1,
+      lifetimeAgyTokensUsed: Number(applied.state.stats.lifetimeAgyTokensUsed || 0) + distillTokens,
       lifetimeTokensUsed: Number(applied.state.stats.lifetimeTokensUsed || 0) + distillTokens,
     },
   };
@@ -3132,11 +3123,11 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
       error: 'Daily ideation call cap reached; raise Ideation calls under Budget & calibration to sync docs.',
     };
   }
-  if (needsLlm && budget.tokensRemaining <= 0) {
+  if (needsLlm && budget.agyTokensRemaining <= 0) {
     return {
       ok: false,
       code: 'BUDGET_EXHAUSTED',
-      error: 'Daily token cap reached; raise Token cap under Budget & calibration to sync docs.',
+      error: 'Daily AGY token limit reached; raise AGY token limit under Budget & calibration to sync docs.',
     };
   }
 
@@ -3233,6 +3224,7 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
         stats: {
           ...applied.state.stats,
           ideatorCallsTotal: Number(applied.state.stats.ideatorCallsTotal || 0) + 1,
+          lifetimeAgyTokensUsed: Number(applied.state.stats.lifetimeAgyTokensUsed || 0) + tokens,
           lifetimeTokensUsed: Number(applied.state.stats.lifetimeTokensUsed || 0) + tokens,
         },
       }
@@ -3752,6 +3744,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       },
       stats: {
         ...state.stats,
+        lifetimeAgyTokensUsed: Number(state.stats?.lifetimeAgyTokensUsed || 0) + approxBuildPromptTokens,
         lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + approxBuildPromptTokens,
       },
     };
@@ -4487,6 +4480,7 @@ export function syncBuildTranscriptTokens(state, proposalId, options = {}) {
           },
           stats: {
             ...state.stats,
+            lifetimeAgyTokensUsed: Number(state.stats?.lifetimeAgyTokensUsed || 0) + delta,
             lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + delta,
           },
         }
@@ -6149,14 +6143,15 @@ export async function runSpeculativeScan(options = {}) {
   let historySummary = buildFeedbackSummary(state, config);
   const initialBudget = getBudgetSnapshot(state, config, { now });
   let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
+  let decisionTokensRemaining = initialBudget.decisionTokensRemaining;
   let ideatorCallsRemaining = initialBudget.ideatorCallsRemaining;
-  let tokensRemaining = initialBudget.tokensRemaining;
+  let tokensRemaining = initialBudget.agyTokensRemaining;
   const tokenLimitOverflow = initialBudget.tokenLimitOverflow;
 
   let deltaIdeatorCalls = 0;
   let deltaIdeatorTokens = 0;
   let deltaDecisionTokens = 0;
-  let deltaTokensUsed = 0;
+  let deltaAgyTokens = 0;
   let ideatorCount = 0;
   let reducerStaleReviews = [];
   let autoDistilledRules = null;
@@ -6226,7 +6221,13 @@ export async function runSpeculativeScan(options = {}) {
         agyExecImpl: options.agyExecImpl,
         existsSyncImpl: options.existsSyncImpl,
         maxNewRules: Math.max(1, maxMemoryRules - pinnedRules.length),
-        onProgress: reportProgress,
+        onProgress: (evt) =>
+          reportProgress({
+            ...evt,
+            approxAgyTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
+            approxDecisionTokens: deltaDecisionTokens,
+            approxTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
+          }),
       },
     );
     if (
@@ -6239,9 +6240,14 @@ export async function runSpeculativeScan(options = {}) {
       const dTok =
         Number(distillRes.usage?.inputTokens || 0) + Number(distillRes.usage?.outputTokens || 0);
       deltaIdeatorTokens += dTok;
-      deltaTokensUsed += dTok;
+      deltaAgyTokens += dTok;
       tokensRemaining = Math.max(0, tokensRemaining - dTok);
-      reportProgress({ phase: 'distilled', approxTokens: deltaTokensUsed });
+      reportProgress({
+        phase: 'distilled',
+        approxAgyTokens: deltaAgyTokens,
+        approxDecisionTokens: deltaDecisionTokens,
+        approxTokens: deltaAgyTokens,
+      });
     }
     if (distillRes.ok) {
       autoDistilledRules = distillRes.rules;
@@ -6453,7 +6459,9 @@ export async function runSpeculativeScan(options = {}) {
           onProgress: (evt) =>
             reportProgress({
               ...evt,
-              approxTokens: deltaTokensUsed + Number(evt?.approxTokens || 0),
+              approxAgyTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
+              approxDecisionTokens: deltaDecisionTokens,
+              approxTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
             }),
         });
         nextIdeatorStatus = ideaRes.status || (ideaRes.ok ? 'ok' : 'error');
@@ -6468,10 +6476,15 @@ export async function runSpeculativeScan(options = {}) {
           const ideaTokens =
             Number(ideaRes.usage?.inputTokens || 0) + Number(ideaRes.usage?.outputTokens || 0);
           deltaIdeatorTokens += ideaTokens;
-          deltaTokensUsed += ideaTokens;
+          deltaAgyTokens += ideaTokens;
           tokensRemaining = Math.max(0, tokensRemaining - ideaTokens);
           nextIdeatorAt = now.toISOString();
-          reportProgress({ phase: 'ideated', approxTokens: deltaTokensUsed });
+          reportProgress({
+            phase: 'ideated',
+            approxAgyTokens: deltaAgyTokens,
+            approxDecisionTokens: deltaDecisionTokens,
+            approxTokens: deltaAgyTokens,
+          });
         }
         if (ideaRes.ok && ideaRes.status === 'ok') {
           creativeCandidates = ideaRes.ideas || [];
@@ -6622,7 +6635,9 @@ export async function runSpeculativeScan(options = {}) {
               onProgress: (evt) =>
                 reportProgress({
                   ...evt,
-                  approxTokens: deltaTokensUsed + Number(evt?.approxTokens || 0),
+                  approxAgyTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
+                  approxDecisionTokens: deltaDecisionTokens,
+                  approxTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
                 }),
             },
           );
@@ -6638,9 +6653,14 @@ export async function runSpeculativeScan(options = {}) {
             const bTok =
               Number(extractRes.usage?.inputTokens || 0) + Number(extractRes.usage?.outputTokens || 0);
             deltaIdeatorTokens += bTok;
-            deltaTokensUsed += bTok;
+            deltaAgyTokens += bTok;
             tokensRemaining = Math.max(0, tokensRemaining - bTok);
-            reportProgress({ phase: 'synced_backlog', approxTokens: deltaTokensUsed });
+            reportProgress({
+              phase: 'synced_backlog',
+              approxAgyTokens: deltaAgyTokens,
+              approxDecisionTokens: deltaDecisionTokens,
+              approxTokens: deltaAgyTokens,
+            });
           }
           if (extractRes.ok) {
             const isPartial = extractRes.model === 'manifest_fallback';
@@ -6732,10 +6752,10 @@ export async function runSpeculativeScan(options = {}) {
       }
     }
 
-    // Backfill existing unscored `proposed` items once budget is available so proposals
+    // Backfill existing unscored `proposed` items once Decisions API budget is available so proposals
     // previously held due to a daily cap or auth error self-heal automatically.
     // Never backfill items that already have a valid decision or permanent api_error.
-    if (decisionCallsRemaining > 0 && tokensRemaining > 0) {
+    if (decisionCallsRemaining > 0 && decisionTokensRemaining > 0) {
       const unscoredExisting = state.proposals.filter(
         (p) =>
           p.status === 'proposed' &&
@@ -6834,14 +6854,14 @@ export async function runSpeculativeScan(options = {}) {
       decision = existing.decision;
       decisionStatus = 'scored';
       reusedScoreCount += 1;
-    } else if (tokensRemaining <= 0) {
+    } else if (decisionTokensRemaining <= 0) {
       if (existing && existing.decision && existing.decisionStatus === 'scored') {
         decision = existing.decision;
         decisionStatus = 'scored';
         reusedScoreCount += 1;
       } else {
         decisionStatus = 'budget_exhausted';
-        decisionError = `Daily token limit reached (${initialBudget.tokensUsed + deltaTokensUsed}/${initialBudget.tokensCap}); new candidate held as unscored proposal until tomorrow's reset.`;
+        decisionError = `Daily Decisions API token cap reached (${initialBudget.decisionTokensUsed + deltaDecisionTokens}/${initialBudget.decisionTokensCap}); new candidate held as unscored proposal. Raise Decision token limit under Budget & calibration to score more today.`;
         if (!firstError) firstError = decisionError;
       }
     } else if (decisionCallsRemaining <= 0) {
@@ -6857,7 +6877,12 @@ export async function runSpeculativeScan(options = {}) {
     } else {
       const estDecisionTokens =
         estimateTokensFromText(`${candidate.title}\n${candidate.impactSummary || ''}\n${candidate.evidence || ''}`) + 220;
-      reportProgress({ phase: 'scoring', approxTokens: deltaTokensUsed + estDecisionTokens });
+      reportProgress({
+        phase: 'scoring',
+        approxAgyTokens: deltaAgyTokens,
+        approxDecisionTokens: deltaDecisionTokens + estDecisionTokens,
+        approxTokens: deltaAgyTokens,
+      });
       const res = await scoreCandidateWithDecisions(candidate, {
         config: config.decisions,
         historySummary,
@@ -6876,9 +6901,13 @@ export async function runSpeculativeScan(options = {}) {
           Number(decision.usage?.inputTokens || 0) + Number(decision.usage?.outputTokens || 0);
         const callTokens = reportedTokens > 0 ? reportedTokens : estDecisionTokens;
         deltaDecisionTokens += callTokens;
-        deltaTokensUsed += callTokens;
-        tokensRemaining = Math.max(0, tokensRemaining - callTokens);
-        reportProgress({ phase: 'scored', approxTokens: deltaTokensUsed });
+        decisionTokensRemaining = Math.max(0, decisionTokensRemaining - callTokens);
+        reportProgress({
+          phase: 'scored',
+          approxAgyTokens: deltaAgyTokens,
+          approxDecisionTokens: deltaDecisionTokens,
+          approxTokens: deltaAgyTokens,
+        });
       } else {
         decision = null;
         decisionStatus = res.status || 'error';
@@ -6972,13 +7001,17 @@ export async function runSpeculativeScan(options = {}) {
       ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
       ideatorTokensUsed: Number(latest.state.dailyUsage.ideatorTokensUsed || 0) + deltaIdeatorTokens,
       decisionTokensUsed: Number(latest.state.dailyUsage.decisionTokensUsed || 0) + deltaDecisionTokens,
-      tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaTokensUsed,
+      tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaAgyTokens,
     },
     stats: {
       ...latest.state.stats,
       decisionCallsTotal: Number(latest.state.stats.decisionCallsTotal || 0) + deltaDecisionCalls,
       ideatorCallsTotal: Number(latest.state.stats.ideatorCallsTotal || 0) + deltaIdeatorCalls,
-      lifetimeTokensUsed: Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaTokensUsed,
+      lifetimeAgyTokensUsed: Number(latest.state.stats.lifetimeAgyTokensUsed || 0) + deltaAgyTokens,
+      lifetimeDecisionTokensUsed:
+        Number(latest.state.stats.lifetimeDecisionTokensUsed || 0) + deltaDecisionTokens,
+      lifetimeTokensUsed:
+        Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaAgyTokens + deltaDecisionTokens,
     },
     lastIdeatorAt: nextIdeatorAt,
     lastIdeatorContextHash: nextIdeatorContextHash,
@@ -7916,9 +7949,11 @@ async function runValidityCheckInner(options = {}) {
             thinkingLevel: options.thinkingLevel ?? 'low',
             now,
             onProgress: ({ approxTokens } = {}) => {
+              const approxAgy = deltaTokensUsed + Number(approxTokens || 0);
               reportProgress({
                 phase: 'validity_check',
-                approxTokens: deltaTokensUsed + Number(approxTokens || 0),
+                approxAgyTokens: approxAgy,
+                approxTokens: approxAgy,
               });
             },
           },
@@ -7935,7 +7970,11 @@ async function runValidityCheckInner(options = {}) {
           deltaIdeatorTokens += tok;
           deltaTokensUsed += tok;
           tokensRemaining = Math.max(0, tokensRemaining - tok);
-          reportProgress({ phase: 'validity_checked', approxTokens: deltaTokensUsed });
+          reportProgress({
+            phase: 'validity_checked',
+            approxAgyTokens: deltaTokensUsed,
+            approxTokens: deltaTokensUsed,
+          });
         }
         if (!res.ok) {
           llmHadError = true;
@@ -7977,6 +8016,7 @@ async function runValidityCheckInner(options = {}) {
       stats: {
         ...latest.state.stats,
         ideatorCallsTotal: Number(latest.state.stats.ideatorCallsTotal || 0) + deltaIdeatorCalls,
+        lifetimeAgyTokensUsed: Number(latest.state.stats.lifetimeAgyTokensUsed || 0) + deltaTokensUsed,
         lifetimeTokensUsed: Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaTokensUsed,
       },
       lastValidityCheckAt: nowIso,
