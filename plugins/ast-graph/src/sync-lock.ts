@@ -35,6 +35,19 @@ export function syncLockPath(dbPath: string): string {
   return path.join(path.dirname(dbPath), 'sync.lock');
 }
 
+/**
+ * Machine-wide (per-user) lock file used by detached background hook syncs so only one repository
+ * or worktree indexes in the background at a time. Override via `AST_GRAPH_GLOBAL_SYNC_LOCK_PATH`
+ * (or implicitly alongside `AST_GRAPH_REGISTRY_PATH` for isolated test runs).
+ */
+export function globalSyncLockPath(): string {
+  const override = process.env.AST_GRAPH_GLOBAL_SYNC_LOCK_PATH?.trim();
+  if (override) return path.resolve(override);
+  const regOverride = process.env.AST_GRAPH_REGISTRY_PATH?.trim();
+  if (regOverride) return path.join(path.dirname(path.resolve(regOverride)), 'ast-graph-global-sync.lock');
+  return path.join(os.homedir(), '.gemini', 'config', 'ast-graph-global-sync.lock');
+}
+
 function parseLock(raw: string): SyncLockInfo | null {
   try {
     const parsed = JSON.parse(raw) as Partial<SyncLockInfo>;
@@ -103,14 +116,13 @@ export function activeLockOwner(
 }
 
 /**
- * Try to acquire the lock without waiting. Returns null when another live process holds it.
- * Re-entrant within one process (nested syncs share the outer handle).
+ * Try to acquire a specific lock file without waiting. Returns null when another live process
+ * holds it. Re-entrant within one process (nested syncs share the outer handle).
  */
-export function tryAcquireSyncLock(
-  dbPath: string,
+export function tryAcquireLockFile(
+  lockPath: string,
   options: { hungAfterMs?: number } = {},
 ): SyncLockHandle | null {
-  const lockPath = syncLockPath(dbPath);
   const hungAfterMs = options.hungAfterMs ?? DEFAULT_HUNG_AFTER_MS;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
@@ -181,4 +193,15 @@ export function tryAcquireSyncLock(
       }
     },
   };
+}
+
+/**
+ * Try to acquire the per-repository lock without waiting. Returns null when another live process
+ * holds it. Re-entrant within one process (nested syncs share the outer handle).
+ */
+export function tryAcquireSyncLock(
+  dbPath: string,
+  options: { hungAfterMs?: number } = {},
+): SyncLockHandle | null {
+  return tryAcquireLockFile(syncLockPath(dbPath), options);
 }

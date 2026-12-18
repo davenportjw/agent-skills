@@ -12,7 +12,14 @@ import {
 } from './assessor.js';
 import { isWorkspaceFilesystemClean } from './candidate-files.js';
 import { AstGraphDatabase } from './db.js';
-import { activeLockOwner, syncLockPath, type SyncLockInfo } from './sync-lock.js';
+import {
+  activeLockOwner,
+  globalSyncLockPath,
+  syncLockPath,
+  tryAcquireLockFile,
+  type SyncLockHandle,
+  type SyncLockInfo,
+} from './sync-lock.js';
 import { execFile } from 'node:child_process';
 import {
   attachIntentGuardrailsToBlast,
@@ -1294,6 +1301,62 @@ export async function executeCliCommand(
     }
   }
 
+  if (command === 'sync') {
+    const isBackground =
+      rawArgs.includes('--background') || process.env.AST_GRAPH_BACKGROUND_SYNC === '1';
+    const globalLockPath = globalSyncLockPath();
+    let globalLock: SyncLockHandle | null = null;
+    if (isBackground) {
+      globalLock = tryAcquireLockFile(globalLockPath);
+      if (!globalLock) {
+        const owner = activeLockOwner(globalLockPath);
+        const data = {
+          sync: {
+            mode: 'skipped',
+            reason: 'global_sync_busy',
+            lockedBy: owner ? { pid: owner.pid, startedAt: owner.startedAt } : undefined,
+          },
+        };
+        return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+      }
+    }
+    try {
+      return await withSqliteBusyRetry(async () => {
+        const syncDb = new AstGraphDatabase(dbPath);
+        try {
+          const { AstGraphIndexer } = await import('./indexer.js');
+          const indexer = new AstGraphIndexer(workspaceRoot, syncDb);
+          const force = rawArgs.includes('--force') || rawArgs.includes('--full');
+          const exportSnapshots = rawArgs.includes('--export') && !rawArgs.includes('--no-export');
+          const onHeartbeat = globalLock ? () => globalLock.heartbeat() : undefined;
+          try {
+            const syncResult =
+              !force && !exportSnapshots
+                ? indexer.lazySyncIfDirty({ onHeartbeat })
+                : indexer.syncWorkspace({
+                    full: force,
+                    exportSnapshots,
+                    onHeartbeat,
+                  });
+            const counts = syncDb.getCounts();
+            const data = { sync: syncResult, counts };
+            return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+          } catch (err) {
+            if (isBackground && String((err as Error)?.message ?? err).includes('INDEX_BUILDING')) {
+              const data = { sync: { mode: 'skipped', reason: 'index_building' } };
+              return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+            }
+            throw err;
+          }
+        } finally {
+          syncDb.close();
+        }
+      });
+    } finally {
+      globalLock?.release();
+    }
+  }
+
   // Fallback to direct SQLite WAL mode access (with bounded jittered retry on SQLITE_BUSY)
   return withSqliteBusyRetry(async () => {
     const db = new AstGraphDatabase(dbPath);
@@ -1306,18 +1369,6 @@ export async function executeCliCommand(
       }
       return loadedIndexer;
     };
-
-    if (command === 'sync') {
-      const indexer = await getIndexer();
-      const force = rawArgs.includes('--force') || rawArgs.includes('--full');
-      const syncResult = indexer.syncWorkspace({
-        full: force,
-        exportSnapshots: rawArgs.includes('--export') && !rawArgs.includes('--no-export'),
-      });
-      const counts = db.getCounts();
-      const data = { sync: syncResult, counts };
-      return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
-    }
 
     // Ensure graph is initialized and lazily up to date before querying (scoped for single-file outline).
     // Uses zero-TypeScript fast check when index is clean; dynamically loads AstGraphIndexer only when dirty.

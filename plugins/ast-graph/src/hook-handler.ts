@@ -10,11 +10,18 @@ import {
   findEnclosingRepoRoot,
   isUnindexableSystemDir,
   pruneGlobalRegistry,
+  resolveGitHeadSignature,
   unregisterWorkspaceFromGlobalRegistry,
 } from './assessor.js';
+import {
+  isIndexableCandidatePath,
+  isLikelyMinifiedAssetFile,
+  isWorkspaceFilesystemClean,
+} from './candidate-files.js';
 import { AstGraphDatabase } from './db.js';
 import type { AstGraphIndexer } from './indexer.js';
-import { activeLockOwner, syncLockPath } from './sync-lock.js';
+import { isPathInExcludedSubtree } from './repo-boundary.js';
+import { activeLockOwner, globalSyncLockPath, syncLockPath } from './sync-lock.js';
 
 export type HookHarnessFormat = 'antigravity' | 'claude-code' | 'unknown';
 
@@ -367,16 +374,57 @@ function resolveCliEntrypoint(): string | null {
   return null;
 }
 
-/** Start a detached cold build unless another process already owns the repo's sync lock. */
+export const DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB = 1024;
+const MIN_BACKGROUND_MAX_OLD_SPACE_MB = 256;
+const MAX_BACKGROUND_MAX_OLD_SPACE_MB = 8192;
+
+function canonicalizeMaybeMissingPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent === resolved) return resolved;
+    return path.join(canonicalizeMaybeMissingPath(parent), path.basename(resolved));
+  }
+}
+
+/** Resolves the V8 heap cap (MB) for detached background sync workers from `AST_GRAPH_MAX_OLD_SPACE_MB`. */
+export function resolveBackgroundMaxOldSpaceMb(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.AST_GRAPH_MAX_OLD_SPACE_MB?.trim();
+  if (!raw) return DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB;
+  return Math.min(MAX_BACKGROUND_MAX_OLD_SPACE_MB, Math.max(MIN_BACKGROUND_MAX_OLD_SPACE_MB, parsed));
+}
+
+/**
+ * Start a detached background sync unless another process already owns either this repo's sync
+ * lock or the machine-wide background sync lock. Caps V8 heap size so background indexing cannot
+ * starve host memory on multi-worktree sessions.
+ */
 function spawnBackgroundBuild(wsRoot: string, dbPath: string): boolean {
-  if (isUnindexableSystemDir(wsRoot)) return false;
-  if (activeLockOwner(syncLockPath(dbPath))) return true; // someone is already building it
+  if (dbPath === ':memory:' || isUnindexableSystemDir(wsRoot)) return false;
+  if (activeLockOwner(syncLockPath(dbPath))) return true; // someone is already building this repo
+  if (activeLockOwner(globalSyncLockPath())) return false; // serialize background syncs across repos
   const cli = resolveCliEntrypoint();
   if (!cli) return false;
   try {
+    const maxOldSpaceMb = resolveBackgroundMaxOldSpaceMb();
     const child = spawn(
       process.execPath,
-      ['--no-warnings', cli, 'sync', '--no-export', '--workspace', wsRoot, '--db', dbPath],
+      [
+        '--no-warnings',
+        `--max-old-space-size=${maxOldSpaceMb}`,
+        cli,
+        'sync',
+        '--background',
+        '--no-export',
+        '--workspace',
+        wsRoot,
+        '--db',
+        dbPath,
+      ],
       { cwd: wsRoot, detached: true, stdio: 'ignore' },
     );
     child.unref();
@@ -387,26 +435,80 @@ function spawnBackgroundBuild(wsRoot: string, dbPath: string): boolean {
 }
 
 /**
- * Run one repo sync from a hook. Hooks must never fail or stall the harness: a cold index is built
- * in the background (when requested), and lock contention / INDEX_BUILDING are treated as no-ops
- * because the lock owner is already bringing the index up to date.
+ * Run one repo sync from a hook. When `coldBuild === 'background'` (the hook CLI entrypoint),
+ * never imports `indexer.js`/`typescript` or blocks on `syncWorkspace`/`VACUUM`: it performs a
+ * pure-Node freshness check and, if dirty or cold, dispatches a single heap-capped detached sync.
  */
 async function runHookSync(
   wsRoot: string,
   dbPath: string,
   coldBuild: 'inline' | 'background',
   work: (indexer: AstGraphIndexer, db: AstGraphDatabase) => number,
+  targetFilePath?: string,
 ): Promise<number> {
+  if (coldBuild === 'background') {
+    if (activeLockOwner(syncLockPath(dbPath))) return 0;
+    if (dbPath !== ':memory:' && !fs.existsSync(dbPath)) {
+      spawnBackgroundBuild(wsRoot, dbPath);
+      return 0;
+    }
+    const db = new AstGraphDatabase(dbPath);
+    let needsSync = false;
+    try {
+      const tracked = db.getTrackedFilesMap();
+      if (tracked.size === 0 || db.schemaRebuilt !== null) {
+        needsSync = true;
+      } else if (targetFilePath) {
+        const canonicalTarget = canonicalizeMaybeMissingPath(targetFilePath);
+        const rel = path.relative(wsRoot, canonicalTarget).split(path.sep).join('/');
+        if (
+          rel &&
+          !rel.startsWith('..') &&
+          !isPathInExcludedSubtree(canonicalTarget, wsRoot) &&
+          isIndexableCandidatePath(rel) &&
+          !isLikelyMinifiedAssetFile(canonicalTarget)
+        ) {
+          const prev = tracked.get(rel);
+          const currentHead = resolveGitHeadSignature(wsRoot);
+          const storedHead = db.getMeta('last_git_head');
+          if (!prev || (currentHead && currentHead !== storedHead)) {
+            needsSync = true;
+          } else {
+            try {
+              const stat = fs.statSync(canonicalTarget);
+              needsSync = Math.abs(stat.mtimeMs - prev.mtimeMs) > 1;
+            } catch {
+              needsSync = true; // file deleted or moved
+            }
+          }
+        }
+      } else {
+        const currentHead = resolveGitHeadSignature(wsRoot);
+        const storedHead = db.getMeta('last_git_head');
+        needsSync =
+          Boolean(currentHead && currentHead !== storedHead) ||
+          !isWorkspaceFilesystemClean(wsRoot, tracked);
+      }
+    } catch {
+      return 0;
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // already closed
+      }
+    }
+    if (needsSync) {
+      spawnBackgroundBuild(wsRoot, dbPath);
+    }
+    return 0;
+  }
+
   assessWorkspace(wsRoot);
   const db = new AstGraphDatabase(dbPath);
   try {
     const { AstGraphIndexer } = await import('./indexer.js');
     const indexer = new AstGraphIndexer(wsRoot, db);
-    if (coldBuild === 'background' && db.getCounts().files === 0) {
-      db.close();
-      spawnBackgroundBuild(wsRoot, dbPath);
-      return 0;
-    }
     return work(indexer, db);
   } catch (err) {
     const msg = String((err as Error)?.message ?? err);
@@ -631,12 +733,13 @@ export async function handleHookInvocation(
   } else {
     // post-tool-use / PostToolUse
     if (parsed.filePath) {
-      const absTarget = path.isAbsolute(parsed.filePath)
+      const rawAbsTarget = path.isAbsolute(parsed.filePath)
         ? parsed.filePath
         : path.resolve(
             parsed.workspacePaths[0] ?? fallbackRoot,
             parsed.filePath,
           );
+      const absTarget = canonicalizeMaybeMissingPath(rawAbsTarget);
       const wsRoot = options?.workspaceRoot
         ? canonicalizeWorkspaceRoot(options.workspaceRoot)
         : findEnclosingRepoRoot(absTarget) ?? fallbackRoot;
@@ -659,13 +762,19 @@ export async function handleHookInvocation(
         if (daemonHandled) {
           filesUpdated = 1;
         } else {
-          filesUpdated = await runHookSync(wsRoot, dbPath, coldBuild, (indexer, db) => {
-            if (db.getCounts().files === 0) {
-              indexer.syncWorkspace({ full: true });
-            }
-            const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
-            return delta.filesUpdated + delta.filesDeleted;
-          });
+          filesUpdated = await runHookSync(
+            wsRoot,
+            dbPath,
+            coldBuild,
+            (indexer, db) => {
+              if (db.getCounts().files === 0) {
+                indexer.syncWorkspace({ full: true });
+              }
+              const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
+              return delta.filesUpdated + delta.filesDeleted;
+            },
+            absTarget,
+          );
         }
       }
     } else if (parsed.commandLine !== undefined) {
@@ -696,7 +805,6 @@ export async function handleHookInvocation(
           const dbPath =
             options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
           if (coldBuild === 'background') {
-            assessWorkspace(wsRoot);
             spawnBackgroundBuild(wsRoot, dbPath);
           } else {
             filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
@@ -765,6 +873,8 @@ async function readStdin(timeoutMs = 250): Promise<string> {
     const chunks: Buffer[] = [];
     const timer = setTimeout(() => {
       process.stdin.removeAllListeners();
+      process.stdin.pause();
+      (process.stdin as NodeJS.ReadStream & { unref?: () => void }).unref?.();
       resolve(Buffer.concat(chunks).toString('utf8'));
     }, timeoutMs);
 

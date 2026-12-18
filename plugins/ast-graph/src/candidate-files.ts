@@ -51,7 +51,87 @@ const INDEXABLE_EXTS = new Set([
   '.gd', '.gdshader', '.gdshaderinc',
 ]);
 
+const MINIFIABLE_ASSET_EXTS = new Set(['.js', '.mjs', '.cjs', '.css']);
+const IGNORED_ASSET_SUFFIXES = [
+  '.min.js',
+  '.min.mjs',
+  '.min.cjs',
+  '.min.css',
+  '.bundle.js',
+  '.bundle.css',
+  '.chunk.js',
+  '.chunk.css',
+];
+const COMPILED_STATIC_ASSETS_RE = /(?:^|\/)(?:static|public)\/assets\//i;
+const MINIFIED_MIN_BYTES = 4096;
+const MINIFIED_SNIFF_BYTES = 8192;
+const MINIFIED_MAX_AVG_LINE_LEN = 500;
+const MINIFIED_MAX_SINGLE_LINE_LEN = 2000;
+const MAX_MINIFIABLE_ASSET_BYTES = 1_500_000;
+
+/** True for generated/minified JS/CSS bundle paths (e.g. `*.min.js`, Vite `static/assets/*.{js,css}`). */
+export function isIgnoredAssetPath(relOrAbsPath: string): boolean {
+  const norm = relOrAbsPath.replace(/\\/g, '/').toLowerCase();
+  const base = path.basename(norm);
+  for (const suffix of IGNORED_ASSET_SUFFIXES) {
+    if (base.endsWith(suffix)) return true;
+  }
+  const ext = path.extname(base);
+  if (MINIFIABLE_ASSET_EXTS.has(ext) && COMPILED_STATIC_ASSETS_RE.test(norm)) {
+    return true;
+  }
+  return false;
+}
+
+/** Lightweight heuristic for minified JS/CSS text using at most the first 8 KB. */
+export function isLikelyMinifiedText(text: string): boolean {
+  if (text.length < MINIFIED_MIN_BYTES) return false;
+  const sample = text.length > MINIFIED_SNIFF_BYTES ? text.slice(0, MINIFIED_SNIFF_BYTES) : text;
+  const lines = sample.split('\n');
+  let maxLine = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const len = lines[i]!.length;
+    if (len > maxLine) maxLine = len;
+  }
+  const avgLine = sample.length / lines.length;
+  return avgLine > MINIFIED_MAX_AVG_LINE_LEN || (lines.length <= 4 && maxLine > MINIFIED_MAX_SINGLE_LINE_LEN);
+}
+
+/** True when a JS/CSS file on disk is oversized or looks minified (reads at most 8 KB). */
+export function isLikelyMinifiedAssetFile(absPath: string, sizeBytes?: number): boolean {
+  const ext = path.extname(absPath).toLowerCase();
+  if (!MINIFIABLE_ASSET_EXTS.has(ext)) return false;
+  let size = sizeBytes;
+  if (size === undefined) {
+    try {
+      size = fs.statSync(absPath).size;
+    } catch {
+      return false;
+    }
+  }
+  if (size >= MAX_MINIFIABLE_ASSET_BYTES) return true;
+  if (size < MINIFIED_MIN_BYTES) return false;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(absPath, 'r');
+    const buf = Buffer.allocUnsafe(Math.min(size, MINIFIED_SNIFF_BYTES));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    return isLikelyMinifiedText(buf.subarray(0, bytesRead).toString('utf8'));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export function isIndexableCandidatePath(relOrAbsPath: string): boolean {
+  if (isIgnoredAssetPath(relOrAbsPath)) return false;
   const base = path.basename(relOrAbsPath);
   const lowerBase = base.toLowerCase();
   if (lowerBase.endsWith('.d.ts') || lowerBase.endsWith('.terraform.lock.hcl')) {
@@ -96,15 +176,17 @@ export function isWorkspaceFilesystemClean(
       if (entry.isDirectory()) {
         if (isExcludedSubtree(full)) continue;
         if (!walk(full, rel)) return false;
-      } else if (entry.isFile() && isIndexableCandidatePath(entry.name)) {
-        const prev = tracked.get(rel);
-        if (!prev) return false;
+      } else if (entry.isFile() && isIndexableCandidatePath(rel)) {
+        let stat: fs.Stats;
         try {
-          const stat = fs.statSync(full);
-          if (Math.abs(stat.mtimeMs - prev.mtimeMs) > 1) return false;
+          stat = fs.statSync(full);
         } catch {
           return false;
         }
+        if (isLikelyMinifiedAssetFile(full, stat.size)) continue;
+        const prev = tracked.get(rel);
+        if (!prev) return false;
+        if (Math.abs(stat.mtimeMs - prev.mtimeMs) > 1) return false;
         matchedTracked++;
       }
     }
