@@ -150,7 +150,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `GET /api/state` — Full inbox, budget, calibration, and `ambient` (`uiHash`, `serverBootId`) view with ETag invalidation on UI edits or restarts
 - `GET /api/events` — Server-Sent Events stream synced with disk state and live `ui/index.html` changes
 - `POST /api/mode` — `{ "mode": "propose" | "auto-budget" }`
-- `POST /api/budget` — Update daily token limit, overflow policy, concurrency, and timers (`dailyTokenEstimateCap`, `tokenLimitOverflow`, `maxConcurrentBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `scanCooldownMinutes`, `validityCheckMinutes`, `maxDiffLines`)
+- `POST /api/budget` — Update daily token limit, overflow policy, concurrency, and timers (`dailyTokenEstimateCap`, `tokenLimitOverflow`, `maxConcurrentBuilds`, `dailyDecisionCalls`, `dailyIdeatorCalls`, `scanCooldownMinutes`, `validityCheckMinutes`, `maxDiffLines`, `astRiskGate`)
 - `POST /api/preferences` — Save or skip 3-question setup preferences (`impactFocus`, `avoidWork`, `focusRepos`, `ignoreRepos`, `customGuidance`)
 - `POST /api/memory/distill` — Run on-demand Taste Memory distillation (preserves pinned rules)
 - `POST /api/memory/rules` — Add a manual pinned Taste Memory rule (`{ "text": "...", "kind": "prefer" | "avoid", "repo"?: "..." }`)
@@ -171,7 +171,7 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/auth/refresh` — Clear Keychain cache, re-check auth, and broadcast SSE
 - `POST /api/notify` — Refresh from disk & broadcast SSE
 - `POST /api/proposals/:id/build` — Create isolated worktree (+ dispatch Antigravity conversation when in an active Antigravity shell)
-- `POST /api/proposals/:id/verify` — Run Silent Flush diff-size + test gate
+- `POST /api/proposals/:id/verify` — Run Silent Flush AST blast-radius / risk-weighted diff-size + test gate
 - `POST /api/proposals/:id/adopt` — Mark adopted and record calibration win
 - `POST /api/proposals/:id/discard` — Discard with optional `{ "reason": "..." }` and remove isolated worktree
 - `POST /api/proposals/:id/rate` — Record or clear thumbs rating (`{ "rating": "up" | "down" | null, "note"?: "..." }`) to tune ideation, Decisions scoring, and calibration

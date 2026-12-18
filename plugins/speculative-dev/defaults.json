@@ -31,6 +31,7 @@
     "dailyTokenEstimateCap": 400000,
     "tokenLimitOverflow": "drop",
     "maxDiffLines": 250,
+    "astRiskGate": true,
     "builderModel": "flash"
   },
   "calibration": {
