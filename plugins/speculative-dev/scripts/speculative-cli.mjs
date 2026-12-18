@@ -892,15 +892,32 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         return 1;
       }
 
-      const [projectSource, rawProject] = [['--project', typeof flags.project === 'string' ? flags.project.trim() : ''], ['SPECULATIVE_DEV_VERTEX_PROJECT', (env.SPECULATIVE_DEV_VERTEX_PROJECT || '').trim()], ['GOOGLE_CLOUD_PROJECT', (env.GOOGLE_CLOUD_PROJECT || '').trim()], ['GCP_PROJECT_ID', (env.GCP_PROJECT_ID || '').trim()], ['GCLOUD_PROJECT', (env.GCLOUD_PROJECT || '').trim()], ['config.decisions.vertexProject', (config.decisions?.vertexProject || '').trim()]].find(([, val]) => Boolean(val)) || ['', ''];
+      const [projectSource, rawProject] =
+        [
+          ['--project', typeof flags.project === 'string' ? flags.project.trim() : ''],
+          ['SPECULATIVE_DEV_VERTEX_PROJECT', (env.SPECULATIVE_DEV_VERTEX_PROJECT || '').trim()],
+          ['GOOGLE_CLOUD_PROJECT', (env.GOOGLE_CLOUD_PROJECT || '').trim()],
+          ['GCP_PROJECT_ID', (env.GCP_PROJECT_ID || '').trim()],
+          ['GCLOUD_PROJECT', (env.GCLOUD_PROJECT || '').trim()],
+          ['config.decisions.vertexProject', (config.decisions?.vertexProject || '').trim()],
+        ].find(([, val]) => Boolean(val)) || ['', ''];
       if (!rawProject || !isSafeGcpProjectId(rawProject)) {
-        const msg = rawProject ? `Invalid Google Cloud project ID "${rawProject}" from ${projectSource}. Must be 2-100 chars matching [A-Za-z0-9][A-Za-z0-9._:-] without ".." or URL separators.` : 'Valid Google Cloud project ID required. Pass --project <gcp-project-id> or set SPECULATIVE_DEV_VERTEX_PROJECT / GOOGLE_CLOUD_PROJECT.';
+        const msg = rawProject
+          ? `Invalid Google Cloud project ID "${rawProject}" from ${projectSource}. Must be 2-100 chars matching [A-Za-z0-9][A-Za-z0-9._:-] without ".." or URL separators.`
+          : 'Valid Google Cloud project ID required. Pass --project <gcp-project-id> or set SPECULATIVE_DEV_VERTEX_PROJECT / GOOGLE_CLOUD_PROJECT.';
         errOut(flags.json ? JSON.stringify({ ok: false, saved: false, error: msg }, null, 2) : msg);
         return 1;
       }
-      const [locationSource, rawLocation] = [['--location', typeof flags.location === 'string' ? flags.location.trim().toLowerCase() : ''], ['SPECULATIVE_DEV_VERTEX_LOCATION', (env.SPECULATIVE_DEV_VERTEX_LOCATION || '').trim().toLowerCase()], ['config.decisions.vertexLocation', (config.decisions?.vertexLocation || '').trim().toLowerCase()]].find(([, val]) => Boolean(val)) || ['default', DEFAULT_VERTEX_DECISIONS_LOCATION];
+      const [locationSource, rawLocation] =
+        [
+          ['--location', typeof flags.location === 'string' ? flags.location.trim().toLowerCase() : ''],
+          ['SPECULATIVE_DEV_VERTEX_LOCATION', (env.SPECULATIVE_DEV_VERTEX_LOCATION || '').trim().toLowerCase()],
+          ['config.decisions.vertexLocation', (config.decisions?.vertexLocation || '').trim().toLowerCase()],
+        ].find(([, val]) => Boolean(val)) || ['default', DEFAULT_VERTEX_DECISIONS_LOCATION];
       if (!isSafeGcpLocation(rawLocation) || !isSupportedVertexDecisionsLocation(rawLocation)) {
-        const msg = !isSafeGcpLocation(rawLocation) ? `Invalid Google Cloud location "${rawLocation}" from ${locationSource}.` : formatUnsupportedVertexLocationError(rawLocation, locationSource);
+        const msg = !isSafeGcpLocation(rawLocation)
+          ? `Invalid Google Cloud location "${rawLocation}" from ${locationSource}.`
+          : formatUnsupportedVertexLocationError(rawLocation, locationSource);
         errOut(flags.json ? JSON.stringify({ ok: false, saved: false, error: msg }, null, 2) : msg);
         return 1;
       }
