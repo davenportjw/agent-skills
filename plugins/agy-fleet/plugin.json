@@ -1,0 +1,20 @@
+{
+  "name": "agy-fleet",
+  "displayName": "AGY Fleet — Tailscale Worker Delegation",
+  "version": "0.1.0",
+  "description": "Delegate Antigravity (agy) coding and build tasks to remote macOS and Linux workers across your Tailscale tailnet using a zero-dependency Go binary, hybrid git mirror/bundle sync, isolated worktrees, MCP tools, and reactive CLI wakeups.",
+  "author": {
+    "name": "Jason Davenport",
+    "url": "https://github.com/davenportjw"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/davenportjw/agent-skills"
+  },
+  "disabled": false,
+  "suggestedPrompts": [
+    "Discover my online Tailscale agy-fleet workers and check their capacity",
+    "Bootstrap a new Tailscale worker host and verify its health",
+    "Delegate a parallel build or coding task to a Tailscale worker and collect the resulting branch"
+  ]
+}
