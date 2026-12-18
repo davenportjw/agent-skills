@@ -86,3 +86,4 @@ Pass **only**:
 
 - **Read-only on repo files:** All probe scripts, logs, and screenshots live strictly inside `evidence/`. The runner diffs `git status` before/after and flags `VERIFIER_MUTATED_REPO` if any tracked/untracked repo file was touched.
 - **No Rubber-Stamp Approvals:** Every verdict must include `## Live Product Verification` and `## Unverified Gaps`. On `ui`/`api`/`cli` tiers, returning `APPROVED` with zero live product evidence triggers `PRODUCT_PROOF_MISSING`—re-run with real product execution before declaring the work verified.
+- **Address Non-Blocking Feedback Proactively:** Even when the verifier returns `APPROVED`, automatically fix actionable non-blocking findings and re-run affected tests/checks before finalizing or merging instead of deferring them to the user.
