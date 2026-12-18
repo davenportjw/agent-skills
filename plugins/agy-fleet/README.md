@@ -7,7 +7,7 @@ A zero-dependency Go binary and Antigravity plugin for delegating `agy` coding, 
 - **Single Zero-Dependency Go Binary (`CGO_ENABLED=0`):** Pure Go standard library. Cross-compiles cleanly to `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`.
 - **Automatic Repo Cloning & Hybrid Git Sync:**
   - **Origin Fast Path:** Workers with `gh`/SSH auth clone/fetch a persistent bare mirror at `~/.agy-fleet/repos/<owner>/<repo>.git`.
-  - **Zero-Creds / Unpushed-Commits Fallback:** Coordinator queries worker refs and uploads an incremental `git bundle` directly over Tailscale—no GitHub credentials required on workers, and works with private repos, local-only repos, and unpushed local commits (`--include-dirty` even carries uncommitted diffs).
+  - **Zero-Creds / Unpushed-Commits Fallback:** Coordinator queries worker refs and uploads an incremental `git bundle` directly over Tailscale—no GitHub credentials required on workers, and works with private repos, local-only repos, and unpushed local commits (`--include-dirty` exports tracked uncommitted diffs via `git diff --binary HEAD` into a separate snapshot commit; stage new untracked files first if you want them included).
   - **Delta Bundle Collection:** `agy-fleet collect <job-id>` downloads only the worker's new commits (`baseSha..HEAD`) and imports them as a real local branch `fleet/<job-id>`.
 - **Per-Job Worktree Isolation:** Concurrent jobs on the same worker run in separate worktrees (`~/.agy-fleet/worktrees/<job-id>` on branch `fleet/<job-id>`).
 - **Dual Control Plane (MCP + Reactive CLI):**
@@ -15,7 +15,8 @@ A zero-dependency Go binary and Antigravity plugin for delegating `agy` coding, 
   - **CLI (`agy-fleet dispatch ... --wait`):** Streams SSE progress and integrates with Antigravity's background task reactive wakeups for long-running or parallel fan-out jobs without polling.
 - **Tailscale-First Security:**
   - Refuses to start unauthenticated and refuses wildcard `0.0.0.0` binds unless explicitly overridden.
-  - Supports shared bearer token (`~/.agy-fleet/config.json` / `worker.json`, mode `0600`) and `tailscale serve` loopback `Tailscale-User-Login` verification.
+  - Supports per-worker or shared bearer tokens (`~/.agy-fleet/config.json` / `worker.json`, mode `0600`) and `tailscale serve` loopback `Tailscale-User-Login` verification.
+  - Discovery defaults to **explicitly trusted workers** (registered via `bootstrap`/`config add-worker` or matched by an ACL-controlled `tailscale_tag` in `~/.agy-fleet/config.json`). Opt-in `discover_all_peers: true` only lists other tailnet peers as untrusted and never sends them bearer tokens or routes `--worker auto` to them.
   - Rejects setup scripts unless explicitly enabled (`--allow-setup-scripts`).
 
 ## Quick Start

@@ -71,7 +71,7 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// 0. Unauthenticated /health succeeds without leaking cached_repos.
+	// 0. Unauthenticated /health returns only minimal liveness metadata (hides hardware/repos/auth capabilities).
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	req.RemoteAddr = "100.64.0.2:12345"
 	rec := httptest.NewRecorder()
@@ -83,8 +83,8 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &healthResp); err != nil {
 		t.Fatal(err)
 	}
-	if !healthResp.AuthRequired {
-		t.Fatal("expected auth_required=true on /health")
+	if !healthResp.AuthRequired || healthResp.OS != "" || healthResp.CPUs != 0 || len(healthResp.CachedRepos) != 0 {
+		t.Fatalf("unauthenticated /health leaked extra metadata: %+v", healthResp)
 	}
 
 	// 1. Missing auth on /jobs -> 401

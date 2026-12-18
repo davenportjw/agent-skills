@@ -136,15 +136,21 @@ func isLoopbackRemote(remoteAddr string) bool {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	authed := s.isAuthenticated(r)
+	if !authed {
+		// Unauthenticated callers only receive minimal liveness metadata; hardware, repos, and auth capabilities require auth.
+		writeJSON(w, http.StatusOK, types.HealthResponse{
+			Status:       "ok",
+			Name:         s.cfg.Name,
+			AuthRequired: !s.cfg.InsecureNoAuth,
+			Version:      Version,
+		})
+		return
+	}
+
 	agyVer, agyOK, gitAuth, gpu, memMB := s.cachedProbe(r.Context())
 	host, _ := os.Hostname()
 	diskFreeGB := diskFree(s.cfg.DataDir)
-	authed := s.isAuthenticated(r)
-
-	var cachedRepos []string
-	if authed {
-		cachedRepos = gitops.ListCachedRepos(s.cfg.DataDir)
-	}
 
 	resp := types.HealthResponse{
 		Status:            "ok",
@@ -163,7 +169,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		AllowSetupScripts: s.cfg.AllowSetupScripts,
 		MaxConcurrentJobs: s.cfg.MaxConcurrentJobs,
 		ActiveJobs:        s.mgr.ActiveJobCount(),
-		CachedRepos:       cachedRepos,
+		CachedRepos:       gitops.ListCachedRepos(s.cfg.DataDir),
 		AuthRequired:      !s.cfg.InsecureNoAuth,
 		StartedAt:         s.startedAt,
 		Version:           Version,

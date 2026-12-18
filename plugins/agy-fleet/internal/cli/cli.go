@@ -271,17 +271,29 @@ func runListWorkers(ctx context.Context, args []string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tOS/ARCH\tJOBS\tGPU\tTAGS\tORIGIN_GIT\tURL")
+	fmt.Fprintln(tw, "NAME\tTRUST\tSTATE\tOS/ARCH\tJOBS\tGPU\tTAGS\tORIGIN_GIT\tURL")
 	for _, w := range workers {
+		trust := "untrusted"
+		if w.Trusted {
+			trust = "trusted"
+		}
 		if !w.Reachable || w.Health == nil {
 			state := "unreachable"
 			if !w.Online {
 				state = "offline"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t-\t-\t%s (%s)\n", w.Name, state, w.URL, w.Error)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t-\t-\t-\t-\t-\t%s (%s)\n", w.Name, trust, state, w.URL, w.Error)
 			continue
 		}
 		h := w.Health
+		osArch := "-"
+		if h.OS != "" || h.Arch != "" {
+			osArch = h.OS + "/" + h.Arch
+		}
+		jobsCol := "-"
+		if h.MaxConcurrentJobs > 0 {
+			jobsCol = fmt.Sprintf("%d/%d", h.ActiveJobs, h.MaxConcurrentJobs)
+		}
 		gpu := h.GPU
 		if gpu == "" {
 			gpu = "-"
@@ -290,8 +302,8 @@ func runListWorkers(ctx context.Context, args []string) error {
 		if tags == "" {
 			tags = "-"
 		}
-		fmt.Fprintf(tw, "%s\tready\t%s/%s\t%d/%d\t%s\t%s\t%v\t%s\n",
-			w.Name, h.OS, h.Arch, h.ActiveJobs, h.MaxConcurrentJobs, gpu, tags, h.OriginGitAuth, w.URL)
+		fmt.Fprintf(tw, "%s\t%s\tready\t%s\t%s\t%s\t%s\t%v\t%s\n",
+			w.Name, trust, osArch, jobsCol, gpu, tags, h.OriginGitAuth, w.URL)
 	}
 	return tw.Flush()
 }
@@ -658,7 +670,7 @@ func runJobs(ctx context.Context, args []string) error {
 	var all []types.JobRecord
 	var listErrs []string
 	for i := range workers {
-		if !workers[i].Reachable {
+		if !workers[i].Reachable || !workers[i].Trusted {
 			continue
 		}
 		jobs, err := cl.ListJobs(ctx, &workers[i])

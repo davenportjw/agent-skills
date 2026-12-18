@@ -50,8 +50,8 @@ func New(cfg *config.CoordinatorConfig) *Client {
 }
 
 func (c *Client) tokenForWorker(w *types.WorkerInfo) string {
-	if w == nil {
-		return c.cfg.Token
+	if w == nil || !w.Trusted {
+		return ""
 	}
 	for _, sw := range c.cfg.Workers {
 		if (w.Alias != "" && strings.EqualFold(sw.Name, w.Alias)) ||
@@ -62,9 +62,6 @@ func (c *Client) tokenForWorker(w *types.WorkerInfo) string {
 			}
 			return c.cfg.Token
 		}
-	}
-	if !w.Trusted {
-		return ""
 	}
 	return c.cfg.Token
 }
@@ -139,12 +136,17 @@ type candidateWorker struct {
 }
 
 // DiscoverWorkers merges statically configured workers with authorized Tailscale peers and probes /health in parallel.
-// Untrusted peers never receive bearer tokens and are never eligible for --worker auto.
+// Static entries and untrusted Tailscale peers are NEVER merged by name; untrusted peers never receive bearer tokens
+// and are never eligible for --worker auto or operational calls.
 func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	candidates := make(map[string]*candidateWorker)
-	addCandidate := func(cw candidateWorker) {
-		key := strings.ToLower(cw.name)
+	addCandidate := func(key string, cw candidateWorker) {
 		if existing, ok := candidates[key]; ok {
+			// Never merge candidates across different trust boundaries.
+			if existing.trusted != cw.trusted {
+				candidates[key+"#peer"] = &cw
+				return
+			}
 			existing.urls = appendUnique(existing.urls, cw.urls...)
 			if existing.alias == "" {
 				existing.alias = cw.alias
@@ -159,19 +161,18 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 				existing.dnsName = cw.dnsName
 			}
 			existing.online = existing.online || cw.online
-			existing.trusted = existing.trusted || cw.trusted
 			return
 		}
 		candidates[key] = &cw
 	}
 
-	// 1. Static worker entries from ~/.agy-fleet/config.json (always trusted).
+	// 1. Static worker entries from ~/.agy-fleet/config.json (always trusted, keyed separately).
 	for _, w := range c.cfg.Workers {
 		tok := w.Token
 		if tok == "" {
 			tok = c.cfg.Token
 		}
-		addCandidate(candidateWorker{
+		addCandidate("static:"+strings.ToLower(w.Name), candidateWorker{
 			name:    w.Name,
 			alias:   w.Name,
 			urls:    []string{strings.TrimRight(w.URL, "/")},
@@ -207,7 +208,18 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 				if tagMatched {
 					tok = c.cfg.Token
 				}
-				addCandidate(candidateWorker{
+				peerID := peer.IPv4()
+				if peerID == "" {
+					peerID = peer.CleanDNSName()
+				}
+				if peerID == "" {
+					peerID = name
+				}
+				keyPrefix := "untrusted:"
+				if tagMatched {
+					keyPrefix = "tagged:"
+				}
+				addCandidate(keyPrefix+strings.ToLower(peerID), candidateWorker{
 					name:        name,
 					urls:        tailscale.CandidateURLs(peer, port),
 					token:       tok,
@@ -259,8 +271,8 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 					info.URL = u
 					info.Reachable = true
 					info.Health = h
-					// Preserve configured static alias as info.Name so --worker <alias> and per-worker tokens always match.
-					if cw.alias == "" && h.Name != "" {
+					// Preserve configured static alias; only adopt daemon self-reported name for trusted non-alias peers.
+					if cw.trusted && cw.alias == "" && h.Name != "" {
 						info.Name = h.Name
 					}
 					lastErr = nil
@@ -279,6 +291,9 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	wg.Wait()
 
 	sort.Slice(results, func(i, j int) bool {
+		if results[i].Trusted != results[j].Trusted {
+			return results[i].Trusted
+		}
 		if results[i].Reachable != results[j].Reachable {
 			return results[i].Reachable
 		}
@@ -287,27 +302,39 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	return results
 }
 
-// SelectWorker chooses either a named worker or the best available trusted worker matching tags/OS/repo affinity.
+// SelectWorker chooses either a named trusted worker or the best available trusted worker matching tags/OS/repo affinity.
 func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []string, requiredOS, repoKey string) (*types.WorkerInfo, error) {
 	workers := c.DiscoverWorkers(ctx)
 	if name != "" && !strings.EqualFold(name, "auto") {
-		for i := range workers {
-			w := &workers[i]
+		matchesName := func(w *types.WorkerInfo) bool {
 			healthName := ""
-			if w.Health != nil {
+			if w.Health != nil && w.Trusted {
 				healthName = w.Health.Name
 			}
-			if strings.EqualFold(w.Name, name) ||
+			return strings.EqualFold(w.Name, name) ||
 				(w.Alias != "" && strings.EqualFold(w.Alias, name)) ||
 				(healthName != "" && strings.EqualFold(healthName, name)) ||
 				strings.EqualFold(w.DNSName, name) ||
 				w.TailscaleIP == name ||
-				strings.EqualFold(w.URL, strings.TrimRight(name, "/")) {
-				if !w.Reachable {
-					return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
-				}
-				return w, nil
+				strings.EqualFold(w.URL, strings.TrimRight(name, "/"))
+		}
+		// Prefer trusted workers first so untrusted peers can never shadow a configured/tagged worker.
+		for i := range workers {
+			w := &workers[i]
+			if !w.Trusted || !matchesName(w) {
+				continue
 			}
+			if !w.Reachable {
+				return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
+			}
+			return w, nil
+		}
+		for i := range workers {
+			w := &workers[i]
+			if w.Trusted || !matchesName(w) {
+				continue
+			}
+			return nil, fmt.Errorf("worker %q is untrusted (register it with `agy-fleet config add-worker` or configure `tailscale_tag` before dispatching)", name)
 		}
 		// Allow explicit direct URL target if caller passed http(s)://...
 		if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
@@ -524,7 +551,7 @@ func (c *Client) PushJob(ctx context.Context, w *types.WorkerInfo, jobID, remote
 	}, nil)
 }
 
-// FindJobWorker resolves a jobID across all reachable workers when no worker name was given.
+// FindJobWorker resolves a jobID across all reachable trusted workers when no worker name was given.
 func (c *Client) FindJobWorker(ctx context.Context, workerName, jobID string) (*types.WorkerInfo, *types.JobRecord, error) {
 	if workerName != "" {
 		w, err := c.SelectWorker(ctx, workerName, nil, "", "")
@@ -537,7 +564,7 @@ func (c *Client) FindJobWorker(ctx context.Context, workerName, jobID string) (*
 	workers := c.DiscoverWorkers(ctx)
 	for i := range workers {
 		w := &workers[i]
-		if !w.Reachable {
+		if !w.Reachable || !w.Trusted {
 			continue
 		}
 		rec, err := c.GetJob(ctx, w, jobID)

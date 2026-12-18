@@ -1,7 +1,6 @@
 package cli_test
 
 import (
-	"os"
 	"strings"
 	"testing"
 
@@ -35,11 +34,13 @@ func TestCLIHelpAndInputValidation(t *testing.T) {
 		t.Fatalf("expected bootstrap host validation error, got %v", err)
 	}
 
-	// Worker serve without --bind and without tailscale in PATH must fail loudly instead of silently binding 127.0.0.1.
-	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", t.TempDir())
-	defer os.Setenv("PATH", origPath)
-	// Note: if /usr/local/bin/tailscale exists on this machine, SelfIPv4 may still succeed; only assert on auth refusal here.
+	// Worker serve without --bind and without tailscale must fail loudly instead of silently binding 127.0.0.1.
+	t.Setenv("AGY_FLEET_TAILSCALE_BIN", "/nonexistent/tailscale-binary")
+	if err := cli.Run([]string{"worker", "serve", "--token", "test-tok"}); err == nil || !strings.Contains(err.Error(), "could not detect Tailscale IPv4") {
+		t.Fatalf("expected loud Tailscale bind failure, got %v", err)
+	}
+
+	// Worker serve without auth must refuse to start.
 	if err := cli.Run([]string{"worker", "serve", "--bind", "127.0.0.1:0"}); err == nil || !strings.Contains(err.Error(), "without auth") {
 		t.Fatalf("expected auth refusal, got %v", err)
 	}

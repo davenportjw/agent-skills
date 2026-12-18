@@ -182,7 +182,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		var all []types.JobRecord
 		workerErrors := map[string]string{}
 		for i := range workers {
-			if !workers[i].Reachable {
+			if !workers[i].Reachable || !workers[i].Trusted {
 				continue
 			}
 			jobs, err := cl.ListJobs(ctx, &workers[i])

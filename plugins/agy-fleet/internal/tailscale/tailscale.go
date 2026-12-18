@@ -12,7 +12,11 @@ import (
 )
 
 // FindBinary locates the tailscale CLI even under minimal launchd/systemd PATHs.
+// Set AGY_FLEET_TAILSCALE_BIN to override (or disable with a non-existent path in tests).
 func FindBinary() string {
+	if override := strings.TrimSpace(os.Getenv("AGY_FLEET_TAILSCALE_BIN")); override != "" {
+		return override
+	}
 	if p, err := exec.LookPath("tailscale"); err == nil {
 		return p
 	}
