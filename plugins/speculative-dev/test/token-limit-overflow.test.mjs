@@ -9,6 +9,7 @@ import { makeCandidate, readConversationTokenUsage } from '../scripts/harvester.
 import {
   buildViewPayload,
   dropAutoQueuedBuildsForTokenLimit,
+  getBudgetSnapshot,
   loadConfig,
   nextDayKey,
   normalizeTokenLimitOverflow,
@@ -466,12 +467,55 @@ test('Overflow drop vs queue_next_day policies, auto-queue cleanup preserving ma
   }
 });
 
-test('Token limit gates Decisions API scoring loop (reusing valid scores) and pauses triggerAmbientScan', async () => {
+test('Split AGY vs Decisions API token caps gate each rail independently, migrate legacy state, and pause triggerAmbientScan', async () => {
   const repo = makeTempGitRepo();
   const cfg = makeTempPaths();
   try {
+    // 0. Legacy pre-split state file cleanly separates AGY subscription tokens from billed Decisions tokens
+    const today = readState(cfg.statePath).dailyUsage.date;
+    fs.writeFileSync(
+      cfg.statePath,
+      JSON.stringify({
+        version: 1,
+        mode: 'propose',
+        dailyUsage: {
+          date: today,
+          decisionCalls: 72,
+          ideatorCalls: 33,
+          speculativeBuilds: 2,
+          tokensUsed: 1795854,
+          ideatorTokensUsed: 618242,
+          decisionTokensUsed: 28168,
+          buildTokensUsed: 1149444,
+        },
+        stats: {
+          lifetimeTokensUsed: 9970222,
+        },
+        proposals: [],
+      }),
+    );
+    const migrated = readState(cfg.statePath);
+    assert.equal(migrated.dailyUsage.tokensSplitVersion, 2);
+    assert.equal(migrated.dailyUsage.tokensUsed, 618242 + 1149444);
+    assert.equal(migrated.dailyUsage.decisionTokensUsed, 28168);
+    assert.equal(migrated.stats.lifetimeAgyTokensUsed, 9970222 - 28168);
+    assert.equal(migrated.stats.lifetimeDecisionTokensUsed, 28168);
+    const migSnap = getBudgetSnapshot(migrated, loadConfig({ userConfigPath: cfg.userConfigPath }));
+    assert.equal(migSnap.agyTokensUsed, 618242 + 1149444);
+    assert.equal(migSnap.decisionTokensUsed, 28168);
+    assert.equal(migSnap.agyTokenLimitReached, true, 'AGY 1.77M exceeds default 400k AGY cap');
+    assert.equal(migSnap.decisionTokenLimitReached, false, 'Decisions 28k stays well below 200k Decisions cap');
+    fs.unlinkSync(cfg.statePath);
+
     saveUserConfig(
-      { budget: { dailyTokenEstimateCap: 1000, dailyDecisionCalls: 50, tokenLimitOverflow: 'drop' } },
+      {
+        budget: {
+          dailyTokenEstimateCap: 1000,
+          dailyDecisionTokenCap: 500,
+          dailyDecisionCalls: 50,
+          tokenLimitOverflow: 'drop',
+        },
+      },
       cfg.userConfigPath,
     );
     const cExisting = makeCandidate({
@@ -480,14 +524,20 @@ test('Token limit gates Decisions API scoring loop (reusing valid scores) and pa
       repoName: path.basename(repo),
       evidence: 'Already scored',
     });
-    const cNew = makeCandidate({
-      title: 'Brand new candidate after token limit',
+    const cAfterAgyCap = makeCandidate({
+      title: 'Candidate scored after AGY subscription cap is exhausted',
+      repoPath: repo,
+      repoName: path.basename(repo),
+      evidence: 'AGY exhausted, Decisions still has room',
+    });
+    const cAfterDecisionCap = makeCandidate({
+      title: 'Brand new candidate after Decisions API token limit',
       repoPath: repo,
       repoName: path.basename(repo),
       evidence: 'Brand new signal',
     });
 
-    // Score cExisting while under cap
+    // 1. Score cExisting while under both caps
     const dec = makeAutoDecisionFetch();
     const first = await runSpeculativeScan({
       ...cfg,
@@ -498,31 +548,61 @@ test('Token limit gates Decisions API scoring loop (reusing valid scores) and pa
     });
     assert.equal(first.scoredCount, 1);
     assert.equal(dec.getCalls(), 1);
+    assert.equal(first.state.dailyUsage.tokensUsed, 0, 'Decisions API scoring must NOT consume AGY token counter');
+    assert.ok(first.state.dailyUsage.decisionTokensUsed > 0);
 
-    // Exhaust token cap
-    const st = readState(cfg.statePath);
-    st.dailyUsage.tokensUsed = 1000;
-    writeState(st, cfg.statePath);
+    // 2. Exhaust ONLY AGY subscription cap -> Decisions API MUST STILL score new candidates
+    const stAgyFull = readState(cfg.statePath);
+    stAgyFull.dailyUsage.tokensUsed = 1000;
+    writeState(stAgyFull, cfg.statePath);
 
-    // Next scan with reuseExistingScores:false must STILL reuse valid existing score and hold new candidate as budget_exhausted without calling API
+    const afterAgyFull = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cExisting, cAfterAgyCap],
+      reuseExistingScores: true,
+      env: { GEMINI_API_KEY: 'test-key' },
+      fetchImpl: dec.fetchImpl,
+      ideator: false,
+    });
+    assert.equal(dec.getCalls(), 2, 'Exhausting AGY subscription cap must NOT block Decisions API scoring');
+    assert.equal(afterAgyFull.scoredCount, 1);
+    assert.equal(afterAgyFull.view.budget.agyTokenLimitReached, true);
+    assert.equal(afterAgyFull.view.budget.decisionTokenLimitReached, false);
+
+    // 3. Exhaust Decisions API token cap -> scoring loop reuses existing valid scores and holds new candidate without calling API
+    const stDecFull = readState(cfg.statePath);
+    stDecFull.dailyUsage.tokensUsed = 0; // AGY has plenty of room
+    stDecFull.dailyUsage.decisionTokensUsed = 500;
+    writeState(stDecFull, cfg.statePath);
+
     const second = await runSpeculativeScan({
       ...cfg,
-      candidates: [cExisting, cNew],
+      candidates: [cExisting, cAfterDecisionCap],
       reuseExistingScores: false,
       env: { GEMINI_API_KEY: 'test-key' },
       fetchImpl: dec.fetchImpl,
       ideator: false,
     });
-    assert.equal(dec.getCalls(), 1, 'Must not call Decisions API when tokensRemaining <= 0');
+    assert.equal(dec.getCalls(), 2, 'Must not call Decisions API when decisionTokensRemaining <= 0');
     assert.equal(second.reusedScoreCount, 1);
     assert.equal(second.scoredCount, 0);
     const existingProp = second.state.proposals.find((p) => p.fingerprint === cExisting.fingerprint);
-    const newProp = second.state.proposals.find((p) => p.fingerprint === cNew.fingerprint);
+    const newProp = second.state.proposals.find((p) => p.fingerprint === cAfterDecisionCap.fingerprint);
     assert.equal(existingProp.decisionStatus, 'scored');
     assert.equal(newProp.decisionStatus, 'budget_exhausted');
-    assert.match(newProp.decisionError, /Daily token limit reached/);
+    assert.match(newProp.decisionError, /Daily Decisions API token cap reached/);
 
-    // Verify server triggerAmbientScan returns false when tokensRemaining <= 0
+    // 4. Exhausted Decisions API cap must NOT block manual/AGY speculative builds when AGY budget remains
+    const buildWhileDecFull = await launchSpeculativeBuild(existingProp.id, {
+      ...cfg,
+      dispatchConversation: false,
+      env: { GEMINI_NO_KEYRING: '1' },
+    });
+    assert.equal(buildWhileDecFull.ok, true, 'Exhausting Decisions API cap must NOT block AGY speculative builds');
+    assert.equal(buildWhileDecFull.view.budget.decisionTokenLimitReached, true);
+    assert.equal(buildWhileDecFull.view.budget.agyTokenLimitReached, false);
+
+    // 5. Verify server triggerAmbientScan returns false when decisionTokensRemaining <= 0
     const srv = createSpeculativeServer({
       ...cfg,
       ambient: true,
@@ -549,13 +629,15 @@ test('CLI budget/queue flags and HTTP /api/proposals/:id/build expose overflow p
   try {
     seedProposals(cfg.statePath, repo, 2);
 
-    // CLI budget --tokens & --overflow + legacy --builds gracefully ignored
+    // CLI budget --tokens, --decision-tokens & --overflow + legacy --builds gracefully ignored
     let out1 = '';
     const code1 = await runCli(
       [
         'budget',
         '--tokens',
         '250000',
+        '--decision-tokens',
+        '75000',
         '--overflow',
         'queue_next_day',
         '--builds',
@@ -571,18 +653,21 @@ test('CLI budget/queue flags and HTTP /api/proposals/:id/build expose overflow p
     assert.equal(code1, 0);
     const b1 = JSON.parse(out1);
     assert.equal(b1.budget.tokensCap, 250000);
+    assert.equal(b1.budget.agyTokensCap, 250000);
+    assert.equal(b1.budget.decisionTokensCap, 75000);
     assert.equal(b1.budget.tokenLimitOverflow, 'queue_next_day');
     assert.equal(b1.budget.buildsCap, null);
 
     // Alias --on-limit drop works too
     let out2 = '';
     const code2 = await runCli(
-      ['budget', '--on-limit', 'drop', '--tokens', '100', '--state', cfg.statePath, '--config', cfg.userConfigPath],
+      ['budget', '--on-limit', 'drop', '--tokens', '100', '--decision-tokens', '50000', '--state', cfg.statePath, '--config', cfg.userConfigPath],
       { stdout: (s) => { out2 += s; }, stderr: () => {}, env: { GEMINI_NO_KEYRING: '1' }, notify: false },
     );
     assert.equal(code2, 0);
     assert.match(out2, /overflow=drop/);
-    assert.match(out2, /tokens=100/);
+    assert.match(out2, /agyTokens=100/);
+    assert.match(out2, /decisionTokens=50000/);
 
     // Exhaust tokens and test HTTP /build manual opt-in queues for tomorrow + CLI queue list prints [tomorrow]
     const st = readState(cfg.statePath);
@@ -609,6 +694,30 @@ test('CLI budget/queue flags and HTTP /api/proposals/:id/build expose overflow p
       assert.equal(buildRes.forNextDay, true);
       assert.equal(buildRes.view.buildQueue.tokenLimitReached, true);
       assert.equal(buildRes.view.buildQueue.items[0].forNextDay, true);
+
+      // HTTP POST /api/budget updates dailyDecisionTokenCap independently and validates bounds
+      const budgetRes = await fetch(`${url}/api/budget`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+        body: JSON.stringify({ dailyDecisionTokenCap: 120000 }),
+      }).then((r) => r.json());
+      assert.equal(budgetRes.ok, true);
+      assert.equal(budgetRes.budget.decisionTokensCap, 120000);
+      assert.equal(budgetRes.budget.agyTokensCap, 100);
+      const badBudgetResp = await fetch(`${url}/api/budget`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+        body: JSON.stringify({ dailyDecisionTokenCap: -5 }),
+      });
+      assert.equal(badBudgetResp.status, 400);
+      for (const badVal of [null, '', true, false, [5], {}, 'abc', 50_000_001]) {
+        const resp = await fetch(`${url}/api/budget`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+          body: JSON.stringify({ dailyDecisionTokenCap: badVal }),
+        });
+        assert.equal(resp.status, 400, `Expected 400 for dailyDecisionTokenCap=${JSON.stringify(badVal)}`);
+      }
     } finally {
       await new Promise((resolve) => srv.server.close(resolve));
     }
@@ -629,6 +738,8 @@ test('CLI budget/queue flags and HTTP /api/proposals/:id/build expose overflow p
     );
     assert.equal(stCode, 0);
     assert.match(stOut, /builds today 0/);
+    assert.match(stOut, /AGY tokens/);
+    assert.match(stOut, /Decisions API/);
     assert.match(stOut, /overflow drop/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

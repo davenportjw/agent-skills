@@ -26,6 +26,7 @@
   },
   "budget": {
     "dailyDecisionCalls": 200,
+    "dailyDecisionTokenCap": 200000,
     "dailyIdeatorCalls": 24,
     "maxConcurrentBuilds": 2,
     "dailyTokenEstimateCap": 400000,

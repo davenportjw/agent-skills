@@ -966,6 +966,7 @@ export function emptyState(now = new Date()) {
     droppedFingerprints: {},
     dailyUsage: {
       date: todayKey(now),
+      tokensSplitVersion: 2,
       decisionCalls: 0,
       ideatorCalls: 0,
       speculativeBuilds: 0,
@@ -993,6 +994,8 @@ export function emptyState(now = new Date()) {
       decisionCallsTotal: 0,
       ideatorCallsTotal: 0,
       lifetimeTokensUsed: 0,
+      lifetimeAgyTokensUsed: 0,
+      lifetimeDecisionTokensUsed: 0,
     },
     ratings: [],
     tasteMemory: normalizeTasteMemory({}, 0),
@@ -1010,6 +1013,25 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
   const usage = !rolledOver
     ? { ...base.dailyUsage, ...parsed.dailyUsage }
     : base.dailyUsage;
+  if (!rolledOver && parsed.dailyUsage?.tokensSplitVersion !== 2) {
+    const ideatorTok = Math.max(0, Number(usage.ideatorTokensUsed || 0));
+    const buildTok = Math.max(0, Number(usage.buildTokensUsed || 0));
+    const decisionTok = Math.max(0, Number(usage.decisionTokensUsed || 0));
+    const rawTok = Math.max(0, Number(usage.tokensUsed || 0));
+    usage.tokensUsed = Math.max(ideatorTok + buildTok, Math.max(0, rawTok - decisionTok));
+    usage.tokensSplitVersion = 2;
+  }
+  const mergedStats = { ...base.stats, ...(parsed.stats || {}) };
+  if (
+    parsed.stats?.lifetimeAgyTokensUsed === undefined &&
+    parsed.stats?.lifetimeDecisionTokensUsed === undefined
+  ) {
+    const rawLife = Math.max(0, Number(parsed.stats?.lifetimeTokensUsed || 0));
+    const decisionToday = rolledOver ? 0 : Math.max(0, Number(usage.decisionTokensUsed || 0));
+    const agyToday = rolledOver ? 0 : Math.max(0, Number(usage.tokensUsed || 0));
+    mergedStats.lifetimeDecisionTokensUsed = decisionToday;
+    mergedStats.lifetimeAgyTokensUsed = Math.max(agyToday, Math.max(0, rawLife - decisionToday));
+  }
   const rawProposals = Array.isArray(parsed.proposals) ? parsed.proposals : [];
   const proposals = rolledOver
     ? rawProposals.map((p) =>
@@ -1067,7 +1089,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     discardBlocks: normalizeDiscardBlocks(parsed.discardBlocks),
     droppedFingerprints: pruneDroppedFingerprints(parsed.droppedFingerprints, now.getTime()),
     dailyUsage: usage,
-    stats: { ...base.stats, ...(parsed.stats || {}) },
+    stats: mergedStats,
     ratings,
     tasteMemory: normalizeTasteMemory(parsed.tasteMemory, fallbackSignals),
     backlog: normalizeBacklogState(parsed.backlog),
@@ -1100,6 +1122,10 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const concurrentSlotsRemaining = Math.max(0, maxConcurrentBuilds - runningBuilds);
   const tokenCapRaw = Number(cap.dailyTokenEstimateCap ?? 400000);
   const tokenCap = Number.isFinite(tokenCapRaw) ? Math.max(0, Math.round(tokenCapRaw)) : 400000;
+  const decisionTokenCapRaw = Number(cap.dailyDecisionTokenCap ?? 200000);
+  const decisionTokensCap = Number.isFinite(decisionTokenCapRaw)
+    ? Math.max(0, Math.round(decisionTokenCapRaw))
+    : 200000;
   const tokenLimitOverflow = normalizeTokenLimitOverflow(cap.tokenLimitOverflow);
   const scanCooldownMinutes = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15));
   const threadQuietMinutes = Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5));
@@ -1124,23 +1150,59 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const rotSweepMinutes = Number.isFinite(rotSweepRaw)
     ? Math.max(0, Math.min(180, Math.round(rotSweepRaw)))
     : 5;
-  const tokensUsed = Number(usage.tokensUsed || 0);
-  const ideatorTokensUsed = Number(usage.ideatorTokensUsed || 0);
-  const decisionTokensUsed = Number(usage.decisionTokensUsed || 0);
-  const buildTokensUsed = Number(usage.buildTokensUsed || 0);
-  const inFlightTokensApprox = Math.max(0, Math.round(Number(liveOverride.inFlightTokensApprox || 0)));
-  const tokensApproxTotal = tokensUsed + inFlightTokensApprox;
-  const lifetimeTokensUsed = Math.max(
-    tokensUsed,
-    Number(state.stats?.lifetimeTokensUsed || 0),
-  ) + inFlightTokensApprox;
-  const tokensRemaining = Math.max(0, tokenCap - tokensUsed);
-  const tokenLimitReached = tokensRemaining <= 0;
+  const ideatorTokensUsed = Math.max(0, Number(usage.ideatorTokensUsed || 0));
+  const decisionTokensUsed = Math.max(0, Number(usage.decisionTokensUsed || 0));
+  const buildTokensUsed = Math.max(0, Number(usage.buildTokensUsed || 0));
+  const rawTokensUsed = Math.max(0, Number(usage.tokensUsed || 0));
+  const agyTokensUsed =
+    usage.tokensSplitVersion === 2
+      ? rawTokensUsed
+      : Math.max(ideatorTokensUsed + buildTokensUsed, Math.max(0, rawTokensUsed - decisionTokensUsed));
+  const agyInFlightTokensApprox = Math.max(
+    0,
+    Math.round(Number(liveOverride.agyInFlightTokensApprox ?? liveOverride.inFlightTokensApprox ?? 0)),
+  );
+  const decisionInFlightTokensApprox = Math.max(
+    0,
+    Math.round(Number(liveOverride.decisionInFlightTokensApprox ?? 0)),
+  );
+  const tokensUsed = agyTokensUsed;
+  const inFlightTokensApprox = agyInFlightTokensApprox;
+  const agyTokensApproxTotal = agyTokensUsed + agyInFlightTokensApprox;
+  const tokensApproxTotal = agyTokensApproxTotal;
+  const decisionTokensApproxTotal = decisionTokensUsed + decisionInFlightTokensApprox;
+  const baseLifetimeAgy =
+    state.stats?.lifetimeAgyTokensUsed !== undefined
+      ? Math.max(0, Number(state.stats.lifetimeAgyTokensUsed || 0))
+      : Math.max(agyTokensUsed, Math.max(0, Number(state.stats?.lifetimeTokensUsed || 0) - decisionTokensUsed));
+  const baseLifetimeDecision =
+    state.stats?.lifetimeDecisionTokensUsed !== undefined
+      ? Math.max(0, Number(state.stats.lifetimeDecisionTokensUsed || 0))
+      : decisionTokensUsed;
+  const lifetimeAgyTokensUsed = Math.max(agyTokensUsed, baseLifetimeAgy) + agyInFlightTokensApprox;
+  const lifetimeDecisionTokensUsed =
+    Math.max(decisionTokensUsed, baseLifetimeDecision) + decisionInFlightTokensApprox;
+  const lifetimeTokensUsed =
+    Math.max(
+      agyTokensUsed + decisionTokensUsed,
+      Number(state.stats?.lifetimeTokensUsed || 0),
+      baseLifetimeAgy + baseLifetimeDecision,
+    ) +
+    agyInFlightTokensApprox +
+    decisionInFlightTokensApprox;
+  const agyTokensRemaining = Math.max(0, tokenCap - agyTokensUsed);
+  const agyTokenLimitReached = agyTokensRemaining <= 0;
+  const tokensRemaining = agyTokensRemaining;
+  const tokenLimitReached = agyTokenLimitReached;
+  const decisionCallsRemaining = Math.max(0, decisionCap - Number(usage.decisionCalls || 0));
+  const decisionTokensRemaining = Math.max(0, decisionTokensCap - decisionTokensUsed);
+  const decisionTokenLimitReached = decisionTokensRemaining <= 0;
+  const decisionBudgetExhausted = decisionCallsRemaining <= 0 || decisionTokenLimitReached;
   return {
     date: usage.date || todayKey(liveOverride.now || new Date()),
     decisionCallsUsed: Number(usage.decisionCalls || 0),
     decisionCallsCap: decisionCap,
-    decisionCallsRemaining: Math.max(0, decisionCap - Number(usage.decisionCalls || 0)),
+    decisionCallsRemaining,
     ideatorCallsUsed: Number(usage.ideatorCalls || 0),
     ideatorCallsCap: ideatorCap,
     ideatorCallsRemaining: Math.max(0, ideatorCap - Number(usage.ideatorCalls || 0)),
@@ -1152,16 +1214,30 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     queuedBuilds,
     concurrentSlotsRemaining,
     tokensUsed,
+    agyTokensUsed,
     ideatorTokensUsed,
     decisionTokensUsed,
     buildTokensUsed,
     inFlightTokensApprox,
+    agyInFlightTokensApprox,
+    decisionInFlightTokensApprox,
     tokensApproxTotal,
+    agyTokensApproxTotal,
+    decisionTokensApproxTotal,
     lifetimeTokensUsed,
+    lifetimeAgyTokensUsed,
+    lifetimeDecisionTokensUsed,
     tokensCap: tokenCap,
+    agyTokensCap: tokenCap,
     tokensRemaining,
+    agyTokensRemaining,
     tokenLimitOverflow,
     tokenLimitReached,
+    agyTokenLimitReached,
+    decisionTokensCap,
+    decisionTokensRemaining,
+    decisionTokenLimitReached,
+    decisionBudgetExhausted,
     tokensAdopted: Number(usage.tokensAdopted || 0),
     tokensWasted: Number(usage.tokensWasted || 0),
     maxDiffLines: Number(cap.maxDiffLines ?? 250),
@@ -3996,7 +4072,22 @@ export function buildFeedbackSummary(state, config = {}) {
 export function buildViewPayload(state, config, env = process.env, options = {}) {
   const nowForView = options.now instanceof Date ? options.now : new Date();
   const budget = getBudgetSnapshot(state, config, {
-    inFlightTokensApprox: options.inFlightTokensApprox ?? options.ambient?.inFlightTokensApprox ?? 0,
+    inFlightTokensApprox:
+      options.agyInFlightTokensApprox ??
+      options.inFlightTokensApprox ??
+      options.ambient?.inFlightAgyTokensApprox ??
+      options.ambient?.inFlightTokensApprox ??
+      0,
+    agyInFlightTokensApprox:
+      options.agyInFlightTokensApprox ??
+      options.inFlightTokensApprox ??
+      options.ambient?.inFlightAgyTokensApprox ??
+      options.ambient?.inFlightTokensApprox ??
+      0,
+    decisionInFlightTokensApprox:
+      options.decisionInFlightTokensApprox ??
+      options.ambient?.inFlightDecisionTokensApprox ??
+      0,
     now: nowForView,
   });
   const prior = computeEmpiricalPrior(state.stats, config.calibration);
@@ -4140,8 +4231,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ? ''
       : budget.tokenLimitReached
         ? budget.runningBuilds > 0
-          ? `Daily token limit reached; finishing ${budget.runningBuilds} in-flight build${budget.runningBuilds === 1 ? '' : 's'} — queued work waits until tomorrow (${nextDayKey(nowForView)})`
-          : `Daily token limit reached; queued work starts automatically tomorrow (${nextDayKey(nowForView)})`
+          ? `Daily AGY token limit reached; finishing ${budget.runningBuilds} in-flight build${budget.runningBuilds === 1 ? '' : 's'} — queued work waits until tomorrow (${nextDayKey(nowForView)})`
+          : `Daily AGY token limit reached; queued work starts automatically tomorrow (${nextDayKey(nowForView)})`
         : budget.concurrentSlotsRemaining <= 0
           ? `Waiting for a free build slot (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running)`
           : 'Ready to launch next queued build';
@@ -4206,6 +4297,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
     maxConcurrentBuilds: budget.maxConcurrentBuilds,
     dailyTokenEstimateCap: budget.tokensCap,
+    dailyDecisionTokenCap: budget.decisionTokensCap,
     tokenLimitOverflow: budget.tokenLimitOverflow,
     scanCooldownMinutes: Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15)),
     threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),

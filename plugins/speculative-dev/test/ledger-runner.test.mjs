@@ -668,7 +668,12 @@ test('runSpeculativeScan integrates creative ideator with gemini-decision-2, con
     assert.equal(first.ideatorCount, 1);
     assert.equal(decisionCalls, 1);
     assert.equal(first.state.dailyUsage.ideatorCalls, 1);
-    assert.equal(first.state.dailyUsage.tokensUsed, 320 + 90 + 110);
+    assert.equal(first.state.dailyUsage.tokensUsed, 320 + 90);
+    assert.equal(first.state.dailyUsage.ideatorTokensUsed, 320 + 90);
+    assert.equal(first.state.dailyUsage.decisionTokensUsed, 110);
+    assert.equal(first.state.stats.lifetimeAgyTokensUsed, 320 + 90);
+    assert.equal(first.state.stats.lifetimeDecisionTokensUsed, 110);
+    assert.equal(first.state.stats.lifetimeTokensUsed, 320 + 90 + 110);
     assert.ok(first.state.lastIdeatorContextHash);
 
     const prop = first.state.proposals[0];
@@ -2982,7 +2987,8 @@ test('Deterministic speculative replay simulator verifies multi-turn transcript 
     assert.equal(builderId, 'sim-builder-1');
     const promptEst = poll1.state.proposals.find((p) => p.id === propA.id).build.promptTokensEstimate;
     assert.equal(poll1.state.dailyUsage.buildTokensUsed, promptEst);
-    assert.equal(poll1.state.dailyUsage.tokensUsed, 100 + promptEst);
+    assert.equal(poll1.state.dailyUsage.tokensUsed, promptEst);
+    assert.equal(poll1.state.dailyUsage.decisionTokensUsed, 100);
 
     sim.advanceMinutes(1);
     sim.appendTranscriptDelta(convA, [{ type: 'USER_INPUT', content: 'Now check edge cases.', input_tokens: 80, output_tokens: 20, cache_read_tokens: 9000 }]);
@@ -2996,20 +3002,26 @@ test('Deterministic speculative replay simulator verifies multi-turn transcript 
     ], { includeWorkspace: false });
     const poll2 = await sim.pollBuilds();
     assert.equal(poll2.state.dailyUsage.buildTokensUsed, promptEst + 400);
-    assert.equal(poll2.state.dailyUsage.tokensUsed, 100 + promptEst + 400);
+    assert.equal(poll2.state.dailyUsage.tokensUsed, promptEst + 400);
     const poll3 = await sim.pollBuilds();
     assert.equal(poll3.state.dailyUsage.tokensUsed, poll2.state.dailyUsage.tokensUsed, 'Re-poll with no delta adds 0 tokens');
 
-    // 5. Exhaust token budget, advance past cooldown -> Stop hook skips spawn, yet pollBuilds still prunes orphaned ready_branch
+    // 5. Exhaust AGY token budget, advance past cooldown -> AGY limit reached while Decisions budget remains independent;
+    //    exhausting Decisions token budget blocks Stop hook spawn, yet pollBuilds still prunes orphaned ready_branch
     sim.appendTranscriptDelta(builderId, [
-      { type: 'PLANNER_RESPONSE', content: 'Step 2', input_tokens: 1000, output_tokens: 200, cache_read_tokens: 20000 },
+      { type: 'PLANNER_RESPONSE', content: 'Step 2', input_tokens: 1200, output_tokens: 400, cache_read_tokens: 20000 },
     ], { includeWorkspace: false });
     await sim.pollBuilds();
     sim.advanceMinutes(16);
     const preStopSnap = sim.snapshot();
     assert.equal(preStopSnap.budget.tokenLimitReached, true);
+    assert.equal(preStopSnap.budget.agyTokenLimitReached, true);
+    assert.equal(preStopSnap.budget.decisionTokenLimitReached, false);
+    const stExhaustDec = sim.snapshot().state;
+    stExhaustDec.dailyUsage.decisionTokensUsed = preStopSnap.budget.decisionTokensCap;
+    fs.writeFileSync(sim.statePath, JSON.stringify(stExhaustDec));
     const hExhausted = await sim.fireHook('stop', { conversationId: convA, transcriptPath: txA.transcriptPath, fullyIdle: true });
-    assert.equal(hExhausted.spawnedScan, false, 'Exhausted token budget must block hook spawn even after cooldown');
+    assert.equal(hExhausted.spawnedScan, false, 'Exhausted Decisions API token budget must block hook spawn even after cooldown');
 
     const withOrphan = sim.snapshot().state;
     withOrphan.proposals.push({
