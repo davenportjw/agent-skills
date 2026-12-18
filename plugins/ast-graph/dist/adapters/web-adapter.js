@@ -3,6 +3,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { isExcludedSubtree } from '../repo-boundary.js';
+import { isIgnoredAssetPath, isLikelyMinifiedAssetFile, isLikelyMinifiedText, } from '../candidate-files.js';
+const MAX_CSS_HEADER_LEN = 240;
+const MAX_CSS_PENDING_LEN = 400;
+const MAX_CSS_CUSTOM_PROPS = 500;
+const MAX_CSS_ID_SEGMENT_LEN = 64;
+const MAX_HTML_SCAN_LINE_LEN = 4096;
+function truncateText(value, maxLen) {
+    if (value.length <= maxLen)
+        return value;
+    return `${value.slice(0, Math.max(0, maxLen - 3))}...`;
+}
+function safeCssIdSegment(raw, pattern, maxLen = MAX_CSS_ID_SEGMENT_LEN) {
+    const cleaned = raw.replace(pattern, '_');
+    if (cleaned.length <= maxLen)
+        return cleaned;
+    const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 10);
+    return `${cleaned.slice(0, Math.max(1, maxLen - 11))}~${hash}`;
+}
+function collectCustomProps(segment, out) {
+    if (out.length >= MAX_CSS_CUSTOM_PROPS || !segment.includes('--'))
+        return;
+    const re = /(--[A-Za-z0-9_-]+)\s*:/g;
+    let m;
+    while ((m = re.exec(segment)) !== null) {
+        out.push(m[1]);
+        if (out.length >= MAX_CSS_CUSTOM_PROPS)
+            break;
+    }
+}
 const IGNORED_DIRS = new Set([
     '.git',
     '.godot',
@@ -54,12 +83,14 @@ export class WebCompilerAdapter {
         if (filePath.includes('node_modules') ||
             filePath.includes('.venv') ||
             filePath.includes('/dist/') ||
-            filePath.includes('/build/')) {
+            filePath.includes('/build/') ||
+            isIgnoredAssetPath(filePath)) {
             return false;
         }
         return isSupportedWebFile(filePath);
     }
     discoverWebFiles(workspaceRoot) {
+        const resolvedRoot = path.resolve(workspaceRoot);
         const results = [];
         const walk = (dir) => {
             let entries;
@@ -79,11 +110,14 @@ export class WebCompilerAdapter {
                     walk(full);
                 }
                 else if (entry.isFile() && isSupportedWebFile(entry.name)) {
+                    const rel = path.relative(resolvedRoot, full).split(path.sep).join('/');
+                    if (isIgnoredAssetPath(rel) || isLikelyMinifiedAssetFile(full))
+                        continue;
                     results.push(full);
                 }
             }
         };
-        walk(path.resolve(workspaceRoot));
+        walk(resolvedRoot);
         return results.sort();
     }
     extract(workspaceRoot, targetFiles) {
@@ -137,6 +171,8 @@ export class WebCompilerAdapter {
             if (!fs.existsSync(absPath))
                 continue;
             const stat = fs.statSync(absPath);
+            if (isIgnoredAssetPath(relPath) || isLikelyMinifiedAssetFile(absPath, stat.size))
+                continue;
             const content = fs.readFileSync(absPath, 'utf8');
             const lines = content.split('\n');
             const sha256 = crypto.createHash('sha256').update(content).digest('hex');
@@ -365,6 +401,9 @@ export class WebCompilerAdapter {
             }
             if (/<style\b/i.test(lineText) && !/<\/style\s*>/i.test(lineText)) {
                 inScriptOrStyle = 'style';
+                continue;
+            }
+            if (lineText.length > MAX_HTML_SCAN_LINE_LEN) {
                 continue;
             }
             // Scan tags on this line
@@ -626,6 +665,8 @@ export class WebCompilerAdapter {
     indexEmbeddedScriptAst(params) {
         const { scriptContent, baseLineOffset, relPath, pkgName, parentId, landmarkById, addNode, addEdge, } = params;
         // Neutralize Jinja2 {{ ... }} or {% ... %} interpolations inside JS so ts.createSourceFile parses cleanly
+        if (isLikelyMinifiedText(scriptContent))
+            return;
         const sanitizedScript = scriptContent
             .replace(/\{\{[\s\S]*?\}\}/g, (m) => 'null' + ' '.repeat(Math.max(0, m.length - 4)))
             .replace(/\{%[\s\S]*?%\}/g, (m) => ' '.repeat(m.length));
@@ -1004,12 +1045,17 @@ export class WebCompilerAdapter {
      */
     indexStylesheetRegion(params) {
         const { content, baseLineOffset, relPath, pkgName, fileId, addNode, addEdge } = params;
+        if (isLikelyMinifiedText(content))
+            return;
         const lines = content.split('\n');
         const totalLines = lines.length;
         // 1. Detect Section Banner Comments: e.g. /* === Header === */ or /* --- 1. Typography --- */
         const banners = [];
         for (let i = 0; i < totalLines; i++) {
-            const lineText = (lines[i] ?? '').trim();
+            const rawBannerLine = lines[i] ?? '';
+            if (rawBannerLine.length > 500)
+                continue;
+            const lineText = rawBannerLine.trim();
             const singleLineBanner = lineText.match(/^\/\*\s*(?:[=\-*#]{2,}\s*)?([A-Za-z0-9][A-Za-z0-9\s/&(),.:_-]{2,60}?)(?:\s*[=\-*#]{2,})?\s*\*\/$/);
             if (singleLineBanner) {
                 const rawTitle = singleLineBanner[1].trim();
@@ -1060,41 +1106,57 @@ export class WebCompilerAdapter {
         let braceDepth = 0;
         let inComment = false;
         let pendingHeaderLines = [];
+        let pendingHeaderLen = 0;
         let currentBlockStartLine = 0;
+        let currentBlockStartCol = 1;
         let currentBlockHeader = '';
-        let currentBodyLines = [];
+        let currentBlockTracksProps = false;
+        let currentCustomProps = [];
+        const pushPendingHeader = (lineNum, col, text) => {
+            if (!text || pendingHeaderLen >= MAX_CSS_PENDING_LEN)
+                return;
+            const remaining = MAX_CSS_PENDING_LEN - pendingHeaderLen;
+            const clipped = text.length > remaining ? text.slice(0, remaining) : text;
+            pendingHeaderLines.push({ lineNum, col, text: clipped });
+            pendingHeaderLen += clipped.length + 1;
+        };
         for (let i = 0; i < totalLines; i++) {
             const rawLine = lines[i] ?? '';
             const lineNum = baseLineOffset + i;
             // Strip comments on this line while tracking multi-line /* ... */
             let cleanLine = '';
-            let k = 0;
-            while (k < rawLine.length) {
-                if (inComment) {
-                    const closeIdx = rawLine.indexOf('*/', k);
-                    if (closeIdx === -1) {
-                        k = rawLine.length;
-                    }
-                    else {
-                        inComment = false;
-                        k = closeIdx + 2;
-                    }
-                }
-                else {
-                    const openIdx = rawLine.indexOf('/*', k);
-                    if (openIdx === -1) {
-                        cleanLine += rawLine.slice(k);
-                        break;
-                    }
-                    else {
-                        cleanLine += rawLine.slice(k, openIdx);
-                        const closeIdx = rawLine.indexOf('*/', openIdx + 2);
+            if (!inComment && !rawLine.includes('/*')) {
+                cleanLine = rawLine;
+            }
+            else {
+                let k = 0;
+                while (k < rawLine.length) {
+                    if (inComment) {
+                        const closeIdx = rawLine.indexOf('*/', k);
                         if (closeIdx === -1) {
-                            inComment = true;
+                            k = rawLine.length;
+                        }
+                        else {
+                            inComment = false;
+                            k = closeIdx + 2;
+                        }
+                    }
+                    else {
+                        const openIdx = rawLine.indexOf('/*', k);
+                        if (openIdx === -1) {
+                            cleanLine += rawLine.slice(k);
                             break;
                         }
                         else {
-                            k = closeIdx + 2;
+                            cleanLine += rawLine.slice(k, openIdx);
+                            const closeIdx = rawLine.indexOf('*/', openIdx + 2);
+                            if (closeIdx === -1) {
+                                inComment = true;
+                                break;
+                            }
+                            else {
+                                k = closeIdx + 2;
+                            }
                         }
                     }
                 }
@@ -1102,53 +1164,81 @@ export class WebCompilerAdapter {
             const trimmed = cleanLine.trim();
             if (!trimmed)
                 continue;
+            let segmentStart = 0;
+            let bodySegmentStart = 0;
             for (let cIdx = 0; cIdx < cleanLine.length; cIdx++) {
                 const ch = cleanLine[cIdx];
                 if (ch === '{') {
                     if (braceDepth === 0) {
-                        const beforeBrace = cleanLine.slice(0, cIdx).trim();
+                        const beforeBrace = cleanLine.slice(segmentStart, cIdx).trim();
                         if (beforeBrace) {
-                            pendingHeaderLines.push({ lineNum, text: beforeBrace });
+                            pushPendingHeader(lineNum, segmentStart + 1, beforeBrace);
                         }
                         currentBlockStartLine = pendingHeaderLines[0]?.lineNum ?? lineNum;
-                        currentBlockHeader = pendingHeaderLines
+                        currentBlockStartCol = pendingHeaderLines[0]?.col ?? segmentStart + 1;
+                        const joinedHeader = pendingHeaderLines
                             .map((p) => p.text)
                             .join(' ')
                             .replace(/\s+/g, ' ')
                             .trim();
+                        currentBlockHeader = truncateText(joinedHeader, MAX_CSS_HEADER_LEN);
+                        currentBlockTracksProps =
+                            currentBlockHeader.includes(':root') ||
+                                currentBlockHeader.includes('[data-theme') ||
+                                currentBlockHeader.includes('.dark');
+                        currentCustomProps = [];
                         pendingHeaderLines = [];
-                        currentBodyLines = [cleanLine];
-                    }
-                    else {
-                        currentBodyLines.push(cleanLine);
+                        pendingHeaderLen = 0;
+                        bodySegmentStart = cIdx + 1;
+                        segmentStart = cIdx + 1;
                     }
                     braceDepth += 1;
                 }
+                else if (ch === ';') {
+                    if (braceDepth === 0) {
+                        pendingHeaderLines = [];
+                        pendingHeaderLen = 0;
+                        segmentStart = cIdx + 1;
+                    }
+                }
                 else if (ch === '}') {
-                    braceDepth = Math.max(0, braceDepth - 1);
-                    if (braceDepth === 0 && currentBlockHeader) {
-                        currentBodyLines.push(cleanLine);
+                    if (braceDepth === 1 && currentBlockHeader) {
+                        if (currentBlockTracksProps) {
+                            collectCustomProps(cleanLine.slice(bodySegmentStart, cIdx), currentCustomProps);
+                        }
                         topBlocks.push({
                             header: currentBlockHeader,
                             startLine: currentBlockStartLine,
+                            startCol: currentBlockStartCol,
                             endLine: lineNum,
-                            bodyLines: currentBodyLines,
+                            customProps: currentCustomProps,
                         });
                         currentBlockHeader = '';
-                        currentBodyLines = [];
+                        currentBlockTracksProps = false;
+                        currentCustomProps = [];
+                    }
+                    braceDepth = Math.max(0, braceDepth - 1);
+                    if (braceDepth === 0) {
+                        segmentStart = cIdx + 1;
                     }
                 }
             }
-            if (braceDepth === 0 && !cleanLine.includes('{') && !cleanLine.includes('}')) {
-                if (trimmed.endsWith(';')) {
-                    pendingHeaderLines = [];
-                }
-                else {
-                    pendingHeaderLines.push({ lineNum, text: trimmed });
+            if (braceDepth > 0) {
+                if (currentBlockTracksProps) {
+                    collectCustomProps(cleanLine.slice(bodySegmentStart), currentCustomProps);
                 }
             }
-            else if (braceDepth > 0 && !cleanLine.includes('{') && !cleanLine.includes('}')) {
-                currentBodyLines.push(cleanLine);
+            else if (segmentStart < cleanLine.length) {
+                const trailing = cleanLine.slice(segmentStart).trim();
+                if (trailing) {
+                    if (trailing.endsWith(';')) {
+                        pendingHeaderLines = [];
+                        pendingHeaderLen = 0;
+                    }
+                    else {
+                        pushPendingHeader(lineNum, segmentStart + 1, trailing);
+                    }
+                }
             }
         }
         // 3. Classify and coalesce top-level blocks into navigable AST symbols
@@ -1169,22 +1259,24 @@ export class WebCompilerAdapter {
         while (idx < topBlocks.length) {
             const block = topBlocks[idx];
             const spanLines = block.endLine - block.startLine + 1;
+            const colSuffix = block.startCol > 1 ? `:C${block.startCol}` : '';
             if (block.header.startsWith('@')) {
-                const symId = `scip-web css ${pkgName} 0.1.0 ${relPath}/at:${block.header.slice(0, 40).replace(/\s+/g, '_')}:L${block.startLine}#`;
+                const headerLabel = truncateText(block.header, 160);
+                const symId = `scip-web css ${pkgName} 0.1.0 ${relPath}/at:${safeCssIdSegment(block.header.slice(0, 40), /\s+/g, 40)}:L${block.startLine}${colSuffix}#`;
                 addNode({
                     id: symId,
                     kind: 'CssAtRule',
-                    name: block.header,
-                    qualifiedName: `${relPath}::${block.header}`,
+                    name: headerLabel,
+                    qualifiedName: `${relPath}::${headerLabel}`,
                     packageName: pkgName,
                     filePath: relPath,
                     language: 'css',
                     startLine: block.startLine,
-                    startCol: 1,
+                    startCol: block.startCol,
                     endLine: block.endLine,
                     endCol: 1,
-                    signature: `${block.header} { ... } (${spanLines} lines)`,
-                    docstring: `CSS at-rule block ${block.header}`,
+                    signature: `${headerLabel} { ... } (${spanLines} lines)`,
+                    docstring: `CSS at-rule block ${headerLabel}`,
                     exported: true,
                     complexity: Math.max(1, Math.ceil(spanLines / 15)),
                     labels: ['CssAtRule', 'StylesheetSection'],
@@ -1196,7 +1288,7 @@ export class WebCompilerAdapter {
                     kind: 'CONTAINS',
                     filePath: relPath,
                     line: block.startLine,
-                    col: 1,
+                    col: block.startCol,
                     weight: 1,
                     properties: {},
                 });
@@ -1206,27 +1298,25 @@ export class WebCompilerAdapter {
             if (block.header.includes(':root') ||
                 block.header.includes('[data-theme') ||
                 block.header.includes('.dark')) {
-                const customProps = [];
-                for (const bl of block.bodyLines) {
-                    const pm = bl.match(/(--[A-Za-z0-9_-]+)\s*:/);
-                    if (pm)
-                        customProps.push(pm[1]);
-                }
-                const symId = `scip-web css ${pkgName} 0.1.0 ${relPath}/tokens:${block.header.replace(/\s+/g, '_')}:L${block.startLine}#`;
+                const customProps = block.customProps;
+                const headerLabel = truncateText(block.header, 160);
+                const symId = `scip-web css ${pkgName} 0.1.0 ${relPath}/tokens:${safeCssIdSegment(block.header, /\s+/g)}:L${block.startLine}${colSuffix}#`;
+                const propPreview = `${customProps.slice(0, 6).join(', ')}${customProps.length > 6 ? ', ...' : ''}`;
+                const propDoc = truncateText(customProps.slice(0, 40).join(', '), 512);
                 addNode({
                     id: symId,
                     kind: 'StylesheetSection',
-                    name: `${block.header} (${customProps.length} CSS vars)`,
-                    qualifiedName: `${relPath}::${block.header}`,
+                    name: `${headerLabel} (${customProps.length} CSS vars)`,
+                    qualifiedName: `${relPath}::${headerLabel}`,
                     packageName: pkgName,
                     filePath: relPath,
                     language: 'css',
                     startLine: block.startLine,
-                    startCol: 1,
+                    startCol: block.startCol,
                     endLine: block.endLine,
                     endCol: 1,
-                    signature: `${block.header} { ${customProps.slice(0, 6).join(', ')}${customProps.length > 6 ? ', ...' : ''} }`,
-                    docstring: `CSS custom property definitions (${customProps.join(', ')})`,
+                    signature: `${headerLabel} { ${propPreview} }`,
+                    docstring: `CSS custom property definitions (${propDoc})`,
                     exported: true,
                     complexity: 1,
                     labels: ['StylesheetSection', 'CssCustomProperties'],
@@ -1238,7 +1328,7 @@ export class WebCompilerAdapter {
                     kind: 'CONTAINS',
                     filePath: relPath,
                     line: block.startLine,
-                    col: 1,
+                    col: block.startCol,
                     weight: 1,
                     properties: {},
                 });
@@ -1272,12 +1362,11 @@ export class WebCompilerAdapter {
                 }
             }
             const totalGroupSpan = groupEndLine - block.startLine + 1;
+            const safePrefix = truncateText(prefix, 80);
             const groupName = groupEndIdx > idx
-                ? `${prefix} (${groupEndIdx - idx + 1} rules)`
-                : block.header.length > 55
-                    ? `${block.header.slice(0, 52)}...`
-                    : block.header;
-            const symId = `scip-web css ${pkgName} 0.1.0 ${relPath}/rule:${prefix.replace(/[^A-Za-z0-9_-]/g, '_')}:L${block.startLine}#`;
+                ? `${safePrefix} (${groupEndIdx - idx + 1} rules)`
+                : truncateText(block.header, 55);
+            const symId = `scip-web css ${pkgName} 0.1.0 ${relPath}/rule:${safeCssIdSegment(prefix, /[^A-Za-z0-9_-]/g)}:L${block.startLine}${colSuffix}#`;
             addNode({
                 id: symId,
                 kind: 'StylesheetSection',
@@ -1287,11 +1376,11 @@ export class WebCompilerAdapter {
                 filePath: relPath,
                 language: 'css',
                 startLine: block.startLine,
-                startCol: 1,
+                startCol: block.startCol,
                 endLine: groupEndLine,
                 endCol: 1,
-                signature: `${selectorsInGroup.slice(0, 4).join(' | ')} (${totalGroupSpan} lines)`,
-                docstring: `CSS rule group: ${selectorsInGroup.join(', ')}`,
+                signature: `${truncateText(selectorsInGroup.slice(0, 4).join(' | '), 240)} (${totalGroupSpan} lines)`,
+                docstring: truncateText(`CSS rule group: ${selectorsInGroup.join(', ')}`, 400),
                 exported: true,
                 complexity: Math.max(1, Math.min(15, groupEndIdx - idx + 1)),
                 labels: ['StylesheetSection', 'CssRuleCluster'],

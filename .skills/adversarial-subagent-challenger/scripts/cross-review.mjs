@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,6 +22,7 @@ const DEFAULT_GLOBAL_DIR = path.join(os.homedir(), '.gemini', 'cross-reviews');
 const DEFAULT_GLOBAL_LEDGER = path.join(DEFAULT_GLOBAL_DIR, 'ledger.jsonl');
 
 export const TIER_DEFAULTS = {
+  quick: { effort: 'low', timeout: '150s', requireProductUse: false },
   ui: { effort: 'high', timeout: '480s', requireProductUse: true },
   api: { effort: 'high', timeout: '480s', requireProductUse: true },
   cli: { effort: 'high', timeout: '480s', requireProductUse: true },
@@ -30,17 +31,135 @@ export const TIER_DEFAULTS = {
   blind: { effort: 'high', timeout: '360s', requireProductUse: true },
 };
 
+export const QUICK_TIER_MAX_FILES = 3;
+export const QUICK_TIER_MAX_LINES = 80;
+export const MEDIUM_TIER_MAX_FILES = 10;
+export const MEDIUM_TIER_MAX_LINES = 400;
+const INLINE_DIFF_MAX_CHARS = 12_000;
+const UNTRACKED_LINE_COUNT_MAX_BYTES = 512 * 1024;
+
+export const GENERATED_DIFF_EXCLUDES = [
+  ':(exclude,glob)dist/**',
+  ':(exclude,glob)**/dist/**',
+  ':(exclude,glob)build/**',
+  ':(exclude,glob)out/**',
+  ':(exclude,glob)packages/*/build/**',
+  ':(exclude,glob)packages/*/out/**',
+  ':(exclude,glob)apps/*/build/**',
+  ':(exclude,glob)apps/*/out/**',
+  ':(exclude,glob)plugins/*/build/**',
+  ':(exclude,glob)plugins/*/out/**',
+  ':(exclude,glob)services/*/build/**',
+  ':(exclude,glob)services/*/out/**',
+  ':(exclude,glob)web/*/build/**',
+  ':(exclude,glob)web/*/out/**',
+  ':(exclude,glob)frontend/*/build/**',
+  ':(exclude,glob)frontend/*/out/**',
+  ':(exclude,glob)node_modules/**',
+  ':(exclude,glob)**/node_modules/**',
+  ':(exclude,glob).next/**',
+  ':(exclude,glob)**/.next/**',
+  ':(exclude,glob).nuxt/**',
+  ':(exclude,glob)**/.nuxt/**',
+  ':(exclude,glob).svelte-kit/**',
+  ':(exclude,glob)**/.svelte-kit/**',
+  ':(exclude,glob)storybook-static/**',
+  ':(exclude,glob)**/storybook-static/**',
+  ':(exclude,glob)coverage/**',
+  ':(exclude,glob)**/coverage/**',
+  ':(exclude,glob)**/*.map',
+  ':(exclude,glob)**/*.min.js',
+  ':(exclude,glob)**/*.min.mjs',
+  ':(exclude,glob)**/*.min.cjs',
+  ':(exclude,glob)**/*.min.css',
+  ':(exclude,glob)**/*.bundle.js',
+  ':(exclude,glob)**/*.bundle.css',
+  ':(exclude,glob)**/*.chunk.js',
+  ':(exclude,glob)**/*.chunk.css',
+  ':(exclude,glob)static/assets/**/*.js',
+  ':(exclude,glob)static/assets/**/*.mjs',
+  ':(exclude,glob)static/assets/**/*.cjs',
+  ':(exclude,glob)static/assets/**/*.css',
+  ':(exclude,glob)**/static/assets/**/*.js',
+  ':(exclude,glob)**/static/assets/**/*.mjs',
+  ':(exclude,glob)**/static/assets/**/*.cjs',
+  ':(exclude,glob)**/static/assets/**/*.css',
+  ':(exclude,glob)public/assets/**/*.js',
+  ':(exclude,glob)public/assets/**/*.mjs',
+  ':(exclude,glob)public/assets/**/*.cjs',
+  ':(exclude,glob)public/assets/**/*.css',
+  ':(exclude,glob)**/public/assets/**/*.js',
+  ':(exclude,glob)**/public/assets/**/*.mjs',
+  ':(exclude,glob)**/public/assets/**/*.cjs',
+  ':(exclude,glob)**/public/assets/**/*.css',
+  ':(exclude,glob)package-lock.json',
+  ':(exclude,glob)**/package-lock.json',
+  ':(exclude,glob)pnpm-lock.yaml',
+  ':(exclude,glob)**/pnpm-lock.yaml',
+  ':(exclude,glob)yarn.lock',
+  ':(exclude,glob)**/yarn.lock',
+  ':(exclude,glob)bun.lock',
+  ':(exclude,glob)**/bun.lock',
+  ':(exclude,glob)bun.lockb',
+  ':(exclude,glob)**/bun.lockb',
+  ':(exclude,glob)uv.lock',
+  ':(exclude,glob)**/uv.lock',
+  ':(exclude,glob)Cargo.lock',
+  ':(exclude,glob)**/Cargo.lock',
+  ':(exclude,glob)go.sum',
+  ':(exclude,glob)**/go.sum',
+  ':(exclude,glob)poetry.lock',
+  ':(exclude,glob)**/poetry.lock',
+  ':(exclude,glob)Gemfile.lock',
+  ':(exclude,glob)**/Gemfile.lock',
+  ':(exclude,glob)composer.lock',
+  ':(exclude,glob)**/composer.lock',
+];
+
+const GENERATED_DIR_RE =
+  /(?:^|\/)(?:dist|\.next|\.nuxt|\.svelte-kit|storybook-static|coverage|node_modules)\//i;
+const ROOT_OR_PKG_BUILD_DIR_RE =
+  /^(?:(?:packages|apps|plugins|services|web|frontend)\/[^/]+\/)?(?:build|out)\//i;
+const GENERATED_SUFFIX_RE = /(?:\.map|\.(?:min|bundle|chunk)\.(?:[cm]?js|css))$/i;
+const GENERATED_STATIC_ASSET_RE = /(?:^|\/)(?:static|public)\/assets\/.*\.(?:[cm]?js|css)$/i;
+const LOCKFILE_RE =
+  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|uv\.lock|Cargo\.lock|go\.sum|poetry\.lock|Gemfile\.lock|composer\.lock)$/i;
+
+/** True for compiled outputs, sourcemaps, minified bundles, and lockfiles excluded from diff snapshots & sizing. */
+export function isGeneratedDiffPath(relPath = '') {
+  const norm = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return false;
+  return (
+    GENERATED_DIR_RE.test(norm) ||
+    ROOT_OR_PKG_BUILD_DIR_RE.test(norm) ||
+    GENERATED_SUFFIX_RE.test(norm) ||
+    GENERATED_STATIC_ASSET_RE.test(norm) ||
+    LOCKFILE_RE.test(norm)
+  );
+}
+
 export function normalizeFamily(raw = '') {
   const s = String(raw).trim().toLowerCase();
-  if (s === 'gemini' || s === 'google' || s.startsWith('gemini-')) return 'gemini';
-  if (s === 'claude' || s === 'anthropic' || s === 'opus' || s.startsWith('claude-')) return 'claude';
+  if (s === 'gemini' || s === 'google' || s.startsWith('gemini-') || s.startsWith('hydrogen-')) return 'gemini';
+  if (
+    s === 'claude' ||
+    s === 'anthropic' ||
+    s === 'opus' ||
+    s.startsWith('claude-') ||
+    s.startsWith('opus-') ||
+    s.startsWith('fable-') ||
+    s.startsWith('sonnet-') ||
+    s.startsWith('haiku-')
+  ) {
+    return 'claude';
+  }
   return '';
 }
 
 export function inferFamilyFromModel(modelSlug = '') {
   const s = String(modelSlug).trim().toLowerCase();
-  if (s.startsWith('claude-')) return 'claude';
-  if (s.startsWith('gemini-')) return 'gemini';
+  if (/^(?:claude-|opus-|fable-|sonnet-|haiku-)/.test(s)) return 'claude';
+  if (/^(?:gemini-|hydrogen-)/.test(s)) return 'gemini';
   return '';
 }
 
@@ -64,47 +183,145 @@ export function parseAgyModelsOutput(rawOutput = '') {
   return slugs;
 }
 
+function parseVersionTuple(slug = '') {
+  const nums = String(slug).match(/\d+/g);
+  return nums ? nums.map((n) => Number(n)) : [];
+}
+
+function compareVersionDesc(a, b) {
+  const va = parseVersionTuple(a);
+  const vb = parseVersionTuple(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (vb[i] || 0) - (va[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 /**
  * Selects the best live opposite-family frontier model slug from `agy models`.
- * Never selects flash, lite, sonnet, or legacy (<4) Gemini models.
+ * Never selects flash, lite, sonnet, haiku, fable, or legacy (<4) Gemini models.
  */
 export function selectOppositeModel(availableSlugs = [], authorFamily = '', effort = 'high') {
   const target = oppositeFamily(authorFamily);
   if (!target) return null;
 
   if (target === 'claude') {
-    const opus = availableSlugs.filter((s) => /^claude-opus-/i.test(s));
+    const opus = availableSlugs.filter((s) => /^(?:claude-)?opus-/i.test(s));
     if (opus.length === 0) return null;
     const preferredOrder =
-      effort === 'medium'
-        ? [/-medium$/i, /-high$/i, /-max$/i, /-low$/i]
-        : [/-high$/i, /-max$/i, /-medium$/i];
+      effort === 'low'
+        ? [/-low$/i, /-medium$/i, /-high$/i, /-max$/i]
+        : effort === 'medium'
+          ? [/-medium$/i, /-high$/i, /-max$/i, /-low$/i]
+          : [/-high$/i, /-max$/i, /-medium$/i, /-low$/i];
     for (const rx of preferredOrder) {
-      const hit = opus.find((s) => rx.test(s));
-      if (hit) return hit;
+      const hits = opus.filter((s) => rx.test(s)).sort(compareVersionDesc);
+      if (hits.length > 0) return hits[0];
     }
-    return opus[0];
+    return [...opus].sort(compareVersionDesc)[0];
   }
 
   if (target === 'gemini') {
-    // Frontier Gemini 4 models only (prefer neon/carbon over hydrogen/argon)
+    // Frontier Gemini 4 models only (prefer neon/carbon over argon/hydrogen, and newer numeric revisions)
     const g4 = availableSlugs.filter((s) => /^gemini-4-(neon|carbon|argon|hydrogen)/i.test(s));
     if (g4.length === 0) return null;
     const tierOrder = ['neon', 'carbon', 'argon', 'hydrogen'];
     const effortOrder =
-      effort === 'medium'
-        ? ['-medium', '-high', '-low']
-        : ['-high', '-xhigh', '-medium'];
+      effort === 'low'
+        ? ['low', 'medium', 'high']
+        : effort === 'medium'
+          ? ['medium', 'high', 'low']
+          : ['high', 'xhigh', 'medium', 'low'];
     for (const eff of effortOrder) {
       for (const tier of tierOrder) {
-        const hit = g4.find((s) => s.toLowerCase() === `gemini-4-${tier}${eff}`);
-        if (hit) return hit;
+        const rx = new RegExp(`^gemini-4-${tier}(?:-(\\d+))?-${eff}$`, 'i');
+        const hits = g4
+          .map((slug) => {
+            const m = slug.match(rx);
+            return m ? { slug, rev: m[1] ? Number(m[1]) : 1 } : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.rev - a.rev);
+        if (hits.length > 0) return hits[0].slug;
       }
     }
     return g4[0];
   }
 
   return null;
+}
+
+const UI_FILE_RE =
+  /(?:\.(?:tsx|jsx|vue|svelte|astro|css|scss|less|html|htm|templ)$|(?:^|\/)(?:ui|components|pages|views|frontend)\/)/i;
+const SECURITY_FILE_RE =
+  /(?:auth|oauth|session|token|jwt|crypto|secret|keychain|keyring|rbac|acl|policy|security|permission|tenant|csrf|cors|middleware|migration|schema|terraform|\.tf$|dockerfile|iam|login|password|credential|(?:^|\/)\.env(?:\.|$)|(?:^|\/)hooks\.json$|(?:^|\/)package\.json$|(?:^|\/)(?:requirements|constraints)[^/]*\.txt$|(?:^|\/)\.github\/workflows\/)/i;
+const API_FILE_RE =
+  /(?:server|router|routes|handler|controller|endpoint|api|graphql|grpc|\.proto$)/i;
+const CLI_FILE_RE =
+  /(?:(?:^|\/)bin\/|(?:^|\/)cli\.|hook-handler|mcp|daemon|entrypoint|main\.m?[jt]s$|\.skills\/)/i;
+const DOC_OR_TEST_RE =
+  /(?:\.(?:md|txt|rst)$|(?:^|\/)(?:test|tests|__tests__|spec|docs)\/|\.(?:test|spec)\.[a-z0-9]+$)/i;
+const EXECUTABLE_DOC_OR_DEP_RE =
+  /(?:^|\/)(?:(?:requirements|constraints)[^/]*\.txt|SKILL\.md|AGENTS\.md|CLAUDE\.md|GEMINI\.md|rules\/[^/]+\.md)$/i;
+
+function isDocOrTestFile(relPath) {
+  return DOC_OR_TEST_RE.test(relPath) && !EXECUTABLE_DOC_OR_DEP_RE.test(relPath);
+}
+
+/**
+ * Conditionally chooses the review tier based on non-generated diff size and touched surface/risk.
+ * Explicit tiers passed via `--tier` bypass this helper; `--tier auto` (default) uses it.
+ */
+export function selectTierForChange({ diffMetrics, parent = '', launch = '', images = [] } = {}) {
+  const m = diffMetrics || {};
+  const files = Number(m.files) || 0;
+  const lines = Number(m.lines) || 0;
+  const excludedGenerated = Number(m.excluded_generated_files) || 0;
+  const changedFiles = Array.isArray(m.changed_files) ? m.changed_files : [];
+  const codeFiles = changedFiles.filter((f) => !isDocOrTestFile(f));
+
+  const hasUi = (Array.isArray(images) && images.length > 0) || codeFiles.some((f) => UI_FILE_RE.test(f));
+  const hasSecurity = codeFiles.some((f) => SECURITY_FILE_RE.test(f));
+  const hasApi = codeFiles.some((f) => API_FILE_RE.test(f) && !/hook-handler/i.test(f));
+  const hasCli = codeFiles.some((f) => CLI_FILE_RE.test(f));
+  const isDocsOrTestsOnly = changedFiles.length > 0 && codeFiles.length === 0;
+  const isSmall = files <= QUICK_TIER_MAX_FILES && lines <= QUICK_TIER_MAX_LINES;
+  const isMedium = files <= MEDIUM_TIER_MAX_FILES && lines <= MEDIUM_TIER_MAX_LINES;
+
+  if (parent) {
+    if (files > 0 && isSmall && !hasUi && !hasSecurity) {
+      return { tier: 'quick', reason: 'small_recheck' };
+    }
+    return { tier: 'recheck', reason: 'parent_recheck' };
+  }
+
+  if (files === 0) {
+    if (excludedGenerated > 0) return { tier: 'quick', reason: 'generated_only' };
+    if (/https?:\/\//i.test(String(launch || '')) || (Array.isArray(images) && images.length > 0)) {
+      return { tier: 'ui', reason: 'empty_diff_with_url' };
+    }
+    return { tier: 'quick', reason: 'empty_diff' };
+  }
+
+  if (isDocsOrTestsOnly && lines <= MEDIUM_TIER_MAX_LINES) {
+    return { tier: 'quick', reason: 'docs_or_tests_only' };
+  }
+
+  if (isSmall && !hasUi && !hasSecurity) {
+    return { tier: 'quick', reason: 'small_change' };
+  }
+
+  if (hasUi) return { tier: 'ui', reason: isMedium ? 'ui_change' : 'large_ui_change' };
+  if (hasSecurity) return { tier: hasApi ? 'api' : 'cli', reason: 'security_sensitive_change' };
+  if (hasApi) return { tier: 'api', reason: isMedium ? 'api_change' : 'large_api_change' };
+
+  if (isMedium) {
+    return { tier: 'lib', reason: 'medium_change' };
+  }
+  if (hasCli) return { tier: 'cli', reason: 'large_cli_change' };
+  return { tier: 'lib', reason: 'large_change' };
 }
 
 export function ensureGitExclude(repoRoot) {
@@ -139,6 +356,65 @@ function hashFileSafe(absPath) {
   }
 }
 
+function countTextLinesSafe(absPath) {
+  try {
+    const st = fs.lstatSync(absPath);
+    if (!st.isFile() || st.size === 0) return 0;
+    // Oversized untracked files must push the tier up rather than rounding down to 0 lines.
+    if (st.size > UNTRACKED_LINE_COUNT_MAX_BYTES) {
+      return Math.max(MEDIUM_TIER_MAX_LINES + 1, Math.ceil(st.size / 40));
+    }
+    const buf = fs.readFileSync(absPath);
+    const probeLen = Math.min(buf.length, 4096);
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) return Math.max(1, Math.ceil(st.size / 256)); // non-zero weight for binary files
+    }
+    let lines = 1;
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 10) lines += 1;
+    }
+    if (buf[buf.length - 1] === 10) lines -= 1;
+    return lines;
+  } catch {
+    return 0;
+  }
+}
+
+function parseNumstatZ(raw = '') {
+  const entries = [];
+  if (!raw) return entries;
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const parts = tok.split('\t');
+    if (parts.length < 3) continue;
+    const ins = parts[0] === '-' ? 0 : Number(parts[0]) || 0;
+    const del = parts[1] === '-' ? 0 : Number(parts[1]) || 0;
+    let file = parts.slice(2).join('\t');
+    if (file === '') {
+      // Rename/copy entry in -z format: "<ins>\t<del>\t\0<old>\0<new>\0"
+      const nextNew = tokens[i + 2];
+      file = nextNew || tokens[i + 1] || '';
+      i += 2;
+    }
+    if (file) entries.push({ file, insertions: ins, deletions: del });
+  }
+  return entries;
+}
+
+const EMPTY_DIFF_METRICS = {
+  files: 0,
+  tracked_files: 0,
+  untracked_files: 0,
+  insertions: 0,
+  deletions: 0,
+  lines: 0,
+  excluded_generated_files: 0,
+  excluded_paths: [],
+  changed_files: [],
+};
+
 export function getGitContext(repoRoot, diffBase = 'HEAD') {
   const runGit = (args) => {
     try {
@@ -162,6 +438,7 @@ export function getGitContext(repoRoot, diffBase = 'HEAD') {
       fileFingerprints: {},
       diffStat: '',
       diffPatch: '',
+      diffMetrics: { ...EMPTY_DIFF_METRICS },
     };
   }
 
@@ -171,6 +448,8 @@ export function getGitContext(repoRoot, diffBase = 'HEAD') {
   const statusPorcelain = runGit(['-c', 'core.quotePath=false', 'status', '--porcelain', '-uall']) || '';
   const statusZ = runGit(['-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '-uall']) || '';
   const fileFingerprints = {};
+  const untrackedFiles = [];
+  const untrackedExcluded = [];
   const tokens = statusZ.split('\0');
   for (let i = 0; i < tokens.length; i++) {
     const entry = tokens[i];
@@ -181,10 +460,51 @@ export function getGitContext(repoRoot, diffBase = 'HEAD') {
     if (statusCode.includes('R') || statusCode.includes('C')) i += 1;
     const hash = hashFileSafe(path.join(repoRoot, relPath));
     fileFingerprints[relPath] = `${statusCode}:${hash || 'missing'}`;
+    if (statusCode === '??' && !String(hash || '').startsWith('symlink:')) {
+      if (isGeneratedDiffPath(relPath)) untrackedExcluded.push(relPath);
+      else untrackedFiles.push(relPath);
+    }
   }
-  const diffStat = head ? runGit(['diff', '--stat', diffBase]) || '' : '';
-  const diffPatch = head ? runGit(['diff', diffBase]) || '' : '';
-  return { isRepo: true, branch, head, statusPorcelain, fileFingerprints, diffStat, diffPatch };
+
+  const numstatRaw = head ? runGit(['-c', 'core.quotePath=false', 'diff', '--numstat', '-z', diffBase]) || '' : '';
+  const numstatEntries = parseNumstatZ(numstatRaw);
+  const included = numstatEntries.filter((e) => !isGeneratedDiffPath(e.file));
+  const excluded = numstatEntries.filter((e) => isGeneratedDiffPath(e.file));
+
+  let diffStat = '';
+  let diffPatch = '';
+  if (head && included.length > 0) {
+    const filterArgs =
+      excluded.length === 0
+        ? []
+        : excluded.length <= 200
+          ? ['--', '.', ...excluded.map((e) => `:(exclude,literal)${e.file}`)]
+          : ['--', '.', ...GENERATED_DIFF_EXCLUDES];
+    diffStat = runGit(['-c', 'core.quotePath=false', 'diff', '--stat', diffBase, ...filterArgs]) || '';
+    diffPatch = runGit(['-c', 'core.quotePath=false', 'diff', diffBase, ...filterArgs]) || '';
+  }
+
+  const trackedSet = new Set(included.map((e) => e.file));
+  let insertions = included.reduce((acc, e) => acc + e.insertions, 0);
+  const deletions = included.reduce((acc, e) => acc + e.deletions, 0);
+  const extraUntracked = untrackedFiles.filter((f) => !trackedSet.has(f));
+  for (const rel of extraUntracked) {
+    insertions += countTextLinesSafe(path.join(repoRoot, rel));
+  }
+  const allExcludedPaths = [...new Set([...excluded.map((e) => e.file), ...untrackedExcluded])].sort();
+  const diffMetrics = {
+    files: included.length + extraUntracked.length,
+    tracked_files: included.length,
+    untracked_files: extraUntracked.length,
+    insertions,
+    deletions,
+    lines: insertions + deletions,
+    excluded_generated_files: allExcludedPaths.length,
+    excluded_paths: allExcludedPaths,
+    changed_files: [...included.map((e) => e.file), ...extraUntracked].sort(),
+  };
+
+  return { isRepo: true, branch, head, statusPorcelain, fileFingerprints, diffStat, diffPatch, diffMetrics };
 }
 
 export function detectRepoMutations(gitBefore, gitAfter) {
@@ -329,6 +649,9 @@ export function buildVerifierPrompt({
   invariantFiles,
   evidenceDir,
   diffStat,
+  diffPatch,
+  diffPath,
+  excludedGeneratedFiles = 0,
   statusPorcelain,
   astGraphCli,
   images,
@@ -341,7 +664,8 @@ export function buildVerifierPrompt({
 You are the **INDEPENDENT OPPOSITE-FAMILY CONTEXT-ZERO VERIFIER** (\`${verifierFamily}\` / \`${verifierModel}\`) reviewing work authored by \`${authorFamily}\` in \`${repoRoot}\`.
 - **DO NOT** edit, create, or delete any tracked or untracked files inside \`${repoRoot}\` (except inside the dedicated evidence folder below).
 - **DO NOT** invoke another cross-family verifier or \`agy --model\` on your own review—you ARE the cross-family verifier.
-- **DO NOT** trust assumptions or author claims; verify directly from the running product, live probes, and code.`);
+- **DO NOT** trust assumptions or author claims; verify directly from the running product, live probes, and code.
+- **ALWAYS** stop any background server, watcher, or daemon you start before exiting so no orphan processes remain.`);
 
   sections.push(`# VERBATIM USER REQUEST
 ${userPrompt.trim()}`);
@@ -358,7 +682,15 @@ ${parentReview.reviewText.slice(0, 8000)}
 
   const intakeLines = [];
   intakeLines.push(`- **Repository:** \`${repoRoot}\``);
-  intakeLines.push(`- **Review Tier:** \`${tier}\` (${tierMeta.requireProductUse ? 'Live Product-Use Gate REQUIRED' : 'Library/Algorithm Verification'})`);
+  intakeLines.push(
+    `- **Review Tier:** \`${tier}\` (${
+      tier === 'quick'
+        ? 'Fast Targeted Verification'
+        : tierMeta.requireProductUse
+          ? 'Live Product-Use Gate REQUIRED'
+          : 'Library/Algorithm Verification'
+    })`,
+  );
   if (launchInfo) intakeLines.push(`- **How to Launch / Use the Product:** ${launchInfo}`);
   if (testCmd) intakeLines.push(`- **Project Test Command:** \`${testCmd}\``);
   if (invariantFiles.length > 0) {
@@ -373,6 +705,27 @@ ${parentReview.reviewText.slice(0, 8000)}
   }
   sections.push(`# CONTEXT-ZERO INTAKE\n${intakeLines.join('\n')}`);
 
+  const buildScopeSection = (heading, allowInlineDiff) => {
+    const scopeParts = [heading];
+    if (diffStat) scopeParts.push(`**git diff --stat (generated/lockfiles excluded):**\n\`\`\`\n${diffStat.trim()}\n\`\`\``);
+    if (excludedGeneratedFiles > 0) {
+      scopeParts.push(
+        `_${excludedGeneratedFiles} generated/lockfile path(s) (dist/, build/, *.map, minified assets, lockfiles) were excluded from the diff snapshot; do not waste turns auditing generated output unless investigating a build defect._`,
+      );
+    }
+    if (allowInlineDiff && diffPatch && diffPatch.length <= INLINE_DIFF_MAX_CHARS) {
+      scopeParts.push(`**Filtered diff:**\n\`\`\`diff\n${diffPatch.trim()}\n\`\`\``);
+    } else if (diffPatch && diffPath) {
+      scopeParts.push(`**Filtered diff snapshot:** \`${diffPath}\` (${Math.ceil(diffPatch.length / 1024)} KB)`);
+    }
+    if (statusPorcelain) scopeParts.push(`**git status --short:**\n\`\`\`\n${statusPorcelain.trim().slice(0, 3000)}\n\`\`\``);
+    return scopeParts.join('\n\n');
+  };
+
+  const hasScope = Boolean(diffStat || statusPorcelain || diffPatch || excludedGeneratedFiles > 0);
+  if (tier === 'quick' && hasScope) {
+    sections.push(buildScopeSection('# WORKING TREE SCOPE POINTER', true));
+  }
   if (tier === 'ui') {
     sections.push(`# PASS 1 (MANDATORY FIRST): USE THE PRODUCT LIKE A SUBSTANTIALLY IGNORANT FIRST-TIME USER
 **CRITICAL ANTI-BIAS RULE:** Do **NOT** read source files, code comments, diffs, or internal design briefs until **AFTER** you have booted the live product, captured screenshots, and written down your raw first-impression critique! Reading developer comments biases reviewers into rationalizing jarring visual or UX blunders.
@@ -395,6 +748,12 @@ Before auditing internal code, **run the actual CLI, plugin, or documented comma
 Before reading deep diffs, **start the real service (or hit the provided live URL)** and send real HTTP/RPC probes:
 1. Exercise the happy path end-to-end and verify persistence across reads/restarts.
 2. Send malformed payloads, auth/cross-tenant probes, and path-traversal checks; save probe logs to \`${evidenceDir}/api-probe.log\`.`);
+  } else if (tier === 'quick') {
+    sections.push(`# PASS 1: FAST TARGETED CHECK (\`quick\` tier)
+This is a small or low-risk change. Keep verification sharp and fast:
+1. Audit the filtered diff above (or \`${diffPath || 'diff.patch'}\`) for logic bugs, off-by-one boundaries, regressions, error handling, and doc/test parity.
+2. Run the provided test command (or one quick targeted command from launch info with \`< /dev/null\` and a short timeout) and save output to \`${evidenceDir}/quick-probe.log\`.
+3. Do **NOT** write multiple exploratory benchmark scripts or compare against baseline checkouts unless reproducing a concrete defect.`);
   } else if (tier === 'recheck') {
     sections.push(`# PASS 1: LIVE RE-VERIFICATION OF PRIOR FIXES
 Re-run live probes / Playwright screenshots (saved in \`${evidenceDir}\`) for every user-facing or runtime fix from the prior round. Do NOT approve runtime or UI fixes purely by reading source lines.`);
@@ -403,19 +762,30 @@ Re-run live probes / Playwright screenshots (saved in \`${evidenceDir}\`) for ev
 Execute the touched library/algorithm via the native test runner and an independent adversarial repro script saved in \`${evidenceDir}\`.`);
   }
 
-  if (diffStat || statusPorcelain) {
-    sections.push(`# PASS 2 SCOPE POINTER (OPEN ONLY AFTER PASS 1 VISUAL INSPECTION)
-${diffStat ? `**git diff --stat:**\n\`\`\`\n${diffStat.trim()}\n\`\`\`` : ''}
-${statusPorcelain ? `**git status --short:**\n\`\`\`\n${statusPorcelain.trim().slice(0, 3000)}\n\`\`\`` : ''}`);
+  if (tier !== 'quick' && hasScope) {
+    sections.push(
+      buildScopeSection(
+        '# PASS 2 SCOPE POINTER (OPEN ONLY AFTER PASS 1 VISUAL INSPECTION)',
+        tier !== 'ui',
+      ),
+    );
   }
 
-  sections.push(`# PASS 2: ADVERSARIAL TECHNICAL AUDIT
+  if (tier === 'quick') {
+    sections.push(`# PASS 2: TARGETED REGRESSION CHECK
+Focus strictly on the touched code and its immediate callers:
+1. **Boundaries & error paths:** null/empty/zero/max inputs, symlinks/missing files, clean error exits.
+2. **Regressions & leaks:** unintended side effects, unbounded loops/processes, or stale state.
+3. **Doc-code-test parity:** confirm new flags/behavior match tests and docs, with zero mocks or silent fallbacks.`);
+  } else {
+    sections.push(`# PASS 2: ADVERSARIAL TECHNICAL AUDIT
 Inspect the diff, callers, and run the project's automated test suite. Stress-test:
 1. **Exact Boundaries:** off-by-one thresholds, empty/null/zero/max inputs, reload/restart persistence.
 2. **Concurrency & State Races:** interleaved requests, duplicate clicks/retries, stale state, lock contention.
 3. **Tenant / Auth / Scope Isolation:** cross-user, cross-tenant, CSRF, XSS, path confinement, spoofed headers.
 4. **Malformed Inputs & Error Propagation:** invalid schemas/UTF-8, clean 4xx/typed errors, zero panics/500s.
 5. **Zero-Mocks & Doc-Code-Test Parity:** no hardcoded fake data, silent fallbacks, dummy credentials, or stale docs/quickstarts.`);
+  }
 
   sections.push(`# REQUIRED OUTPUT FORMAT (STRICT)
 Your final response MUST start with one of these exact lines:
@@ -507,7 +877,7 @@ export function parseCliArgs(argv) {
     authorFamily: '',
     authorModel: '',
     authorConversation: '',
-    tier: 'ui',
+    tier: 'auto',
     prompt: '',
     promptFile: '',
     premise: '',
@@ -584,7 +954,8 @@ function printUsage() {
   node cross-review.mjs show <review_id> [--repo <dir>]
 
 Options (run / blind):
-  --tier <ui|api|cli|lib|recheck|blind>  Review tier (default: ui; blind subcommand forces blind)
+  --tier <auto|quick|ui|api|cli|lib|recheck|blind>
+                                         Review tier (default: auto, selects quick/lib/surface by non-generated diff size; blind subcommand forces blind)
   --premise "<1-sentence premise>"       Plain-English user premise for structurally ignorant blind review (zero code/jargon)
   --launch "<cmd or URL>"                How the verifier boots or opens the product
   --test-cmd "<cmd>"                     Exact native test command
@@ -648,7 +1019,7 @@ function runShow(opts) {
   return 0;
 }
 
-function executeBlindReview(opts) {
+async function executeBlindReview(opts) {
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
   if (!authorFamily) {
     console.error('Error: --author-family <gemini|claude> is required.');
@@ -768,13 +1139,15 @@ function executeBlindReview(opts) {
       THINKING_ARCADE_DISABLE: '1',
       THINKING_ARCADE_DISPLAY_MODE: 'off',
       THINKING_ARCADE_FLAGS: 'display_mode=off',
+      AST_GRAPH_DISABLE_HOOKS: '1',
+      SPECULATIVE_DEV_DISABLE: '1',
       AGY_HEADLESS: '1',
     };
 
-    const res = spawnSync('agy', agyArgs, {
+    const res = await runCommandInOwnProcessGroup('agy', agyArgs, {
       cwd: blindSandboxDir,
       env: childEnv,
-      encoding: 'utf8',
+      timeoutMs: parseDurationMs(timeout, 360_000) + 30_000,
       maxBuffer: 25 * 1024 * 1024,
     });
 
@@ -871,14 +1244,194 @@ function executeBlindReview(opts) {
   }
 }
 
-function executeReview(opts) {
+export function parseDurationMs(raw, fallbackMs = 480_000) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return fallbackMs;
+  if (/^\d+$/.test(s)) return Number(s) * 1000;
+  let total = 0;
+  const re = /(\d+)\s*(ms|s|m|h)/g;
+  let m;
+  let matched = false;
+  while ((m = re.exec(s)) !== null) {
+    matched = true;
+    const val = Number(m[1]);
+    const unit = m[2];
+    if (unit === 'ms') total += val;
+    else if (unit === 's') total += val * 1000;
+    else if (unit === 'm') total += val * 60_000;
+    else if (unit === 'h') total += val * 3_600_000;
+  }
+  return matched && total > 0 ? total : fallbackMs;
+}
+
+function isProcessGroupAlive(pid) {
+  if (!pid || pid <= 0 || process.platform === 'win32') return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function signalProcessGroup(pid, signal) {
+  if (!pid || pid <= 0) return;
+  try {
+    if (process.platform === 'win32') {
+      process.kill(pid, signal);
+    } else {
+      process.kill(-pid, signal);
+    }
+  } catch {
+    // process group already exited
+  }
+}
+
+/**
+ * Runs a command inside its own POSIX process group and tears down the entire group on exit,
+ * timeout, or parent SIGINT/SIGTERM so background probe servers started by a verifier never leak.
+ */
+export function runCommandInOwnProcessGroup(
+  cmd,
+  args,
+  { cwd, env, timeoutMs = 510_000, maxBuffer = 25 * 1024 * 1024, killGraceMs = 300 } = {},
+) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        cwd,
+        env,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({ status: null, signal: null, stdout: '', stderr: String(err?.message || err), error: err, timedOut: false });
+      return;
+    }
+
+    const pid = child.pid;
+    let stdout = '';
+    let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let forceKillTimer = null;
+
+    const appendTail = (current, chunkBuf, currentBytes) => {
+      const text = chunkBuf.toString('utf8');
+      const nextBytes = currentBytes + chunkBuf.length;
+      if (nextBytes <= maxBuffer) return { text: current + text, bytes: nextBytes };
+      const combined = current + text;
+      const keepChars = Math.max(1024, Math.floor(maxBuffer / 2));
+      return { text: combined.slice(-keepChars), bytes: maxBuffer };
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      const r = appendTail(stdout, chunk, stdoutBytes);
+      stdout = r.text;
+      stdoutBytes = r.bytes;
+    });
+    child.stderr?.on('data', (chunk) => {
+      const r = appendTail(stderr, chunk, stderrBytes);
+      stderr = r.text;
+      stderrBytes = r.bytes;
+    });
+
+    const killGroupNow = () => {
+      if (!pid) return;
+      signalProcessGroup(pid, 'SIGTERM');
+      if (!forceKillTimer && isProcessGroupAlive(pid)) {
+        forceKillTimer = setTimeout(() => {
+          signalProcessGroup(pid, 'SIGKILL');
+        }, Math.max(100, killGraceMs));
+      }
+    };
+
+    const onParentSignal = () => {
+      killGroupNow();
+    };
+    process.on('SIGINT', onParentSignal);
+    process.on('SIGTERM', onParentSignal);
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            killGroupNow();
+          }, timeoutMs)
+        : null;
+    timer?.unref?.();
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      process.off('SIGINT', onParentSignal);
+      process.off('SIGTERM', onParentSignal);
+
+      const done = () => {
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        resolve(result);
+      };
+
+      if (pid && isProcessGroupAlive(pid)) {
+        signalProcessGroup(pid, 'SIGTERM');
+        const deadline = Date.now() + Math.max(50, killGraceMs);
+        // Keep the poll timer ref'd so Node cannot exit 13 (unsettled top-level await) while
+        // waiting to reap a detached grandchild whose stdout/stderr were redirected to /dev/null.
+        const pollReap = () => {
+          if (!isProcessGroupAlive(pid)) {
+            done();
+            return;
+          }
+          if (Date.now() >= deadline) {
+            signalProcessGroup(pid, 'SIGKILL');
+            setTimeout(done, 25);
+            return;
+          }
+          setTimeout(pollReap, 25);
+        };
+        setTimeout(pollReap, 25);
+      } else {
+        done();
+      }
+    };
+
+    let exitCleanupTimer = null;
+    child.on('error', (err) => {
+      if (exitCleanupTimer) clearTimeout(exitCleanupTimer);
+      finish({ status: null, signal: null, stdout, stderr: stderr || String(err?.message || err), error: err, timedOut });
+    });
+    child.on('exit', () => {
+      // If a leaked grandchild still holds stdout/stderr pipe FDs open, 'close' won't fire until
+      // its process group is terminated; allow a brief drain window then reap the process group.
+      if (pid && isProcessGroupAlive(pid)) {
+        exitCleanupTimer = setTimeout(() => {
+          if (!settled) killGroupNow();
+        }, Math.max(150, killGraceMs));
+      }
+    });
+    child.on('close', (code, signal) => {
+      if (exitCleanupTimer) clearTimeout(exitCleanupTimer);
+      finish({ status: code, signal, stdout, stderr, error: null, timedOut });
+    });
+  });
+}
+
+async function executeReview(opts) {
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
   if (!authorFamily) {
     console.error('Error: --author-family <gemini|claude> is required.');
     return 2;
   }
-  if (!TIER_DEFAULTS[opts.tier]) {
-    console.error(`Error: unknown --tier "${opts.tier}". Expected one of: ${Object.keys(TIER_DEFAULTS).join(', ')}`);
+  const requestedTier = opts.tier || 'auto';
+  if (requestedTier !== 'auto' && !TIER_DEFAULTS[requestedTier]) {
+    console.error(
+      `Error: unknown --tier "${requestedTier}". Expected one of: auto, ${Object.keys(TIER_DEFAULTS).join(', ')}`,
+    );
     return 2;
   }
 
@@ -894,8 +1447,23 @@ function executeReview(opts) {
     return 2;
   }
 
+  // Ensure .cross-reviews/ is git-excluded and inspect filtered diff size before resolving tier/model
+  ensureGitExclude(repoRoot);
+  const gitBefore = getGitContext(repoRoot, opts.diffBase);
+  const resolvedTierInfo =
+    requestedTier === 'auto'
+      ? selectTierForChange({
+          diffMetrics: gitBefore.diffMetrics,
+          parent: opts.parent,
+          launch: opts.launch,
+          images: opts.images,
+        })
+      : { tier: requestedTier, reason: 'explicit' };
+  const effectiveTier = resolvedTierInfo.tier;
+  const tierReason = resolvedTierInfo.reason;
+
   const targetFamily = oppositeFamily(authorFamily);
-  const tierCfg = TIER_DEFAULTS[opts.tier];
+  const tierCfg = TIER_DEFAULTS[effectiveTier];
   const timeout = opts.timeout || tierCfg.timeout;
 
   // Discover live opposite-family model via `agy models` unless overridden
@@ -920,9 +1488,6 @@ function executeReview(opts) {
     }
   }
 
-  // Ensure .cross-reviews/ is git-excluded without touching committed .gitignore
-  ensureGitExclude(repoRoot);
-  const gitBefore = getGitContext(repoRoot, opts.diffBase);
   const repoReviewsDir = path.join(repoRoot, '.cross-reviews');
   const repoIndexPath = path.join(repoReviewsDir, 'index.jsonl');
 
@@ -954,29 +1519,32 @@ function executeReview(opts) {
   const invariantFiles = detectRepoInvariants(repoRoot);
   const astGraphCli = resolveAstGraphCli();
 
+  const briefPath = path.join(runDir, 'brief.md');
+  const diffPath = path.join(runDir, 'diff.patch');
+  const rawPath = path.join(runDir, 'raw.json');
+  const reviewPath = path.join(runDir, 'review.md');
+  const manifestPath = path.join(runDir, 'manifest.json');
+
   const brief = buildVerifierPrompt({
     repoRoot,
     authorFamily,
     verifierFamily: targetFamily,
     verifierModel,
-    tier: opts.tier,
+    tier: effectiveTier,
     userPrompt,
     launchInfo: opts.launch,
     testCmd: opts.testCmd,
     invariantFiles,
     evidenceDir,
     diffStat: gitBefore.diffStat,
+    diffPatch: gitBefore.diffPatch,
+    diffPath,
+    excludedGeneratedFiles: gitBefore.diffMetrics?.excluded_generated_files || 0,
     statusPorcelain: gitBefore.statusPorcelain,
     astGraphCli,
     images: opts.images,
     parentReview,
   });
-
-  const briefPath = path.join(runDir, 'brief.md');
-  const diffPath = path.join(runDir, 'diff.patch');
-  const rawPath = path.join(runDir, 'raw.json');
-  const reviewPath = path.join(runDir, 'review.md');
-  const manifestPath = path.join(runDir, 'manifest.json');
 
   fs.writeFileSync(briefPath, brief, 'utf8');
   if (gitBefore.diffPatch) fs.writeFileSync(diffPath, gitBefore.diffPatch, 'utf8');
@@ -1002,7 +1570,10 @@ function executeReview(opts) {
       repo_root: repoRoot,
       git_branch: gitBefore.branch,
       git_head: gitBefore.head,
-      tier: opts.tier,
+      requested_tier: requestedTier,
+      tier: effectiveTier,
+      tier_reason: tierReason,
+      diff_metrics: gitBefore.diffMetrics,
       author_family: authorFamily,
       author_model: opts.authorModel || null,
       author_conversation_id: opts.authorConversation || null,
@@ -1025,13 +1596,16 @@ function executeReview(opts) {
     THINKING_ARCADE_DISABLE: '1',
     THINKING_ARCADE_DISPLAY_MODE: 'off',
     THINKING_ARCADE_FLAGS: 'display_mode=off',
+    AST_GRAPH_DISABLE_HOOKS: '1',
+    SPECULATIVE_DEV_DISABLE: '1',
     AGY_HEADLESS: '1',
   };
 
-  const res = spawnSync('agy', agyArgs, {
+  const hardTimeoutMs = parseDurationMs(timeout, 480_000) + 30_000;
+  const res = await runCommandInOwnProcessGroup('agy', agyArgs, {
     cwd: repoRoot,
     env: childEnv,
-    encoding: 'utf8',
+    timeoutMs: hardTimeoutMs,
     maxBuffer: 25 * 1024 * 1024,
   });
 
@@ -1063,6 +1637,7 @@ function executeReview(opts) {
       {
         exit_code: res.status,
         signal: res.signal,
+        timed_out: Boolean(res.timedOut),
         envelope,
         stdout_tail: envelope ? undefined : rawStdout.slice(-4000),
         stderr_tail: rawStderr.slice(-4000),
@@ -1090,8 +1665,8 @@ function executeReview(opts) {
   const mutatedEntries = detectRepoMutations(gitBefore, gitAfter);
 
   let verdict = parseVerdictFromMarkdown(reviewText);
-  if (res.status !== 0 && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
-  const proof = checkProductProof({ tier: opts.tier, verdict, reviewText, evidenceFiles });
+  if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
+  const proof = checkProductProof({ tier: effectiveTier, verdict, reviewText, evidenceFiles });
 
   const manifest = {
     review_id: reviewId,
@@ -1103,7 +1678,10 @@ function executeReview(opts) {
     repo_root: repoRoot,
     git_branch: gitBefore.branch,
     git_head: gitBefore.head,
-    tier: opts.tier,
+    requested_tier: requestedTier,
+    tier: effectiveTier,
+    tier_reason: tierReason,
+    diff_metrics: gitBefore.diffMetrics,
     author_family: authorFamily,
     author_model: opts.authorModel || null,
     author_conversation_id: opts.authorConversation || null,
@@ -1168,6 +1746,9 @@ function executeReview(opts) {
   // Emit crisp structured summary + full review text
   console.log(`=== CROSS-FAMILY REVIEW COMPLETE ===`);
   console.log(`Review ID:   ${manifest.review_id}${manifest.parent_review_id ? ` (parent: ${manifest.parent_review_id}, round ${manifest.round})` : ''}`);
+  console.log(
+    `Tier:        ${manifest.tier}${manifest.requested_tier === 'auto' ? ` (auto: ${manifest.tier_reason}, ${manifest.diff_metrics?.files ?? 0} files / ${manifest.diff_metrics?.lines ?? 0} lines)` : ''}`,
+  );
   console.log(`Lineage:     ${manifest.author_family} (${manifest.author_model || 'unspecified'}) -> ${manifest.verifier_family} (${manifest.verifier_model})`);
   if (manifest.verifier_conversation_id) {
     console.log(`Verifier ID: conversation://${manifest.verifier_conversation_id}`);
@@ -1203,8 +1784,8 @@ if (isMain) {
     }
     if (subcommand === 'history') process.exit(runHistory(opts));
     if (subcommand === 'show') process.exit(runShow(opts));
-    if (subcommand === 'blind') process.exit(executeBlindReview(opts));
-    if (subcommand === 'run') process.exit(executeReview(opts));
+    if (subcommand === 'blind') process.exit(await executeBlindReview(opts));
+    if (subcommand === 'run') process.exit(await executeReview(opts));
     console.error(`Unknown subcommand: ${subcommand}`);
     printUsage();
     process.exit(2);

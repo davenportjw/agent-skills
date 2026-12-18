@@ -7,6 +7,11 @@ import { execFileSync } from 'node:child_process';
 import {
   parseAgyModelsOutput,
   selectOppositeModel,
+  inferFamilyFromModel,
+  isGeneratedDiffPath,
+  selectTierForChange,
+  parseDurationMs,
+  runCommandInOwnProcessGroup,
   ensureGitExclude,
   getGitContext,
   detectRepoMutations,
@@ -49,7 +54,230 @@ test('selectOppositeModel picks frontier opposite-family model by effort and nev
   assert.equal(selectOppositeModel(slugs, 'claude', 'medium'), 'gemini-4-neon-medium');
   // Never downgrades to sonnet or flash if frontier is absent
   assert.equal(selectOppositeModel(['claude-sonnet-5-5-high'], 'gemini', 'high'), null);
+  assert.equal(selectOppositeModel(['fable-5.2-high'], 'gemini', 'high'), null);
   assert.equal(selectOppositeModel(['gemini-3.8-flash-high'], 'claude', 'high'), null);
+
+  // Matches unprefixed opus-5.5-* slugs, newest revisions, low effort, and gemini-4-neon-2-*
+  const modernSlugs = [
+    'gemini-4-neon-high',
+    'gemini-4-neon-2-high',
+    'gemini-4-neon-2-low',
+    'fable-5.2-high',
+    'opus-5.0-high',
+    'opus-5.5-max',
+    'opus-5.5-high',
+    'opus-5.5-medium',
+    'opus-5.5-low',
+  ];
+  assert.equal(selectOppositeModel(modernSlugs, 'gemini', 'high'), 'opus-5.5-high');
+  assert.equal(selectOppositeModel(modernSlugs, 'gemini', 'medium'), 'opus-5.5-medium');
+  assert.equal(selectOppositeModel(modernSlugs, 'gemini', 'low'), 'opus-5.5-low');
+  assert.equal(selectOppositeModel(modernSlugs, 'claude', 'high'), 'gemini-4-neon-2-high');
+  assert.equal(selectOppositeModel(modernSlugs, 'claude', 'low'), 'gemini-4-neon-2-low');
+  assert.equal(inferFamilyFromModel('opus-5.5-high'), 'claude');
+  assert.equal(inferFamilyFromModel('fable-5.2-high'), 'claude');
+  assert.equal(inferFamilyFromModel('hydrogen-l-tf-high'), 'gemini');
+});
+
+test('selectTierForChange chooses quick/lib/surface tiers conditionally by non-generated diff size and risk', () => {
+  // Tiny low-risk code tweak -> quick
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 1, lines: 18, changed_files: ['src/util.ts'] } }).tier,
+    'quick',
+  );
+  // Docs/tests only up to 400 lines -> quick
+  assert.equal(
+    selectTierForChange({
+      diffMetrics: { files: 5, lines: 250, changed_files: ['README.md', 'test/a.test.ts', 'docs/x.md'] },
+    }).tier,
+    'quick',
+  );
+  // Tiny UI change stays ui
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 1, lines: 4, changed_files: ['web/src/App.tsx'] } }).tier,
+    'ui',
+  );
+  // Tiny security/auth change escalates out of quick
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 1, lines: 5, changed_files: ['src/auth/token.ts'] } }).tier,
+    'cli',
+  );
+  // Medium non-UI/non-security change -> lib
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 4, lines: 180, changed_files: ['src/a.ts', 'src/b.ts'] } }).tier,
+    'lib',
+  );
+  // Large CLI change -> cli
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 12, lines: 650, changed_files: ['src/cli.ts'] } }).tier,
+    'cli',
+  );
+  // Parent recheck: tiny -> quick, larger -> recheck
+  assert.equal(
+    selectTierForChange({
+      parent: 'r1',
+      diffMetrics: { files: 1, lines: 12, changed_files: ['src/util.ts'] },
+    }).tier,
+    'quick',
+  );
+  assert.equal(
+    selectTierForChange({
+      parent: 'r1',
+      diffMetrics: { files: 3, lines: 150, changed_files: ['src/util.ts'] },
+    }).tier,
+    'recheck',
+  );
+  // Generated-only diff -> quick
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 0, lines: 0, excluded_generated_files: 30, changed_files: [] } }).tier,
+    'quick',
+  );
+  // Dependency & agent instruction files are NOT downgraded as plain docs
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 1, lines: 2, changed_files: ['requirements.txt'] } }).tier,
+    'cli',
+  );
+  assert.equal(
+    selectTierForChange({ diffMetrics: { files: 1, lines: 2, changed_files: ['plugins/p/hooks.json'] } }).tier,
+    'cli',
+  );
+  assert.equal(
+    selectTierForChange({
+      diffMetrics: { files: 1, lines: 350, changed_files: ['.skills/foo/SKILL.md'] },
+    }).tier,
+    'lib',
+  );
+  // Nested src/build/compiler.ts is NOT treated as a generated build dir, while root build/ is.
+  assert.equal(isGeneratedDiffPath('src/build/compiler.ts'), false);
+  assert.equal(isGeneratedDiffPath('build/output.js'), true);
+  assert.equal(isGeneratedDiffPath('plugins/p/build/output.js'), true);
+});
+
+test('getGitContext excludes dist/, *.map, and lockfiles from diffPatch/diffMetrics while still hashing them for mutation detection', () => {
+  assert.equal(isGeneratedDiffPath('dist/index.js'), true);
+  assert.equal(isGeneratedDiffPath('plugins/ast-graph/dist/cli.js.map'), true);
+  assert.equal(isGeneratedDiffPath('package-lock.json'), true);
+  assert.equal(isGeneratedDiffPath('cmd/app/static/assets/index-Ab12.css'), true);
+  assert.equal(isGeneratedDiffPath('app/static/assets/helper.py'), false);
+  assert.equal(isGeneratedDiffPath('src/index.ts'), false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-gen-'));
+  try {
+    const git = (...a) => execFileSync('git', ['-C', tmp, ...a], { encoding: 'utf8' });
+    git('init', '-q');
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'plugins', 'p', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src', 'a.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'plugins', 'p', 'dist', 'a.js'), 'exports.a = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'plugins', 'p', 'dist', 'a.js.map'), '{"version":3}\n');
+    fs.writeFileSync(path.join(tmp, 'package-lock.json'), '{"lockfileVersion":3}\n');
+    git('add', '.');
+    git('-c', 'user.email=v@x', '-c', 'user.name=v', 'commit', '-qm', 'init');
+
+    fs.writeFileSync(path.join(tmp, 'src', 'a.ts'), 'export const a = 2;\nexport const b = 3;\n');
+    fs.writeFileSync(path.join(tmp, 'plugins', 'p', 'dist', 'a.js'), 'exports.a = 2;\n'.repeat(500));
+    fs.writeFileSync(path.join(tmp, 'plugins', 'p', 'dist', 'a.js.map'), 'x'.repeat(20_000));
+    fs.writeFileSync(path.join(tmp, 'package-lock.json'), '{"lockfileVersion":3,"n":1}\n');
+
+    const ctx = getGitContext(tmp, 'HEAD');
+    assert.equal(ctx.diffMetrics.files, 1);
+    assert.equal(ctx.diffMetrics.lines, 3);
+    assert.equal(ctx.diffMetrics.excluded_generated_files, 3);
+    assert.deepEqual(ctx.diffMetrics.changed_files, ['src/a.ts']);
+    assert.ok(ctx.diffPatch.includes('src/a.ts'));
+    assert.equal(ctx.diffPatch.includes('dist/a.js'), false);
+    assert.equal(ctx.diffPatch.includes('package-lock.json'), false);
+
+    // Tampering with excluded dist/a.js is still detected by detectRepoMutations.
+    fs.writeFileSync(path.join(tmp, 'plugins', 'p', 'dist', 'a.js'), 'tampered\n');
+    const after = getGitContext(tmp, 'HEAD');
+    assert.deepEqual(detectRepoMutations(ctx, after), ['plugins/p/dist/a.js']);
+
+    // Oversized (>512 KB) untracked source file must NOT round down to 0 lines / quick tier,
+    // and untracked generated files are counted in excluded_generated_files.
+    fs.writeFileSync(path.join(tmp, 'src', 'engine.ts'), 'export const line = "abcdef0123456789abcdef0123456789";\n'.repeat(12_000));
+    fs.writeFileSync(path.join(tmp, 'plugins', 'p', 'dist', 'new-bundle.js'), 'x'.repeat(100));
+    const bigCtx = getGitContext(tmp, 'HEAD');
+    assert.ok(bigCtx.diffMetrics.lines > 400, `expected >400 lines, got ${bigCtx.diffMetrics.lines}`);
+    assert.equal(selectTierForChange({ diffMetrics: bigCtx.diffMetrics }).tier, 'lib');
+    assert.equal(bigCtx.diffMetrics.excluded_generated_files, 4);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runCommandInOwnProcessGroup reaps leaked grandchildren holding stdout open and parseDurationMs parses units', async () => {
+  assert.equal(parseDurationMs('150s'), 150_000);
+  assert.equal(parseDurationMs('5m'), 300_000);
+  assert.equal(parseDurationMs('1m30s'), 90_000);
+  assert.equal(parseDurationMs('250ms'), 250);
+  assert.equal(parseDurationMs('42'), 42_000);
+  assert.equal(parseDurationMs('bad', 1234), 1234);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-pg-'));
+  const pidFile = path.join(tmp, 'grandchild.pid');
+  try {
+    const script = `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));
+      gc.unref();
+      process.stdout.write('{"ok":true}\\n');
+      process.exit(0);
+    `;
+    const res = await runCommandInOwnProcessGroup(process.execPath, ['-e', script], {
+      cwd: tmp,
+      timeoutMs: 10_000,
+      killGraceMs: 150,
+    });
+    assert.match(res.stdout, /\{"ok":true\}/);
+    const gcPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(gcPid > 0);
+    let alive = false;
+    try {
+      process.kill(gcPid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, `grandchild pid ${gcPid} should have been reaped`);
+
+    // Top-level await subprocess with stdio:'ignore' grandchild must exit 0 (never 13) and reap grandchild.
+    const moduleUrl = new URL('./cross-review.mjs', import.meta.url).href;
+    const pidFile2 = path.join(tmp, 'grandchild-ignore.pid');
+    const tlaScript = `
+      import { runCommandInOwnProcessGroup } from ${JSON.stringify(moduleUrl)};
+      const childCode = \`
+        const { spawn } = require('node:child_process');
+        const fs = require('node:fs');
+        const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+        fs.writeFileSync(${JSON.stringify(pidFile2)}, String(gc.pid));
+        gc.unref();
+        process.stdout.write('DONE\\\\n');
+      \`;
+      const r = await runCommandInOwnProcessGroup(process.execPath, ['-e', childCode], {
+        cwd: ${JSON.stringify(tmp)},
+        timeoutMs: 10000,
+        killGraceMs: 150,
+      });
+      process.stdout.write(JSON.stringify({ ok: true, out: r.stdout.trim() }) + '\\n');
+    `;
+    const tlaOut = execFileSync(process.execPath, ['--input-type=module', '-e', tlaScript], { encoding: 'utf8' });
+    assert.deepEqual(JSON.parse(tlaOut.trim()), { ok: true, out: 'DONE' });
+    const gcPid2 = Number(fs.readFileSync(pidFile2, 'utf8').trim());
+    assert.ok(gcPid2 > 0);
+    let alive2 = false;
+    try {
+      process.kill(gcPid2, 0);
+      alive2 = true;
+    } catch {
+      alive2 = false;
+    }
+    assert.equal(alive2, false, `stdio:ignore grandchild pid ${gcPid2} should have been reaped`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('ensureGitExclude adds .cross-reviews/ to .git/info/exclude idempotently without dirtying git status', () => {

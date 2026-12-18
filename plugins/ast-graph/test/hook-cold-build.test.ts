@@ -371,6 +371,15 @@ describe('hook cold builds and lock contention', () => {
             coldBuild: 'background',
           });
         }
+        // PostToolUse for a ghost file missing from both disk and index must not spawn a sync.
+        await handleHookInvocation(
+          'PostToolUse',
+          JSON.stringify({
+            tool_input: { file_path: path.join(repo, 'src', 'ghost.ts') },
+            workspacePaths: [repo],
+          }),
+          { coldBuild: 'background' },
+        );
         await new Promise((r) => setTimeout(r, 300));
         const runsAfter = (db.db.prepare('SELECT COUNT(*) as c FROM sync_runs').get() as { c: number }).c;
         expect(runsAfter).toBe(runsBefore);
@@ -387,4 +396,44 @@ describe('hook cold builds and lock contention', () => {
     },
     20_000,
   );
+
+  it('bypasses hooks completely when AST_GRAPH_DISABLE_HOOKS=1 without creating .ast-graph', async () => {
+    const repo = makeTempRepo('hook-disabled');
+    const prev = process.env.AST_GRAPH_DISABLE_HOOKS;
+    process.env.AST_GRAPH_DISABLE_HOOKS = '1';
+    try {
+      const pre = await handleHookInvocation(
+        'pre-tool-use',
+        JSON.stringify({
+          workspacePaths: [repo],
+          toolCall: { name: 'run_command', args: { CommandLine: 'git status' } },
+        }),
+        { coldBuild: 'inline' },
+      );
+      expect(pre.stdoutJson).toEqual({ decision: 'allow' });
+      expect(pre.filesUpdated).toBe(0);
+
+      const post = await handleHookInvocation(
+        'post-tool-use',
+        JSON.stringify({ tool_input: { file_path: path.join(repo, 'src', 'a.ts') } }),
+        { coldBuild: 'inline' },
+      );
+      expect(post.filesUpdated).toBe(0);
+      expect(fs.existsSync(path.join(repo, '.ast-graph'))).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.AST_GRAPH_DISABLE_HOOKS;
+      else process.env.AST_GRAPH_DISABLE_HOOKS = prev;
+    }
+
+    if (fs.existsSync(path.resolve(__dirname, '..', 'dist', 'hook-handler.js'))) {
+      const { execFileSync } = await import('node:child_process');
+      const out = execFileSync(
+        process.execPath,
+        ['--no-warnings', path.resolve(__dirname, '..', 'dist', 'hook-handler.js'), 'pre-tool-use'],
+        { encoding: 'utf8', env: { ...process.env, AST_GRAPH_DISABLE_HOOKS: '1' } },
+      );
+      expect(JSON.parse(out.trim())).toEqual({ decision: 'allow' });
+      expect(fs.existsSync(path.join(repo, '.ast-graph'))).toBe(false);
+    }
+  });
 });

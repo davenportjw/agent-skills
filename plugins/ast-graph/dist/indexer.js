@@ -15,6 +15,7 @@ import { TypeScriptCompilerAdapter, isPublicMember } from './adapters/ts-adapter
 import { WebCompilerAdapter } from './adapters/web-adapter.js';
 import { assessWorkspace, canonicalizeWorkspaceRoot, resolveGitHeadSignature, resolveGitInfo, } from './assessor.js';
 import { isPathInExcludedSubtree } from './repo-boundary.js';
+import { isIgnoredAssetPath, isLikelyMinifiedAssetFile } from './candidate-files.js';
 import { activeLockOwner, syncLockPath, tryAcquireSyncLock } from './sync-lock.js';
 export class AstGraphIndexer {
     workspaceRoot;
@@ -145,7 +146,7 @@ export class AstGraphIndexer {
                 tracked = this.db.getTrackedFilesMap();
             }
             if (tracked.size === 0) {
-                return this.syncWorkspace({ full: true });
+                return this.syncWorkspace({ full: true, onHeartbeat: options?.onHeartbeat });
             }
         }
         const currentHead = resolveGitHeadSignature(this.workspaceRoot);
@@ -176,7 +177,7 @@ export class AstGraphIndexer {
                         const content = fs.readFileSync(absPath, 'utf8');
                         const sha256 = crypto.createHash('sha256').update(content).digest('hex');
                         if (!prev || sha256 !== prev.sha256) {
-                            return this.syncWorkspace({ full: false, targetPaths: [matchedRel] });
+                            return this.syncWorkspace({ full: false, targetPaths: [matchedRel], onHeartbeat: options?.onHeartbeat });
                         }
                     }
                     return {
@@ -240,7 +241,7 @@ export class AstGraphIndexer {
                     }
                 }
             }
-            return this.syncWorkspace({ full: false, targetPaths: dirtyRelPaths });
+            return this.syncWorkspace({ full: false, targetPaths: dirtyRelPaths, onHeartbeat: options?.onHeartbeat });
         }
         if (!hasMissingTracked && mtimeUpdates.length === 0 && !headChanged) {
             return {
@@ -306,7 +307,7 @@ export class AstGraphIndexer {
         let tracked = this.db.getTrackedFilesMap();
         if (tracked.size === 0 && !options.full && !options.force && (!options.targetPaths || options.targetPaths.length === 0)) {
             if (this.trySeedWorktreeFromParent()) {
-                return this.lazySyncIfDirty();
+                return this.lazySyncIfDirty({ onHeartbeat: options.onHeartbeat });
             }
             tracked = this.db.getTrackedFilesMap();
         }
@@ -326,6 +327,10 @@ export class AstGraphIndexer {
             }
             return this.busyResult(t0, owner);
         }
+        const beat = () => {
+            lock.heartbeat();
+            options.onHeartbeat?.();
+        };
         const releaseLock = () => {
             this.db.checkpointWal();
             lock.release();
@@ -340,52 +345,52 @@ export class AstGraphIndexer {
                 const tsBatch = this.tsAdapter.extract(this.workspaceRoot);
                 if (tsBatch.files.length > 0 || tsBatch.nodes.length > 0) {
                     this.db.applyBatch(tsBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const tfBatch = this.tfAdapter.extract(this.workspaceRoot);
                 if (tfBatch.files.length > 0 || tfBatch.nodes.length > 0) {
                     this.db.applyBatch(tfBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const pyBatch = this.pyAdapter.extract(this.workspaceRoot);
                 if (pyBatch.files.length > 0 || pyBatch.nodes.length > 0) {
                     this.db.applyBatch(pyBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const goBatch = this.goAdapter.extract(this.workspaceRoot);
                 if (goBatch.files.length > 0 || goBatch.nodes.length > 0) {
                     this.db.applyBatch(goBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const sqlBatch = this.sqlAdapter.extract(this.workspaceRoot);
                 if (sqlBatch.files.length > 0 || sqlBatch.nodes.length > 0) {
                     this.db.applyBatch(sqlBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const webBatch = this.webAdapter.extract(this.workspaceRoot);
                 if (webBatch.files.length > 0 || webBatch.nodes.length > 0) {
                     this.db.applyBatch(webBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const dockerBatch = this.dockerAdapter.extract(this.workspaceRoot);
                 if (dockerBatch.files.length > 0 || dockerBatch.nodes.length > 0) {
                     this.db.applyBatch(dockerBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const contractBatch = this.contractAdapter.extract(this.workspaceRoot);
                 if (contractBatch.files.length > 0 || contractBatch.nodes.length > 0) {
                     this.db.applyBatch(contractBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const rustBatch = this.rustAdapter.extract(this.workspaceRoot);
                 if (rustBatch.files.length > 0 || rustBatch.nodes.length > 0) {
                     this.db.applyBatch(rustBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 const polyglotBatch = this.polyglotAdapter.extract(this.workspaceRoot);
                 if (polyglotBatch.files.length > 0 || polyglotBatch.nodes.length > 0) {
                     this.db.applyBatch(polyglotBatch, true);
-                    lock.heartbeat();
+                    beat();
                 }
                 if (options.exportSnapshots) {
                     this.db.exportGraph(path.dirname(this.db.dbPath));
@@ -423,9 +428,10 @@ export class AstGraphIndexer {
                 };
             }
             // Incremental sync for targetPaths (or auto-discovered dirty files)
-            const rawTargets = options.targetPaths && options.targetPaths.length > 0
-                ? options.targetPaths.map((p) => this.normalizeRelPath(p))
-                : this.discoverAllCandidateFiles().map((p) => this.normalizeRelPath(p));
+            const isUntargeted = !options.targetPaths || options.targetPaths.length === 0;
+            const rawTargets = isUntargeted
+                ? this.discoverAllCandidateFiles().map((p) => this.normalizeRelPath(p))
+                : options.targetPaths.map((p) => this.normalizeRelPath(p));
             // Explicit targets (hooks, daemon watchers) bypass the walkers; never index files that live in
             // a nested worktree/submodule/clone or an excluded directory.
             const scopedTargets = rawTargets.filter((rel) => !isPathInExcludedSubtree(path.join(this.workspaceRoot, rel), this.workspaceRoot));
@@ -441,7 +447,7 @@ export class AstGraphIndexer {
             const contractTargets = [];
             const rustTargets = [];
             const polyglotTargets = [];
-            let deletedCount = 0;
+            let deletedCount = isUntargeted ? this.db.removeDeletedFiles(new Set(rawTargets)) : 0;
             for (const relPath of rawTargets) {
                 const absPath = path.join(this.workspaceRoot, relPath);
                 if (!fs.existsSync(absPath)) {
@@ -449,6 +455,14 @@ export class AstGraphIndexer {
                     const allTracked = new Set(tracked.keys());
                     allTracked.delete(relPath);
                     deletedCount += this.db.removeDeletedFiles(allTracked);
+                    continue;
+                }
+                if (isIgnoredAssetPath(relPath) || isLikelyMinifiedAssetFile(absPath)) {
+                    if (tracked.has(relPath)) {
+                        const allTracked = new Set(tracked.keys());
+                        allTracked.delete(relPath);
+                        deletedCount += this.db.removeDeletedFiles(allTracked);
+                    }
                     continue;
                 }
                 if (!options.force) {
@@ -498,68 +512,68 @@ export class AstGraphIndexer {
                     // Fast incremental AST + symbol-table resolution (<45ms for up to 32 files)
                     const fastBatch = this.extractFastIncrementalTsBatch(tsTargets);
                     this.db.applyBatch(fastBatch, true);
-                    lock.heartbeat();
+                    beat();
                     filesUpdated += fastBatch.files.length;
                 }
                 else {
                     const tsBatch = this.tsAdapter.extract(this.workspaceRoot, tsTargets);
                     this.db.applyBatch(tsBatch, true);
-                    lock.heartbeat();
+                    beat();
                     filesUpdated += tsBatch.files.length;
                 }
             }
             if (tfTargets.length > 0) {
                 const tfBatch = this.tfAdapter.extract(this.workspaceRoot, tfTargets);
                 this.db.applyBatch(tfBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += tfBatch.files.length;
             }
             if (pyTargets.length > 0) {
                 const pyBatch = this.pyAdapter.extract(this.workspaceRoot, pyTargets);
                 this.db.applyBatch(pyBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += pyBatch.files.length;
             }
             if (goTargets.length > 0) {
                 const goBatch = this.goAdapter.extract(this.workspaceRoot, goTargets);
                 this.db.applyBatch(goBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += goBatch.files.length;
             }
             if (sqlTargets.length > 0) {
                 const sqlBatch = this.sqlAdapter.extract(this.workspaceRoot, sqlTargets);
                 this.db.applyBatch(sqlBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += sqlBatch.files.length;
             }
             if (webTargets.length > 0) {
                 const webBatch = this.webAdapter.extract(this.workspaceRoot, webTargets);
                 this.db.applyBatch(webBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += webBatch.files.length;
             }
             if (dockerTargets.length > 0) {
                 const dockerBatch = this.dockerAdapter.extract(this.workspaceRoot, dockerTargets);
                 this.db.applyBatch(dockerBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += dockerBatch.files.length;
             }
             if (contractTargets.length > 0) {
                 const contractBatch = this.contractAdapter.extract(this.workspaceRoot, contractTargets);
                 this.db.applyBatch(contractBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += contractBatch.files.length;
             }
             if (rustTargets.length > 0) {
                 const rustBatch = this.rustAdapter.extract(this.workspaceRoot, rustTargets);
                 this.db.applyBatch(rustBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += rustBatch.files.length;
             }
             if (polyglotTargets.length > 0) {
                 const polyglotBatch = this.polyglotAdapter.extract(this.workspaceRoot, polyglotTargets);
                 this.db.applyBatch(polyglotBatch, true);
-                lock.heartbeat();
+                beat();
                 filesUpdated += polyglotBatch.files.length;
             }
             if (options.exportSnapshots) {

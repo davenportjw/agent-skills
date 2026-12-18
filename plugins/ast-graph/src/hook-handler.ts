@@ -378,6 +378,12 @@ export const DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB = 1024;
 const MIN_BACKGROUND_MAX_OLD_SPACE_MB = 256;
 const MAX_BACKGROUND_MAX_OLD_SPACE_MB = 8192;
 
+/** True when `AST_GRAPH_DISABLE_HOOKS` opts out of hook execution (e.g. inside headless verifier runs). */
+export function isHooksDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.AST_GRAPH_DISABLE_HOOKS?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
 function canonicalizeMaybeMissingPath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   try {
@@ -471,14 +477,19 @@ async function runHookSync(
           const prev = tracked.get(rel);
           const currentHead = resolveGitHeadSignature(wsRoot);
           const storedHead = db.getMeta('last_git_head');
-          if (!prev || (currentHead && currentHead !== storedHead)) {
+          const existsOnDisk = fs.existsSync(canonicalTarget);
+          if (currentHead && currentHead !== storedHead) {
             needsSync = true;
+          } else if (!prev) {
+            needsSync = existsOnDisk; // ignore ghost paths missing from both disk and index
+          } else if (!existsOnDisk) {
+            needsSync = true; // file deleted or moved
           } else {
             try {
               const stat = fs.statSync(canonicalTarget);
               needsSync = Math.abs(stat.mtimeMs - prev.mtimeMs) > 1;
             } catch {
-              needsSync = true; // file deleted or moved
+              needsSync = true;
             }
           }
         }
@@ -639,8 +650,25 @@ export async function handleHookInvocation(
 ): Promise<HookResult> {
   const startTime = performance.now();
   const parsed = parseHookInput(eventTypeArg, rawStdinJson);
-  const fallbackRoot = canonicalizeWorkspaceRoot(options?.workspaceRoot ?? process.cwd());
   const lowerEvent = parsed.eventType.toLowerCase();
+  if (isHooksDisabled()) {
+    const isPreTool = lowerEvent === 'pre-tool-use' || lowerEvent === 'pretooluse';
+    const stdoutJson: Record<string, unknown> =
+      parsed.harness === 'claude-code'
+        ? { continue: true }
+        : parsed.harness === 'antigravity' && isPreTool
+          ? { decision: 'allow' }
+          : {};
+    return {
+      harness: parsed.harness,
+      eventType: parsed.eventType,
+      workspaceRoots: [],
+      filesUpdated: 0,
+      durationMs: Number((performance.now() - startTime).toFixed(2)),
+      stdoutJson,
+    };
+  }
+  const fallbackRoot = canonicalizeWorkspaceRoot(options?.workspaceRoot ?? process.cwd());
   const coldBuild = options?.coldBuild ?? 'inline';
 
   let filesUpdated = 0;
@@ -912,6 +940,20 @@ const isMain = (() => {
 
 if (isMain) {
   const eventArg = process.argv[2] ?? 'post-tool-use';
+  const emitFallback = () => {
+    const claude = Boolean(process.env.CLAUDE_PLUGIN_ROOT || process.env.CLAUDE_PROJECT_DIR);
+    const isPreTool = eventArg.toLowerCase().startsWith('pre-tool') || eventArg.toLowerCase() === 'pretooluse';
+    const fallback = claude
+      ? '{"continue":true}\n'
+      : isPreTool
+        ? '{"decision":"allow"}\n'
+        : '{}\n';
+    process.stdout.write(fallback);
+  };
+  if (isHooksDisabled()) {
+    emitFallback();
+    process.exit(0);
+  }
   readStdin()
     .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background' }))
     .then((result) => {
@@ -919,13 +961,6 @@ if (isMain) {
     })
     .catch(() => {
       // Never block the harness on an indexing failure; queries will surface real errors.
-      const claude = Boolean(process.env.CLAUDE_PLUGIN_ROOT || process.env.CLAUDE_PROJECT_DIR);
-      const isPreTool = eventArg.toLowerCase().startsWith('pre-tool') || eventArg.toLowerCase() === 'pretooluse';
-      const fallback = claude
-        ? '{"continue":true}\n'
-        : isPreTool
-          ? '{"decision":"allow"}\n'
-          : '{}\n';
-      process.stdout.write(fallback);
+      emitFallback();
     });
 }

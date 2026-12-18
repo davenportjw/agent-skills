@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { isExcludedSubtree } from '../repo-boundary.js';
+import { isIgnoredAssetPath, isLikelyMinifiedAssetFile } from '../candidate-files.js';
 function computeCyclomaticComplexity(node) {
     let complexity = 1;
     const visit = (n) => {
@@ -112,7 +113,8 @@ export class TypeScriptCompilerAdapter {
             norm.includes('.venv') ||
             norm.includes('.ast-graph') ||
             norm.endsWith('.d.ts') ||
-            norm.endsWith('.min.js')) {
+            norm.endsWith('.min.js') ||
+            isIgnoredAssetPath(norm)) {
             return false;
         }
         return (norm.endsWith('.ts') ||
@@ -228,7 +230,7 @@ export class TypeScriptCompilerAdapter {
                 }
                 else if (entry.isFile()) {
                     const relPath = path.relative(workspaceRoot, fullPath).split(path.sep).join('/');
-                    if (this.supportsFile(relPath)) {
+                    if (this.supportsFile(relPath) && !isLikelyMinifiedAssetFile(fullPath)) {
                         results.push(fullPath);
                     }
                 }

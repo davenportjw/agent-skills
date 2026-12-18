@@ -58,6 +58,7 @@ export declare class AstGraphIndexer {
     private refreshTrackedMtimes;
     lazySyncIfDirty(options?: {
         targetFileHint?: string;
+        onHeartbeat?: () => void;
     }): SyncResult;
     private busyResult;
     syncWorkspace(options?: {
@@ -65,6 +66,7 @@ export declare class AstGraphIndexer {
         targetPaths?: string[];
         force?: boolean;
         exportSnapshots?: boolean;
+        onHeartbeat?: () => void;
     }): SyncResult;
     /**
      * Sub-30ms incremental single-file TypeScript AST parser & graph linker.

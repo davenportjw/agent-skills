@@ -61,6 +61,11 @@ export declare function extractGitLifecycleActions(commandLine: string, defaultC
  * Polymorphically parses stdin JSON from either Antigravity or Claude Code hook harnesses.
  */
 export declare function parseHookInput(eventTypeArg: string, rawStdinJson: string): ParsedHookInput;
+export declare const DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB = 1024;
+/** True when `AST_GRAPH_DISABLE_HOOKS` opts out of hook execution (e.g. inside headless verifier runs). */
+export declare function isHooksDisabled(env?: NodeJS.ProcessEnv): boolean;
+/** Resolves the V8 heap cap (MB) for detached background sync workers from `AST_GRAPH_MAX_OLD_SPACE_MB`. */
+export declare function resolveBackgroundMaxOldSpaceMb(env?: NodeJS.ProcessEnv): number;
 /** Linked worktrees of `wsRoot` (excluding itself), capped so the hint stays small. */
 export declare function listLinkedWorktrees(wsRoot: string, limit?: number): string[];
 /** Short SessionStart hint: the exact CLI invocation, per-root `--workspace`, and delegation guidance. */

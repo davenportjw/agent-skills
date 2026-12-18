@@ -4,9 +4,11 @@ import path from 'node:path';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { assessWorkspace, canonicalizeWorkspaceRoot, findEnclosingRepoRoot, isUnindexableSystemDir, pruneGlobalRegistry, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
+import { assessWorkspace, canonicalizeWorkspaceRoot, findEnclosingRepoRoot, isUnindexableSystemDir, pruneGlobalRegistry, resolveGitHeadSignature, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
+import { isIndexableCandidatePath, isLikelyMinifiedAssetFile, isWorkspaceFilesystemClean, } from './candidate-files.js';
 import { AstGraphDatabase } from './db.js';
-import { activeLockOwner, syncLockPath } from './sync-lock.js';
+import { isPathInExcludedSubtree } from './repo-boundary.js';
+import { activeLockOwner, globalSyncLockPath, syncLockPath } from './sync-lock.js';
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 4319;
 function tokenizeShellSegment(segment) {
@@ -282,17 +284,65 @@ function resolveCliEntrypoint() {
     }
     return null;
 }
-/** Start a detached cold build unless another process already owns the repo's sync lock. */
+export const DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB = 1024;
+const MIN_BACKGROUND_MAX_OLD_SPACE_MB = 256;
+const MAX_BACKGROUND_MAX_OLD_SPACE_MB = 8192;
+/** True when `AST_GRAPH_DISABLE_HOOKS` opts out of hook execution (e.g. inside headless verifier runs). */
+export function isHooksDisabled(env = process.env) {
+    const raw = env.AST_GRAPH_DISABLE_HOOKS?.trim().toLowerCase();
+    return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+function canonicalizeMaybeMissingPath(targetPath) {
+    const resolved = path.resolve(targetPath);
+    try {
+        return fs.realpathSync(resolved);
+    }
+    catch {
+        const parent = path.dirname(resolved);
+        if (parent === resolved)
+            return resolved;
+        return path.join(canonicalizeMaybeMissingPath(parent), path.basename(resolved));
+    }
+}
+/** Resolves the V8 heap cap (MB) for detached background sync workers from `AST_GRAPH_MAX_OLD_SPACE_MB`. */
+export function resolveBackgroundMaxOldSpaceMb(env = process.env) {
+    const raw = env.AST_GRAPH_MAX_OLD_SPACE_MB?.trim();
+    if (!raw)
+        return DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed))
+        return DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB;
+    return Math.min(MAX_BACKGROUND_MAX_OLD_SPACE_MB, Math.max(MIN_BACKGROUND_MAX_OLD_SPACE_MB, parsed));
+}
+/**
+ * Start a detached background sync unless another process already owns either this repo's sync
+ * lock or the machine-wide background sync lock. Caps V8 heap size so background indexing cannot
+ * starve host memory on multi-worktree sessions.
+ */
 function spawnBackgroundBuild(wsRoot, dbPath) {
-    if (isUnindexableSystemDir(wsRoot))
+    if (dbPath === ':memory:' || isUnindexableSystemDir(wsRoot))
         return false;
     if (activeLockOwner(syncLockPath(dbPath)))
-        return true; // someone is already building it
+        return true; // someone is already building this repo
+    if (activeLockOwner(globalSyncLockPath()))
+        return false; // serialize background syncs across repos
     const cli = resolveCliEntrypoint();
     if (!cli)
         return false;
     try {
-        const child = spawn(process.execPath, ['--no-warnings', cli, 'sync', '--no-export', '--workspace', wsRoot, '--db', dbPath], { cwd: wsRoot, detached: true, stdio: 'ignore' });
+        const maxOldSpaceMb = resolveBackgroundMaxOldSpaceMb();
+        const child = spawn(process.execPath, [
+            '--no-warnings',
+            `--max-old-space-size=${maxOldSpaceMb}`,
+            cli,
+            'sync',
+            '--background',
+            '--no-export',
+            '--workspace',
+            wsRoot,
+            '--db',
+            dbPath,
+        ], { cwd: wsRoot, detached: true, stdio: 'ignore' });
         child.unref();
         return true;
     }
@@ -301,21 +351,86 @@ function spawnBackgroundBuild(wsRoot, dbPath) {
     }
 }
 /**
- * Run one repo sync from a hook. Hooks must never fail or stall the harness: a cold index is built
- * in the background (when requested), and lock contention / INDEX_BUILDING are treated as no-ops
- * because the lock owner is already bringing the index up to date.
+ * Run one repo sync from a hook. When `coldBuild === 'background'` (the hook CLI entrypoint),
+ * never imports `indexer.js`/`typescript` or blocks on `syncWorkspace`/`VACUUM`: it performs a
+ * pure-Node freshness check and, if dirty or cold, dispatches a single heap-capped detached sync.
  */
-async function runHookSync(wsRoot, dbPath, coldBuild, work) {
+async function runHookSync(wsRoot, dbPath, coldBuild, work, targetFilePath) {
+    if (coldBuild === 'background') {
+        if (activeLockOwner(syncLockPath(dbPath)))
+            return 0;
+        if (dbPath !== ':memory:' && !fs.existsSync(dbPath)) {
+            spawnBackgroundBuild(wsRoot, dbPath);
+            return 0;
+        }
+        const db = new AstGraphDatabase(dbPath);
+        let needsSync = false;
+        try {
+            const tracked = db.getTrackedFilesMap();
+            if (tracked.size === 0 || db.schemaRebuilt !== null) {
+                needsSync = true;
+            }
+            else if (targetFilePath) {
+                const canonicalTarget = canonicalizeMaybeMissingPath(targetFilePath);
+                const rel = path.relative(wsRoot, canonicalTarget).split(path.sep).join('/');
+                if (rel &&
+                    !rel.startsWith('..') &&
+                    !isPathInExcludedSubtree(canonicalTarget, wsRoot) &&
+                    isIndexableCandidatePath(rel) &&
+                    !isLikelyMinifiedAssetFile(canonicalTarget)) {
+                    const prev = tracked.get(rel);
+                    const currentHead = resolveGitHeadSignature(wsRoot);
+                    const storedHead = db.getMeta('last_git_head');
+                    const existsOnDisk = fs.existsSync(canonicalTarget);
+                    if (currentHead && currentHead !== storedHead) {
+                        needsSync = true;
+                    }
+                    else if (!prev) {
+                        needsSync = existsOnDisk; // ignore ghost paths missing from both disk and index
+                    }
+                    else if (!existsOnDisk) {
+                        needsSync = true; // file deleted or moved
+                    }
+                    else {
+                        try {
+                            const stat = fs.statSync(canonicalTarget);
+                            needsSync = Math.abs(stat.mtimeMs - prev.mtimeMs) > 1;
+                        }
+                        catch {
+                            needsSync = true;
+                        }
+                    }
+                }
+            }
+            else {
+                const currentHead = resolveGitHeadSignature(wsRoot);
+                const storedHead = db.getMeta('last_git_head');
+                needsSync =
+                    Boolean(currentHead && currentHead !== storedHead) ||
+                        !isWorkspaceFilesystemClean(wsRoot, tracked);
+            }
+        }
+        catch {
+            return 0;
+        }
+        finally {
+            try {
+                db.close();
+            }
+            catch {
+                // already closed
+            }
+        }
+        if (needsSync) {
+            spawnBackgroundBuild(wsRoot, dbPath);
+        }
+        return 0;
+    }
     assessWorkspace(wsRoot);
     const db = new AstGraphDatabase(dbPath);
     try {
         const { AstGraphIndexer } = await import('./indexer.js');
         const indexer = new AstGraphIndexer(wsRoot, db);
-        if (coldBuild === 'background' && db.getCounts().files === 0) {
-            db.close();
-            spawnBackgroundBuild(wsRoot, dbPath);
-            return 0;
-        }
         return work(indexer, db);
     }
     catch (err) {
@@ -441,8 +556,24 @@ export function buildDelegationBriefOverwrite(parsed, fallbackRoot) {
 export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) {
     const startTime = performance.now();
     const parsed = parseHookInput(eventTypeArg, rawStdinJson);
-    const fallbackRoot = canonicalizeWorkspaceRoot(options?.workspaceRoot ?? process.cwd());
     const lowerEvent = parsed.eventType.toLowerCase();
+    if (isHooksDisabled()) {
+        const isPreTool = lowerEvent === 'pre-tool-use' || lowerEvent === 'pretooluse';
+        const stdoutJson = parsed.harness === 'claude-code'
+            ? { continue: true }
+            : parsed.harness === 'antigravity' && isPreTool
+                ? { decision: 'allow' }
+                : {};
+        return {
+            harness: parsed.harness,
+            eventType: parsed.eventType,
+            workspaceRoots: [],
+            filesUpdated: 0,
+            durationMs: Number((performance.now() - startTime).toFixed(2)),
+            stdoutJson,
+        };
+    }
+    const fallbackRoot = canonicalizeWorkspaceRoot(options?.workspaceRoot ?? process.cwd());
     const coldBuild = options?.coldBuild ?? 'inline';
     let filesUpdated = 0;
     const resolvedWorkspaces = [];
@@ -517,9 +648,10 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
     else {
         // post-tool-use / PostToolUse
         if (parsed.filePath) {
-            const absTarget = path.isAbsolute(parsed.filePath)
+            const rawAbsTarget = path.isAbsolute(parsed.filePath)
                 ? parsed.filePath
                 : path.resolve(parsed.workspacePaths[0] ?? fallbackRoot, parsed.filePath);
+            const absTarget = canonicalizeMaybeMissingPath(rawAbsTarget);
             const wsRoot = options?.workspaceRoot
                 ? canonicalizeWorkspaceRoot(options.workspaceRoot)
                 : findEnclosingRepoRoot(absTarget) ?? fallbackRoot;
@@ -539,7 +671,7 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
                         }
                         const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
                         return delta.filesUpdated + delta.filesDeleted;
-                    });
+                    }, absTarget);
                 }
             }
         }
@@ -569,7 +701,6 @@ export async function handleHookInvocation(eventTypeArg, rawStdinJson, options) 
                     }
                     const dbPath = options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
                     if (coldBuild === 'background') {
-                        assessWorkspace(wsRoot);
                         spawnBackgroundBuild(wsRoot, dbPath);
                     }
                     else {
@@ -636,6 +767,8 @@ async function readStdin(timeoutMs = 250) {
         const chunks = [];
         const timer = setTimeout(() => {
             process.stdin.removeAllListeners();
+            process.stdin.pause();
+            process.stdin.unref?.();
             resolve(Buffer.concat(chunks).toString('utf8'));
         }, timeoutMs);
         process.stdin.on('data', (chunk) => {
@@ -668,13 +801,7 @@ const isMain = (() => {
 })();
 if (isMain) {
     const eventArg = process.argv[2] ?? 'post-tool-use';
-    readStdin()
-        .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background' }))
-        .then((result) => {
-        process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
-    })
-        .catch(() => {
-        // Never block the harness on an indexing failure; queries will surface real errors.
+    const emitFallback = () => {
         const claude = Boolean(process.env.CLAUDE_PLUGIN_ROOT || process.env.CLAUDE_PROJECT_DIR);
         const isPreTool = eventArg.toLowerCase().startsWith('pre-tool') || eventArg.toLowerCase() === 'pretooluse';
         const fallback = claude
@@ -683,6 +810,19 @@ if (isMain) {
                 ? '{"decision":"allow"}\n'
                 : '{}\n';
         process.stdout.write(fallback);
+    };
+    if (isHooksDisabled()) {
+        emitFallback();
+        process.exit(0);
+    }
+    readStdin()
+        .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background' }))
+        .then((result) => {
+        process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+    })
+        .catch(() => {
+        // Never block the harness on an indexing failure; queries will surface real errors.
+        emitFallback();
     });
 }
 //# sourceMappingURL=hook-handler.js.map
