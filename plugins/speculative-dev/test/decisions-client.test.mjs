@@ -14,6 +14,7 @@ import {
   deleteKeychainSecret,
   evaluateBranchPrediction,
   inferIdeaSize,
+  isSupportedVertexDecisionsLocation,
   parseDecisionResponse,
   readKeychainSecret,
   readKeychainSecretCached,
@@ -1177,7 +1178,9 @@ test('Google Cloud Vertex AI Decisions API (vertex-adc): URL builder, ADC OAuth 
     assert.equal(warnCode, 0);
     const parsedWarn = JSON.parse(warnOut);
     assert.equal(parsedWarn.saved, true);
-    assert.match(parsedWarn.warning, /environment variable.*overrides Google Cloud Vertex AI/i);
+    assert.match(parsedWarn.warning, /environment variable GEMINI_API_KEY currently overrides Google Cloud Vertex AI/i);
+    assert.equal(parsedWarn.warning.includes('SPECULATIVE_DEV_API_KEY'), false);
+    assert.equal(parsedWarn.warning.includes('GOOGLE_API_KEY'), false);
 
     // CLI `auth vertex --project ... --verify` and `auth status --json` and `auth vertex --clear`
     let cliOut = '';
@@ -1246,6 +1249,67 @@ test('Google Cloud Vertex AI Decisions API (vertex-adc): URL builder, ADC OAuth 
   } finally {
     clearAdcTokenCache();
     await mock.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Vertex region guard, invalid SPECULATIVE_DEV_VERTEX_PROJECT reporting, and active env override diagnostics', async () => {
+  assert.equal(isSupportedVertexDecisionsLocation('global'), true);
+  assert.equal(isSupportedVertexDecisionsLocation('GLOBAL'), true);
+  assert.equal(isSupportedVertexDecisionsLocation('us-central1'), false);
+  const badProjAuth = resolveDecisionsAuth({}, { SPECULATIVE_DEV_VERTEX_PROJECT: '../evil' }, { readKeychainImpl: () => 'keychain-key' });
+  assert.equal(badProjAuth.configured, false);
+  assert.match(badProjAuth.error, /\.\.\/evil.*SPECULATIVE_DEV_VERTEX_PROJECT/);
+  const badScored = await scoreCandidateWithDecisions(SAMPLE_CANDIDATE, { env: { SPECULATIVE_DEV_VERTEX_PROJECT: '../evil' } });
+  assert.equal(badScored.ok, false);
+  assert.match(badScored.error, /SPECULATIVE_DEV_VERTEX_PROJECT/);
+  let fetchCalled = false;
+  const badLocVerify = await verifyDecisionsConnection({
+    config: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'us-central1' },
+    env: {},
+    fetchImpl: async () => { fetchCalled = true; throw new Error('should not fetch'); },
+  });
+  assert.equal(badLocVerify.ok, false);
+  assert.equal(fetchCalled, false);
+  assert.match(badLocVerify.error, /us-central1.*global/s);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-vertex-guards-'));
+  const [statePath, configPath] = [path.join(tmpDir, 'state.json'), path.join(tmpDir, 'config.json')];
+  const runCap = async (args, env = {}, extra = {}) => {
+    let stdout = '', stderr = '';
+    const code = await runCli([...args, '--state', statePath, '--config', configPath], {
+      stdout: (s) => { stdout += s; }, stderr: (s) => { stderr += s; }, env, notify: false, ...extra,
+    });
+    return { code, stdout, stderr };
+  };
+  try {
+    const rRegion = await runCap(['auth', 'vertex', '--project', 'demo-proj', '--location', 'us-central1', '--json']);
+    assert.equal(rRegion.code, 1);
+    assert.equal(JSON.parse(rRegion.stderr).saved, false);
+    assert.match(rRegion.stderr, /us-central1.*global/s);
+    assert.equal(fs.existsSync(configPath), false);
+    const rEnvLoc = await runCap(['auth', 'vertex', '--project', 'demo-proj', '--json'], { SPECULATIVE_DEV_VERTEX_LOCATION: 'us-central1' });
+    assert.equal(rEnvLoc.code, 1);
+    assert.match(rEnvLoc.stderr, /SPECULATIVE_DEV_VERTEX_LOCATION/);
+    const rBadEnvProj = await runCap(['auth', 'vertex', '--json'], { SPECULATIVE_DEV_VERTEX_PROJECT: '../evil' });
+    assert.equal(rBadEnvProj.code, 1);
+    assert.match(rBadEnvProj.stderr, /SPECULATIVE_DEV_VERTEX_PROJECT/);
+    const rStatusBad = await runCap(['auth', 'status', '--json'], { SPECULATIVE_DEV_VERTEX_PROJECT: '../evil' });
+    assert.equal(rStatusBad.code, 0);
+    assert.match(JSON.parse(rStatusBad.stdout).error, /SPECULATIVE_DEV_VERTEX_PROJECT/);
+    const wMulti = JSON.parse((await runCap(['auth', 'vertex', '--project', 'demo-proj', '--json'], { SPECULATIVE_DEV_API_KEY: 's-k', GOOGLE_API_KEY: 'g-k' })).stdout).warning;
+    assert.match(wMulti, /SPECULATIVE_DEV_API_KEY.*GOOGLE_API_KEY/);
+    assert.equal(wMulti.includes('GEMINI_API_KEY'), false);
+    const wProj = JSON.parse((await runCap(['auth', 'vertex', '--project', 'demo-proj', '--json'], { SPECULATIVE_DEV_VERTEX_PROJECT: 'other-proj' })).stdout).warning;
+    assert.match(wProj, /SPECULATIVE_DEV_VERTEX_PROJECT.*other-proj\/global/);
+    assert.equal(wProj.includes('SPECULATIVE_DEV_VERTEX_LOCATION'), false);
+    const wSet = JSON.parse((await runCap(['auth', 'set', '--json'], { GOOGLE_API_KEY: 'g-k' }, {
+      readSecret: async () => 'AIzaSyTestKeyForStorage123456',
+      writeKeychainImpl: ({ service }) => ({ ok: true, service, account: 'u' }),
+    })).stdout).warning;
+    assert.match(wSet, /environment variable GOOGLE_API_KEY currently overrides OS Keychain/);
+    assert.equal(wSet.includes('GEMINI_API_KEY'), false);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

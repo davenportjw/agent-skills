@@ -41,9 +41,11 @@ import {
   DEFAULT_KEYCHAIN_SERVICE,
   DEFAULT_VERTEX_DECISIONS_LOCATION,
   deleteKeychainSecret,
+  formatUnsupportedVertexLocationError,
   inferIdeaSize,
   isSafeGcpLocation,
   isSafeGcpProjectId,
+  isSupportedVertexDecisionsLocation,
   resolveDecisionsAuth,
   verifyDecisionsConnection,
   writeKeychainSecret,
@@ -206,6 +208,39 @@ function formatProposedLineCli(proposal) {
   if (proposedAt) parts.push(`Proposed: ${proposedAt}`);
   if (origin) parts.push(`Origin: ${origin}`);
   return parts.join(' | ');
+}
+
+function formatAuthOverrideWarning(effectiveAuth, env = {}, target = { kind: 'keychain' }) {
+  const notes = [];
+  const label = target.kind === 'vertex' ? 'Google Cloud Vertex AI' : 'OS Keychain';
+  const isTrue = (v) => /^(1|true)$/i.test(String(v ?? '').trim());
+  if (effectiveAuth?.error) {
+    notes.push(`Note: ${effectiveAuth.error}${target.kind === 'keychain' ? ' (blocks auth in this shell until fixed or unset).' : ''}`);
+  } else if (effectiveAuth?.source === 'env') {
+    const vars = effectiveAuth.envVars?.length ? effectiveAuth.envVars : [effectiveAuth.envVar].filter(Boolean);
+    const desc = vars.length > 1 ? `${vars[0]} (also set: ${vars.slice(1).join(', ')})` : vars[0] || 'environment API key';
+    notes.push(`Note: environment variable ${desc} currently overrides ${label} in this shell.`);
+  } else if (target.kind === 'keychain' && effectiveAuth?.source === 'config') {
+    notes.push('Note: decisions.apiKey in speculative-dev.json currently overrides OS Keychain.');
+  } else if (target.kind === 'keychain' && effectiveAuth?.source === 'vertex-adc') {
+    const vVars = [
+      effectiveAuth.vertexProjectEnvVar === 'SPECULATIVE_DEV_VERTEX_PROJECT' && 'SPECULATIVE_DEV_VERTEX_PROJECT',
+      isTrue(env.SPECULATIVE_DEV_USE_VERTEX) && 'SPECULATIVE_DEV_USE_VERTEX',
+    ].filter(Boolean);
+    const via = vVars.length ? `environment variable${vVars.length > 1 ? 's' : ''} ${vVars.join(', ')}` : 'decisions.useVertex in speculative-dev.json';
+    notes.push(`Note: ${via} currently override${vVars.length > 1 ? '' : 's'} OS Keychain with Google Cloud Vertex AI.`);
+  } else if (target.kind === 'keychain') {
+    const optOuts = [isTrue(env.GEMINI_NO_KEYRING) && 'GEMINI_NO_KEYRING', isTrue(env.SPECULATIVE_DEV_NO_KEYCHAIN) && 'SPECULATIVE_DEV_NO_KEYCHAIN', target.useKeychain === false && 'decisions.useKeychain: false'].filter(Boolean);
+    if (optOuts.length) notes.push(`Note: OS Keychain lookup is currently disabled (${optOuts.join(', ')}).`);
+  } else if (target.kind === 'vertex' && effectiveAuth?.source === 'vertex-adc' && (effectiveAuth.vertexProject !== target.vertexProject || effectiveAuth.vertexLocation !== target.vertexLocation)) {
+    const vars = [effectiveAuth.vertexProject !== target.vertexProject && effectiveAuth.vertexProjectEnvVar, effectiveAuth.vertexLocation !== target.vertexLocation && effectiveAuth.vertexLocationEnvVar].filter(Boolean);
+    const list = vars.length ? vars : ['SPECULATIVE_DEV_VERTEX_PROJECT', 'SPECULATIVE_DEV_VERTEX_LOCATION'];
+    notes.push(`Note: environment variable${list.length > 1 ? 's' : ''} ${list.join(', ')} currently override${list.length > 1 ? '' : 's'} config with ${effectiveAuth.vertexProject}/${effectiveAuth.vertexLocation} in this shell.`);
+  }
+  for (const w of effectiveAuth?.warnings || []) {
+    if (w && w !== effectiveAuth?.error && !notes.includes(w)) notes.push(`Note: ${w}`);
+  }
+  return notes.join('\n');
 }
 
 export function filterViewByBranch(view, branchName = '') {
@@ -597,6 +632,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         ...(auth.vertexProject
           ? { vertexProject: auth.vertexProject, vertexLocation: auth.vertexLocation }
           : {}),
+        ...(auth.error ? { error: auth.error } : {}),
+        ...(auth.warnings?.length ? { warnings: auth.warnings } : {}),
       };
       if (!flags.quiet) {
         if (flags.json) {
@@ -611,6 +648,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               : []),
             `  Keychain service: ${payload.keychainService}`,
             `  Get a key: ${payload.getKeyUrl}`,
+            ...(auth.error ? [`  Error: ${auth.error}`] : []),
+            ...(auth.warnings || []).filter((w) => w && w !== auth.error).map((w) => `  Warning: ${w}`),
           ];
           if (!payload.configured) {
             lines.push(
@@ -697,21 +736,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         env,
         hasAuthOpts ? authOpts : undefined,
       );
-      const keychainOptedOut =
-        config.decisions?.useKeychain === false ||
-        /^(1|true)$/i.test(String(env.GEMINI_NO_KEYRING ?? '').trim()) ||
-        /^(1|true)$/i.test(String(env.SPECULATIVE_DEV_NO_KEYCHAIN ?? '').trim());
-      let overrideWarning = '';
-      if (effectiveAuth.source === 'env') {
-        overrideWarning =
-          'Note: an environment variable (SPECULATIVE_DEV_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY) currently overrides OS Keychain in this shell.';
-      } else if (effectiveAuth.source === 'config') {
-        overrideWarning =
-          'Note: decisions.apiKey in speculative-dev.json currently overrides OS Keychain.';
-      } else if (keychainOptedOut) {
-        overrideWarning =
-          'Note: OS Keychain lookup is currently disabled in this shell or config (GEMINI_NO_KEYRING / SPECULATIVE_DEV_NO_KEYCHAIN / useKeychain: false).';
-      }
+      const overrideWarning = formatAuthOverrideWarning(effectiveAuth, env, {
+        kind: 'keychain',
+        useKeychain: config.decisions?.useKeychain,
+      });
 
       if (flags.verify) {
         const verifyRes = await verifyDecisionsConnection({
@@ -864,27 +892,16 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         return 1;
       }
 
-      const rawProject =
-        (typeof flags.project === 'string' && flags.project.trim()) ||
-        (env.SPECULATIVE_DEV_VERTEX_PROJECT || '').trim() ||
-        (env.GOOGLE_CLOUD_PROJECT || '').trim() ||
-        (env.GCP_PROJECT_ID || '').trim() ||
-        (config.decisions?.vertexProject || '').trim();
-      if (!isSafeGcpProjectId(rawProject)) {
-        const msg =
-          'Valid Google Cloud project ID required. Pass --project <gcp-project-id> or set GOOGLE_CLOUD_PROJECT.';
-        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+      const [projectSource, rawProject] = [['--project', typeof flags.project === 'string' ? flags.project.trim() : ''], ['SPECULATIVE_DEV_VERTEX_PROJECT', (env.SPECULATIVE_DEV_VERTEX_PROJECT || '').trim()], ['GOOGLE_CLOUD_PROJECT', (env.GOOGLE_CLOUD_PROJECT || '').trim()], ['GCP_PROJECT_ID', (env.GCP_PROJECT_ID || '').trim()], ['GCLOUD_PROJECT', (env.GCLOUD_PROJECT || '').trim()], ['config.decisions.vertexProject', (config.decisions?.vertexProject || '').trim()]].find(([, val]) => Boolean(val)) || ['', ''];
+      if (!rawProject || !isSafeGcpProjectId(rawProject)) {
+        const msg = rawProject ? `Invalid Google Cloud project ID "${rawProject}" from ${projectSource}. Must be 2-100 chars matching [A-Za-z0-9][A-Za-z0-9._:-] without ".." or URL separators.` : 'Valid Google Cloud project ID required. Pass --project <gcp-project-id> or set SPECULATIVE_DEV_VERTEX_PROJECT / GOOGLE_CLOUD_PROJECT.';
+        errOut(flags.json ? JSON.stringify({ ok: false, saved: false, error: msg }, null, 2) : msg);
         return 1;
       }
-
-      const rawLocation =
-        (typeof flags.location === 'string' && flags.location.trim().toLowerCase()) ||
-        (env.SPECULATIVE_DEV_VERTEX_LOCATION || '').trim().toLowerCase() ||
-        (config.decisions?.vertexLocation || '').trim().toLowerCase() ||
-        DEFAULT_VERTEX_DECISIONS_LOCATION;
-      if (!isSafeGcpLocation(rawLocation)) {
-        const msg = `Invalid Google Cloud location "${rawLocation}".`;
-        errOut(flags.json ? JSON.stringify({ ok: false, error: msg }, null, 2) : msg);
+      const [locationSource, rawLocation] = [['--location', typeof flags.location === 'string' ? flags.location.trim().toLowerCase() : ''], ['SPECULATIVE_DEV_VERTEX_LOCATION', (env.SPECULATIVE_DEV_VERTEX_LOCATION || '').trim().toLowerCase()], ['config.decisions.vertexLocation', (config.decisions?.vertexLocation || '').trim().toLowerCase()]].find(([, val]) => Boolean(val)) || ['default', DEFAULT_VERTEX_DECISIONS_LOCATION];
+      if (!isSafeGcpLocation(rawLocation) || !isSupportedVertexDecisionsLocation(rawLocation)) {
+        const msg = !isSafeGcpLocation(rawLocation) ? `Invalid Google Cloud location "${rawLocation}" from ${locationSource}.` : formatUnsupportedVertexLocationError(rawLocation, locationSource);
+        errOut(flags.json ? JSON.stringify({ ok: false, saved: false, error: msg }, null, 2) : msg);
         return 1;
       }
 
@@ -899,16 +916,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         env,
         hasAuthOpts ? authOpts : undefined,
       );
-      let overrideWarning = '';
-      if (effectiveAuth.source === 'env') {
-        overrideWarning =
-          'Note: an environment variable (SPECULATIVE_DEV_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY) currently overrides Google Cloud Vertex AI in this shell.';
-      } else if (
-        effectiveAuth.source === 'vertex-adc' &&
-        (effectiveAuth.vertexProject !== rawProject || effectiveAuth.vertexLocation !== rawLocation)
-      ) {
-        overrideWarning = `Note: environment variable SPECULATIVE_DEV_VERTEX_PROJECT / SPECULATIVE_DEV_VERTEX_LOCATION currently overrides config with ${effectiveAuth.vertexProject}/${effectiveAuth.vertexLocation} in this shell.`;
-      }
+      const overrideWarning = formatAuthOverrideWarning(effectiveAuth, env, {
+        kind: 'vertex',
+        vertexProject: rawProject,
+        vertexLocation: rawLocation,
+      });
 
       if (flags.verify) {
         const verifyRes = await verifyDecisionsConnection({

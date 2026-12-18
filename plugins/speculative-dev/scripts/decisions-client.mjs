@@ -208,6 +208,16 @@ export function isSafeGcpLocation(value) {
   return /^[a-z0-9][a-z0-9-]{1,63}$/.test(trimmed);
 }
 
+export function isSupportedVertexDecisionsLocation(value) {
+  return isSafeGcpLocation(value) && value.trim().toLowerCase() === DEFAULT_VERTEX_DECISIONS_LOCATION;
+}
+
+export function formatUnsupportedVertexLocationError(location, sourceLabel = '') {
+  const loc = typeof location === 'string' && location.trim() ? location.trim().toLowerCase() : String(location ?? '');
+  const from = sourceLabel && sourceLabel !== 'default' ? ` (from ${sourceLabel})` : '';
+  return `Unsupported Vertex AI Decisions location "${loc}"${from}: ${DEFAULT_DECISIONS_MODEL} is currently only served on "${DEFAULT_VERTEX_DECISIONS_LOCATION}" (regional endpoints return 404).`;
+}
+
 export function buildVertexDecisionsUrl(
   project,
   location = DEFAULT_VERTEX_DECISIONS_LOCATION,
@@ -786,54 +796,71 @@ export function resolveDecisionsAuth(config = {}, env = process.env, options = {
     DEFAULT_DECISIONS_MODEL;
 
   const envUseVertex = isOptOutFlag(e.SPECULATIVE_DEV_USE_VERTEX);
-  const rawVertexProject =
-    trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_PROJECT) ||
-    (envUseVertex || cfg.useVertex === true
-      ? trimNonEmpty(cfg.vertexProject) ||
-        trimNonEmpty(e.GOOGLE_CLOUD_PROJECT) ||
-        trimNonEmpty(e.GCP_PROJECT_ID) ||
-        trimNonEmpty(e.GCLOUD_PROJECT)
-      : trimNonEmpty(cfg.vertexProject));
+  const envVertexProj = trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_PROJECT);
+  const warnings = [];
+  const projCandidates = [
+    ['SPECULATIVE_DEV_VERTEX_PROJECT', envVertexProj],
+    ['config.vertexProject', trimNonEmpty(cfg.vertexProject)],
+    ...(envUseVertex || cfg.useVertex === true
+      ? [['GOOGLE_CLOUD_PROJECT', trimNonEmpty(e.GOOGLE_CLOUD_PROJECT)], ['GCP_PROJECT_ID', trimNonEmpty(e.GCP_PROJECT_ID)], ['GCLOUD_PROJECT', trimNonEmpty(e.GCLOUD_PROJECT)]]
+      : []),
+  ].filter(([, v]) => Boolean(v));
+  const [projSrc, rawVertexProject] = projCandidates[0] || ['', ''];
   const vertexProject = isSafeGcpProjectId(rawVertexProject) ? rawVertexProject : '';
-  const rawVertexLocation =
-    trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_LOCATION) ||
-    trimNonEmpty(cfg.vertexLocation) ||
-    DEFAULT_VERTEX_DECISIONS_LOCATION;
-  const vertexLocation = isSafeGcpLocation(rawVertexLocation)
-    ? rawVertexLocation.toLowerCase()
-    : DEFAULT_VERTEX_DECISIONS_LOCATION;
+  if (rawVertexProject && !vertexProject) {
+    const err = `Invalid Google Cloud project ID "${rawVertexProject}" in ${projSrc} (must be 2-100 chars matching [A-Za-z0-9][A-Za-z0-9._:-] without ".." or URL separators).`;
+    if (projSrc === 'SPECULATIVE_DEV_VERTEX_PROJECT') {
+      return { configured: false, authType: 'none', apiKey: '', source: 'none', baseUrl, vertexProject: '', vertexLocation: '', model, keychainService, error: err, warnings: [err] };
+    }
+    warnings.push(err);
+  }
+  const envVertexLoc = trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_LOCATION);
+  const [locSrc, rawVertexLocation] = [['SPECULATIVE_DEV_VERTEX_LOCATION', envVertexLoc], ['config.vertexLocation', trimNonEmpty(cfg.vertexLocation)]].find(([, v]) => Boolean(v)) || ['default', DEFAULT_VERTEX_DECISIONS_LOCATION];
+  const safeLoc = isSafeGcpLocation(rawVertexLocation);
+  if (rawVertexLocation && !safeLoc) warnings.push(`Invalid Google Cloud location "${rawVertexLocation}" in ${locSrc}; falling back to "${DEFAULT_VERTEX_DECISIONS_LOCATION}".`);
+  const vertexLocation = safeLoc ? rawVertexLocation.toLowerCase() : DEFAULT_VERTEX_DECISIONS_LOCATION;
+  const unsupportedLocationError = !explicitUrlOverride && !isSupportedVertexDecisionsLocation(vertexLocation)
+    ? formatUnsupportedVertexLocationError(vertexLocation, locSrc)
+    : '';
 
+  const vertexWarnings = unsupportedLocationError ? [...warnings, unsupportedLocationError] : warnings;
   const makeVertexAuth = () => ({
-    configured: true,
+    configured: !unsupportedLocationError,
     authType: 'vertex',
     apiKey: '',
     source: 'vertex-adc',
     baseUrl: explicitUrlOverride || buildVertexDecisionsUrl(vertexProject, vertexLocation),
     vertexProject,
     vertexLocation,
+    vertexProjectEnvVar: projSrc === 'config.vertexProject' ? '' : projSrc,
+    vertexLocationEnvVar: locSrc === 'SPECULATIVE_DEV_VERTEX_LOCATION' ? locSrc : '',
+    ...(unsupportedLocationError ? { error: unsupportedLocationError } : {}),
+    ...(vertexWarnings.length ? { warnings: vertexWarnings } : {}),
     model,
     keychainService,
   });
 
-  if ((envUseVertex || trimNonEmpty(e.SPECULATIVE_DEV_VERTEX_PROJECT)) && vertexProject) {
+  if ((envUseVertex || envVertexProj) && vertexProject) {
     return makeVertexAuth();
   }
 
-  const envKey =
-    trimNonEmpty(e.SPECULATIVE_DEV_API_KEY) ||
-    trimNonEmpty(e.GEMINI_API_KEY) ||
-    trimNonEmpty(e.GOOGLE_API_KEY);
+  const activeEnvKeyVars = [['SPECULATIVE_DEV_API_KEY', trimNonEmpty(e.SPECULATIVE_DEV_API_KEY)], ['GEMINI_API_KEY', trimNonEmpty(e.GEMINI_API_KEY)], ['GOOGLE_API_KEY', trimNonEmpty(e.GOOGLE_API_KEY)]].filter(([, v]) => Boolean(v));
+  const envKey = activeEnvKeyVars[0]?.[1] || '';
   if (envKey) {
+    const envVars = activeEnvKeyVars.map(([k]) => k);
     return {
       configured: true,
       authType: 'api-key',
       apiKey: envKey,
       source: 'env',
+      envVar: envVars[0],
+      envVars,
       baseUrl,
       vertexProject: '',
       vertexLocation: '',
       model,
       keychainService,
+      ...(warnings.length ? { warnings } : {}),
     };
   }
 
@@ -908,6 +935,8 @@ export function resolveDecisionsAuth(config = {}, env = process.env, options = {
     vertexLocation: '',
     model,
     keychainService,
+    ...(rawVertexProject && !vertexProject && warnings[0] ? { error: warnings[0] } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -1269,7 +1298,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
     return {
       ok: false,
       status: 'unconfigured',
-      error: formatUnconfiguredDecisionsError(keychainService),
+      error: auth.error || formatUnconfiguredDecisionsError(keychainService),
     };
   }
 
@@ -1403,8 +1432,9 @@ export async function verifyDecisionsConnection(options = {}) {
       ok: false,
       source,
       model,
+      ...(vertexProject ? { vertexProject, vertexLocation } : {}),
       latencyMs: 0,
-      error: formatUnconfiguredDecisionsError(keychainService),
+      error: auth.error || formatUnconfiguredDecisionsError(keychainService),
     };
   }
 
