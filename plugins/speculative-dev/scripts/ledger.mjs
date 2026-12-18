@@ -4368,6 +4368,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     ...(auth.vertexProject
       ? { decisionsVertexProject: auth.vertexProject, decisionsVertexLocation: auth.vertexLocation }
       : {}),
+    ...(auth.error ? { decisionsAuthError: auth.error } : {}),
+    ...(auth.warnings?.length ? { decisionsAuthWarnings: auth.warnings } : {}),
     budget,
     policy,
     preferences,

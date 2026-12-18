@@ -6536,11 +6536,17 @@
       authSource.dataset.state = view.decisionsConfigured ? 'configured' : 'unconfigured';
       authSource.title = view.decisionsConfigured
         ? `Decisions API key loaded from ${sourceText}`
-        : 'Decisions API key not configured';
+        : view.decisionsAuthError || 'Decisions API key not configured';
 
       if (!view.decisionsConfigured) {
         setupCard.hidden = false;
-        apiNotice.hidden = true;
+        if (view.decisionsAuthError) {
+          apiNotice.className = 'notice error';
+          apiNotice.textContent = view.decisionsAuthError;
+          apiNotice.hidden = false;
+        } else {
+          apiNotice.hidden = true;
+        }
       } else if (view.lastScanError) {
         setupCard.hidden = true;
         apiNotice.className = 'notice error';

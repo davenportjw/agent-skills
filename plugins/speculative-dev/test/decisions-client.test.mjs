@@ -1297,6 +1297,12 @@ test('Vertex region guard, invalid SPECULATIVE_DEV_VERTEX_PROJECT reporting, and
     const rStatusBad = await runCap(['auth', 'status', '--json'], { SPECULATIVE_DEV_VERTEX_PROJECT: '../evil' });
     assert.equal(rStatusBad.code, 0);
     assert.match(JSON.parse(rStatusBad.stdout).error, /SPECULATIVE_DEV_VERTEX_PROJECT/);
+    const rViewStatus = await runCap(['status', '--json'], { SPECULATIVE_DEV_VERTEX_PROJECT: '../evil' });
+    assert.equal(rViewStatus.code, 0);
+    const vBad = JSON.parse(rViewStatus.stdout);
+    assert.equal(vBad.decisionsConfigured, false);
+    assert.match(vBad.decisionsAuthError, /SPECULATIVE_DEV_VERTEX_PROJECT/);
+    assert.equal(vBad.decisionsAuthWarnings.length, 1);
     const wMulti = JSON.parse((await runCap(['auth', 'vertex', '--project', 'demo-proj', '--json'], { SPECULATIVE_DEV_API_KEY: 's-k', GOOGLE_API_KEY: 'g-k' })).stdout).warning;
     assert.match(wMulti, /SPECULATIVE_DEV_API_KEY.*GOOGLE_API_KEY/);
     assert.equal(wMulti.includes('GEMINI_API_KEY'), false);
