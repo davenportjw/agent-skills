@@ -85,38 +85,43 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /jobs/{id}", s.handleDeleteJob)
 }
 
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	if s.cfg.InsecureNoAuth {
+		return true
+	}
+	if s.cfg.Token != "" {
+		auth := r.Header.Get("Authorization")
+		if strings.HasPrefix(auth, "Bearer ") {
+			got := strings.TrimPrefix(auth, "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1 {
+				return true
+			}
+		}
+	}
+	if len(s.cfg.AllowedUsers) > 0 && isLoopbackRemote(r.RemoteAddr) {
+		login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login"))
+		if login != "" {
+			for _, allowed := range s.cfg.AllowedUsers {
+				if strings.EqualFold(strings.TrimSpace(allowed), login) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.InsecureNoAuth {
+		// Allow unauthenticated GET /health so discovery probes never need to send bearer tokens to unverified peers.
+		if r.Method == http.MethodGet && r.URL.Path == "/health" {
 			next.ServeHTTP(w, r)
 			return
 		}
-
-		// 1. Check Bearer token if configured.
-		if s.cfg.Token != "" {
-			auth := r.Header.Get("Authorization")
-			if strings.HasPrefix(auth, "Bearer ") {
-				got := strings.TrimPrefix(auth, "Bearer ")
-				if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1 {
-					next.ServeHTTP(w, r)
-					return
-				}
-			}
+		if s.isAuthenticated(r) {
+			next.ServeHTTP(w, r)
+			return
 		}
-
-		// 2. Check Tailscale-User-Login ONLY when request comes from loopback (`tailscale serve`).
-		if len(s.cfg.AllowedUsers) > 0 && isLoopbackRemote(r.RemoteAddr) {
-			login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login"))
-			if login != "" {
-				for _, allowed := range s.cfg.AllowedUsers {
-					if strings.EqualFold(strings.TrimSpace(allowed), login) {
-						next.ServeHTTP(w, r)
-						return
-					}
-				}
-			}
-		}
-
 		writeError(w, http.StatusUnauthorized, "unauthorized", "UNAUTHORIZED")
 	})
 }
@@ -134,6 +139,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	agyVer, agyOK, gitAuth, gpu, memMB := s.cachedProbe(r.Context())
 	host, _ := os.Hostname()
 	diskFreeGB := diskFree(s.cfg.DataDir)
+	authed := s.isAuthenticated(r)
+
+	var cachedRepos []string
+	if authed {
+		cachedRepos = gitops.ListCachedRepos(s.cfg.DataDir)
+	}
 
 	resp := types.HealthResponse{
 		Status:            "ok",
@@ -152,7 +163,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		AllowSetupScripts: s.cfg.AllowSetupScripts,
 		MaxConcurrentJobs: s.cfg.MaxConcurrentJobs,
 		ActiveJobs:        s.mgr.ActiveJobCount(),
-		CachedRepos:       gitops.ListCachedRepos(s.cfg.DataDir),
+		CachedRepos:       cachedRepos,
+		AuthRequired:      !s.cfg.InsecureNoAuth,
 		StartedAt:         s.startedAt,
 		Version:           Version,
 	}
@@ -169,11 +181,12 @@ func (s *Server) cachedProbe(ctx context.Context) (string, bool, bool, string, i
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	// Check agy binary availability.
-	if out, err := exec.CommandContext(cctx, s.cfg.AgyBin, "--version").CombinedOutput(); err == nil {
+	// Check agy binary availability (including standard user/homebrew paths).
+	agyBin := resolveAgyBinary(s.cfg.AgyBin)
+	if out, err := exec.CommandContext(cctx, agyBin, "--version").CombinedOutput(); err == nil {
 		s.probe.agyAvailable = true
 		s.probe.agyVersion = firstLine(string(out))
-	} else if _, lookErr := exec.LookPath(s.cfg.AgyBin); lookErr == nil {
+	} else if _, lookErr := exec.LookPath(agyBin); lookErr == nil {
 		s.probe.agyAvailable = true
 		s.probe.agyVersion = "unknown"
 	} else {
@@ -322,11 +335,17 @@ func (s *Server) handleRepoSync(w http.ResponseWriter, r *http.Request, repoKey 
 		if err != nil {
 			code := "GIT_ERROR"
 			status := http.StatusInternalServerError
-			if errors.Is(err, gitops.ErrBaseSHAMissing) {
+			msg := err.Error()
+			switch {
+			case errors.Is(err, gitops.ErrInvalidBundle):
+				code = "INVALID_BUNDLE"
+				status = http.StatusBadRequest
+				msg = "invalid or corrupt git bundle"
+			case errors.Is(err, gitops.ErrBaseSHAMissing):
 				code = "BASE_SHA_MISSING"
 				status = http.StatusUnprocessableEntity
 			}
-			writeError(w, status, err.Error(), code)
+			writeError(w, status, msg, code)
 			return
 		}
 
@@ -342,6 +361,14 @@ func (s *Server) handleRepoSync(w http.ResponseWriter, r *http.Request, repoKey 
 	var req types.SyncOriginRequest
 	if err := decodeJSON(r.Body, &req, 1<<20); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "INVALID_JSON")
+		return
+	}
+	if err := types.ValidateRemoteURL(req.RemoteURL); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "INVALID_REMOTE_URL")
+		return
+	}
+	if err := types.ValidateGitSHA(req.BaseSHA); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "INVALID_BASE_SHA")
 		return
 	}
 	lk := s.mgr.RepoLock(repoKey)
@@ -421,8 +448,12 @@ func (s *Server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	// Replay existing events from disk first.
+	// Replay existing events from disk first (from TurnStartOffset unless ?all=true).
+	replayAll := r.URL.Query().Get("all") == "true"
 	if f, err := os.Open(s.mgr.EventsPath(id)); err == nil {
+		if !replayAll && rec.TurnStartOffset > 0 {
+			_, _ = f.Seek(rec.TurnStartOffset, io.SeekStart)
+		}
 		reader := bufio.NewReaderSize(f, 64*1024)
 		for {
 			line, readErr := reader.ReadBytes('\n')
@@ -568,6 +599,8 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := s.mgr.DeleteJob(r.Context(), id); err != nil {
 		switch {
+		case errors.Is(err, ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, err.Error(), "INVALID_JOB_ID")
 		case errors.Is(err, ErrJobNotFound):
 			writeError(w, http.StatusNotFound, err.Error(), "NOT_FOUND")
 		case errors.Is(err, ErrJobRunning):

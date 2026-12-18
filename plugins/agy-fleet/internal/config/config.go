@@ -35,7 +35,7 @@ type CoordinatorConfig struct {
 
 func (c *CoordinatorConfig) ShouldDiscoverAllPeers() bool {
 	if c.DiscoverAllPeers == nil {
-		return true
+		return false
 	}
 	return *c.DiscoverAllPeers
 }

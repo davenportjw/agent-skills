@@ -44,6 +44,7 @@ func InstallService(binPath string) (string, error) {
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		return "", err
 	}
+	servicePath := buildServicePath(home)
 
 	switch runtime.GOOS {
 	case "darwin":
@@ -53,10 +54,6 @@ func InstallService(binPath string) (string, error) {
 		}
 		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 			return "", err
-		}
-		pathEnv := os.Getenv("PATH")
-		if pathEnv == "" {
-			pathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 		}
 		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,7 +82,7 @@ func InstallService(binPath string) (string, error) {
   <string>%s</string>
 </dict>
 </plist>
-`, launchdLabel, xmlEscape(absBin), xmlEscape(pathEnv), xmlEscape(filepath.Join(logDir, "worker.out.log")), xmlEscape(filepath.Join(logDir, "worker.err.log")))
+`, launchdLabel, xmlEscape(absBin), xmlEscape(servicePath), xmlEscape(filepath.Join(logDir, "worker.out.log")), xmlEscape(filepath.Join(logDir, "worker.err.log")))
 		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return "", err
 		}
@@ -110,13 +107,14 @@ After=network-online.target tailscaled.service
 
 [Service]
 Type=simple
+Environment="PATH=%s"
 ExecStart=%q worker serve
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-`, absBin)
+`, servicePath, absBin)
 		if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 			return "", err
 		}
@@ -175,6 +173,35 @@ func ServiceStatus() string {
 	default:
 		return "unsupported OS: " + runtime.GOOS
 	}
+}
+
+func buildServicePath(home string) string {
+	defaults := []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".agy-fleet", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range defaults {
+		add(p)
+	}
+	for _, p := range strings.Split(os.Getenv("PATH"), string(os.PathListSeparator)) {
+		add(p)
+	}
+	return strings.Join(out, string(os.PathListSeparator))
 }
 
 func xmlEscape(s string) string {

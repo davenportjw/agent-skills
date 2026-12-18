@@ -17,7 +17,11 @@ import (
 	"agy-fleet/internal/types"
 )
 
-var ErrBaseSHAMissing = errors.New("base commit SHA not found in repository")
+var (
+	ErrBaseSHAMissing = errors.New("base commit SHA not found in repository")
+	ErrInvalidBundle  = errors.New("invalid or corrupt git bundle")
+	ErrBranchExists   = errors.New("target local branch already exists (pass --force to overwrite)")
+)
 
 // LocalRepoInfo describes a local git repository on the coordinator.
 type LocalRepoInfo struct {
@@ -49,7 +53,8 @@ type CollectSummary struct {
 }
 
 func runGit(ctx context.Context, stdin []byte, args ...string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	fullArgs := append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -162,7 +167,8 @@ func ListBareRefs(ctx context.Context, bareDir string) (*types.RepoRefsResponse,
 	return resp, nil
 }
 
-// SyncOrigin clones or fetches a bare mirror from origin and verifies baseSHA exists.
+// SyncOrigin initializes/fetches a bare mirror from origin into refs/remotes/origin/*
+// so active job branches under refs/heads/fleet/* are never pruned or overwritten.
 func SyncOrigin(ctx context.Context, bareDir, remoteURL, baseSHA string) error {
 	if err := types.ValidateRemoteURL(remoteURL); err != nil {
 		return err
@@ -171,21 +177,26 @@ func SyncOrigin(ctx context.Context, bareDir, remoteURL, baseSHA string) error {
 		return err
 	}
 	if _, err := os.Stat(bareDir); errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(bareDir), 0o700); err != nil {
+		if err := os.MkdirAll(bareDir, 0o700); err != nil {
 			return err
 		}
-		_, stderr, err := runGit(ctx, nil, "clone", "--bare", remoteURL, bareDir)
-		if err != nil {
-			return fmt.Errorf("git clone --bare failed: %s", strings.TrimSpace(stderr))
+		if _, stderr, err := runGit(ctx, nil, "init", "--bare", bareDir); err != nil {
+			return fmt.Errorf("git init --bare failed: %s", strings.TrimSpace(stderr))
+		}
+		if _, stderr, err := runGit(ctx, nil, "--git-dir", bareDir, "remote", "add", "origin", remoteURL); err != nil {
+			return fmt.Errorf("git remote add origin failed: %s", strings.TrimSpace(stderr))
 		}
 	} else if err != nil {
 		return err
 	} else {
-		_, _, _ = runGit(ctx, nil, "--git-dir", bareDir, "remote", "set-url", "origin", remoteURL)
-		_, stderr, err := runGit(ctx, nil, "--git-dir", bareDir, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
-		if err != nil {
-			return fmt.Errorf("git fetch origin failed: %s", strings.TrimSpace(stderr))
+		if _, _, err := runGit(ctx, nil, "--git-dir", bareDir, "remote", "set-url", "origin", remoteURL); err != nil {
+			_, _, _ = runGit(ctx, nil, "--git-dir", bareDir, "remote", "add", "origin", remoteURL)
 		}
+	}
+
+	_, stderr, err := runGit(ctx, nil, "--git-dir", bareDir, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
+	if err != nil {
+		return fmt.Errorf("git fetch origin failed: %s", strings.TrimSpace(stderr))
 	}
 
 	if _, _, err := runGit(ctx, nil, "--git-dir", bareDir, "cat-file", "-e", baseSHA+"^{commit}"); err != nil {
@@ -196,10 +207,14 @@ func SyncOrigin(ctx context.Context, bareDir, remoteURL, baseSHA string) error {
 	return nil
 }
 
-// UnbundleIntoBare initializes (if needed) and imports a git bundle into bareDir.
+// UnbundleIntoBare initializes (if needed) and imports a git bundle into bareDir
+// under refs/agy-fleet/bundle-imports/* so refs/heads/fleet/* is never overwritten.
 func UnbundleIntoBare(ctx context.Context, bareDir, bundlePath, baseSHA string) error {
 	if err := types.ValidateGitSHA(baseSHA); err != nil {
 		return err
+	}
+	if _, _, err := runGit(ctx, nil, "bundle", "list-heads", bundlePath); err != nil {
+		return ErrInvalidBundle
 	}
 	if _, err := os.Stat(bareDir); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(bareDir, 0o700); err != nil {
@@ -212,8 +227,11 @@ func UnbundleIntoBare(ctx context.Context, bareDir, bundlePath, baseSHA string) 
 		return err
 	}
 
-	_, stderr, err := runGit(ctx, nil, "--git-dir", bareDir, "fetch", "--force", bundlePath, "+refs/*:refs/*")
+	_, stderr, err := runGit(ctx, nil, "--git-dir", bareDir, "fetch", "--force", bundlePath, "+refs/*:refs/agy-fleet/bundle-imports/*")
 	if err != nil {
+		if strings.Contains(strings.ToLower(stderr), "bundle") || strings.Contains(strings.ToLower(stderr), "not a git") {
+			return ErrInvalidBundle
+		}
 		return fmt.Errorf("git fetch bundle failed: %s", strings.TrimSpace(stderr))
 	}
 	if _, _, err := runGit(ctx, nil, "--git-dir", bareDir, "cat-file", "-e", baseSHA+"^{commit}"); err != nil {
@@ -327,6 +345,13 @@ func CreateWorktree(ctx context.Context, bareDir, worktreeDir, branchName, baseS
 		if applyErr != nil {
 			return fmt.Errorf("git apply dirty patch failed: %s", strings.TrimSpace(applyErrStr))
 		}
+		// Commit the user's local dirty snapshot separately so agent edits stay cleanly separated in git history.
+		if _, addErr, err := runGit(ctx, nil, "-C", worktreeDir, "add", "-A"); err != nil {
+			return fmt.Errorf("stage dirty patch failed: %s", strings.TrimSpace(addErr))
+		}
+		if _, commitErr, err := runGit(ctx, nil, "-C", worktreeDir, "-c", "user.name=agy-fleet", "-c", "user.email=agy-fleet@local", "commit", "-m", "[agy-fleet] local uncommitted snapshot"); err != nil {
+			return fmt.Errorf("commit dirty patch snapshot failed: %s", strings.TrimSpace(commitErr))
+		}
 	}
 	return nil
 }
@@ -412,9 +437,16 @@ func CreateResultBundle(ctx context.Context, bareDir, branchName, baseSHA string
 }
 
 // ImportResultBundle fetches a result bundle into localDir under refs/heads/<targetBranch>.
-func ImportResultBundle(ctx context.Context, localDir, bundlePath, targetBranch, baseSHA string) (*CollectSummary, error) {
+// Non-fleet/* existing branches are protected unless force is true.
+func ImportResultBundle(ctx context.Context, localDir, bundlePath, targetBranch, baseSHA string, force bool) (*CollectSummary, error) {
 	if err := types.ValidateGitRef(targetBranch); err != nil {
 		return nil, err
+	}
+	dstRef := "refs/heads/" + targetBranch
+	if !force && !strings.HasPrefix(targetBranch, "fleet/") {
+		if _, _, err := runGit(ctx, nil, "-C", localDir, "rev-parse", "--verify", "--quiet", dstRef); err == nil {
+			return nil, fmt.Errorf("%w: %s", ErrBranchExists, targetBranch)
+		}
 	}
 	headsOut, stderr, err := runGit(ctx, nil, "bundle", "list-heads", bundlePath)
 	if err != nil {
@@ -433,7 +465,6 @@ func ImportResultBundle(ctx context.Context, localDir, bundlePath, targetBranch,
 		return &CollectSummary{Branch: targetBranch, HasCommits: false}, nil
 	}
 
-	dstRef := "refs/heads/" + targetBranch
 	_, stderr, err = runGit(ctx, nil, "-C", localDir, "fetch", "--force", bundlePath, srcRef+":"+dstRef)
 	if err != nil {
 		return nil, fmt.Errorf("git fetch result bundle failed: %s", strings.TrimSpace(stderr))

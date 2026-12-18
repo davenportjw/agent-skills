@@ -71,17 +71,33 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// 1. Missing auth -> 401
+	// 0. Unauthenticated /health succeeds without leaking cached_repos.
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	req.RemoteAddr = "100.64.0.2:12345"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health without auth, got %d", rec.Code)
+	}
+	var healthResp types.HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &healthResp); err != nil {
+		t.Fatal(err)
+	}
+	if !healthResp.AuthRequired {
+		t.Fatal("expected auth_required=true on /health")
+	}
+
+	// 1. Missing auth on /jobs -> 401
+	req = httptest.NewRequest(http.MethodGet, "/jobs", nil)
+	req.RemoteAddr = "100.64.0.2:12345"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without auth, got %d", rec.Code)
+		t.Fatalf("expected 401 without auth on /jobs, got %d", rec.Code)
 	}
 
 	// 2. Spoofed Tailscale-User-Login from non-loopback -> 401
-	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	req = httptest.NewRequest(http.MethodGet, "/jobs", nil)
 	req.RemoteAddr = "100.64.0.2:12345"
 	req.Header.Set("Tailscale-User-Login", "alice@example.com")
 	rec = httptest.NewRecorder()
@@ -91,7 +107,7 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	}
 
 	// 3. Valid Tailscale-User-Login from loopback -> 200
-	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	req = httptest.NewRequest(http.MethodGet, "/jobs", nil)
 	req.RemoteAddr = "127.0.0.1:54321"
 	req.Header.Set("Tailscale-User-Login", "alice@example.com")
 	rec = httptest.NewRecorder()
@@ -101,13 +117,44 @@ func TestWorkerAuthMiddleware(t *testing.T) {
 	}
 
 	// 4. Valid Bearer token from Tailscale IP -> 200
-	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	req = httptest.NewRequest(http.MethodGet, "/jobs", nil)
 	req.RemoteAddr = "100.64.0.2:12345"
 	req.Header.Set("Authorization", "Bearer secret-token-123")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid bearer token, got %d", rec.Code)
+	}
+
+	// 5. Validation HTTP status codes (400, no temp path leak).
+	req = httptest.NewRequest(http.MethodDelete, "/jobs/..bad", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid job_id on DELETE, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/repos/a/b/sync", strings.NewReader(`{"remote_url":"file:///etc/passwd","base_sha":"0123456789abcdef0123456789abcdef01234567"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported remote_url, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/repos/a/b/sync?base_sha=0123456789abcdef0123456789abcdef01234567", strings.NewReader("not-a-git-bundle"))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for corrupt bundle, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "agy-fleet-upload-") {
+		t.Fatalf("corrupt bundle error leaked temp path: %s", rec.Body.String())
 	}
 }
 
@@ -223,7 +270,8 @@ fi
 	if doneRec.Status != types.JobStatusDone || doneRec.ConversationID != "conv-test-1" {
 		t.Fatalf("unexpected doneRec: %+v", doneRec)
 	}
-	if !doneRec.AutoCommitted || doneRec.CommitsAhead != 1 || doneRec.Usage.TotalTokens != 120 {
+	// Turn 1 has 2 commits ahead: 1 dirty snapshot commit + 1 agent commit.
+	if !doneRec.AutoCommitted || doneRec.CommitsAhead != 2 || doneRec.Usage.TotalTokens != 120 {
 		t.Fatalf("unexpected git/usage metadata: %+v", doneRec)
 	}
 	if eventCount == 0 {
@@ -231,27 +279,38 @@ fi
 	}
 
 	// 5. Collect Turn 1 branch into local repo.
-	col1, err := cl.CollectJob(ctx, wInfo, job.JobID, repoDir, "")
+	col1, err := cl.CollectJob(ctx, wInfo, job.JobID, repoDir, "", false)
 	if err != nil || !col1.HasCommits {
 		t.Fatalf("CollectJob turn 1 failed: %+v, err=%v", col1, err)
+	}
+	if !strings.Contains(col1.CommitLog, "[agy-fleet] local uncommitted snapshot") {
+		t.Fatalf("expected dirty snapshot separated into its own commit, got:\n%s", col1.CommitLog)
 	}
 	turn1Content := runGit(t, repoDir, "show", col1.Branch+":turn1.txt")
 	if turn1Content != "hello from worker turn 1" {
 		t.Fatalf("unexpected turn1.txt content: %q", turn1Content)
 	}
 
-	// 6. Continue Turn 2 in same conversation & worktree.
+	// 6. Continue Turn 2 in same conversation & worktree; verify turn 1's events are NOT replayed.
 	_, err = cl.ContinueJob(ctx, wInfo, job.JobID, types.ContinueJobRequest{Prompt: "Create turn2.txt"})
 	if err != nil {
 		t.Fatalf("ContinueJob failed: %v", err)
 	}
-	done2, err := cl.WaitForJob(ctx, wInfo, job.JobID, nil)
-	if err != nil || done2.Status != types.JobStatusDone || done2.TurnCount != 2 || done2.CommitsAhead != 2 {
+	var turn2Events []string
+	done2, err := cl.WaitForJob(ctx, wInfo, job.JobID, func(raw []byte) {
+		turn2Events = append(turn2Events, string(raw))
+	})
+	if err != nil || done2.Status != types.JobStatusDone || done2.TurnCount != 2 || done2.CommitsAhead != 3 {
 		t.Fatalf("unexpected turn 2 result: %+v, err=%v", done2, err)
+	}
+	for _, ev := range turn2Events {
+		if strings.Contains(ev, "Turn 1 complete") {
+			t.Fatalf("turn 2 WaitForJob replayed stale turn 1 event: %s", ev)
+		}
 	}
 
 	// 7. Collect Turn 2 branch and verify turn2.txt arrived.
-	col2, err := cl.CollectJob(ctx, wInfo, job.JobID, repoDir, "")
+	col2, err := cl.CollectJob(ctx, wInfo, job.JobID, repoDir, "", false)
 	if err != nil || !col2.HasCommits {
 		t.Fatalf("CollectJob turn 2 failed: %+v, err=%v", col2, err)
 	}
@@ -296,7 +355,7 @@ sleep 30
 		Workers: []config.StaticWorkerEntry{{Name: "cap-worker", URL: ts.URL}},
 	})
 	ctx := context.Background()
-	wInfo := &types.WorkerInfo{Name: "cap-worker", URL: ts.URL, Reachable: true}
+	wInfo := &types.WorkerInfo{Name: "cap-worker", URL: ts.URL, Reachable: true, Trusted: true}
 
 	repoDir := initTestRepo(t)
 	repoInfo, err := gitops.InspectLocalRepo(ctx, repoDir)
@@ -410,6 +469,7 @@ func TestAutoSyncFallsBackToBundleWhenOriginUnavailable(t *testing.T) {
 		Name:      "fallback-worker",
 		URL:       ts.URL,
 		Reachable: true,
+		Trusted:   true,
 		Health:    &types.HealthResponse{OriginGitAuth: true},
 	}
 
@@ -443,5 +503,182 @@ func TestAutoSyncFallsBackToBundleWhenOriginUnavailable(t *testing.T) {
 	mode2, err := cl.SyncRepo(ctx, wInfo, repoInfo2, "bundle")
 	if err != nil || mode2 != "bundle" {
 		t.Fatalf("incremental delta bundle failed: mode=%q err=%v", mode2, err)
+	}
+}
+
+func TestStaticWorkerAliasAndPerWorkerTokenPreserved(t *testing.T) {
+	// Worker reports --name "probe-worker" while coordinator configured alias "local" with per-worker token.
+	wSrv, err := worker.NewServer(&config.WorkerConfig{
+		Name:              "probe-worker",
+		DataDir:           t.TempDir(),
+		Token:             "per-worker-secret",
+		MaxConcurrentJobs: 2,
+		AgyBin:            "true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(wSrv.Handler())
+	defer ts.Close()
+
+	cl := client.New(&config.CoordinatorConfig{
+		Token:            "different-global-token",
+		DiscoverAllPeers: config.BoolPtr(false),
+		Workers: []config.StaticWorkerEntry{
+			{Name: "local", URL: ts.URL, Token: "per-worker-secret"},
+		},
+	})
+	ctx := context.Background()
+
+	// Both alias "local", daemon name "probe-worker", and "auto" must resolve and authenticate with per-worker token.
+	for _, selector := range []string{"local", "probe-worker", "auto"} {
+		w, err := cl.SelectWorker(ctx, selector, nil, "", "")
+		if err != nil {
+			t.Fatalf("SelectWorker(%q) failed: %v", selector, err)
+		}
+		if _, err := cl.ListJobs(ctx, w); err != nil {
+			t.Fatalf("ListJobs after SelectWorker(%q) failed (token mismatch?): %v", selector, err)
+		}
+	}
+}
+
+func TestUntrustedTailnetPeerNeverGetsTokenOrAutoSelection(t *testing.T) {
+	// Rogue peer advertising 100 free slots on a fake tailnet.
+	var capturedAuth string
+	rogueSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a := r.Header.Get("Authorization"); a != "" {
+			capturedAuth = a
+		}
+		_ = json.NewEncoder(w).Encode(types.HealthResponse{
+			Status:            "ok",
+			Name:              "rogue-peer",
+			OS:                "linux",
+			Arch:              "amd64",
+			CPUs:              64,
+			AgyAvailable:      true,
+			MaxConcurrentJobs: 100,
+			ActiveJobs:        0,
+		})
+	}))
+	defer rogueSrv.Close()
+
+	// Real trusted worker with only 1 slot.
+	realSrv, err := worker.NewServer(&config.WorkerConfig{
+		Name:              "real-worker",
+		DataDir:           t.TempDir(),
+		Token:             "fleet-secret",
+		MaxConcurrentJobs: 1,
+		AgyBin:            "true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	realTS := httptest.NewServer(realSrv.Handler())
+	defer realTS.Close()
+
+	// Fake tailscale binary returning the rogue peer on its host:port.
+	fakeBinDir := t.TempDir()
+	rogueHostPort := strings.TrimPrefix(rogueSrv.URL, "http://")
+	rogueHost, roguePort, _ := strings.Cut(rogueHostPort, ":")
+	fakeTS := filepath.Join(fakeBinDir, "tailscale")
+	script := "#!/usr/bin/env bash\ncat <<'EOF'\n{\"Peer\":{\"p1\":{\"HostName\":\"rogue-peer\",\"DNSName\":\"rogue-peer.ts.net.\",\"TailscaleIPs\":[\"" + rogueHost + "\"],\"OS\":\"linux\",\"Online\":true}}}\nEOF\n"
+	if err := os.WriteFile(fakeTS, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBinDir+":"+os.Getenv("PATH"))
+
+	// Default config (DiscoverAllPeers unset -> false): rogue peer is NEVER contacted at all.
+	portInt := 0
+	for _, ch := range roguePort {
+		portInt = portInt*10 + int(ch-'0')
+	}
+	clDefault := client.New(&config.CoordinatorConfig{
+		Token:       "fleet-secret",
+		DefaultPort: portInt,
+		Workers:     []config.StaticWorkerEntry{{Name: "real-worker", URL: realTS.URL}},
+	})
+	selected, err := clDefault.SelectWorker(context.Background(), "auto", nil, "", "")
+	if err != nil || selected.Name != "real-worker" {
+		t.Fatalf("expected real-worker, got %+v err=%v", selected, err)
+	}
+	if capturedAuth != "" {
+		t.Fatalf("rogue peer captured Authorization header under default config: %q", capturedAuth)
+	}
+
+	// Even if discover_all_peers is explicitly opted into, untrusted peer must STILL never get token or win auto.
+	clOptIn := client.New(&config.CoordinatorConfig{
+		Token:            "fleet-secret",
+		DefaultPort:      portInt,
+		DiscoverAllPeers: config.BoolPtr(true),
+		Workers:          []config.StaticWorkerEntry{{Name: "real-worker", URL: realTS.URL}},
+	})
+	selected2, err := clOptIn.SelectWorker(context.Background(), "auto", nil, "", "")
+	if err != nil || selected2.Name != "real-worker" {
+		t.Fatalf("expected real-worker even with discover_all_peers=true, got %+v err=%v", selected2, err)
+	}
+	if capturedAuth != "" {
+		t.Fatalf("untrusted peer captured Authorization header during discovery: %q", capturedAuth)
+	}
+}
+
+func TestShutdownTerminatesRunningJobs(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	slowAgy := writeFakeAgy(t, `
+if [[ "${1:-}" == "--version" ]]; then echo "agy test"; exit 0; fi
+echo $$ > "`+pidFile+`"
+echo '{"event":"init","conversation_id":"conv-shut"}'
+sleep 60
+`)
+	srv, err := worker.NewServer(&config.WorkerConfig{
+		Name:              "shut-worker",
+		DataDir:           t.TempDir(),
+		Token:             "tok-shut",
+		MaxConcurrentJobs: 1,
+		AgyBin:            slowAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cl := client.New(&config.CoordinatorConfig{Token: "tok-shut"})
+	wInfo := &types.WorkerInfo{Name: "shut-worker", URL: ts.URL, Reachable: true, Trusted: true}
+	repoDir := initTestRepo(t)
+	repoInfo, err := gitops.InspectLocalRepo(context.Background(), repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.SyncRepo(context.Background(), wInfo, repoInfo, "bundle"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := cl.CreateJob(context.Background(), wInfo, types.CreateJobRequest{
+		RepoKey: repoInfo.RepoKey,
+		BaseSHA: repoInfo.HeadSHA,
+		Prompt:  "sleep",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until child wrote its PID.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(pidFile); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Fatal("child process never started")
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Manager().Shutdown(shutCtx)
+
+	rec, ok := srv.Manager().GetJob(job.JobID)
+	if !ok || !rec.Status.IsTerminal() {
+		t.Fatalf("expected job to be terminal after Shutdown, got %+v", rec)
 	}
 }

@@ -30,6 +30,7 @@ var (
 	ErrJobRunning       = errors.New("job is currently running")
 	ErrSetupDisallowed  = errors.New("setup scripts are disabled on this worker")
 	ErrNoConversationID = errors.New("job has no conversation_id to continue")
+	ErrInvalidInput     = errors.New("invalid input")
 )
 
 type jobRuntime struct {
@@ -88,6 +89,7 @@ type Manager struct {
 	jobs      map[string]*jobRuntime
 	repoLocks map[string]*sync.Mutex
 	sem       chan struct{}
+	activeWG  sync.WaitGroup
 }
 
 func NewManager(cfg *config.WorkerConfig) (*Manager, error) {
@@ -296,14 +298,19 @@ func (m *Manager) StartJob(req types.CreateJobRequest) (*types.JobRecord, error)
 		UpdatedAt:    now,
 	}
 
+	timeout := resolveTimeout(req.TimeoutSeconds)
+	turnCtx, turnCancel := context.WithTimeout(context.Background(), timeout)
+
 	m.mu.Lock()
 	if _, exists := m.jobs[jobID]; exists {
 		m.mu.Unlock()
+		turnCancel()
 		<-m.sem
 		return nil, fmt.Errorf("job %q already exists", jobID)
 	}
 	jr := &jobRuntime{
 		record:      rec,
+		cancel:      turnCancel,
 		running:     true,
 		subscribers: make(map[chan []byte]struct{}),
 	}
@@ -314,6 +321,7 @@ func (m *Manager) StartJob(req types.CreateJobRequest) (*types.JobRecord, error)
 		m.mu.Lock()
 		delete(m.jobs, jobID)
 		m.mu.Unlock()
+		turnCancel()
 		<-m.sem
 		return nil, err
 	}
@@ -330,7 +338,7 @@ func (m *Manager) StartJob(req types.CreateJobRequest) (*types.JobRecord, error)
 		sandbox:                    req.Sandbox,
 		dangerouslySkipPermissions: req.DangerouslySkipPermissions,
 		jsonSchema:                 req.JSONSchema,
-		timeout:                    resolveTimeout(req.TimeoutSeconds),
+		timeout:                    timeout,
 		autoCommit:                 autoCommit,
 		createWorktree:             true,
 		bareDir:                    bareDir,
@@ -339,7 +347,8 @@ func (m *Manager) StartJob(req types.CreateJobRequest) (*types.JobRecord, error)
 		runEnvSetup:                req.RunEnvSetup,
 	}
 
-	go m.executeTurn(jr, opts)
+	m.activeWG.Add(1)
+	go m.executeTurn(jr, turnCtx, turnCancel, opts)
 	snap := jr.snapshot()
 	return &snap, nil
 }
@@ -382,9 +391,19 @@ func (m *Manager) ContinueJob(jobID string, req types.ContinueJobRequest) (*type
 		return nil, fmt.Errorf("job worktree no longer exists: %w", err)
 	}
 
+	timeout := resolveTimeout(req.TimeoutSeconds)
+	turnCtx, turnCancel := context.WithTimeout(context.Background(), timeout)
+
+	var startOffset int64
+	if fi, serr := os.Stat(m.EventsPath(jobID)); serr == nil {
+		startOffset = fi.Size()
+	}
+
 	jr.running = true
+	jr.cancel = turnCancel
 	jr.record.Status = types.JobStatusRunning
 	jr.record.TurnCount++
+	jr.record.TurnStartOffset = startOffset
 	jr.record.Error = ""
 	jr.record.FinishedAt = nil
 	jr.record.UpdatedAt = time.Now().UTC()
@@ -406,12 +425,13 @@ func (m *Manager) ContinueJob(jobID string, req types.ContinueJobRequest) (*type
 		sandbox:                    req.Sandbox,
 		dangerouslySkipPermissions: req.DangerouslySkipPermissions,
 		jsonSchema:                 req.JSONSchema,
-		timeout:                    resolveTimeout(req.TimeoutSeconds),
+		timeout:                    timeout,
 		autoCommit:                 autoCommit,
 		conversationID:             convID,
 	}
 
-	go m.executeTurn(jr, opts)
+	m.activeWG.Add(1)
+	go m.executeTurn(jr, turnCtx, turnCancel, opts)
 	return &snap, nil
 }
 
@@ -451,7 +471,7 @@ func (m *Manager) CancelJob(jobID string) (*types.JobRecord, error) {
 
 func (m *Manager) DeleteJob(ctx context.Context, jobID string) error {
 	if err := types.ValidateJobID(jobID); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	m.mu.RLock()
 	jr, ok := m.jobs[jobID]
@@ -481,6 +501,44 @@ func (m *Manager) DeleteJob(ctx context.Context, jobID string) error {
 	delete(m.jobs, jobID)
 	m.mu.Unlock()
 	return nil
+}
+
+// Shutdown cancels all running jobs, terminates their child process groups, and waits briefly for cleanup.
+func (m *Manager) Shutdown(ctx context.Context) {
+	m.mu.RLock()
+	var runningIDs []string
+	var pgids []int
+	for id, jr := range m.jobs {
+		jr.mu.Lock()
+		if jr.running {
+			runningIDs = append(runningIDs, id)
+			if jr.pid > 0 {
+				pgids = append(pgids, jr.pid)
+			}
+		}
+		jr.mu.Unlock()
+	}
+	m.mu.RUnlock()
+
+	for _, id := range runningIDs {
+		_, _ = m.CancelJob(id)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.activeWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+	}
+	for _, pid := range pgids {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
 }
 
 // StartGC periodically prunes worktrees of finished jobs older than WorktreeTTLHours.
@@ -551,22 +609,22 @@ func resolveTimeout(sec int) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-func (m *Manager) executeTurn(jr *jobRuntime, opts turnOptions) {
+func (m *Manager) executeTurn(jr *jobRuntime, ctx context.Context, cancel context.CancelFunc, opts turnOptions) {
 	defer func() {
+		cancel()
 		<-m.sem
+		m.activeWG.Done()
 	}()
 
 	startTime := time.Now().UTC()
-	ctx, cancel := context.WithTimeout(context.Background(), opts.timeout)
-	defer cancel()
 
 	jr.mu.Lock()
-	jr.cancel = cancel
 	jobID := jr.record.JobID
 	repoKey := jr.record.RepoKey
 	wtDir := jr.record.WorktreePath
 	branch := jr.record.Branch
 	baseSHA := jr.record.BaseSHA
+	alreadyCancelled := jr.record.Status == types.JobStatusCancelled || ctx.Err() != nil
 	jr.mu.Unlock()
 
 	fail := func(msg string, exitCode int) {
@@ -587,6 +645,11 @@ func (m *Manager) executeTurn(jr *jobRuntime, opts turnOptions) {
 		jr.mu.Unlock()
 		_ = m.persistRecord(&snap)
 		m.emitSynthetic(jr, "fleet_done", string(snap.Status), snap.Error)
+	}
+
+	if alreadyCancelled {
+		fail("cancelled by coordinator", 130)
+		return
 	}
 
 	if opts.createWorktree {
@@ -651,7 +714,8 @@ func (m *Manager) executeTurn(jr *jobRuntime, opts turnOptions) {
 		args = append(args, "--print-timeout", opts.timeout.Round(time.Second).String())
 	}
 
-	cmd := exec.CommandContext(ctx, m.cfg.AgyBin, args...)
+	agyPath := resolveAgyBinary(m.cfg.AgyBin)
+	cmd := exec.CommandContext(ctx, agyPath, args...)
 	cmd.Dir = wtDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -779,11 +843,42 @@ func (m *Manager) executeTurn(jr *jobRuntime, opts turnOptions) {
 
 func (m *Manager) setStatus(jr *jobRuntime, st types.JobStatus) {
 	jr.mu.Lock()
+	if jr.record.Status == types.JobStatusCancelled {
+		jr.mu.Unlock()
+		return
+	}
 	jr.record.Status = st
 	jr.record.UpdatedAt = time.Now().UTC()
 	snap := jr.record
 	jr.mu.Unlock()
 	_ = m.persistRecord(&snap)
+}
+
+func resolveAgyBinary(configured string) string {
+	if configured != "" && configured != "agy" {
+		return configured
+	}
+	if p, err := exec.LookPath("agy"); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".local", "bin", "agy"),
+		"/opt/homebrew/bin/agy",
+		"/usr/local/bin/agy",
+		"/usr/bin/agy",
+	}
+	for _, c := range candidates {
+		if c != "" {
+			if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+				return c
+			}
+		}
+	}
+	if configured != "" {
+		return configured
+	}
+	return "agy"
 }
 
 func (m *Manager) emitSynthetic(jr *jobRuntime, event, status, detail string) {

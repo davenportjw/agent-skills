@@ -50,6 +50,12 @@
       "source": "./plugins/speculative-dev",
       "description": "Speculative branch prediction and isolated worktree inbox powered by Gemini Decisions API (gemini-decision-2), with propose-only default, auto-budget toggle, Beta-Binomial calibration throttling, Silent Flush gate, and Right Auxiliary Pane sidecar.",
       "version": "1.0.0"
+    },
+    {
+      "name": "agy-fleet",
+      "source": "./plugins/agy-fleet",
+      "description": "Zero-dependency Go binary and plugin for delegating Antigravity (agy) tasks to Tailscale worker machines with hybrid origin/bundle git sync, per-job isolated worktrees, MCP tools, and reactive CLI wakeups.",
+      "version": "0.1.0"
     }
   ]
 }

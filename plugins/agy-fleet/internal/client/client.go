@@ -49,16 +49,31 @@ func New(cfg *config.CoordinatorConfig) *Client {
 	}
 }
 
-func (c *Client) tokenFor(workerName string) string {
-	for _, w := range c.cfg.Workers {
-		if strings.EqualFold(w.Name, workerName) && w.Token != "" {
-			return w.Token
+func (c *Client) tokenForWorker(w *types.WorkerInfo) string {
+	if w == nil {
+		return c.cfg.Token
+	}
+	for _, sw := range c.cfg.Workers {
+		if (w.Alias != "" && strings.EqualFold(sw.Name, w.Alias)) ||
+			strings.EqualFold(sw.Name, w.Name) ||
+			(w.URL != "" && strings.EqualFold(strings.TrimRight(sw.URL, "/"), strings.TrimRight(w.URL, "/"))) {
+			if sw.Token != "" {
+				return sw.Token
+			}
+			return c.cfg.Token
 		}
+	}
+	if !w.Trusted {
+		return ""
 	}
 	return c.cfg.Token
 }
 
 func (c *Client) doJSON(ctx context.Context, method, baseURL, path, token string, body any, out any) error {
+	return c.doJSONWithClient(ctx, c.httpClient, method, baseURL, path, token, body, out)
+}
+
+func (c *Client) doJSONWithClient(ctx context.Context, hc *http.Client, method, baseURL, path, token string, body any, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -77,7 +92,7 @@ func (c *Client) doJSON(ctx context.Context, method, baseURL, path, token string
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -114,21 +129,27 @@ func (c *Client) ProbeHealth(ctx context.Context, baseURL, token string) (*types
 
 type candidateWorker struct {
 	name        string
+	alias       string
 	urls        []string
 	token       string
 	tailscaleIP string
 	dnsName     string
 	online      bool
+	trusted     bool
 }
 
-// DiscoverWorkers merges statically configured workers with online Tailscale peers and probes /health in parallel.
+// DiscoverWorkers merges statically configured workers with authorized Tailscale peers and probes /health in parallel.
+// Untrusted peers never receive bearer tokens and are never eligible for --worker auto.
 func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	candidates := make(map[string]*candidateWorker)
 	addCandidate := func(cw candidateWorker) {
 		key := strings.ToLower(cw.name)
 		if existing, ok := candidates[key]; ok {
 			existing.urls = appendUnique(existing.urls, cw.urls...)
-			if existing.token == "" {
+			if existing.alias == "" {
+				existing.alias = cw.alias
+			}
+			if existing.token == "" && cw.trusted {
 				existing.token = cw.token
 			}
 			if existing.tailscaleIP == "" {
@@ -138,53 +159,64 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 				existing.dnsName = cw.dnsName
 			}
 			existing.online = existing.online || cw.online
+			existing.trusted = existing.trusted || cw.trusted
 			return
 		}
 		candidates[key] = &cw
 	}
 
-	// 1. Static worker entries from ~/.agy-fleet/config.json.
+	// 1. Static worker entries from ~/.agy-fleet/config.json (always trusted).
 	for _, w := range c.cfg.Workers {
 		tok := w.Token
 		if tok == "" {
 			tok = c.cfg.Token
 		}
 		addCandidate(candidateWorker{
-			name:   w.Name,
-			urls:   []string{strings.TrimRight(w.URL, "/")},
-			token:  tok,
-			online: true,
+			name:    w.Name,
+			alias:   w.Name,
+			urls:    []string{strings.TrimRight(w.URL, "/")},
+			token:   tok,
+			online:  true,
+			trusted: true,
 		})
 	}
 
-	// 2. Dynamic Tailscale peer discovery.
-	if st, err := tailscale.GetStatus(ctx); err == nil {
-		port := c.cfg.DefaultPort
-		if port <= 0 {
-			port = types.DefaultPort
-		}
-		for _, peer := range st.Peer {
-			if c.cfg.TailscaleTag != "" && !peer.HasTag(c.cfg.TailscaleTag) {
-				continue
+	// 2. Dynamic Tailscale peer discovery (only when tailscale_tag or discover_all_peers is enabled).
+	if c.cfg.TailscaleTag != "" || c.cfg.ShouldDiscoverAllPeers() {
+		if st, err := tailscale.GetStatus(ctx); err == nil {
+			port := c.cfg.DefaultPort
+			if port <= 0 {
+				port = types.DefaultPort
 			}
-			if !c.cfg.ShouldDiscoverAllPeers() && c.cfg.TailscaleTag == "" {
-				continue
+			for _, peer := range st.Peer {
+				tagMatched := c.cfg.TailscaleTag != "" && peer.HasTag(c.cfg.TailscaleTag)
+				if c.cfg.TailscaleTag != "" && !tagMatched {
+					continue
+				}
+				if !tagMatched && !c.cfg.ShouldDiscoverAllPeers() {
+					continue
+				}
+				name := strings.TrimSpace(peer.HostName)
+				if name == "" {
+					name = strings.Split(peer.CleanDNSName(), ".")[0]
+				}
+				if name == "" {
+					continue
+				}
+				tok := ""
+				if tagMatched {
+					tok = c.cfg.Token
+				}
+				addCandidate(candidateWorker{
+					name:        name,
+					urls:        tailscale.CandidateURLs(peer, port),
+					token:       tok,
+					tailscaleIP: peer.IPv4(),
+					dnsName:     peer.CleanDNSName(),
+					online:      peer.Online,
+					trusted:     tagMatched,
+				})
 			}
-			name := strings.TrimSpace(peer.HostName)
-			if name == "" {
-				name = strings.Split(peer.CleanDNSName(), ".")[0]
-			}
-			if name == "" {
-				continue
-			}
-			addCandidate(candidateWorker{
-				name:        name,
-				urls:        tailscale.CandidateURLs(peer, port),
-				token:       c.tokenFor(name),
-				tailscaleIP: peer.IPv4(),
-				dnsName:     peer.CleanDNSName(),
-				online:      peer.Online,
-			})
 		}
 	}
 
@@ -199,9 +231,11 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 			defer wg.Done()
 			info := types.WorkerInfo{
 				Name:        cw.name,
+				Alias:       cw.alias,
 				TailscaleIP: cw.tailscaleIP,
 				DNSName:     cw.dnsName,
 				Online:      cw.online,
+				Trusted:     cw.trusted,
 			}
 			if len(cw.urls) > 0 {
 				info.URL = cw.urls[0]
@@ -213,14 +247,20 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 				mu.Unlock()
 				return
 			}
+			// Only send bearer token on /health to explicitly trusted workers (static allowlist or ACL tag).
+			probeTok := ""
+			if cw.trusted {
+				probeTok = cw.token
+			}
 			var lastErr error
 			for _, u := range cw.urls {
-				h, err := c.ProbeHealth(ctx, u, cw.token)
+				h, err := c.ProbeHealth(ctx, u, probeTok)
 				if err == nil {
 					info.URL = u
 					info.Reachable = true
 					info.Health = h
-					if h.Name != "" {
+					// Preserve configured static alias as info.Name so --worker <alias> and per-worker tokens always match.
+					if cw.alias == "" && h.Name != "" {
 						info.Name = h.Name
 					}
 					lastErr = nil
@@ -247,35 +287,44 @@ func (c *Client) DiscoverWorkers(ctx context.Context) []types.WorkerInfo {
 	return results
 }
 
-// SelectWorker chooses either a named worker or the best available worker matching tags/OS/repo affinity.
+// SelectWorker chooses either a named worker or the best available trusted worker matching tags/OS/repo affinity.
 func (c *Client) SelectWorker(ctx context.Context, name string, requiredTags []string, requiredOS, repoKey string) (*types.WorkerInfo, error) {
 	workers := c.DiscoverWorkers(ctx)
 	if name != "" && !strings.EqualFold(name, "auto") {
 		for i := range workers {
 			w := &workers[i]
-			if strings.EqualFold(w.Name, name) || strings.EqualFold(w.DNSName, name) || w.TailscaleIP == name || strings.EqualFold(w.URL, name) {
+			healthName := ""
+			if w.Health != nil {
+				healthName = w.Health.Name
+			}
+			if strings.EqualFold(w.Name, name) ||
+				(w.Alias != "" && strings.EqualFold(w.Alias, name)) ||
+				(healthName != "" && strings.EqualFold(healthName, name)) ||
+				strings.EqualFold(w.DNSName, name) ||
+				w.TailscaleIP == name ||
+				strings.EqualFold(w.URL, strings.TrimRight(name, "/")) {
 				if !w.Reachable {
 					return nil, fmt.Errorf("worker %q is not reachable: %s", name, w.Error)
 				}
 				return w, nil
 			}
 		}
-		// Allow direct URL target even if not in config/Tailscale status.
+		// Allow explicit direct URL target if caller passed http(s)://...
 		if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
 			h, err := c.ProbeHealth(ctx, name, c.cfg.Token)
 			if err != nil {
 				return nil, fmt.Errorf("direct worker %s unreachable: %w", name, err)
 			}
-			return &types.WorkerInfo{Name: h.Name, URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Health: h}, nil
+			return &types.WorkerInfo{Name: h.Name, URL: strings.TrimRight(name, "/"), Online: true, Reachable: true, Trusted: true, Health: h}, nil
 		}
-		return nil, fmt.Errorf("worker %q not found (run `agy-fleet workers` to see discovered nodes)", name)
+		return nil, fmt.Errorf("worker %q not found (run `agy-fleet workers` to see configured/tagged nodes)", name)
 	}
 
 	var best *types.WorkerInfo
 	bestScore := -1_000_000
 	for i := range workers {
 		w := &workers[i]
-		if !w.Reachable || w.Health == nil || !w.Health.AgyAvailable {
+		if !w.Reachable || !w.Trusted || w.Health == nil || !w.Health.AgyAvailable {
 			continue
 		}
 		if requiredOS != "" && !strings.EqualFold(w.Health.OS, requiredOS) {
@@ -344,14 +393,15 @@ func (c *Client) SyncRepo(ctx context.Context, w *types.WorkerInfo, repo *gitops
 			mode = "auto"
 		}
 	}
-	tok := c.tokenFor(w.Name)
+	tok := c.tokenForWorker(w)
 
 	tryOrigin := func() error {
 		if repo.RemoteURL == "" {
 			return errors.New("local repo has no origin remote")
 		}
 		var resp types.SyncResponse
-		return c.doJSON(ctx, http.MethodPost, w.URL, "/repos/"+repo.RepoKey+"/sync", tok, types.SyncOriginRequest{
+		longClient := &http.Client{Timeout: 10 * time.Minute}
+		return c.doJSONWithClient(ctx, longClient, http.MethodPost, w.URL, "/repos/"+repo.RepoKey+"/sync", tok, types.SyncOriginRequest{
 			RemoteURL: repo.RemoteURL,
 			BaseSHA:   repo.HeadSHA,
 		}, &resp)
@@ -423,7 +473,7 @@ func (c *Client) SyncRepo(ctx context.Context, w *types.WorkerInfo, repo *gitops
 
 func (c *Client) CreateJob(ctx context.Context, w *types.WorkerInfo, req types.CreateJobRequest) (*types.JobRecord, error) {
 	var rec types.JobRecord
-	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs", c.tokenFor(w.Name), req, &rec); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs", c.tokenForWorker(w), req, &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil
@@ -431,7 +481,7 @@ func (c *Client) CreateJob(ctx context.Context, w *types.WorkerInfo, req types.C
 
 func (c *Client) ContinueJob(ctx context.Context, w *types.WorkerInfo, jobID string, req types.ContinueJobRequest) (*types.JobRecord, error) {
 	var rec types.JobRecord
-	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/continue", c.tokenFor(w.Name), req, &rec); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/continue", c.tokenForWorker(w), req, &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil
@@ -439,7 +489,7 @@ func (c *Client) ContinueJob(ctx context.Context, w *types.WorkerInfo, jobID str
 
 func (c *Client) GetJob(ctx context.Context, w *types.WorkerInfo, jobID string) (*types.JobRecord, error) {
 	var rec types.JobRecord
-	if err := c.doJSON(ctx, http.MethodGet, w.URL, "/jobs/"+url.PathEscape(jobID), c.tokenFor(w.Name), nil, &rec); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, w.URL, "/jobs/"+url.PathEscape(jobID), c.tokenForWorker(w), nil, &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil
@@ -449,7 +499,7 @@ func (c *Client) ListJobs(ctx context.Context, w *types.WorkerInfo) ([]types.Job
 	var resp struct {
 		Jobs []types.JobRecord `json:"jobs"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, w.URL, "/jobs", c.tokenFor(w.Name), nil, &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, w.URL, "/jobs", c.tokenForWorker(w), nil, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Jobs, nil
@@ -457,18 +507,18 @@ func (c *Client) ListJobs(ctx context.Context, w *types.WorkerInfo) ([]types.Job
 
 func (c *Client) CancelJob(ctx context.Context, w *types.WorkerInfo, jobID string) (*types.JobRecord, error) {
 	var rec types.JobRecord
-	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/cancel", c.tokenFor(w.Name), nil, &rec); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/cancel", c.tokenForWorker(w), nil, &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil
 }
 
 func (c *Client) DeleteJob(ctx context.Context, w *types.WorkerInfo, jobID string) error {
-	return c.doJSON(ctx, http.MethodDelete, w.URL, "/jobs/"+url.PathEscape(jobID), c.tokenFor(w.Name), nil, nil)
+	return c.doJSON(ctx, http.MethodDelete, w.URL, "/jobs/"+url.PathEscape(jobID), c.tokenForWorker(w), nil, nil)
 }
 
 func (c *Client) PushJob(ctx context.Context, w *types.WorkerInfo, jobID, remoteURL, branch string) error {
-	return c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/push", c.tokenFor(w.Name), types.PushRequest{
+	return c.doJSON(ctx, http.MethodPost, w.URL, "/jobs/"+url.PathEscape(jobID)+"/push", c.tokenForWorker(w), types.PushRequest{
 		RemoteURL: remoteURL,
 		Branch:    branch,
 	}, nil)
@@ -499,7 +549,7 @@ func (c *Client) FindJobWorker(ctx context.Context, workerName, jobID string) (*
 }
 
 // CollectJob downloads a job's delta bundle and imports it into localRepoDir under targetBranch.
-func (c *Client) CollectJob(ctx context.Context, w *types.WorkerInfo, jobID, localRepoDir, targetBranch string) (*gitops.CollectSummary, error) {
+func (c *Client) CollectJob(ctx context.Context, w *types.WorkerInfo, jobID, localRepoDir, targetBranch string, force bool) (*gitops.CollectSummary, error) {
 	rec, err := c.GetJob(ctx, w, jobID)
 	if err != nil {
 		return nil, err
@@ -513,7 +563,7 @@ func (c *Client) CollectJob(ctx context.Context, w *types.WorkerInfo, jobID, loc
 	if err != nil {
 		return nil, err
 	}
-	if tok := c.tokenFor(w.Name); tok != "" {
+	if tok := c.tokenForWorker(w); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	dlClient := &http.Client{Timeout: 10 * time.Minute}
@@ -542,16 +592,27 @@ func (c *Client) CollectJob(ctx context.Context, w *types.WorkerInfo, jobID, loc
 	}
 	_ = tmpFile.Close()
 
-	return gitops.ImportResultBundle(ctx, localRepoDir, bundlePath, targetBranch, rec.BaseSHA)
+	return gitops.ImportResultBundle(ctx, localRepoDir, bundlePath, targetBranch, rec.BaseSHA, force)
 }
 
-// WaitForJob streams SSE events (calling onEvent if non-nil) until the job reaches a terminal state.
-// If the SSE connection drops transiently, it falls back to polling GetJob until terminal.
+// WaitForJob streams current-turn SSE events until the job reaches a terminal state.
 func (c *Client) WaitForJob(ctx context.Context, w *types.WorkerInfo, jobID string, onEvent func([]byte)) (*types.JobRecord, error) {
+	return c.streamEvents(ctx, w, jobID, false, onEvent)
+}
+
+// StreamAllEvents replays the full event history and streams live updates until terminal.
+func (c *Client) StreamAllEvents(ctx context.Context, w *types.WorkerInfo, jobID string, onEvent func([]byte)) (*types.JobRecord, error) {
+	return c.streamEvents(ctx, w, jobID, true, onEvent)
+}
+
+func (c *Client) streamEvents(ctx context.Context, w *types.WorkerInfo, jobID string, replayAll bool, onEvent func([]byte)) (*types.JobRecord, error) {
 	streamURL := strings.TrimRight(w.URL, "/") + "/jobs/" + url.PathEscape(jobID) + "/events"
+	if replayAll {
+		streamURL += "?all=true"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err == nil {
-		if tok := c.tokenFor(w.Name); tok != "" {
+		if tok := c.tokenForWorker(w); tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 		streamClient := &http.Client{Timeout: 0}

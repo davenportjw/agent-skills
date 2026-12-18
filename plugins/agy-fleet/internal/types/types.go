@@ -52,6 +52,7 @@ type HealthResponse struct {
 	MaxConcurrentJobs int       `json:"max_concurrent_jobs"`
 	ActiveJobs        int       `json:"active_jobs"`
 	CachedRepos       []string  `json:"cached_repos,omitempty"`
+	AuthRequired      bool      `json:"auth_required,omitempty"`
 	StartedAt         time.Time `json:"started_at"`
 	Version           string    `json:"version"`
 }
@@ -147,6 +148,7 @@ type JobRecord struct {
 	Status           JobStatus      `json:"status"`
 	ConversationID   string         `json:"conversation_id,omitempty"`
 	TurnCount        int            `json:"turn_count"`
+	TurnStartOffset  int64          `json:"turn_start_offset,omitempty"`
 	Response         string         `json:"response,omitempty"`
 	StructuredOutput any            `json:"structured_output,omitempty"`
 	Error            string         `json:"error,omitempty"`
@@ -176,11 +178,13 @@ type ErrorResponse struct {
 // WorkerInfo combines discovery metadata with a live health probe.
 type WorkerInfo struct {
 	Name        string          `json:"name"`
+	Alias       string          `json:"alias,omitempty"`
 	URL         string          `json:"url"`
 	TailscaleIP string          `json:"tailscale_ip,omitempty"`
 	DNSName     string          `json:"dns_name,omitempty"`
 	Online      bool            `json:"online"`
 	Reachable   bool            `json:"reachable"`
+	Trusted     bool            `json:"trusted"`
 	Error       string          `json:"error,omitempty"`
 	Health      *HealthResponse `json:"health,omitempty"`
 }

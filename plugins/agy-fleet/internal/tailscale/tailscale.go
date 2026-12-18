@@ -5,10 +5,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 )
+
+// FindBinary locates the tailscale CLI even under minimal launchd/systemd PATHs.
+func FindBinary() string {
+	if p, err := exec.LookPath("tailscale"); err == nil {
+		return p
+	}
+	candidates := []string{
+		"/usr/local/bin/tailscale",
+		"/opt/homebrew/bin/tailscale",
+		"/usr/bin/tailscale",
+		"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+	}
+	for _, c := range candidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			return c
+		}
+	}
+	return "tailscale"
+}
 
 // Peer represents a discovered Tailscale peer node.
 type Peer struct {
@@ -62,7 +82,7 @@ func (p Peer) HasTag(tag string) bool {
 func GetStatus(ctx context.Context) (*Status, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "tailscale", "status", "--json").Output()
+	out, err := exec.CommandContext(cctx, FindBinary(), "status", "--json").Output()
 	if err != nil {
 		return nil, fmt.Errorf("tailscale status --json: %w", err)
 	}
@@ -77,7 +97,7 @@ func GetStatus(ctx context.Context) (*Status, error) {
 func SelfIPv4(ctx context.Context) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "tailscale", "ip", "-4").Output()
+	out, err := exec.CommandContext(cctx, FindBinary(), "ip", "-4").Output()
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			ip := strings.TrimSpace(line)

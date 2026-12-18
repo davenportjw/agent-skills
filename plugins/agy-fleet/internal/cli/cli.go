@@ -158,7 +158,7 @@ func runWorkerServe(ctx context.Context, args []string) error {
 	fs.BoolVar(&cfg.AllowSetupScripts, "allow-setup-scripts", cfg.AllowSetupScripts, "Allow jobs to run setup commands / .agents/environment.json")
 	fs.BoolVar(&cfg.InsecureNoAuth, "insecure-no-auth", cfg.InsecureNoAuth, "Disable authentication (ONLY for local tests or strict Tailscale ACLs)")
 	fs.BoolVar(&cfg.AllowPublicBind, "allow-public-bind", cfg.AllowPublicBind, "Allow binding 0.0.0.0 or non-Tailscale/non-loopback interfaces")
-	if err := fs.Parse(args); err != nil {
+	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
 
@@ -175,11 +175,11 @@ func runWorkerServe(ctx context.Context, args []string) error {
 
 	bindAddr := cfg.Bind
 	if bindAddr == "" {
-		if tsIP, err := tailscale.SelfIPv4(ctx); err == nil && tsIP != "" {
-			bindAddr = fmt.Sprintf("%s:%d", tsIP, cfg.Port)
-		} else {
-			bindAddr = fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+		tsIP, err := tailscale.SelfIPv4(ctx)
+		if err != nil || tsIP == "" {
+			return fmt.Errorf("could not detect Tailscale IPv4 address (%v); ensure Tailscale is running or pass --bind 127.0.0.1:%d explicitly (e.g. with tailscale serve)", err, cfg.Port)
 		}
+		bindAddr = fmt.Sprintf("%s:%d", tsIP, cfg.Port)
 	}
 	if err := validateBindAddress(bindAddr, cfg.AllowPublicBind); err != nil {
 		return err
@@ -224,6 +224,7 @@ func runWorkerServe(ctx context.Context, args []string) error {
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	srv.Manager().Shutdown(shutCtx)
 	return httpSrv.Shutdown(shutCtx)
 }
 
@@ -254,7 +255,7 @@ func validateBindAddress(addr string, allowPublic bool) error {
 func runListWorkers(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("workers", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -323,7 +324,7 @@ func runDispatch(ctx context.Context, args []string) error {
 	collect := fs.Bool("collect", false, "Collect resulting commits into local branch after waiting")
 	cleanup := fs.Bool("cleanup", false, "Delete remote job worktree after collecting")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
 
@@ -339,9 +340,9 @@ func runDispatch(ctx context.Context, args []string) error {
 		return errors.New("--prompt or --prompt-file is required")
 	}
 
-	timeoutDur, err := time.ParseDuration(*timeoutStr)
+	timeoutDur, err := parsePositiveTimeout(*timeoutStr)
 	if err != nil {
-		return fmt.Errorf("invalid --timeout %q: %w", *timeoutStr, err)
+		return err
 	}
 
 	repoInfo, err := gitops.InspectLocalRepo(ctx, *repoDir)
@@ -405,8 +406,13 @@ func runDispatch(ctx context.Context, args []string) error {
 }
 
 func runContinue(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet continue <job-id> --prompt \"...\" [--worker <name>] [--wait] [--collect]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet continue <job-id> --prompt \"...\" [--worker <name>] [--wait] [--collect]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	cfg, err := config.LoadCoordinatorConfig()
@@ -427,13 +433,13 @@ func runContinue(ctx context.Context, args []string) error {
 	collect := fs.Bool("collect", false, "Collect commits after waiting")
 	cleanup := fs.Bool("cleanup", false, "Cleanup remote worktree after collecting")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	if strings.TrimSpace(*prompt) == "" {
 		return errors.New("--prompt is required")
 	}
-	timeoutDur, err := time.ParseDuration(*timeoutStr)
+	timeoutDur, err := parsePositiveTimeout(*timeoutStr)
 	if err != nil {
 		return err
 	}
@@ -467,8 +473,13 @@ func runContinue(ctx context.Context, args []string) error {
 }
 
 func runWait(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet wait <job-id> [--worker <name>] [--collect] [--cleanup] [--json]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet wait <job-id> [--worker <name>] [--collect] [--cleanup] [--json]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
@@ -477,7 +488,7 @@ func runWait(ctx context.Context, args []string) error {
 	collect := fs.Bool("collect", false, "Collect resulting commits into local branch")
 	cleanup := fs.Bool("cleanup", false, "Delete remote job worktree after collecting")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -529,7 +540,7 @@ func finishWaitAndCollect(ctx context.Context, cl *client.Client, w *types.Worke
 		if rerr != nil {
 			return rerr
 		}
-		colSummary, err = cl.CollectJob(ctx, w, jobID, repoInfo.RootDir, rec.Branch)
+		colSummary, err = cl.CollectJob(ctx, w, jobID, repoInfo.RootDir, rec.Branch, false)
 		if err != nil {
 			return err
 		}
@@ -591,14 +602,19 @@ func printJobSummary(rec *types.JobRecord, col *gitops.CollectSummary) {
 }
 
 func runStatus(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet status <job-id> [--worker <name>] [--json]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet status <job-id> [--worker <name>] [--json]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Worker name")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -621,7 +637,7 @@ func runJobs(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("jobs", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Filter by worker name")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -640,19 +656,30 @@ func runJobs(ctx context.Context, args []string) error {
 		workers = cl.DiscoverWorkers(ctx)
 	}
 	var all []types.JobRecord
+	var listErrs []string
 	for i := range workers {
 		if !workers[i].Reachable {
 			continue
 		}
 		jobs, err := cl.ListJobs(ctx, &workers[i])
-		if err == nil {
-			all = append(all, jobs...)
+		if err != nil {
+			listErrs = append(listErrs, fmt.Sprintf("%s: %v", workers[i].Name, err))
+			continue
+		}
+		all = append(all, jobs...)
+	}
+	if len(listErrs) > 0 && !*asJSON {
+		for _, e := range listErrs {
+			fmt.Fprintf(os.Stderr, "warning: list jobs failed on %s\n", e)
 		}
 	}
 	if *asJSON {
 		return printJSON(all)
 	}
 	if len(all) == 0 {
+		if len(listErrs) > 0 {
+			return fmt.Errorf("failed to list jobs: %s", strings.Join(listErrs, "; "))
+		}
 		fmt.Println("No jobs found.")
 		return nil
 	}
@@ -666,13 +693,18 @@ func runJobs(ctx context.Context, args []string) error {
 }
 
 func runLogs(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet logs <job-id> [--worker <name>]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet logs <job-id> [--worker <name>]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Worker name")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -684,20 +716,25 @@ func runLogs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = cl.WaitForJob(ctx, w, jobID, func(line []byte) {
+	_, err = cl.StreamAllEvents(ctx, w, jobID, func(line []byte) {
 		fmt.Println(string(line))
 	})
 	return err
 }
 
 func runCancel(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet cancel <job-id> [--worker <name>]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet cancel <job-id> [--worker <name>]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Worker name")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -718,17 +755,23 @@ func runCancel(ctx context.Context, args []string) error {
 }
 
 func runCollect(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet collect <job-id> [--worker <name>] [--repo .] [--branch ...] [--force] [--cleanup] [--json]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet collect <job-id> [--worker <name>] [--repo .] [--branch ...] [--cleanup] [--json]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("collect", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Worker name")
 	repoDir := fs.String("repo", ".", "Local git repository path")
 	branch := fs.String("branch", "", "Local target branch (default: fleet/<job-id>)")
+	force := fs.Bool("force", false, "Allow overwriting an existing non-fleet/* local branch")
 	cleanup := fs.Bool("cleanup", false, "Remove remote job worktree after collecting")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	repoInfo, err := gitops.InspectLocalRepo(ctx, *repoDir)
@@ -744,7 +787,7 @@ func runCollect(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	summary, err := cl.CollectJob(ctx, w, jobID, repoInfo.RootDir, *branch)
+	summary, err := cl.CollectJob(ctx, w, jobID, repoInfo.RootDir, *branch, *force)
 	if err != nil {
 		return err
 	}
@@ -763,13 +806,18 @@ func runCollect(ctx context.Context, args []string) error {
 }
 
 func runCleanup(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet cleanup <job-id> [--worker <name>]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet cleanup <job-id> [--worker <name>]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Worker name")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -789,15 +837,20 @@ func runCleanup(ctx context.Context, args []string) error {
 }
 
 func runPush(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet push <job-id> [--worker <name>] [--remote ...] [--branch ...]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet push <job-id> [--worker <name>] [--remote ...] [--branch ...]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	jobID := args[0]
 	fs := flag.NewFlagSet("push", flag.ContinueOnError)
 	workerName := fs.String("worker", "", "Worker name")
 	remoteURL := fs.String("remote", "", "Optional target remote URL (defaults to origin)")
 	branch := fs.String("branch", "", "Optional branch name")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 	cfg, err := config.LoadCoordinatorConfig()
@@ -817,10 +870,18 @@ func runPush(ctx context.Context, args []string) error {
 }
 
 func runBootstrap(ctx context.Context, args []string) error {
+	const usage = "usage: agy-fleet bootstrap <ssh-host> [--name <name>] [--tags linux,gpu] [--port 7420] [--max-jobs 2] [--allow-setup-scripts] [--serve]"
 	if len(args) == 0 {
-		return errors.New("usage: agy-fleet bootstrap <ssh-host> [--name <name>] [--tags linux,gpu] [--port 7420] [--max-jobs 2] [--allow-setup-scripts] [--serve]")
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	sshHost := args[0]
+	if strings.HasPrefix(sshHost, "-") {
+		return fmt.Errorf("invalid ssh host %q (must not start with '-')", sshHost)
+	}
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	name := fs.String("name", "", "Worker display name (defaults to remote hostname)")
 	tagsCSV := fs.String("tags", "", "Comma-separated capability tags")
@@ -829,26 +890,52 @@ func runBootstrap(ctx context.Context, args []string) error {
 	allowSetup := fs.Bool("allow-setup-scripts", false, "Allow repo setup commands on this worker")
 	useServe := fs.Bool("serve", false, "Bind 127.0.0.1 and configure `tailscale serve --bg <port>`")
 	srcDir := fs.String("src", "", "Path to agy-fleet Go source directory (auto-detected if omitted)")
-	if err := fs.Parse(args[1:]); err != nil {
+	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
 	}
 
-	tok, _, err := config.EnsureCoordinatorToken()
+	// Generate a per-worker unique token so each worker has isolated credentials.
+	workerTok, err := config.GenerateToken()
+	if err != nil {
+		return err
+	}
+	coordCfg, err := config.LoadCoordinatorConfig()
 	if err != nil {
 		return err
 	}
 
-	// 1. Detect remote OS/arch via SSH.
-	unameOut, err := exec.CommandContext(ctx, "ssh", sshHost, "uname -s -m").Output()
+	// 1. Detect remote OS, arch, hostname, agy path, and Tailscale IP via login shell over SSH.
+	probeScript := `uname -s -m; hostname -s; bash -lc 'command -v agy || find "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin -maxdepth 1 -name agy 2>/dev/null | head -n 1' 2>/dev/null || true; (command -v tailscale || echo /usr/local/bin/tailscale) | xargs -I{} sh -c '"{}" ip -4 2>/dev/null | head -n 1' || true`
+	probeOut, err := exec.CommandContext(ctx, "ssh", "--", sshHost, probeScript).Output()
 	if err != nil {
-		return fmt.Errorf("ssh %s uname failed: %w", sshHost, err)
+		return fmt.Errorf("ssh %s probe failed: %w", sshHost, err)
 	}
-	fields := strings.Fields(strings.TrimSpace(string(unameOut)))
+	lines := strings.Split(strings.TrimRight(string(probeOut), "\r\n"), "\n")
+	if len(lines) < 1 {
+		return fmt.Errorf("unexpected probe output from %s", sshHost)
+	}
+	fields := strings.Fields(strings.TrimSpace(lines[0]))
 	if len(fields) < 2 {
-		return fmt.Errorf("unexpected uname output: %q", string(unameOut))
+		return fmt.Errorf("unexpected uname output: %q", lines[0])
 	}
 	goos := strings.ToLower(fields[0])
 	goarch := mapArch(fields[1])
+	remoteHost := sshHost
+	if len(lines) >= 2 && strings.TrimSpace(lines[1]) != "" {
+		remoteHost = strings.TrimSpace(lines[1])
+	}
+	remoteAgy := "agy"
+	if len(lines) >= 3 && strings.TrimSpace(lines[2]) != "" {
+		remoteAgy = strings.TrimSpace(lines[2])
+	}
+	remoteTSIP := ""
+	if len(lines) >= 4 {
+		remoteTSIP = strings.TrimSpace(lines[3])
+	}
+	workerName := *name
+	if workerName == "" {
+		workerName = remoteHost
+	}
 
 	// 2. Locate source or cross-compile static Go binary.
 	modDir := *srcDir
@@ -889,40 +976,74 @@ func runBootstrap(ctx context.Context, args []string) error {
 	}
 
 	// 3. Upload binary and worker.json over SSH.
-	if out, err := exec.CommandContext(ctx, "ssh", sshHost, "mkdir -p ~/.agy-fleet/bin && chmod 700 ~/.agy-fleet").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "ssh", "--", sshHost, "mkdir -p ~/.agy-fleet/bin && chmod 700 ~/.agy-fleet").CombinedOutput(); err != nil {
 		return fmt.Errorf("remote mkdir failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
-	if out, err := exec.CommandContext(ctx, "scp", binPath, sshHost+":~/.agy-fleet/bin/agy-fleet.new").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "scp", "--", binPath, sshHost+":~/.agy-fleet/bin/agy-fleet.new").CombinedOutput(); err != nil {
 		return fmt.Errorf("scp binary failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
 
 	wcfg := config.WorkerConfig{
-		Name:              *name,
+		Name:              workerName,
 		Port:              *port,
-		Token:             tok,
+		Token:             workerTok,
 		Tags:              splitCSV(*tagsCSV),
 		MaxConcurrentJobs: *maxJobs,
+		AgyBin:            remoteAgy,
 		AllowSetupScripts: *allowSetup,
 	}
 	if *useServe {
 		wcfg.Bind = fmt.Sprintf("127.0.0.1:%d", *port)
+	} else if remoteTSIP != "" {
+		wcfg.Bind = fmt.Sprintf("%s:%d", remoteTSIP, *port)
 	}
 	cfgBytes, _ := json.MarshalIndent(wcfg, "", "  ")
 	cfgBytes = append(cfgBytes, '\n')
 
-	writeCfgCmd := exec.CommandContext(ctx, "ssh", sshHost, "umask 077 && cat > ~/.agy-fleet/worker.json && chmod 755 ~/.agy-fleet/bin/agy-fleet.new && mv ~/.agy-fleet/bin/agy-fleet.new ~/.agy-fleet/bin/agy-fleet && ~/.agy-fleet/bin/agy-fleet worker install")
+	writeCfgCmd := exec.CommandContext(ctx, "ssh", "--", sshHost, "umask 077 && cat > ~/.agy-fleet/worker.json && chmod 755 ~/.agy-fleet/bin/agy-fleet.new && mv ~/.agy-fleet/bin/agy-fleet.new ~/.agy-fleet/bin/agy-fleet && ~/.agy-fleet/bin/agy-fleet worker install")
 	writeCfgCmd.Stdin = strings.NewReader(string(cfgBytes))
 	if out, err := writeCfgCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("remote install failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
 
-	if *useServe {
-		if out, err := exec.CommandContext(ctx, "ssh", sshHost, fmt.Sprintf("tailscale serve --bg %d", *port)).CombinedOutput(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: tailscale serve failed (run manually on host): %s\n", strings.TrimSpace(string(out)))
+	if goos == "linux" {
+		if out, err := exec.CommandContext(ctx, "ssh", "--", sshHost, "loginctl enable-linger \"$USER\"").CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not enable systemd linger on %s (daemon may stop on logout): %s\n", sshHost, strings.TrimSpace(string(out)))
 		}
 	}
 
-	fmt.Printf("Bootstrapped agy-fleet worker on %s (%s/%s, port=%d). Run `agy-fleet workers` to verify.\n", sshHost, goos, goarch, *port)
+	workerURL := fmt.Sprintf("http://%s:%d", sshHost, *port)
+	if *useServe {
+		if out, err := exec.CommandContext(ctx, "ssh", "--", sshHost, fmt.Sprintf("tailscale serve --bg %d", *port)).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: tailscale serve failed (run manually on host): %s\n", strings.TrimSpace(string(out)))
+		}
+		workerURL = "https://" + sshHost
+	} else if remoteTSIP != "" {
+		workerURL = fmt.Sprintf("http://%s:%d", remoteTSIP, *port)
+	}
+
+	// Register worker + its per-worker token in local coordinator config.
+	updated := false
+	for i := range coordCfg.Workers {
+		if strings.EqualFold(coordCfg.Workers[i].Name, workerName) {
+			coordCfg.Workers[i].URL = workerURL
+			coordCfg.Workers[i].Token = workerTok
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		coordCfg.Workers = append(coordCfg.Workers, config.StaticWorkerEntry{
+			Name:  workerName,
+			URL:   workerURL,
+			Token: workerTok,
+		})
+	}
+	if err := config.SaveCoordinatorConfig(coordCfg); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: worker installed but failed to save local config: %v\n", err)
+	}
+
+	fmt.Printf("Bootstrapped agy-fleet worker %q on %s (%s/%s, url=%s). Run `agy-fleet workers` to verify.\n", workerName, sshHost, goos, goarch, workerURL)
 	return nil
 }
 
@@ -961,7 +1082,7 @@ func runConfig(args []string) error {
 		wName, wURL := args[1], args[2]
 		fs := flag.NewFlagSet("add-worker", flag.ContinueOnError)
 		tok := fs.String("token", "", "Optional worker-specific bearer token")
-		if err := fs.Parse(args[3:]); err != nil {
+		if helped, err := parseFlags(fs, args[3:]); helped || err != nil {
 			return err
 		}
 		cfg, err := config.LoadCoordinatorConfig()
@@ -1009,6 +1130,29 @@ func runConfig(args []string) error {
 	default:
 		return fmt.Errorf("unknown config subcommand %q", args[0])
 	}
+}
+
+func parseFlags(fs *flag.FlagSet, args []string) (bool, error) {
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return true, nil
+	}
+	return false, err
+}
+
+func isHelpFlag(s string) bool {
+	return s == "-h" || s == "--help" || s == "help"
+}
+
+func parsePositiveTimeout(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --timeout %q: %w", raw, err)
+	}
+	if d < time.Second {
+		return 0, fmt.Errorf("invalid --timeout %q: must be at least 1s", raw)
+	}
+	return d, nil
 }
 
 func mapArch(m string) string {

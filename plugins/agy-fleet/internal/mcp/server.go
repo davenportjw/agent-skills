@@ -180,21 +180,28 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			workers = cl.DiscoverWorkers(ctx)
 		}
 		var all []types.JobRecord
+		workerErrors := map[string]string{}
 		for i := range workers {
 			if !workers[i].Reachable {
 				continue
 			}
 			jobs, err := cl.ListJobs(ctx, &workers[i])
-			if err == nil {
-				for _, j := range jobs {
-					if j.WorkerName == "" {
-						j.WorkerName = workers[i].Name
-					}
-					all = append(all, j)
+			if err != nil {
+				workerErrors[workers[i].Name] = err.Error()
+				continue
+			}
+			for _, j := range jobs {
+				if j.WorkerName == "" {
+					j.WorkerName = workers[i].Name
 				}
+				all = append(all, j)
 			}
 		}
-		return map[string]any{"jobs": all}, false
+		res := map[string]any{"jobs": all}
+		if len(workerErrors) > 0 {
+			res["errors"] = workerErrors
+		}
+		return res, false
 
 	case "fleet_status":
 		var args struct {
@@ -329,6 +336,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Worker   string `json:"worker"`
 			RepoPath string `json:"repo_path"`
 			Branch   string `json:"branch"`
+			Force    bool   `json:"force"`
 			Cleanup  bool   `json:"cleanup"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.JobID == "" {
@@ -346,7 +354,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
-		summary, err := cl.CollectJob(ctx, w, args.JobID, repoInfo.RootDir, args.Branch)
+		summary, err := cl.CollectJob(ctx, w, args.JobID, repoInfo.RootDir, args.Branch, args.Force)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
@@ -480,6 +488,7 @@ func toolDefs() []toolDefinition {
 					"worker":    map[string]any{"type": "string"},
 					"repo_path": map[string]any{"type": "string", "description": "Local git repo path to import the branch into."},
 					"branch":    map[string]any{"type": "string", "description": "Optional local branch name (defaults to fleet/<job_id>)."},
+					"force":     map[string]any{"type": "boolean", "description": "Allow overwriting an existing non-fleet/* local branch."},
 					"cleanup":   map[string]any{"type": "boolean", "description": "Delete remote job worktree after collecting."},
 				},
 			},
