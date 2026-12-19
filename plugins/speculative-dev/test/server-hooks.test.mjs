@@ -2168,7 +2168,43 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     assert.equal(rateUp.ok, true);
     assert.equal(rateUp.rating, 'up');
     assert.equal(rateUp.proposal.rating, 'up');
+    assert.equal(rateUp.proposal.ratingNote, 'Helpful');
     assert.equal(rateUp.view.stats.thumbsUp, 1);
+    const signalCountAfterUp = rateUp.view.tasteMemory.signalCounter;
+
+    const rateUpNote = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'up', note: 'Clear scope' }),
+    }).then((r) => r.json());
+    assert.equal(rateUpNote.ok, true);
+    assert.equal(rateUpNote.proposal.ratingNote, 'Clear scope');
+    assert.equal(
+      rateUpNote.view.activeProposals.find((p) => p.id === 'spec_active01')?.ratingNote,
+      'Clear scope',
+    );
+    assert.equal(rateUpNote.view.stats.thumbsUp, 1);
+    assert.equal(rateUpNote.view.tasteMemory.signalCounter, signalCountAfterUp);
+
+    const rateUpClearNote = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'up', note: '' }),
+    }).then((r) => r.json());
+    assert.equal(rateUpClearNote.ok, true);
+    assert.equal(rateUpClearNote.proposal.ratingNote, undefined);
+    assert.equal(
+      rateUpClearNote.view.activeProposals.find((p) => p.id === 'spec_active01')?.ratingNote,
+      undefined,
+    );
+    assert.equal(rateUpClearNote.view.stats.thumbsUp, 1);
+    assert.equal(rateUpClearNote.view.tasteMemory.signalCounter, signalCountAfterUp);
+
+    const uiHtml = await fetch(`${baseUrl}/`).then((r) => r.text());
+    assert.ok(uiHtml.includes('rating-feedback-form'));
+    assert.ok(uiHtml.includes('rating-note-link'));
+    assert.ok(uiHtml.includes('Unclear description'));
+    assert.ok(uiHtml.includes('saveRatingNote'));
 
     const rateClear = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
       method: 'POST',

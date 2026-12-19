@@ -1065,8 +1065,16 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       const pVal = p.gate?.effectivePAdopt ?? p.decision?.pAdopt;
       const scoreText = typeof pVal === 'number' ? ` P(adopt)=${Math.round(pVal * 100)}%` : '';
       const brText = p.branchContext ? ` branch=${p.branchContext}` : '';
+      const rateNote =
+        (p.rating === 'up' || p.rating === 'down') && typeof p.ratingNote === 'string' && p.ratingNote.trim()
+          ? ` (note: ${scrubSecrets(p.ratingNote).replace(/\s+/g, ' ').trim().slice(0, 160)})`
+          : '';
       const rateText =
-        p.rating === 'up' ? ' [rated: thumbs-up]' : p.rating === 'down' ? ' [rated: thumbs-down]' : '';
+        p.rating === 'up'
+          ? ` [rated: thumbs-up]${rateNote}`
+          : p.rating === 'down'
+            ? ` [rated: thumbs-down]${rateNote}`
+            : '';
       const sizeTag = p.ideaSize ? ` size=${p.ideaSize}` : '';
       const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 160);
       const rawTech = p.technicalNotes || p.implementationSketch || '';

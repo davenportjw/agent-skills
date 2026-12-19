@@ -881,6 +881,123 @@
       border-color: var(--ui-err);
     }
 
+    .rating-feedback-form {
+      margin-top: 6px;
+      padding: 8px 10px;
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: var(--ui-subtle);
+    }
+
+    .rating-feedback-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .rating-feedback-chips button.pref-chip[aria-pressed="true"] {
+      font-weight: 600;
+    }
+
+    .rating-feedback-chips button.pref-chip[aria-pressed="true"]::before {
+      content: "✓ ";
+    }
+
+    .rating-feedback-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .rating-feedback-field {
+      flex: 1 1 180px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .rating-feedback-label {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .rating-feedback-input {
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 8px;
+      min-block-size: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      width: 100%;
+    }
+
+    .rating-feedback-input:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 1px;
+    }
+
+    .rating-feedback-input:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .rating-feedback-error {
+      font-size: 11px;
+      color: var(--ui-err);
+    }
+
+    .rating-feedback-error[hidden] {
+      display: none;
+    }
+
+    .rating-note-summary {
+      margin-top: 4px;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      min-width: 0;
+    }
+
+    .rating-note-text {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .rating-note-link {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      cursor: pointer;
+      min-block-size: auto;
+      min-inline-size: auto;
+      flex-shrink: 0;
+    }
+
+    .rating-note-link:hover:not(:disabled) {
+      color: var(--ui-fg);
+      background: transparent;
+    }
+
+    .rating-note-link:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 2px;
+      border-radius: 3px;
+    }
+
     /* Native details/summary disclosure per Modern Web Guidance */
     details {
       border-top: 1px solid var(--ui-border);
@@ -2949,7 +3066,7 @@
             <div class="score-guide-block">
               <span class="score-guide-title">Thumbs up / down ratings</span>
               <span>Train future scans without building or discarding yet.</span>
-              <span class="score-guide-note"><strong>Thumbs up</strong> boosts similar ideas and nudges your prior up. <strong>Thumbs down</strong> steers future scans away and blocks Auto-build on that card. Every 5 ratings/outcomes refreshes your Taste memory rules. Click an active thumb again to clear it.</span>
+              <span class="score-guide-note"><strong>Thumbs up</strong> boosts similar ideas and nudges your prior up. <strong>Thumbs down</strong> steers future scans away and blocks Auto-build on that card. Add an optional short note (or pick a quick reason) to explain why — it feeds ideation, scoring, and Taste memory. Every 5 ratings/outcomes refreshes your Taste memory rules. Click an active thumb again to clear it.</span>
             </div>
           </div>
         </div>
@@ -3606,6 +3723,8 @@
     let validityCheckInFlight = false;
     let lastDiscardBlocksSignature = '';
     const discardFeedbackDrafts = new Map();
+    const ratingFeedbackState = new Map();
+    let pendingRatingFocusId = '';
     let discoveredRepos = [];
     let discoverLoaded = false;
     const syncingProjectPaths = new Set();
@@ -4040,6 +4159,17 @@
         for (const noteEl of discardBlocksSection.querySelectorAll('input[name="note"]')) {
           if (noteEl.value.trim()) return true;
         }
+      }
+      const activeProposals = Array.isArray(currentView?.activeProposals) ? currentView.activeProposals : [];
+      for (const [pid, draft] of ratingFeedbackState.entries()) {
+        if (!draft || !draft.open) continue;
+        if (draft.saving) return true;
+        const match = activeProposals.find((p) => p && p.id === pid);
+        const savedNote = String(match?.ratingNote || '').trim();
+        if (String(draft.note || '').trim() !== savedNote) return true;
+      }
+      if (activeEl && typeof activeEl.closest === 'function' && activeEl.closest('[data-rating-form-for]')) {
+        return true;
       }
       return false;
     }
@@ -4840,6 +4970,42 @@
       return svg;
     }
 
+    const RATING_FEEDBACK_MAX_LEN = 160;
+    const RATING_FEEDBACK_CHIPS = {
+      down: ['Unclear description', 'Not needed', 'Too broad', 'Wrong timing'],
+      up: ['High impact', 'Right timing', 'Clear scope'],
+    };
+
+    function splitRatingNoteSegments(note) {
+      return String(note || '')
+        .split(',')
+        .map((seg) => seg.trim())
+        .filter(Boolean);
+    }
+
+    function hasRatingChip(currentNote, chipLabel) {
+      const target = String(chipLabel || '').trim().toLowerCase();
+      if (!target) return false;
+      return splitRatingNoteSegments(currentNote).some((seg) => seg.toLowerCase() === target);
+    }
+
+    function toggleRatingChip(currentNote, chipLabel) {
+      const label = String(chipLabel || '').trim();
+      const target = label.toLowerCase();
+      if (!target) return String(currentNote || '').trim().slice(0, RATING_FEEDBACK_MAX_LEN);
+      const segments = splitRatingNoteSegments(currentNote);
+      const exists = segments.some((seg) => seg.toLowerCase() === target);
+      if (exists) {
+        return segments
+          .filter((seg) => seg.toLowerCase() !== target)
+          .join(', ')
+          .slice(0, RATING_FEEDBACK_MAX_LEN);
+      }
+      const next = [...segments, label].join(', ');
+      if (next.length <= RATING_FEEDBACK_MAX_LEN) return next;
+      return next.slice(0, RATING_FEEDBACK_MAX_LEN).replace(/[,\s]+$/, '');
+    }
+
     function buildRatingControls(proposal) {
       const isUp = proposal.rating === 'up';
       const isDown = proposal.rating === 'down';
@@ -4879,6 +5045,207 @@
         btnUp,
         btnDown,
       ]);
+    }
+
+    function buildRatingFeedbackSection(proposal) {
+      if (proposal.rating !== 'up' && proposal.rating !== 'down') return null;
+      const rating = proposal.rating;
+      const isDown = rating === 'down';
+      const draft = ratingFeedbackState.get(proposal.id);
+
+      if (draft && draft.open) {
+        const safeId = String(proposal.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const inputId = `rating-note-${safeId}`;
+        const form = el('form', {
+          className: 'rating-feedback-form',
+          'data-rating-form-for': proposal.id,
+        });
+        form.noValidate = true;
+
+        const noteInput = el('input', {
+          type: 'text',
+          id: inputId,
+          name: 'ratingNote',
+          className: 'rating-feedback-input',
+          'data-rating-note-for': proposal.id,
+          maxlength: String(RATING_FEEDBACK_MAX_LEN),
+          autocomplete: 'off',
+          enterkeyhint: 'done',
+          placeholder: isDown
+            ? 'e.g. unclear description, missing context'
+            : 'e.g. high impact, right timing',
+        });
+        noteInput.value = draft.note || '';
+        noteInput.disabled = Boolean(draft.saving);
+
+        const chips = RATING_FEEDBACK_CHIPS[rating] || [];
+        const chipButtons = [];
+        const syncChipStates = (val) => {
+          for (const item of chipButtons) {
+            item.btn.setAttribute('aria-pressed', String(hasRatingChip(val, item.label)));
+          }
+        };
+        const chipNodes = chips.map((label) => {
+          const btn = el('button', {
+            type: 'button',
+            className: 'pref-chip',
+            'aria-pressed': String(hasRatingChip(noteInput.value, label)),
+            disabled: Boolean(draft.saving),
+            textContent: label,
+          });
+          btn.addEventListener('click', () => {
+            if (draft.saving) return;
+            draft.note = toggleRatingChip(noteInput.value, label);
+            noteInput.value = draft.note;
+            syncChipStates(noteInput.value);
+            noteInput.focus();
+          });
+          chipButtons.push({ btn, label });
+          return btn;
+        });
+        const chipsGroup = el(
+          'div',
+          { className: 'rating-feedback-chips', role: 'group', 'aria-label': 'Optional feedback reasons' },
+          chipNodes,
+        );
+
+        const labelEl = el('label', {
+          for: inputId,
+          className: 'rating-feedback-label',
+          textContent: isDown ? "Why wasn't this helpful? (optional)" : "What's helpful? (optional)",
+        });
+
+        noteInput.addEventListener('input', () => {
+          draft.note = noteInput.value;
+          syncChipStates(noteInput.value);
+        });
+
+        form.addEventListener('keydown', (ev) => {
+          if (ev.key !== 'Escape' || ev.isComposing || ev.keyCode === 229 || draft.saving) return;
+          ev.preventDefault();
+          ratingFeedbackState.delete(proposal.id);
+          if (pendingRatingFocusId === proposal.id) pendingRatingFocusId = '';
+          renderView(currentView);
+          flushPendingUiReload();
+          if (proposalsList) {
+            for (const card of proposalsList.querySelectorAll('article[data-proposal-id]')) {
+              if (card.getAttribute('data-proposal-id') === proposal.id) {
+                const targetBtn = card.querySelector(`.rate-btn[data-rating="${rating}"]`);
+                if (targetBtn) targetBtn.focus();
+                break;
+              }
+            }
+          }
+        });
+
+        const btnSave = el('button', {
+          type: 'submit',
+          className: 'compact-btn',
+          disabled: Boolean(draft.saving),
+          textContent: draft.saving ? 'Saving…' : 'Save',
+        });
+        const btnDismiss = el('button', {
+          type: 'button',
+          className: 'compact-btn',
+          disabled: Boolean(draft.saving),
+          textContent: proposal.ratingNote ? 'Cancel' : 'Skip',
+        });
+        btnDismiss.addEventListener('click', () => {
+          if (draft.saving) return;
+          ratingFeedbackState.delete(proposal.id);
+          if (pendingRatingFocusId === proposal.id) pendingRatingFocusId = '';
+          renderView(currentView);
+          flushPendingUiReload();
+        });
+
+        const errorEl = el('div', {
+          className: 'rating-feedback-error',
+          role: 'status',
+          'aria-live': 'polite',
+          hidden: !draft.error,
+          textContent: draft.error || '',
+        });
+
+        form.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          if (draft.saving) return;
+          const nextNote = String(noteInput.value || '').trim().slice(0, RATING_FEEDBACK_MAX_LEN);
+          const savedNote = String(proposal.ratingNote || '').trim();
+          if (nextNote === savedNote) {
+            ratingFeedbackState.delete(proposal.id);
+            if (pendingRatingFocusId === proposal.id) pendingRatingFocusId = '';
+            renderView(currentView);
+            flushPendingUiReload();
+            return;
+          }
+          await saveRatingNote(proposal.id, proposal.rating, nextNote);
+        });
+
+        form.addEventListener('focusout', () => {
+          setTimeout(flushPendingUiReload, 0);
+        });
+
+        form.append(
+          labelEl,
+          chipsGroup,
+          el('div', { className: 'rating-feedback-row' }, [
+            el('div', { className: 'rating-feedback-field' }, [noteInput]),
+            btnSave,
+            btnDismiss,
+          ]),
+          errorEl,
+        );
+        return form;
+      }
+
+      if (proposal.ratingNote) {
+        const btnEdit = el('button', {
+          type: 'button',
+          className: 'rating-note-link',
+          textContent: 'Edit',
+        });
+        btnEdit.addEventListener('click', () => {
+          ratingFeedbackState.set(proposal.id, {
+            open: true,
+            rating,
+            note: proposal.ratingNote,
+            saving: false,
+            error: '',
+          });
+          pendingRatingFocusId = proposal.id;
+          renderView(currentView);
+        });
+        return el(
+          'div',
+          { className: 'rating-note-summary', 'data-rating-note-summary-for': proposal.id },
+          [
+            el('span', { className: 'rating-note-text', textContent: `Note: ${proposal.ratingNote}` }),
+            btnEdit,
+          ],
+        );
+      }
+
+      const btnAdd = el('button', {
+        type: 'button',
+        className: 'rating-note-link',
+        textContent: 'Add note',
+      });
+      btnAdd.addEventListener('click', () => {
+        ratingFeedbackState.set(proposal.id, {
+          open: true,
+          rating,
+          note: '',
+          saving: false,
+          error: '',
+        });
+        pendingRatingFocusId = proposal.id;
+        renderView(currentView);
+      });
+      return el(
+        'div',
+        { className: 'rating-note-summary', 'data-rating-note-summary-for': proposal.id },
+        [btnAdd],
+      );
     }
 
     function renderProposalCard(proposal, view = currentView) {
@@ -5043,8 +5410,11 @@
           ]),
         );
       }
-      cardChildren.push(el('div', { className: 'actions' }, actionButtons), details);
-      return el('article', { className: 'card', 'data-idea-size': sizeMeta.id }, cardChildren);
+      cardChildren.push(el('div', { className: 'actions' }, actionButtons));
+      const ratingFeedback = buildRatingFeedbackSection(proposal);
+      if (ratingFeedback) cardChildren.push(ratingFeedback);
+      cardChildren.push(details);
+      return el('article', { className: 'card', 'data-proposal-id': proposal.id, 'data-idea-size': sizeMeta.id }, cardChildren);
     }
 
     function renderStaleCard(proposal) {
@@ -6499,8 +6869,37 @@
           ]));
         }
       }
+      let capturedRatingFocus = null;
+      const activeElBeforeRender = document.activeElement;
+      if (
+        activeElBeforeRender &&
+        proposalsList.contains(activeElBeforeRender) &&
+        activeElBeforeRender.matches?.('input[data-rating-note-for]')
+      ) {
+        capturedRatingFocus = {
+          id: activeElBeforeRender.getAttribute('data-rating-note-for') || '',
+          start: activeElBeforeRender.selectionStart,
+          end: activeElBeforeRender.selectionEnd,
+          dir: activeElBeforeRender.selectionDirection || undefined,
+        };
+      }
       proposalsList.replaceChildren();
       const active = Array.isArray(view.activeProposals) ? view.activeProposals : [];
+      const activeById = new Map(active.filter((p) => p && p.id).map((p) => [p.id, p]));
+      for (const [pid, draft] of ratingFeedbackState.entries()) {
+        const match = activeById.get(pid);
+        if (
+          !match ||
+          (match.rating !== 'up' && match.rating !== 'down') ||
+          (!draft?.saving && match.rating !== draft?.rating)
+        ) {
+          if (draft?.open && String(draft.note || '').trim() && match && (match.rating === 'up' || match.rating === 'down') && match.rating !== draft.rating) {
+            showFeedback('Rating changed elsewhere; unsaved note dismissed');
+          }
+          ratingFeedbackState.delete(pid);
+          if (pendingRatingFocusId === pid) pendingRatingFocusId = '';
+        }
+      }
       const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
       const staleTotal = Math.max(stale.length, Number(view.counts?.stale ?? 0));
       const resolved = Array.isArray(view.resolvedProposals) ? view.resolvedProposals : [];
@@ -6636,6 +7035,43 @@
       } else {
         for (const p of filteredActive) {
           proposalsList.append(renderProposalCard(p, view));
+        }
+      }
+
+      const findRatingNoteInput = (id) => {
+        if (!id) return null;
+        for (const input of proposalsList.querySelectorAll('input[data-rating-note-for]')) {
+          if (input.getAttribute('data-rating-note-for') === id) return input;
+        }
+        return null;
+      };
+      if (pendingRatingFocusId) {
+        const targetInput = findRatingNoteInput(pendingRatingFocusId);
+        pendingRatingFocusId = '';
+        if (targetInput && !targetInput.disabled) {
+          targetInput.focus({ preventScroll: true });
+          const len = targetInput.value.length;
+          try {
+            targetInput.setSelectionRange(len, len);
+          } catch {
+            // ignore unsupported input selection APIs
+          }
+        }
+      } else if (capturedRatingFocus && capturedRatingFocus.id) {
+        const targetInput = findRatingNoteInput(capturedRatingFocus.id);
+        if (targetInput && !targetInput.disabled) {
+          targetInput.focus({ preventScroll: true });
+          try {
+            if (typeof capturedRatingFocus.start === 'number' && typeof capturedRatingFocus.end === 'number') {
+              targetInput.setSelectionRange(
+                capturedRatingFocus.start,
+                capturedRatingFocus.end,
+                capturedRatingFocus.dir,
+              );
+            }
+          } catch {
+            // ignore unsupported input selection APIs
+          }
         }
       }
 
@@ -6876,13 +7312,63 @@
       if (hiwMinHit) hiwMinHit.textContent = formatPct(policy.minHitRateForAuto ?? 0.35);
     }
 
+    async function saveRatingNote(proposalId, rating, note) {
+      let draft = ratingFeedbackState.get(proposalId);
+      if (!draft) {
+        draft = { open: true, rating, note, saving: false, error: '' };
+        ratingFeedbackState.set(proposalId, draft);
+      }
+      draft.note = note;
+      draft.saving = true;
+      draft.error = '';
+      renderView(currentView);
+      try {
+        const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/rate`, {
+          rating,
+          note,
+        });
+        ratingFeedbackState.delete(proposalId);
+        if (pendingRatingFocusId === proposalId) pendingRatingFocusId = '';
+        if (res.view) renderView(res.view);
+        flushPendingUiReload();
+        showFeedback(note ? 'Feedback saved' : 'Feedback note cleared');
+      } catch (err) {
+        const currentDraft = ratingFeedbackState.get(proposalId) || {
+          open: true,
+          rating,
+          note,
+          saving: false,
+          error: '',
+        };
+        currentDraft.open = true;
+        currentDraft.saving = false;
+        currentDraft.error = err.message || 'Failed to save feedback';
+        ratingFeedbackState.set(proposalId, currentDraft);
+        renderView(currentView);
+      }
+    }
+
     async function runRateAction(proposalId, nextRating, buttons = []) {
       for (const b of buttons) if (b) b.disabled = true;
       try {
         const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/rate`, {
           rating: nextRating,
         });
+        if (nextRating === 'up' || nextRating === 'down') {
+          ratingFeedbackState.set(proposalId, {
+            open: true,
+            rating: nextRating,
+            note: '',
+            saving: false,
+            error: '',
+          });
+          pendingRatingFocusId = proposalId;
+        } else {
+          ratingFeedbackState.delete(proposalId);
+          if (pendingRatingFocusId === proposalId) pendingRatingFocusId = '';
+        }
         if (res.view) renderView(res.view);
+        if (!nextRating) flushPendingUiReload();
         if (nextRating === 'up') {
           showFeedback('Rated helpful: future scans will favor similar ideas');
         } else if (nextRating === 'down') {
