@@ -918,7 +918,7 @@ function cleanIdeaTitle(raw) {
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/[.;:\s]+$/, '');
-  return truncateAtWord(cleaned, 84);
+  return truncateAtWord(cleaned, 240);
 }
 
 /**

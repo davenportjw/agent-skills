@@ -22,13 +22,18 @@ import {
 } from './decisions-client.mjs';
 
 import {
+  computeLegacyTruncatedFingerprints,
   hasSubstantiveTechnicalNotes,
   isEphemeralRepoFile,
+  isLegacyTruncatedFingerprintMatch,
   isNonBuildableUiShortcut,
   isSelfSessionText,
+  lookupTranscriptSessionLabel,
   mergeLinkedSessions,
   normalizeLinkedSessionEntry,
   normalizeRepoFilePath,
+  pickBetterSessionLabel,
+  recoverTruncatedTitle,
   sanitizeSessionLabel,
 } from './harvester.mjs';
 
@@ -1218,7 +1223,7 @@ export function recordSessionObservation(state, session, now = new Date()) {
   const explicitLabel = sanitizeSessionLabel(session.label || '');
   const prevLabel = sanitizeSessionLabel(prev?.label || '');
   const inputLabel = sanitizeSessionLabel(session.lastUserInput || '');
-  const label = explicitLabel || prevLabel || inputLabel || '';
+  const label = pickBetterSessionLabel(pickBetterSessionLabel(prevLabel, inputLabel), explicitLabel);
 
   const rawWorkspace =
     typeof session.workspaceRoot === 'string' && !session.workspaceRoot.includes('\0')
@@ -1359,7 +1364,7 @@ export function buildSessionLookupIndex(sessions = []) {
     const id = String(s.conversationId).trim();
     if (!id) continue;
     const shortId = id.slice(0, 8);
-    const label = sanitizeSessionLabel(s.label || s.lastUserInput || '');
+    const label = pickBetterSessionLabel(sanitizeSessionLabel(s.label || ''), sanitizeSessionLabel(s.lastUserInput || ''));
     const observedAt =
       typeof s.observedAt === 'string' && Number.isFinite(Date.parse(s.observedAt))
         ? s.observedAt
@@ -1428,7 +1433,7 @@ export function resolveProposalProvenance(proposal = {}, sessionIndex = null) {
       enriched.push({
         id: entry.hasFullId ? entry.id : known.id,
         shortId: entry.hasFullId ? entry.shortId : known.shortId,
-        label: entry.label || known.label || '',
+        label: pickBetterSessionLabel(entry.label, known.label),
         observedAt: entry.observedAt || known.observedAt || '',
         repoName: entry.repoName || known.repoName || '',
       });
@@ -1584,14 +1589,26 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
   const droppedFingerprints = { ...(state.droppedFingerprints || {}) };
 
   for (const item of scoredCandidates) {
-    const existing = byFingerprint.get(item.fingerprint);
+    const legacyFingerprints = computeLegacyTruncatedFingerprints(item.repoPath, item.title);
+    let existing = byFingerprint.get(item.fingerprint);
+    let targetFp = item.fingerprint;
+    if (!existing && legacyFingerprints.length > 0) {
+      for (const legacyFp of legacyFingerprints) {
+        const legacyExisting = byFingerprint.get(legacyFp);
+        if (legacyExisting && isLegacyTruncatedFingerprintMatch(legacyExisting, item.title)) {
+          existing = legacyExisting;
+          targetFp = legacyExisting.fingerprint;
+          break;
+        }
+      }
+    }
     if (existing && TERMINAL_PROPOSAL_STATUSES.has(existing.status)) {
       continue;
     }
     if (item.gate?.action === 'drop') {
       if (existing && existing.status === 'proposed') {
         if (isWithinRestoreGrace(existing, nowMs)) {
-          byFingerprint.set(item.fingerprint, {
+          byFingerprint.set(targetFp, {
             ...existing,
             decision: item.decision || existing.decision,
             decisionStatus: item.decisionStatus || existing.decisionStatus,
@@ -1601,7 +1618,7 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           continue;
         }
         nextStats.staleMarked = Number(nextStats.staleMarked || 0) + 1;
-        byFingerprint.set(item.fingerprint, {
+        byFingerprint.set(targetFp, {
           ...existing,
           status: 'stale',
           staleReason: item.gate?.reason || 'Confidence fell below threshold on re-evaluation.',
@@ -1613,7 +1630,10 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         });
         continue;
       }
-      if (!existing && !droppedFingerprints[item.fingerprint]) {
+      const alreadyDropped =
+        Boolean(droppedFingerprints[item.fingerprint]) ||
+        legacyFingerprints.some((fp) => Boolean(droppedFingerprints[fp]));
+      if (!existing && !alreadyDropped) {
         nextStats.dropped += 1;
       }
       if (!existing) {
@@ -1626,6 +1646,9 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
       continue;
     }
     delete droppedFingerprints[item.fingerprint];
+    for (const legacyFp of legacyFingerprints) {
+      delete droppedFingerprints[legacyFp];
+    }
     let merged;
     if (existing) {
       const preserveScored =
@@ -1700,6 +1723,8 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
       const primarySession = mergedSessions.find((s) => s.hasFullId) || mergedSessions[0] || null;
       merged = {
         ...existing,
+        id: existing.id,
+        fingerprint: existing.fingerprint,
         title: item.title,
         evidence: item.evidence,
         ...(item.angle ? { angle: item.angle } : {}),
@@ -1797,7 +1822,7 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         delete merged.targetedTestCommand;
       }
     }
-    byFingerprint.set(item.fingerprint, merged);
+    byFingerprint.set(targetFp, merged);
   }
 
   const proposals = Array.from(byFingerprint.values()).sort((a, b) => {
@@ -2179,7 +2204,13 @@ export function buildTournamentMatrices(proposals = []) {
   for (const p of Array.isArray(proposals) ? proposals : []) {
     const tid = p?.tournament?.id;
     if (!tid || p.status === 'discarded' || p.status === 'expired') continue;
-    if (!groups.has(tid)) groups.set(tid, { id: tid, title: p.tournament.title || p.title, variants: [] });
+    if (!groups.has(tid)) {
+      groups.set(tid, {
+        id: tid,
+        title: recoverTruncatedTitle(p.tournament.title || p.title, p.evidence),
+        variants: [],
+      });
+    }
     const lMs = Date.parse(p.build?.launchedAt || ''), dMs = Date.parse(p.build?.verifiedAt || p.build?.flushedAt || '');
     const latencyMs = Number.isFinite(Number(p.build?.latencyMs)) ? Number(p.build.latencyMs) : Number.isFinite(lMs) && Number.isFinite(dMs) ? Math.max(0, dMs - lMs) : null;
     groups.get(tid).variants.push({
@@ -3671,8 +3702,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       : hasSubstantiveTechnicalNotes(rawNotes)
         ? 'substantive'
         : 'legacy';
+    const resolvedTitle = recoverTruncatedTitle(p.title, p.evidence);
     const isHarvestedSource = !p.sourceKind || HARVESTED_UI_SOURCES.has(p.sourceKind);
-    const nonBuildable = Boolean(isHarvestedSource && isNonBuildableUiShortcut(p.title));
+    const nonBuildable = Boolean(isHarvestedSource && isNonBuildableUiShortcut(resolvedTitle));
     const cleanedFiles = Array.isArray(p.files)
       ? Array.from(new Set(p.files.map((f) => normalizeRepoFilePath(f, p.repoPath || '')).filter(Boolean))).slice(0, 8)
       : p.files;
@@ -3691,6 +3723,16 @@ export function buildViewPayload(state, config, env = process.env, options = {})
         ? new Date(anchorMs + ttlHours * 3600_000).toISOString()
         : null;
     const provenance = resolveProposalProvenance(p, sessionIndex);
+    if (options.healSessionLabels !== false && Array.isArray(provenance.sessions)) {
+      for (const s of provenance.sessions) {
+        if (s.hasFullId && (!s.label || /(?:\.{3}|…)\s*$/.test(s.label))) {
+          const healed = lookupTranscriptSessionLabel(s.id, { env, brainDirs: options.brainDirs });
+          if (healed) {
+            s.label = pickBetterSessionLabel(s.label, healed);
+          }
+        }
+      }
+    }
     const enrichedSessionIds =
       provenance.sessions.length > 0
         ? Array.from(new Set(provenance.sessions.map((s) => s.shortId))).slice(0, 6)
@@ -3699,6 +3741,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       provenance.sessions.find((s) => s.hasFullId) || provenance.sessions[0] || null;
     const next = {
       ...p,
+      ...(resolvedTitle && resolvedTitle !== p.title ? { title: resolvedTitle } : {}),
       ...(p.status === 'queued' && p.queue?.forNextDay && !budget.tokenLimitReached
         ? { queue: { ...p.queue, forNextDay: false } }
         : {}),

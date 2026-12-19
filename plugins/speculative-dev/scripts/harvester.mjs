@@ -37,23 +37,23 @@ export function resolveBrainDirs(options = {}) {
 
 const DEFERRED_PATTERNS = [
   {
-    re: /\b(?:next(?:\s+step|\s+up)?|later|after this|eventually)\b(?:[,:]?\s+(?:we\s+(?:should|can|need\s+to)|let'?s|i\s+(?:want\s+to|should|need\s+to)|please|can\s+we|add|fix|build|create|write|update|refactor|clean\s+up|implement|handle|guard|prevent|check|verify|test|ship|wire|extract|simplify|migrate|replace|remove|support|run|move|split|sync|audit|debug|expose|persist|poll|watch))\b[^.!?\n]{4,150}/gi,
+    re: /\b(?:next(?:\s+step|\s+up)?|later|after this|eventually)\b(?:[,:]?\s+(?:we\s+(?:should|can|need\s+to)|let'?s|i\s+(?:want\s+to|should|need\s+to)|please|can\s+we|add|fix|build|create|write|update|refactor|clean\s+up|implement|handle|guard|prevent|check|verify|test|ship|wire|extract|simplify|migrate|replace|remove|support|run|move|split|sync|audit|debug|expose|persist|poll|watch))\b[^.!?\n]{4,400}/gi,
     category: 'deferred_intent',
   },
   {
-    re: /\b(?:follow[- ]?up(?:\s+(?:on|with|by|to))?|we should also|let'?s also|todo|fixme)\b[^.!?\n]{8,160}/gi,
+    re: /\b(?:follow[- ]?up(?:\s+(?:on|with|by|to))?|we should also|let'?s also|todo|fixme)\b[^.!?\n]{8,400}/gi,
     category: 'deferred_intent',
   },
   {
-    re: /\b(?:add tests? for|write tests? for|add a test|missing test|needs? a test)\b[^.!?\n]{4,140}/gi,
+    re: /\b(?:add tests? for|write tests? for|add a test|missing test|needs? a test)\b[^.!?\n]{4,400}/gi,
     category: 'test_coverage',
   },
   {
-    re: /\b(?:refactor|clean up|extract|simplify|migrate|replace)\b[^.!?\n]{8,140}/gi,
+    re: /\b(?:refactor|clean up|extract|simplify|migrate|replace)\b[^.!?\n]{8,400}/gi,
     category: 'refactor',
   },
   {
-    re: /\b(?:fix|handle|guard against|prevent|check for)\b[^.!?\n]{8,140}/gi,
+    re: /\b(?:fix|handle|guard against|prevent|check for)\b[^.!?\n]{8,400}/gi,
     category: 'bugfix',
   },
 ];
@@ -62,7 +62,7 @@ const DEFERRED_CUE_RE =
   /\b(?:next|later|after this|eventually|follow[- ]?up|also|still|should|need(?:s)?\s+to|todo|fixme|don'?t forget|remember to|worth|separately|in a follow[- ]?up|for later)\b/i;
 
 const ASSISTANT_OFFER_RE =
-  /\b(?:want me to|would you like me to|shall I|should I|if you'?d like,?\s+I can|I can also|next,?\s+we can)\s+([^.!?\n]{16,180})/gi;
+  /\b(?:want me to|would you like me to|shall I|should I|if you'?d like,?\s+I can|I can also|next,?\s+we can)\s+([^.!?\n]{16,400})/gi;
 
 const NON_BUILDABLE_GIT_OPS_RE =
   /^(?:(?:git\s+)?push\b|commit\s+(?:and\s+push|this|these|the\s+changes)\b|open\s+a\s+pr\b|create\s+a\s+(?:pr|pull\s+request)\b|deploy\s+(?:to\s+prod|to\s+staging|this|it|now)\b|publish\s+to\s+prod\b|restart\s+the\s+sidecar\b|delete\s+the\s+worktree\b)/i;
@@ -190,7 +190,7 @@ export function isFullConversationId(rawId) {
   return id.length >= 12 && SAFE_CONVERSATION_ID_RE.test(id);
 }
 
-export function sanitizeSessionLabel(rawText, maxLen = 76) {
+export function sanitizeSessionLabel(rawText, maxLen = 1000) {
   if (!rawText) return '';
   let text = stripWrapperTags(rawText)
     .replace(/\[([^\]]+)\]\((?:sidecar|conversation|https?|file):\/\/[^)]+\)/gi, '$1')
@@ -202,11 +202,23 @@ export function sanitizeSessionLabel(rawText, maxLen = 76) {
     text = text.replace(re, '[REDACTED]');
   }
   text = text.replace(/\s+/g, ' ').trim();
-  if (text.length <= maxLen) return text;
+  if (!(maxLen > 0) || text.length <= maxLen) return text;
   const cut = text.slice(0, maxLen - 1);
   const lastSpace = cut.lastIndexOf(' ');
   const trimmed = lastSpace > Math.floor(maxLen * 0.55) ? cut.slice(0, lastSpace) : cut;
   return `${trimmed.trimEnd()}…`;
+}
+
+export function pickBetterSessionLabel(existingLabel, incomingLabel) {
+  const a = String(existingLabel || '').trim();
+  const b = String(incomingLabel || '').trim();
+  if (!a) return b;
+  if (!b) return a;
+  const aTrunc = /(?:\.{3}|…)\s*$/.test(a);
+  const bTrunc = /(?:\.{3}|…)\s*$/.test(b);
+  if (aTrunc && !bTrunc) return b;
+  if (!aTrunc && bTrunc) return a;
+  return b.length > a.length ? b : a;
 }
 
 export function deriveTranscriptLabel(userTurns = []) {
@@ -255,7 +267,7 @@ export function mergeLinkedSessions(...lists) {
     const id = preferIncomingId ? incoming.id : target.id;
     const shortId = preferIncomingId ? incoming.shortId : target.shortId;
     const hasFullId = target.hasFullId || incoming.hasFullId;
-    const label = target.label || incoming.label || '';
+    const label = pickBetterSessionLabel(target.label, incoming.label);
     const repoName = target.repoName || incoming.repoName || '';
     let observedAt = target.observedAt || '';
     if (incoming.observedAt) {
@@ -416,6 +428,45 @@ export function parseTranscriptFile(transcriptPath) {
     startedAt,
     latestAt,
   };
+}
+
+const TRANSCRIPT_LABEL_CACHE = new Map();
+const TRANSCRIPT_LABEL_CACHE_MAX = 256;
+
+export function lookupTranscriptSessionLabel(conversationId, options = {}) {
+  if (
+    typeof conversationId !== 'string' ||
+    !isFullConversationId(conversationId) ||
+    !SAFE_CONVERSATION_ID_RE.test(conversationId)
+  ) {
+    return '';
+  }
+  const brainDirs = resolveBrainDirs(options);
+  const useCache = options.useCache !== false;
+  const cacheKey = `${brainDirs.join('\0')}|${conversationId}`;
+  if (useCache && TRANSCRIPT_LABEL_CACHE.has(cacheKey)) {
+    return TRANSCRIPT_LABEL_CACHE.get(cacheKey);
+  }
+  let label = '';
+  for (const dir of brainDirs) {
+    const transcriptPath = path.join(dir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (!fs.existsSync(transcriptPath)) continue;
+    try {
+      const parsed = parseTranscriptFile(transcriptPath);
+      label = parsed?.sessionLabel || '';
+    } catch {
+      label = '';
+    }
+    break;
+  }
+  if (useCache) {
+    if (TRANSCRIPT_LABEL_CACHE.size >= TRANSCRIPT_LABEL_CACHE_MAX) {
+      const oldestKey = TRANSCRIPT_LABEL_CACHE.keys().next().value;
+      if (oldestKey !== undefined) TRANSCRIPT_LABEL_CACHE.delete(oldestKey);
+    }
+    TRANSCRIPT_LABEL_CACHE.set(cacheKey, label);
+  }
+  return label;
 }
 
 /**
@@ -1133,7 +1184,7 @@ function buildHarvestedTechnicalNotes({
   testHint,
   branchName,
 }) {
-  const cleanedDetail = cleanSnippet(rawDetail || '').slice(0, 190);
+  const cleanedDetail = cleanSnippet(rawDetail || '').slice(0, 320);
   const hasExtraDetail =
     cleanedDetail && normalizeKey(cleanedDetail) !== normalizeKey(title) && cleanedDetail.length > title.length;
   const originDesc =
@@ -1154,7 +1205,7 @@ function buildHarvestedTechnicalNotes({
   if (testHint) {
     parts.push(`Verify with ${testHint}.`);
   }
-  return parts.join(' ').slice(0, 420);
+  return parts.join(' ').slice(0, 560);
 }
 
 /**
@@ -1439,7 +1490,16 @@ export function harvestCandidates(options = {}) {
   const candidates = [];
   const seenByFingerprint = new Map();
   const addUnique = (c) => {
-    if (!c || excludeFingerprints.has(c.fingerprint)) return;
+    if (
+      !c ||
+      excludeFingerprints.has(c.fingerprint) ||
+      (excludeFingerprints.size > 0 &&
+        computeLegacyTruncatedFingerprints(c.repoPath, c.title).some((fp) =>
+          excludeFingerprints.has(fp),
+        ))
+    ) {
+      return;
+    }
     const existing = seenByFingerprint.get(c.fingerprint);
     if (existing) {
       const mergedSessions = mergeLinkedSessions(
@@ -1670,6 +1730,31 @@ export function buildCrossSessionSnapshot(options = {}) {
     crossSessionThemes,
     contextHash,
   };
+}
+
+export function computeLegacyTruncatedFingerprints(repoPath, title) {
+  const str = String(title || '');
+  if (str.length <= 84) return [];
+  const prefix = repoPath || '';
+  const hashTitle = (legacyTitle) =>
+    crypto
+      .createHash('sha1')
+      .update(`${prefix}|${normalizeKey(legacyTitle)}`)
+      .digest('hex')
+      .slice(0, 14);
+  const charLegacy = `${str.slice(0, 81).trimEnd()}...`;
+  const slice = str.slice(0, 81);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > 84 * 0.6 ? slice.slice(0, lastSpace) : slice;
+  const wordLegacy = `${cut.replace(/[,;:\s]+$/, '')}...`;
+  return Array.from(new Set([hashTitle(charLegacy), hashTitle(wordLegacy)]));
+}
+
+export function isLegacyTruncatedFingerprintMatch(existing, candidateTitle) {
+  const existingTitle = String(existing?.title || '');
+  if (/(?:\.{3}|…)\s*$/.test(existingTitle)) return true;
+  const normExisting = normalizeKey(existingTitle);
+  return Boolean(normExisting && normExisting === normalizeKey(candidateTitle));
 }
 
 export function makeCandidate(input) {
@@ -2478,7 +2563,8 @@ function cleanSnippet(s) {
   return out;
 }
 
-function cleanTitle(s) {
+export function cleanTitle(s, options = {}) {
+  const maxLen = options.maxLen === undefined ? 400 : Number(options.maxLen);
   const clean = cleanSnippet(s)
     .replace(/`([^`]+)`/g, '$1')
     .replace(
@@ -2487,8 +2573,39 @@ function cleanTitle(s) {
     )
     .replace(/^(?:we should(?:\s+also)?|we can(?:\s+also)?|we need to|let'?s(?:\s+also)?|i (?:should|want to|need to)|please|can we)\s+/i, '')
     .replace(/[?:;,\s]+$/, '');
-  const trimmed = clean.length > 84 ? clean.slice(0, 81).trimEnd() + '...' : clean;
+  let trimmed = clean;
+  if (maxLen > 0 && clean.length > maxLen) {
+    const cut = clean.slice(0, maxLen - 1);
+    const lastSpace = cut.lastIndexOf(' ');
+    const head = lastSpace > Math.floor(maxLen * 0.55) ? cut.slice(0, lastSpace) : cut;
+    trimmed = `${head.replace(/[,;:\s]+$/, '')}…`;
+  }
   return trimmed ? trimmed[0].toUpperCase() + trimmed.slice(1) : 'Speculative follow-up';
+}
+
+export function recoverTruncatedTitle(title, evidence) {
+  if (typeof title !== 'string') return title;
+  const variantMatch = title.match(/(\s+\[Variant [^\]]+\])\s*$/);
+  const suffix = variantMatch ? variantMatch[1] : '';
+  const baseTitle = suffix ? title.slice(0, variantMatch.index) : title;
+  if (!/(?:\.{3}|…)\s*$/.test(baseTitle)) return title;
+  const prefix = baseTitle.replace(/(?:\.{3}|…)\s*$/, '').trimEnd();
+  if (prefix.length < 12) return title;
+  if (typeof evidence !== 'string') return title;
+  const match = evidence.match(/^[^"]*:\s*"([\s\S]+)"\s*$/);
+  if (!match) return title;
+  let extracted = match[1];
+  if (evidence.startsWith('Assistant closing offer')) {
+    extracted = extracted
+      .replace(/^(?:want me to|would you like me to|shall i|should i|if you'?d like,?\s+i can|i can also|next,?\s+we can)\s+/i, '')
+      .replace(/\s+(?:right now|now|next)\??$/i, '')
+      .replace(/\?+$/, '');
+  }
+  const result = cleanTitle(extracted);
+  if (result.length > baseTitle.length && result.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return `${result}${suffix}`;
+  }
+  return title;
 }
 
 function normalizeKey(s) {

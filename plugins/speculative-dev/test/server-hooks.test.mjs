@@ -4367,3 +4367,30 @@ test('Hooks skip spawns when daily budget is exhausted, enforce global active co
     fs.rmSync(repoB, { recursive: true, force: true });
   }
 });
+
+test('ui/index.html inline script parses cleanly and includes expandable card title markup hooks', () => {
+  const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+  for (const token of [
+    'buildExpandableTitle',
+    'card-title-clamped',
+    'card-title-toggle',
+    'Show more',
+    'Show less',
+    'ResizeObserver',
+    'syncOverflow',
+    'session-topic-toggle',
+    'topic:',
+  ]) {
+    assert.ok(html.includes(token), `Expected ui/index.html to contain ${token}`);
+  }
+  const inlineScripts = [];
+  const scriptRe = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = scriptRe.exec(html)) !== null) {
+    if (match[1].trim()) inlineScripts.push(match[1]);
+  }
+  assert.ok(inlineScripts.length > 0, 'Expected at least one inline <script> block');
+  for (const code of inlineScripts) {
+    assert.doesNotThrow(() => new Function(code), 'Inline <script> in ui/index.html must be valid JS syntax');
+  }
+});
