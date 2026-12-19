@@ -9,16 +9,22 @@ Before (< change_ts) vs After (>= change_ts) rate-normalized metrics
 with guardrail checks and estimated weekly benefit/drawback.
 """
 import argparse
+import errno
+import functools
 import json
 import math
 import os
 import re
+import secrets
+import socket
 import sqlite3
+import stat
 import statistics
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 def resolve_tz(tz_name=None, strict=False):
     name = tz_name or os.environ.get("AGY_TELEMETRY_TZ")
@@ -35,6 +41,7 @@ def resolve_tz(tz_name=None, strict=False):
 TZ = resolve_tz()
 
 BASE = os.path.expanduser(os.environ.get("AGY_DATA_DIR", "~/.gemini/antigravity"))
+# Kept for module-level compatibility; build_sessions uses resolve_data_dirs().
 DB_PATH = os.path.join(BASE, "conversation_summaries.db")
 BRAIN_DIR = os.path.join(BASE, "brain")
 SIDECAR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -246,6 +253,256 @@ def fmt_usd(val, signed=False):
 
 def sanitize_tsv(val):
     return re.sub(r"[\t\r\n]+", " ", str(val)).strip()
+
+
+VALID_SCOPES = ("laptop", "global")
+VALID_SURFACES = ("all", "app", "cli", "ide")
+VALID_SURFACE_FILTERS = frozenset({"app", "cli", "ide", "local"})
+CANONICAL_SURFACE_DIRS = (
+    ("app", "~/.gemini/antigravity"),
+    ("cli", "~/.gemini/antigravity-cli"),
+    ("ide", "~/.gemini/antigravity-ide"),
+)
+MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024
+MAX_SNAPSHOT_INT = 10**15
+MAX_SNAPSHOT_FLOAT = 1e12
+MAX_SNAPSHOT_TOLERANCE_HOURS = 87600.0
+DEFAULT_EXPORT_SENTINEL = object()
+HOST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+NONLOCAL_SOURCE_RE = re.compile(r"(?:^|_)(?:REMOTE|CLOUD|SSH)(?:_|$)")
+URI_FALLBACK_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s,\"\]]+")
+LOCAL_FILE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "wsl.localhost"})
+
+
+def _ensure_private_dir(parent_dir):
+    created_dir = not os.path.exists(parent_dir)
+    os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+    if created_dir:
+        os.chmod(parent_dir, 0o700)
+
+
+def resolve_host_id_path():
+    return os.path.expanduser("~/.gemini/config/sidecars/weekly-agent-telemetry/host_id")
+
+
+@functools.lru_cache(maxsize=1)
+def _local_hostname():
+    return socket.gethostname().strip().lower()
+
+
+def _fsync_dir(dir_path):
+    dfd = None
+    try:
+        dfd = os.open(dir_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
+def _read_host_id_status(p):
+    """Return (host_id_or_None, status) where status is 'ok', 'missing', 'invalid', or 'error'."""
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "invalid"
+        return None, "error"
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            os.close(fd)
+            fd_owned = False
+            return None, "invalid"
+        f = os.fdopen(fd, "r", encoding="utf-8")
+        fd_owned = False
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None, "error"
+    try:
+        with f:
+            line = f.read(257).strip()
+    except UnicodeDecodeError:
+        return None, "invalid"
+    except OSError:
+        return None, "error"
+    if HOST_ID_RE.fullmatch(line):
+        return line, "ok"
+    return None, "invalid"
+
+
+def default_host_id(explicit=None, host_id_path=None, require_persistent=False):
+    candidate = explicit or os.environ.get("AGY_TELEMETRY_HOST") or ""
+    cleaned = sanitize_tsv(str(candidate).strip())
+    if cleaned:
+        return cleaned
+    p = os.path.expanduser(host_id_path) if host_id_path else resolve_host_id_path()
+    existing, status = _read_host_id_status(p)
+    if status == "ok":
+        return existing
+    hid = f"host-{secrets.token_hex(8)}"
+    if status == "error":
+        err = OSError(errno.EIO, f"Unable to read existing host ID at {p}")
+        if require_persistent:
+            raise err
+        print(f"Warning: Could not read host ID at {p}; using ephemeral ID without overwriting.", file=sys.stderr)
+        return hid
+    parent_dir = os.path.dirname(os.path.abspath(p))
+    tmp_name = None
+    no_link_errnos = (errno.EPERM, getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1), errno.EXDEV)
+    try:
+        _ensure_private_dir(parent_dir)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent_dir, prefix=".host-id-", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(hid + "\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_name, 0o600)
+        try:
+            os.link(tmp_name, p)
+            _fsync_dir(parent_dir)
+            return hid
+        except FileExistsError:
+            raced, r_status = _read_host_id_status(p)
+            if r_status == "ok":
+                return raced
+            if r_status == "error":
+                raise OSError(errno.EIO, f"Unable to read existing host ID at {p}")
+            os.replace(tmp_name, p)
+            tmp_name = None
+            _fsync_dir(parent_dir)
+            settled, _ = _read_host_id_status(p)
+            return settled or hid
+        except OSError as exc:
+            if exc.errno not in no_link_errnos:
+                raise
+            # Filesystems without hard links: re-check, then atomic replace (avoids partial-write window).
+            raced, r_status = _read_host_id_status(p)
+            if r_status == "ok":
+                return raced
+            if r_status == "error":
+                raise OSError(errno.EIO, f"Unable to read existing host ID at {p}") from exc
+            os.replace(tmp_name, p)
+            tmp_name = None
+            _fsync_dir(parent_dir)
+            settled, _ = _read_host_id_status(p)
+            return settled or hid
+    except OSError as exc:
+        if require_persistent:
+            raise
+        print(f"Warning: Could not persist host ID to {p}: {exc}; using ephemeral ID.", file=sys.stderr)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return hid
+
+
+def _safe_filename_stem(label):
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(label or "").strip()).strip(".-") or "host"
+    if stem in (".", ".."):
+        return "host"
+    return stem
+
+
+def _infer_surface_from_dir(p):
+    bn = os.path.basename(os.path.normpath(p)).lower()
+    if bn == "antigravity-cli":
+        return "cli"
+    if bn == "antigravity-ide":
+        return "ide"
+    if bn == "antigravity":
+        return "app"
+    return "local"
+
+
+def _candidate_surface_dirs(surface="all"):
+    return [
+        (name, os.path.expanduser(raw_path))
+        for name, raw_path in CANONICAL_SURFACE_DIRS
+        if surface == "all" or name == surface
+    ]
+
+
+def resolve_data_dirs(surface="all", explicit_data_dir=None):
+    if surface not in VALID_SURFACES:
+        raise ValueError(f"Invalid surface '{surface}' (expected one of: {', '.join(VALID_SURFACES)})")
+    if explicit_data_dir and str(explicit_data_dir).strip():
+        if surface != "all":
+            raise ValueError("Cannot combine --surface with AGY_DATA_DIR; unset AGY_DATA_DIR or use --surface all.")
+        expanded = os.path.expanduser(str(explicit_data_dir).strip())
+        return [(_infer_surface_from_dir(expanded), expanded)]
+    return [
+        (name, path)
+        for name, path in _candidate_surface_dirs(surface)
+        if os.path.isfile(os.path.join(path, "conversation_summaries.db"))
+    ]
+
+
+def resolve_snapshots_dir(explicit=None):
+    raw = (
+        explicit
+        or os.environ.get("AGY_TELEMETRY_SNAPSHOTS_DIR")
+        or "~/.gemini/config/sidecars/weekly-agent-telemetry/snapshots"
+    )
+    return os.path.expanduser(raw)
+
+
+def _is_nonlocal_session(m):
+    if NONLOCAL_SOURCE_RE.search(str(m.get("source") or "").upper()):
+        return True
+    ws_raw = m.get("ws_raw")
+    uris = []
+    if isinstance(ws_raw, list):
+        uris = [u.strip() for u in ws_raw if isinstance(u, str) and u.strip()]
+    elif isinstance(ws_raw, str) and ws_raw.strip():
+        parsed = None
+        try:
+            cand = json.loads(ws_raw)
+            if isinstance(cand, list) and all(isinstance(u, str) for u in cand):
+                parsed = [u.strip() for u in cand if u.strip()]
+        except Exception:
+            parsed = None
+        if parsed is not None:
+            uris = parsed
+        else:
+            uris = URI_FALLBACK_RE.findall(ws_raw)
+    if not uris:
+        return False
+    parsed_entries = []
+    try:
+        for u in uris:
+            p = urlparse(u)
+            parsed_entries.append((p.scheme.lower(), p.hostname))
+    except ValueError:
+        return False
+    schemes = [s for s, _ in parsed_entries]
+    if any(schemes) and all(s and s != "file" for s in schemes):
+        return True
+    local_hosts = set(LOCAL_FILE_HOSTS)
+    own_host = _local_hostname()
+    if own_host:
+        local_hosts.add(own_host)
+    for s, host in parsed_entries:
+        if s == "file" and host and host.lower() not in local_hosts:
+            return True
+    return False
 
 
 def parse_cutoff_dt(val, tz, end_of_day_if_date=False):
@@ -707,92 +964,68 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
     return r
 
 
-def _merge_model_usage(dst, src, add_session=False):
-    for mdl, mu in src.items():
+def _merge_model_usage(dst, src, add_session=False, sum_sessions=False):
+    for mdl, mu in (src or {}).items():
         cur = dst.get(mdl)
         if cur is None:
             cur = {
                 "sessions": 0, "turns": 0, "in": 0, "fresh": 0,
-                "cache": 0, "out": 0, "cost_usd": 0.0, "priced": mu["priced"],
+                "cache": 0, "out": 0, "cost_usd": 0.0, "priced": bool(mu["priced"]),
             }
             dst[mdl] = cur
+        elif sum_sessions:
+            cur["priced"] = bool(cur["priced"]) and bool(mu["priced"])
         if add_session:
             cur["sessions"] += 1
+        elif sum_sessions:
+            cur["sessions"] += mu["sessions"]
         cur["turns"] += mu["turns"]
         cur["in"] += mu["in"]
         cur["fresh"] += mu["fresh"]
         cur["cache"] += mu["cache"]
         cur["out"] += mu["out"]
-        cur["cost_usd"] += mu["cost_usd"]
+        cur["cost_usd"] += float(mu["cost_usd"])
 
 
-def aggregate_window(sessions):
-    w = {
-        "roots": len(sessions), "code_roots": 0, "ast_roots": 0, "children": 0,
-        "in": 0, "fresh": 0, "cache": 0, "out": 0, "turns": 0, "planner_turns": 0,
-        "turns_gt200k": 0, "turns_gt400k": 0,
-        "cost_usd": 0.0, "unpriced_turns": 0,
-        "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
-        "flash_turns": 0, "helium_turns": 0, "lightweight_turns": 0, "frontier_turns": 0,
-        "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
-        "hook_kills": 0, "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
-        "code_legacy": 0, "code_edits": 0, "read_scoped": 0, "read_unscoped": 0, "rereads": 0, "micro_loops": 0,
-        "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0,
-        "truncated_cmd": 0, "truncated_board": 0,
-        "quota_notices": 0, "root_edit_latch_denies": 0, "work_order_denies": 0,
-        "kids_code": 0, "kids_ast": 0, "cross_family_roots": 0,
-        "root_turns": 0, "root_turns_gt200k": 0, "root_turns_gt400k": 0, "root_auto_compacts": 0, "root_manual_compacts": 0,
-        "root_code_edits": 0,
-        "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0, "sw_turns_gt400k": 0,
-        "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
-        "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
-        "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
-        "sw_mon_count": 0, "sw_mon_turns": 0, "sw_mon_known_turns": 0, "sw_mon_frontier_turns": 0, "sw_mon_cost_usd": 0.0,
-        "del_count": 0, "del_count_code_roots": 0, "del_builder_count": 0, "del_scout_count": 0,
-        "del_turns": 0, "del_priced_turns": 0, "del_cost_usd": 0.0,
-        "del_known_turns": 0, "del_lightweight_turns": 0, "del_helium_turns": 0,
-        "del_turns_gt200k": 0, "del_edits": 0, "del_edit_fails": 0,
-        "ast_scores": [], "hot_files": Counter(), "by_ws": defaultdict(list),
-        "by_model": {}, "by_ws_model": defaultdict(dict),
-    }
-    for s in sessions:
-        w["by_ws"][s["ws"]].append(s)
-        w["children"] += s["children"]
-        if s["is_code"]:
-            w["code_roots"] += 1
-            w["del_count_code_roots"] += s.get("del_count", 0)
-        if s["ast_total"] > 0:
-            w["ast_roots"] += 1
-            w["ast_scores"].append(s["ast_score"])
-        if s["cross_family"]:
-            w["cross_family_roots"] += 1
-        for k in ("in", "fresh", "cache", "out", "turns", "planner_turns", "turns_gt200k", "turns_gt400k",
-                  "cost_usd", "unpriced_turns",
-                  "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
-                  "flash_turns", "helium_turns", "lightweight_turns", "frontier_turns",
-                  "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
-                  "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
-                  "code_legacy", "code_edits", "read_scoped", "read_unscoped", "rereads", "micro_loops",
-                  "edits", "edit_fails", "cmds", "cmd_fails",
-                  "truncated_cmd", "truncated_board",
-                  "quota_notices", "root_edit_latch_denies", "work_order_denies",
-                  "kids_code", "kids_ast",
-                  "root_turns", "root_turns_gt200k", "root_turns_gt400k", "root_auto_compacts", "root_manual_compacts",
-                  "root_code_edits",
-                  "sw_count", "sw_over_80_turns", "sw_turns", "sw_turns_gt200k", "sw_turns_gt400k",
-                  "sw_cost_usd", "sw_in", "sw_poll_turns", "sw_poll_in",
-                  "sw_cmds", "sw_rtk_or_pipe_cmds", "sw_truncated_cmd", "sw_code_legacy",
-                  "sw_reads", "sw_rereads", "sw_auto_compacts",
-                  "sw_mon_count", "sw_mon_turns", "sw_mon_known_turns", "sw_mon_frontier_turns", "sw_mon_cost_usd",
-                  "del_count", "del_builder_count", "del_scout_count",
-                  "del_turns", "del_priced_turns", "del_cost_usd",
-                  "del_known_turns", "del_lightweight_turns", "del_helium_turns",
-                  "del_turns_gt200k", "del_edits", "del_edit_fails"):
-            w[k] += s.get(k, 0)
-        w["hot_files"].update(s["file_reads"])
-        _merge_model_usage(w["by_model"], s["model_usage"], add_session=True)
-        _merge_model_usage(w["by_ws_model"][s["ws"]], s["model_usage"], add_session=True)
+ADDITIVE_INT_KEYS = (
+    "roots", "code_roots", "ast_roots", "ast_score_count", "children",
+    "in", "fresh", "cache", "out", "turns", "planner_turns",
+    "turns_gt200k", "turns_gt400k", "unpriced_turns",
+    "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
+    "flash_turns", "helium_turns", "lightweight_turns", "frontier_turns",
+    "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
+    "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
+    "code_legacy", "code_edits", "read_scoped", "read_unscoped", "rereads", "micro_loops",
+    "edits", "edit_fails", "cmds", "cmd_fails",
+    "truncated_cmd", "truncated_board",
+    "quota_notices", "root_edit_latch_denies", "work_order_denies",
+    "kids_code", "kids_ast", "cross_family_roots",
+    "root_turns", "root_turns_gt200k", "root_turns_gt400k", "root_auto_compacts", "root_manual_compacts",
+    "root_code_edits",
+    "sw_count", "sw_over_80_turns", "sw_turns", "sw_turns_gt200k", "sw_turns_gt400k",
+    "sw_in", "sw_poll_turns", "sw_poll_in",
+    "sw_cmds", "sw_rtk_or_pipe_cmds", "sw_truncated_cmd", "sw_code_legacy",
+    "sw_reads", "sw_rereads", "sw_auto_compacts",
+    "sw_mon_count", "sw_mon_turns", "sw_mon_known_turns", "sw_mon_frontier_turns",
+    "del_count", "del_count_code_roots", "del_builder_count", "del_scout_count",
+    "del_turns", "del_priced_turns", "del_known_turns", "del_lightweight_turns", "del_helium_turns",
+    "del_turns_gt200k", "del_edits", "del_edit_fails",
+)
 
+ADDITIVE_FLOAT_KEYS = (
+    "cost_usd", "sw_cost_usd", "sw_mon_cost_usd", "del_cost_usd", "ast_score_sum",
+)
+
+SPECIAL_ADDITIVE_KEYS = frozenset({
+    "roots", "code_roots", "ast_roots", "ast_score_count",
+    "children", "cross_family_roots", "del_count_code_roots", "ast_score_sum",
+})
+SESSION_SUM_KEYS = tuple(
+    k for k in ADDITIVE_INT_KEYS + ADDITIVE_FLOAT_KEYS if k not in SPECIAL_ADDITIVE_KEYS
+)
+
+
+def _compute_window_metrics_and_grades(w):
     reads = w["read_scoped"] + w["read_unscoped"]
     cmds = max(1, w["cmds"])
     turns = max(1, w["turns"])
@@ -800,7 +1033,7 @@ def aggregate_window(sessions):
     code_roots = max(1, w["code_roots"])
 
     ast_adopt = (100.0 * w["ast_roots"] / w["code_roots"]) if w["code_roots"] else 100.0
-    ast_avg_sc = (sum(w["ast_scores"]) / len(w["ast_scores"])) if w["ast_scores"] else 0.0
+    ast_avg_sc = (w["ast_score_sum"] / w["ast_score_count"]) if w["ast_score_count"] else 0.0
     g_ast = round(0.45 * ast_adopt + 0.55 * ast_avg_sc) if w["code_roots"] else None
     g_prop = round(100.0 * w["kids_ast"] / w["kids_code"]) if w["kids_code"] else None
 
@@ -906,35 +1139,573 @@ def aggregate_window(sessions):
     return w
 
 
-def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
-    exclude_ids = set(exclude_ids or [])
-    if not os.path.isfile(DB_PATH):
-        return []
-    try:
-        conn = sqlite3.connect(f"file:{quote(DB_PATH)}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return []
-    meta = {}
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)")}
-        has_agent_name = "agent_name" in cols
-        sql = (
-            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, agent_name "
-            "FROM conversation_summaries"
-            if has_agent_name
-            else "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id "
-                 "FROM conversation_summaries"
-        )
-        for row in conn.execute(sql):
-            meta[row[0]] = {
-                "id": row[0], "title": row[1], "preview": row[2], "lmt": row[3],
-                "ws_raw": row[4], "parent": row[5],
-                "agent_name": (row[6] or "") if has_agent_name else "",
+def aggregate_window(sessions):
+    w = {k: 0 for k in ADDITIVE_INT_KEYS}
+    for k in ADDITIVE_FLOAT_KEYS:
+        w[k] = 0.0
+    w["roots"] = len(sessions)
+    w["ast_scores"] = []
+    w["hot_files"] = Counter()
+    w["by_ws"] = defaultdict(list)
+    w["by_model"] = {}
+    w["by_ws_model"] = defaultdict(dict)
+    w["by_surface"] = {}
+    for s in sessions:
+        w["by_ws"][s["ws"]].append(s)
+        surf = s.get("surface") or "local"
+        bs = w["by_surface"].get(surf)
+        if bs is None:
+            bs = {"sessions": 0, "children": 0, "turns": 0, "in": 0, "out": 0, "cost_usd": 0.0}
+            w["by_surface"][surf] = bs
+        bs["sessions"] += 1
+        bs["children"] += s.get("children", 0)
+        bs["turns"] += s.get("turns", 0)
+        bs["in"] += s.get("in", 0)
+        bs["out"] += s.get("out", 0)
+        bs["cost_usd"] += s.get("cost_usd", 0.0)
+        w["children"] += s["children"]
+        if s["is_code"]:
+            w["code_roots"] += 1
+            w["del_count_code_roots"] += s.get("del_count", 0)
+        if s["ast_total"] > 0:
+            w["ast_roots"] += 1
+            w["ast_scores"].append(s["ast_score"])
+        if s["cross_family"]:
+            w["cross_family_roots"] += 1
+        for k in SESSION_SUM_KEYS:
+            w[k] += s.get(k, 0)
+        w["hot_files"].update(s["file_reads"])
+        _merge_model_usage(w["by_model"], s["model_usage"], add_session=True)
+        _merge_model_usage(w["by_ws_model"][s["ws"]], s["model_usage"], add_session=True)
+
+    w["ast_score_sum"] = float(sum(w["ast_scores"]))
+    w["ast_score_count"] = len(w["ast_scores"])
+    return _compute_window_metrics_and_grades(w)
+
+
+def _to_utc(dt):
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _parse_iso_utc(val):
+    if not isinstance(val, str) or not val.strip():
+        return None
+    dt = parse_ts(val.strip())
+    if dt is None:
+        return None
+    return _to_utc(dt)
+
+
+def _is_nonneg_int(val):
+    return not isinstance(val, bool) and isinstance(val, int) and 0 <= val <= MAX_SNAPSHOT_INT
+
+
+def _is_valid_snapshot_float(val):
+    return (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float))
+        and math.isfinite(val)
+        and 0 <= val <= MAX_SNAPSHOT_FLOAT
+    )
+
+
+def build_host_snapshot(host_id, surfaces, tw, pw, start_this, end_this, start_prior, end_prior, generated_at=None, surface_filter="all"):
+    """Build a pseudonymous host snapshot containing only additive counts and model/surface totals."""
+    if generated_at is None:
+        gen_str = datetime.now(timezone.utc).isoformat()
+    elif isinstance(generated_at, datetime):
+        gen_str = _to_utc(generated_at).isoformat()
+    else:
+        gen_str = str(generated_at)
+
+    def _pack_window(w, s_dt, e_dt):
+        counts = {k: int(w.get(k, 0)) for k in ADDITIVE_INT_KEYS}
+        for k in ADDITIVE_FLOAT_KEYS:
+            counts[k] = float(w.get(k, 0.0))
+        by_model = {
+            sanitize_tsv(mdl): {
+                "sessions": int(mu["sessions"]),
+                "turns": int(mu["turns"]),
+                "in": int(mu["in"]),
+                "fresh": int(mu["fresh"]),
+                "cache": int(mu["cache"]),
+                "out": int(mu["out"]),
+                "cost_usd": float(mu["cost_usd"]),
+                "priced": bool(mu["priced"]),
             }
-    except sqlite3.Error:
-        return []
+            for mdl, mu in (w.get("by_model") or {}).items()
+        }
+        by_surface = {
+            sanitize_tsv(surf): {
+                "sessions": int(bs["sessions"]),
+                "children": int(bs["children"]),
+                "turns": int(bs["turns"]),
+                "in": int(bs["in"]),
+                "out": int(bs["out"]),
+                "cost_usd": float(bs["cost_usd"]),
+            }
+            for surf, bs in (w.get("by_surface") or {}).items()
+        }
+        return {
+            "start_utc": _to_utc(s_dt).isoformat(),
+            "end_utc": _to_utc(e_dt).isoformat(),
+            "counts": counts,
+            "by_model": by_model,
+            "by_surface": by_surface,
+        }
+
+    return {
+        "schema_version": 1,
+        "host_id": sanitize_tsv(host_id),
+        "generated_at": gen_str,
+        "surface_filter": str(surface_filter),
+        "surfaces": sorted({sanitize_tsv(s) for s in (surfaces or []) if sanitize_tsv(s)}),
+        "this_week": _pack_window(tw, start_this, end_this),
+        "prior_week": _pack_window(pw, start_prior, end_prior),
+    }
+
+
+def write_host_snapshot(snapshot, target_path, snapshots_dir):
+    fname = f"{_safe_filename_stem(snapshot['host_id'])}.json"
+    if target_path is DEFAULT_EXPORT_SENTINEL:
+        out_path = os.path.join(os.path.expanduser(snapshots_dir), fname)
+    else:
+        expanded = os.path.expanduser(str(target_path))
+        is_dir_target = (
+            os.path.isdir(expanded)
+            or expanded.endswith(os.sep)
+            or (bool(os.altsep) and expanded.endswith(os.altsep))
+            or not expanded.lower().endswith(".json")
+        )
+        out_path = os.path.join(expanded, fname) if is_dir_target else expanded
+    parent_dir = os.path.dirname(os.path.abspath(out_path))
+    _ensure_private_dir(parent_dir)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent_dir, prefix=".snapshot-", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_name = tf.name
+            json.dump(snapshot, tf, indent=2)
+            tf.write("\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, out_path)
+        tmp_name = None
     finally:
-        conn.close()
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return out_path
+
+
+def _validate_snapshot_window(wd):
+    if not isinstance(wd, dict):
+        return None
+    s_dt = _parse_iso_utc(wd.get("start_utc"))
+    e_dt = _parse_iso_utc(wd.get("end_utc"))
+    if s_dt is None or e_dt is None or s_dt >= e_dt:
+        return None
+    counts = wd.get("counts")
+    by_model = wd.get("by_model")
+    by_surface = wd.get("by_surface")
+    if not isinstance(counts, dict) or not isinstance(by_model, dict) or not isinstance(by_surface, dict):
+        return None
+    norm_counts = {}
+    for k in ADDITIVE_INT_KEYS:
+        if k in counts:
+            v = counts[k]
+            if not _is_nonneg_int(v):
+                return None
+            norm_counts[k] = v
+        else:
+            norm_counts[k] = 0
+    for k in ADDITIVE_FLOAT_KEYS:
+        if k in counts:
+            v = counts[k]
+            if not _is_valid_snapshot_float(v):
+                return None
+            norm_counts[k] = float(v)
+        else:
+            norm_counts[k] = 0.0
+    norm_models = {}
+    for mdl, mu in by_model.items():
+        if not isinstance(mdl, str) or not isinstance(mu, dict):
+            return None
+        clean_mdl = sanitize_tsv(mdl)
+        if not clean_mdl or clean_mdl in norm_models:
+            return None
+        if not all(_is_nonneg_int(mu.get(k)) for k in ("sessions", "turns", "in", "fresh", "cache", "out")):
+            return None
+        if not _is_valid_snapshot_float(mu.get("cost_usd")):
+            return None
+        if not isinstance(mu.get("priced"), bool):
+            return None
+        norm_models[clean_mdl] = {
+            "sessions": mu["sessions"],
+            "turns": mu["turns"],
+            "in": mu["in"],
+            "fresh": mu["fresh"],
+            "cache": mu["cache"],
+            "out": mu["out"],
+            "cost_usd": float(mu["cost_usd"]),
+            "priced": mu["priced"],
+        }
+    norm_surfaces = {}
+    for surf, bs in by_surface.items():
+        if not isinstance(surf, str) or not isinstance(bs, dict):
+            return None
+        clean_surf = sanitize_tsv(surf)
+        if not clean_surf or clean_surf in norm_surfaces:
+            return None
+        if not all(_is_nonneg_int(bs.get(k)) for k in ("sessions", "children", "turns", "in", "out")):
+            return None
+        if not _is_valid_snapshot_float(bs.get("cost_usd")):
+            return None
+        norm_surfaces[clean_surf] = {
+            "sessions": bs["sessions"],
+            "children": bs["children"],
+            "turns": bs["turns"],
+            "in": bs["in"],
+            "out": bs["out"],
+            "cost_usd": float(bs["cost_usd"]),
+        }
+    clean = {
+        "start_utc": s_dt.isoformat(),
+        "end_utc": e_dt.isoformat(),
+        "counts": norm_counts,
+        "by_model": norm_models,
+        "by_surface": norm_surfaces,
+    }
+    return clean, s_dt, e_dt
+
+
+def _make_peer_row(host, status, surfaces=None, tw_counts=None, snapshot_at="-"):
+    surf_str = ",".join(sorted({sanitize_tsv(s) for s in (surfaces or []) if sanitize_tsv(s)})) or "-"
+    if tw_counts is None:
+        return {
+            "host": sanitize_tsv(host),
+            "status": status,
+            "surfaces": surf_str,
+            "sessions": 0,
+            "turns": 0,
+            "cost_usd": 0.0,
+            "cost_per_priced_turn": None,
+            "helium_turn_pct": None,
+            "snapshot_at": sanitize_tsv(snapshot_at) or "-",
+        }
+    turns = tw_counts["turns"]
+    priced_turns = max(0, turns - tw_counts["unpriced_turns"])
+    known_turns = tw_counts["lightweight_turns"] + tw_counts["frontier_turns"]
+    cpt = (tw_counts["cost_usd"] / priced_turns) if priced_turns > 0 else None
+    hel_pct = (100.0 * tw_counts["helium_turns"] / known_turns) if known_turns > 0 else None
+    return {
+        "host": sanitize_tsv(host),
+        "status": status,
+        "surfaces": surf_str,
+        "sessions": tw_counts["roots"],
+        "turns": turns,
+        "cost_usd": tw_counts["cost_usd"],
+        "cost_per_priced_turn": round(cpt, 4) if cpt is not None else None,
+        "helium_turn_pct": round(hel_pct, 2) if hel_pct is not None else None,
+        "snapshot_at": sanitize_tsv(snapshot_at) or "-",
+    }
+
+
+def _reject_duplicate_json_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key: {k}")
+        out[k] = v
+    return out
+
+
+def load_peer_snapshots(snapshots_dir, local_host_id, start_this, end_this, start_prior, end_prior, tolerance_hours=24.0, now_utc=None):
+    snapshots_dir = os.path.expanduser(snapshots_dir)
+    if not os.path.isdir(snapshots_dir):
+        return ([], [])
+    local_host_clean = sanitize_tsv(local_host_id)
+    tol = timedelta(hours=tolerance_hours)
+    now_ref = _to_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    es_this = _to_utc(start_this)
+    ee_this = _to_utc(end_this)
+    es_prior = _to_utc(start_prior)
+    ee_prior = _to_utc(end_prior)
+
+    peer_rows = []
+    candidates_by_host = defaultdict(list)
+
+    try:
+        entries = sorted(os.listdir(snapshots_dir))
+    except OSError:
+        return ([], [])
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for fname in entries:
+        if not fname.endswith(".json"):
+            continue
+        fp = os.path.join(snapshots_dir, fname)
+        try:
+            fd = os.open(fp, open_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                peer_rows.append(_make_peer_row(fname, "skipped:symlink"))
+            elif exc.errno == errno.EISDIR:
+                continue
+            else:
+                peer_rows.append(_make_peer_row(fname, "skipped:unreadable"))
+            continue
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                os.close(fd)
+                fd_owned = False
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                fd_owned = False
+                peer_rows.append(_make_peer_row(fname, "skipped:unreadable"))
+                continue
+            if st.st_size > MAX_SNAPSHOT_BYTES:
+                os.close(fd)
+                fd_owned = False
+                peer_rows.append(_make_peer_row(fname, "skipped:too_large"))
+                continue
+            f = os.fdopen(fd, "rb")
+            fd_owned = False
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            peer_rows.append(_make_peer_row(fname, "skipped:unreadable"))
+            continue
+        try:
+            with f:
+                data = f.read(MAX_SNAPSHOT_BYTES + 1)
+                if len(data) > MAX_SNAPSHOT_BYTES:
+                    peer_rows.append(_make_peer_row(fname, "skipped:too_large"))
+                    continue
+        except OSError:
+            peer_rows.append(_make_peer_row(fname, "skipped:unreadable"))
+            continue
+        try:
+            raw = json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            peer_rows.append(_make_peer_row(fname, "skipped:invalid_json"))
+            continue
+
+        if not isinstance(raw, dict):
+            peer_rows.append(_make_peer_row(fname, "skipped:invalid_schema"))
+            continue
+        sv = raw.get("schema_version")
+        if isinstance(sv, bool) or sv != 1:
+            peer_rows.append(_make_peer_row(fname, "skipped:invalid_schema"))
+            continue
+        raw_hid = raw.get("host_id")
+        if not isinstance(raw_hid, str) or not sanitize_tsv(raw_hid):
+            peer_rows.append(_make_peer_row(fname, "skipped:invalid_schema"))
+            continue
+        hid = sanitize_tsv(raw_hid)
+        gen_dt = _parse_iso_utc(raw.get("generated_at"))
+        if gen_dt is None:
+            peer_rows.append(_make_peer_row(hid, "skipped:invalid_schema"))
+            continue
+        gen_iso = gen_dt.isoformat()
+        sf = raw.get("surface_filter", "all")
+        if not isinstance(sf, str):
+            peer_rows.append(_make_peer_row(hid, "skipped:invalid_schema", snapshot_at=gen_iso))
+            continue
+        raw_surfaces = raw.get("surfaces", [])
+        if not isinstance(raw_surfaces, list) or not all(isinstance(s, str) for s in raw_surfaces):
+            peer_rows.append(_make_peer_row(hid, "skipped:invalid_schema", snapshot_at=gen_iso))
+            continue
+        surfaces = sorted({sanitize_tsv(s) for s in raw_surfaces if sanitize_tsv(s)})
+        tw_parsed = _validate_snapshot_window(raw.get("this_week"))
+        pw_parsed = _validate_snapshot_window(raw.get("prior_week"))
+        if tw_parsed is None or pw_parsed is None:
+            peer_rows.append(_make_peer_row(hid, "skipped:invalid_schema", surfaces=surfaces, snapshot_at=gen_iso))
+            continue
+
+        tw_clean, tw_s, tw_e = tw_parsed
+        pw_clean, pw_s, pw_e = pw_parsed
+
+        if hid == local_host_clean:
+            peer_rows.append(_make_peer_row(hid, "skipped:local_host", surfaces=surfaces, tw_counts=tw_clean["counts"], snapshot_at=gen_iso))
+            continue
+
+        if sf != "all":
+            peer_rows.append(_make_peer_row(hid, "skipped:surface_mismatch", surfaces=surfaces, tw_counts=tw_clean["counts"], snapshot_at=gen_iso))
+            continue
+
+        if gen_dt > now_ref + tol:
+            peer_rows.append(_make_peer_row(hid, "skipped:future_timestamp", surfaces=surfaces, tw_counts=tw_clean["counts"], snapshot_at=gen_iso))
+            continue
+
+        if (
+            abs(tw_s - es_this) > tol
+            or abs(tw_e - ee_this) > tol
+            or abs(pw_s - es_prior) > tol
+            or abs(pw_e - ee_prior) > tol
+        ):
+            peer_rows.append(_make_peer_row(hid, "skipped:window_mismatch", surfaces=surfaces, tw_counts=tw_clean["counts"], snapshot_at=gen_iso))
+            continue
+
+        clean_snap = {
+            "schema_version": 1,
+            "host_id": hid,
+            "generated_at": gen_iso,
+            "surface_filter": sf,
+            "surfaces": surfaces,
+            "this_week": tw_clean,
+            "prior_week": pw_clean,
+        }
+        row_idx = len(peer_rows)
+        peer_rows.append(None)
+        candidates_by_host[hid].append((gen_dt, fname, row_idx, clean_snap))
+
+    merged_snaps = []
+    for hid in sorted(candidates_by_host):
+        ranked = sorted(candidates_by_host[hid], key=lambda item: (item[0], item[1]), reverse=True)
+        for rank, (_, _, row_idx, snap) in enumerate(ranked):
+            status = "merged" if rank == 0 else "skipped:duplicate_host"
+            peer_rows[row_idx] = _make_peer_row(
+                hid, status, surfaces=snap["surfaces"],
+                tw_counts=snap["this_week"]["counts"], snapshot_at=snap["generated_at"],
+            )
+            if rank == 0:
+                merged_snaps.append(snap)
+
+    return (merged_snaps, peer_rows)
+
+
+def merge_windows(local_w, peer_window_dicts):
+    merged = {k: int(local_w.get(k, 0)) for k in ADDITIVE_INT_KEYS}
+    for k in ADDITIVE_FLOAT_KEYS:
+        merged[k] = float(local_w.get(k, 0.0))
+    merged["ast_scores"] = list(local_w.get("ast_scores", []))
+    merged["hot_files"] = Counter(local_w.get("hot_files", {}))
+    merged["by_ws"] = defaultdict(list, {ws: list(items) for ws, items in (local_w.get("by_ws") or {}).items()})
+    merged["by_ws_model"] = defaultdict(
+        dict,
+        {ws: {m: dict(mu) for m, mu in mmap.items()} for ws, mmap in (local_w.get("by_ws_model") or {}).items()},
+    )
+    merged["by_model"] = {m: dict(mu) for m, mu in (local_w.get("by_model") or {}).items()}
+    merged["by_surface"] = {s: dict(bs) for s, bs in (local_w.get("by_surface") or {}).items()}
+
+    for pw in (peer_window_dicts or []):
+        if not isinstance(pw, dict):
+            continue
+        counts = pw.get("counts") or {}
+        for k in ADDITIVE_INT_KEYS:
+            merged[k] += int(counts.get(k, 0))
+        for k in ADDITIVE_FLOAT_KEYS:
+            merged[k] += float(counts.get(k, 0.0))
+        _merge_model_usage(merged["by_model"], pw.get("by_model"), sum_sessions=True)
+        for surf, bs in (pw.get("by_surface") or {}).items():
+            cur = merged["by_surface"].get(surf)
+            if cur is None:
+                merged["by_surface"][surf] = {
+                    "sessions": bs["sessions"], "children": bs["children"],
+                    "turns": bs["turns"], "in": bs["in"], "out": bs["out"],
+                    "cost_usd": float(bs["cost_usd"]),
+                }
+            else:
+                cur["sessions"] += bs["sessions"]
+                cur["children"] += bs["children"]
+                cur["turns"] += bs["turns"]
+                cur["in"] += bs["in"]
+                cur["out"] += bs["out"]
+                cur["cost_usd"] += float(bs["cost_usd"])
+
+    return _compute_window_metrics_and_grades(merged)
+
+
+def _tx_starts_before(tx_path, end_utc, fallback_dt_utc):
+    try:
+        with open(tx_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                ts = parse_ts(obj.get("created_at"))
+                if ts is not None:
+                    return _to_utc(ts) < end_utc
+    except OSError:
+        return False
+    return fallback_dt_utc < end_utc
+
+
+def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True, data_dirs=None, exclude_nonlocal=True, stats_out=None):
+    exclude_ids = set(exclude_ids or [])
+    if data_dirs is None:
+        data_dirs = [(_infer_surface_from_dir(BASE), BASE)]
+    meta = {}
+    for surface, ddir in data_dirs:
+        db_path = os.path.join(ddir, "conversation_summaries.db")
+        if not os.path.isfile(db_path):
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{quote(db_path)}?mode=ro", uri=True)
+        except sqlite3.Error:
+            continue
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)")}
+            has_agent_name = "agent_name" in cols
+            has_source = "source" in cols
+            sel_cols = [
+                "conversation_id", "title", "preview", "last_modified_time",
+                "workspace_uris", "parent_conversation_id",
+            ]
+            if has_agent_name:
+                sel_cols.append("agent_name")
+            if has_source:
+                sel_cols.append("source")
+            sql = f"SELECT {', '.join(sel_cols)} FROM conversation_summaries"
+            for row in conn.execute(sql):
+                cid = row[0]
+                if not cid:
+                    continue
+                cid_str = str(cid)
+                if "/" in cid_str or "\\" in cid_str or cid_str in (".", ".."):
+                    continue
+                idx = 6
+                agent_name = (row[idx] or "") if has_agent_name else ""
+                if has_agent_name:
+                    idx += 1
+                source = (row[idx] or "") if has_source else ""
+                tx_path = os.path.join(ddir, "brain", cid_str, ".system_generated", "logs", "transcript.jsonl")
+                has_tx = os.path.isfile(tx_path)
+                entry = {
+                    "id": cid, "title": row[1], "preview": row[2], "lmt": row[3],
+                    "ws_raw": row[4], "parent": row[5],
+                    "agent_name": agent_name, "source": source,
+                    "tx_path": tx_path, "has_tx": has_tx, "surface": surface,
+                }
+                prev = meta.get(cid)
+                if prev is None:
+                    meta[cid] = entry
+                elif has_tx and not prev["has_tx"]:
+                    meta[cid] = entry
+                elif has_tx and prev["has_tx"]:
+                    new_dt = parse_ts(row[3])
+                    old_dt = parse_ts(prev["lmt"])
+                    if new_dt is not None:
+                        if old_dt is None or _to_utc(new_dt) > _to_utc(old_dt):
+                            meta[cid] = entry
+        except sqlite3.Error:
+            continue
+        finally:
+            conn.close()
 
     def find_root(cid):
         seen, curr = set(), cid
@@ -956,6 +1727,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
     start_utc = start_dt.astimezone(timezone.utc)
     end_utc = end_dt.astimezone(timezone.utc)
 
+    excluded_nonlocal_ids = set()
     results = []
     for cid, m in meta.items():
         if m["parent"] or cid in exclude_ids:
@@ -963,30 +1735,59 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
         dt = parse_ts(m["lmt"])
         if not dt or dt.year < 2000:
             continue
-        dt_utc = dt.astimezone(timezone.utc)
-        dt_local = dt.astimezone(TZ)
-        tx_path = os.path.join(BRAIN_DIR, cid, ".system_generated", "logs", "transcript.jsonl")
-        if not os.path.exists(tx_path):
+        dt_utc = _to_utc(dt)
+        dt_local = dt_utc.astimezone(TZ)
+        tx_path = m["tx_path"]
+        if not m["has_tx"]:
             continue
 
-        all_kid_ids = [k for k in kids_by_root[cid] if os.path.exists(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl"))]
+        all_tx_kids = [k for k in kids_by_root[cid] if meta[k]["has_tx"]]
+        if exclude_nonlocal and _is_nonlocal_session(m):
+            if filter_turns:
+                max_lmt = dt_utc
+                for k in all_tx_kids:
+                    k_dt = parse_ts(meta[k]["lmt"])
+                    k_utc = _to_utc(k_dt) if (k_dt and k_dt.year >= 2000) else dt_utc
+                    if k_utc > max_lmt:
+                        max_lmt = k_utc
+                if max_lmt >= start_utc and _tx_starts_before(tx_path, end_utc, dt_utc):
+                    excluded_nonlocal_ids.add(cid)
+            elif start_dt <= dt_local < end_dt:
+                excluded_nonlocal_ids.add(cid)
+            continue
+
+        all_kid_ids = []
+        nonlocal_kid_ids = []
+        for k in all_tx_kids:
+            if exclude_nonlocal and _is_nonlocal_session(meta[k]):
+                nonlocal_kid_ids.append(k)
+            else:
+                all_kid_ids.append(k)
+
+        pending_excluded_kids = []
         if filter_turns:
             max_lmt = dt_utc
             active_kid_entries = []
             for k in all_kid_ids:
                 k_dt = parse_ts(meta[k]["lmt"])
-                k_utc = k_dt.astimezone(timezone.utc) if (k_dt and k_dt.year >= 2000) else dt_utc
+                k_utc = _to_utc(k_dt) if (k_dt and k_dt.year >= 2000) else dt_utc
                 if k_utc > max_lmt:
                     max_lmt = k_utc
                 if k_utc >= start_utc:
                     active_kid_entries.append((k, k_utc))
             if max_lmt < start_utc:
                 continue
+            # Non-local children are excluded from max_lmt and recorded only once their root is retained in results.
+            for k in nonlocal_kid_ids:
+                k_dt = parse_ts(meta[k]["lmt"])
+                k_utc = _to_utc(k_dt) if (k_dt and k_dt.year >= 2000) else dt_utc
+                if k_utc >= start_utc and _tx_starts_before(meta[k]["tx_path"], end_utc, k_utc):
+                    pending_excluded_kids.append(k)
             direct = analyze_tx(tx_path, start_utc=start_utc, end_utc=end_utc, fallback_dt_utc=dt_utc)
             kid_pairs = []
             for k, k_utc in active_kid_entries:
                 ks = analyze_tx(
-                    os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl"),
+                    meta[k]["tx_path"],
                     start_utc=start_utc,
                     end_utc=end_utc,
                     fallback_dt_utc=k_utc,
@@ -996,9 +1797,14 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
         else:
             if not (start_dt <= dt_local < end_dt):
                 continue
+            for k in nonlocal_kid_ids:
+                k_dt = parse_ts(meta[k]["lmt"])
+                k_utc = _to_utc(k_dt) if (k_dt and k_dt.year >= 2000) else dt_utc
+                if start_dt <= k_utc.astimezone(TZ) < end_dt:
+                    pending_excluded_kids.append(k)
             direct = analyze_tx(tx_path)
             kid_pairs = [
-                (k, analyze_tx(os.path.join(BRAIN_DIR, k, ".system_generated", "logs", "transcript.jsonl")))
+                (k, analyze_tx(meta[k]["tx_path"]))
                 for k in all_kid_ids
             ]
 
@@ -1011,6 +1817,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
 
         agg = {
             "id": cid, "title": re.sub(r"\s+", " ", (m["title"] or m["preview"] or "(untitled)")).strip(),
+            "surface": m["surface"],
             "dt_utc": dt_utc,
             "date": disp_dt_local.strftime("%Y-%m-%d"),
             "ws": sanitize_tsv(", ".join(dict.fromkeys(os.path.basename(u.rstrip("/")) for u in re.findall(r"file://([^,\"\]]+)", m["ws_raw"] or "")))) or "-",
@@ -1131,7 +1938,11 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
                 agg["ast_score"] = max(0, min(100, round(share_pts + read_pts + depth_pts + exec_pts + prop_pts)))
             else:
                 agg["ast_score"] = max(0, min(100, round((share_pts + read_pts + depth_pts + exec_pts) * (100.0 / 95.0))))
+        excluded_nonlocal_ids.update(pending_excluded_kids)
         results.append(agg)
+    if isinstance(stats_out, dict):
+        stats_out["excluded_nonlocal_ids"] = set(excluded_nonlocal_ids)
+        stats_out["excluded_nonlocal"] = len(excluded_nonlocal_ids)
     return results
 
 
@@ -1146,7 +1957,7 @@ def _raw_cost_rate(w, mk):
     return None
 
 
-def evaluate_change_lineage(now_local):
+def evaluate_change_lineage(now_local, data_dirs=None, exclude_nonlocal=True):
     """Evaluate every spec/env/hook change in spec_changes.jsonl using strict Before vs After sessions."""
     if not os.path.exists(LEDGER_PATH):
         return []
@@ -1165,7 +1976,10 @@ def evaluate_change_lineage(now_local):
         return []
 
     # Pull all sessions in the last 60 days once (session-level attribution for change lineage)
-    all_sessions = build_sessions(now_local - timedelta(days=60), now_local + timedelta(seconds=1), filter_turns=False)
+    all_sessions = build_sessions(
+        now_local - timedelta(days=60), now_local + timedelta(seconds=1),
+        filter_turns=False, data_dirs=data_dirs, exclude_nonlocal=exclude_nonlocal,
+    )
     now_utc = now_local.astimezone(timezone.utc)
     evals = []
 
@@ -1188,18 +2002,37 @@ def evaluate_change_lineage(now_local):
             ws_filter = ch.get("workspace_filter")
             if not isinstance(ws_filter, str):
                 ws_filter = None
+            raw_sf = ch.get("surface_filter")
+            surface_filter = None
+            if isinstance(raw_sf, str) and raw_sf.strip():
+                sf_val = raw_sf.strip()
+                if sf_val not in VALID_SURFACE_FILTERS:
+                    evals.append({
+                        "change_id": change_id,
+                        "date": str(ts_raw)[:10],
+                        "title": title,
+                        "pre_n": 0,
+                        "post_n": 0,
+                        "verdict": "INVALID_ENTRY",
+                        "details": f"invalid surface_filter {sanitize_tsv(sf_val)!r} (expected one of: {', '.join(sorted(VALID_SURFACE_FILTERS))})",
+                        "impact_est": "N/A",
+                    })
+                    continue
+                surface_filter = sf_val
 
             pre_s = [
                 s for s in all_sessions
                 if s["id"] not in exclude
                 and (ch_utc - timedelta(days=14)) <= s["dt_utc"] < ch_utc
                 and (not ws_filter or ws_filter in s["ws"])
+                and (not surface_filter or s.get("surface") == surface_filter)
             ]
             post_s = [
                 s for s in all_sessions
                 if s["id"] not in exclude
                 and ch_utc <= s["dt_utc"] <= now_utc
                 and (not ws_filter or ws_filter in s["ws"])
+                and (not surface_filter or s.get("surface") == surface_filter)
             ]
 
             pre_w = aggregate_window(pre_s)
@@ -1389,12 +2222,51 @@ def main():
     ap.add_argument("--snapshot-14d", action="store_true", help="Print JSON 14-day baseline metrics snapshot and exit")
     ap.add_argument("--ledger", default=None, help="Path to spec_changes.jsonl ledger (default: local sidecar ledger)")
     ap.add_argument("--tz", default=None, help="IANA timezone name (default: host local timezone)")
+    ap.add_argument("--scope", default=None, choices=VALID_SCOPES, help="Telemetry scope: laptop (default, local only) or global (merge peer snapshots)")
+    ap.add_argument("--surface", default=None, choices=VALID_SURFACES, help="Local surface filter: all (default), app, cli, or ide")
+    ap.add_argument("--snapshots-dir", default=None, help="Directory holding pseudonymous peer host snapshots")
+    ap.add_argument("--host-label", default=None, help="Explicit host label for this machine (overrides AGY_TELEMETRY_HOST and persisted pseudonymous ID)")
+    ap.add_argument("--export-snapshot", nargs="?", const=DEFAULT_EXPORT_SENTINEL, default=None, help="Export a pseudonymous local host snapshot JSON (optional .json path or directory)")
+    ap.add_argument("--snapshot-tolerance-hours", type=float, default=24.0, help="Max UTC window-boundary skew (hours) when merging peer snapshots (default: 24.0)")
+    ap.add_argument("--include-nonlocal", action="store_true", default=False, help="Include sessions tagged REMOTE/CLOUD/SSH or with remote workspace URIs")
     args = ap.parse_args()
+
+    scope = args.scope if args.scope is not None else (os.environ.get("AGY_TELEMETRY_SCOPE", "").strip() or "laptop")
+    if scope not in VALID_SCOPES:
+        ap.error(f"Invalid scope '{scope}' (expected one of: {', '.join(VALID_SCOPES)})")
+    surface = args.surface if args.surface is not None else (os.environ.get("AGY_TELEMETRY_SURFACE", "").strip() or "all")
+    if surface not in VALID_SURFACES:
+        ap.error(f"Invalid surface '{surface}' (expected one of: {', '.join(VALID_SURFACES)})")
+    if scope == "global" and surface != "all":
+        ap.error("--scope global requires --surface all.")
+    if args.export_snapshot is not None and surface != "all":
+        ap.error("--export-snapshot requires --surface all.")
+    if args.export_snapshot is not None and args.export_snapshot is not DEFAULT_EXPORT_SENTINEL:
+        expanded_export = os.path.expanduser(str(args.export_snapshot))
+        if (
+            os.path.exists(expanded_export)
+            and not os.path.isdir(expanded_export)
+            and not expanded_export.lower().endswith(".json")
+        ):
+            ap.error(
+                f"Export target '{expanded_export}' exists and is a file without a .json suffix; "
+                "pass a .json file path or a directory."
+            )
+    if (
+        not math.isfinite(args.snapshot_tolerance_hours)
+        or args.snapshot_tolerance_hours < 0
+        or args.snapshot_tolerance_hours > MAX_SNAPSHOT_TOLERANCE_HOURS
+    ):
+        ap.error(f"--snapshot-tolerance-hours must be a finite number between 0 and {int(MAX_SNAPSHOT_TOLERANCE_HOURS)}")
 
     if args.days < 1:
         ap.error("--days must be >= 1")
     if args.snapshot_14d and (args.since or args.until):
         ap.error("--snapshot-14d cannot be combined with --since or --until")
+    if args.snapshot_14d and scope == "global":
+        ap.error("--snapshot-14d cannot be combined with --scope global")
+    if args.snapshot_14d and args.export_snapshot is not None:
+        ap.error("--snapshot-14d cannot be combined with --export-snapshot")
     if args.tz:
         try:
             TZ = resolve_tz(args.tz, strict=True)
@@ -1410,17 +2282,49 @@ def main():
     else:
         MODEL_PRICING = load_pricing_table(strict=False, warn_stderr=True)
 
-    if not os.path.isfile(DB_PATH):
+    try:
+        host_id = default_host_id(args.host_label, require_persistent=(args.export_snapshot is not None))
+    except OSError as exc:
+        ap.error(
+            f"Cannot export snapshot without a persisted host ID ({exc}); "
+            "pass --host-label or AGY_TELEMETRY_HOST explicitly."
+        )
+    snapshots_dir = resolve_snapshots_dir(args.snapshots_dir)
+    explicit_data_dir = os.environ.get("AGY_DATA_DIR", "").strip() or None
+    try:
+        data_dirs = resolve_data_dirs(surface=surface, explicit_data_dir=explicit_data_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    if not data_dirs:
+        checked = [os.path.join(p, "conversation_summaries.db") for _, p in _candidate_surface_dirs(surface)]
         print(
-            f"Note: Antigravity database not found at {DB_PATH} (set AGY_DATA_DIR to ~/.gemini/antigravity or ~/.gemini/antigravity-cli).",
+            f"Note: No Antigravity database found (checked: {', '.join(checked)}; set --surface or AGY_DATA_DIR to override).",
+            file=sys.stderr,
+        )
+    elif explicit_data_dir and not any(os.path.isfile(os.path.join(p, "conversation_summaries.db")) for _, p in data_dirs):
+        checked = [os.path.join(p, "conversation_summaries.db") for _, p in data_dirs]
+        print(
+            f"Note: Antigravity database not found at {', '.join(checked)} (set --surface or AGY_DATA_DIR to override).",
             file=sys.stderr,
         )
 
+    exclude_nonlocal = not args.include_nonlocal
     now = datetime.now(TZ)
     if args.snapshot_14d:
-        s14 = build_sessions(now - timedelta(days=14), now + timedelta(seconds=1))
+        s14 = build_sessions(
+            now - timedelta(days=14), now + timedelta(seconds=1),
+            data_dirs=data_dirs, exclude_nonlocal=exclude_nonlocal,
+        )
         w14 = aggregate_window(s14)
-        print(json.dumps({"captured_at": now.astimezone(timezone.utc).isoformat(), "sessions_14d": w14["roots"], "metrics": w14["metrics"]}, indent=2))
+        print(json.dumps({
+            "captured_at": now.astimezone(timezone.utc).isoformat(),
+            "host_id": host_id,
+            "scope": "laptop",
+            "surfaces": [n for n, _ in data_dirs],
+            "sessions_14d": w14["roots"],
+            "metrics": w14["metrics"],
+        }, indent=2))
         return
 
     if args.until:
@@ -1460,12 +2364,59 @@ def main():
         win_this_str = f"{start_this.strftime('%Y-%m-%d')}..{base_end.strftime('%Y-%m-%d')}"
         win_prior_str = f"{start_prior.strftime('%Y-%m-%d')}..{(end_prior - timedelta(days=1)).strftime('%Y-%m-%d')}"
 
-    this_s = build_sessions(start_this, end_this)
-    prior_s = build_sessions(start_prior, end_prior)
-    tw = aggregate_window(this_s)
-    pw = aggregate_window(prior_s)
+    this_stats = {}
+    prior_stats = {}
+    this_s = build_sessions(
+        start_this, end_this, data_dirs=data_dirs, exclude_nonlocal=exclude_nonlocal, stats_out=this_stats,
+    )
+    prior_s = build_sessions(
+        start_prior, end_prior, data_dirs=data_dirs, exclude_nonlocal=exclude_nonlocal, stats_out=prior_stats,
+    )
+    local_tw = aggregate_window(this_s)
+    local_pw = aggregate_window(prior_s)
+    discovered_surfaces = sorted({n for n, _ in data_dirs})
+    excluded_nonlocal = len(
+        this_stats.get("excluded_nonlocal_ids", set()) | prior_stats.get("excluded_nonlocal_ids", set())
+    )
+
+    if args.export_snapshot is not None:
+        snap = build_host_snapshot(
+            host_id, discovered_surfaces, local_tw, local_pw,
+            start_this, end_this, start_prior, end_prior,
+            generated_at=now.astimezone(timezone.utc),
+            surface_filter=surface,
+        )
+        written_path = write_host_snapshot(snap, args.export_snapshot, snapshots_dir)
+        print(f"Exported pseudonymous host snapshot to {written_path}", file=sys.stderr)
+
+    merged_peers = []
+    peer_rows = []
+    if scope == "global":
+        if not os.path.isdir(snapshots_dir):
+            print(
+                f"Note: Snapshots directory not found at {snapshots_dir}; showing local host only.",
+                file=sys.stderr,
+            )
+        merged_peers, peer_rows = load_peer_snapshots(
+            snapshots_dir, host_id, start_this, end_this, start_prior, end_prior,
+            tolerance_hours=args.snapshot_tolerance_hours,
+            now_utc=now.astimezone(timezone.utc),
+        )
+        tw = merge_windows(local_tw, [p["this_week"] for p in merged_peers])
+        pw = merge_windows(local_pw, [p["prior_week"] for p in merged_peers])
+    else:
+        tw, pw = local_tw, local_pw
+
+    skipped_count = sum(
+        1 for pr in peer_rows
+        if pr["status"].startswith("skipped:") and pr["status"] != "skipped:local_host"
+    )
 
     print(f"WINDOW\tthis_week={win_this_str}\tprior_week={win_prior_str}")
+    print(
+        f"SCOPE\tmode={scope}\thost={host_id}\tsurfaces={','.join(discovered_surfaces) or 'none'}"
+        f"\tpeer_hosts={len(merged_peers)}\tskipped_peers={skipped_count}\texcluded_nonlocal={excluded_nonlocal}"
+    )
     print("\n=== SUMMARY_METRICS ===")
     print("metric\tthis_week\tprior_week\tdelta")
     def row(name, a, b, fmt="int"):
@@ -1588,12 +2539,44 @@ def main():
 
     print("\n=== FIX_LINEAGE_EVALUATION ===")
     print("change_id\tdate\ttitle\tpre_n\tpost_n\tverdict\timpact_est\tmetrics_before_vs_after")
-    evals = evaluate_change_lineage(now)
+    evals = evaluate_change_lineage(now, data_dirs=data_dirs, exclude_nonlocal=exclude_nonlocal)
     if not evals:
         print("(no active changes in spec_changes.jsonl)")
     else:
         for ev in evals:
             print(f"{ev['change_id']}\t{ev['date']}\t{ev['title']}\t{ev['pre_n']}\t{ev['post_n']}\t{ev['verdict']}\t{ev['impact_est']}\t{ev['details']}")
+
+    print("\n=== BY_SURFACE_THIS_WEEK ===")
+    print("surface\tsessions\tchildren\tturns\ttokens_in\ttokens_out\test_cost_usd")
+    for surf, bs in sorted(tw["by_surface"].items(), key=lambda kv: (-kv[1]["cost_usd"], -kv[1]["in"], kv[0])):
+        print(
+            f"{sanitize_tsv(surf)}\t{bs['sessions']}\t{bs['children']}\t{bs['turns']:,}\t"
+            f"{bs['in']:,}\t{bs['out']:,}\t{fmt_usd(bs['cost_usd'])}"
+        )
+
+    if scope == "global":
+        print("\n=== BY_HOST_THIS_WEEK ===")
+        print("host\tstatus\tsurfaces\tsessions\tturns\test_cost_usd\tcost_per_priced_turn\thelium_turn_pct\tsnapshot_at")
+        local_tm = local_tw["metrics"]
+        local_row = {
+            "host": host_id,
+            "status": "local",
+            "surfaces": ",".join(discovered_surfaces) or "none",
+            "sessions": local_tw["roots"],
+            "turns": local_tw["turns"],
+            "cost_usd": local_tw["cost_usd"],
+            "cost_per_priced_turn": local_tm["cost_per_priced_turn"],
+            "helium_turn_pct": local_tm["helium_turn_pct"],
+            "snapshot_at": now.astimezone(timezone.utc).isoformat(),
+        }
+        for hr in [local_row] + peer_rows:
+            cpt_s = f"${hr['cost_per_priced_turn']:.4f}" if hr["cost_per_priced_turn"] is not None else "N/A"
+            hel_s = f"{hr['helium_turn_pct']:.1f}%" if hr["helium_turn_pct"] is not None else "N/A"
+            print(
+                f"{sanitize_tsv(hr['host'])}\t{hr['status']}\t{hr['surfaces']}\t"
+                f"{hr['sessions']}\t{hr['turns']:,}\t{fmt_usd(hr['cost_usd'])}\t"
+                f"{cpt_s}\t{hel_s}\t{hr['snapshot_at']}"
+            )
 
     print("\n=== BY_WORKSPACE_THIS_WEEK ===")
     print("workspace\tsessions\tast_used\tavg_ast\ttokens_in\ttokens_out\treread_pct\tcmd_err_pct\tfresh_in\tcache_in\test_cost_usd")

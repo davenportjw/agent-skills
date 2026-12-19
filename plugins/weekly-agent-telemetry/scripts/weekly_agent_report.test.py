@@ -1,15 +1,21 @@
+import copy
 import importlib.util
 import json
 import os
+import re
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 
 SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weekly_agent_report.py")
+INSTALL_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "install-sidecar.sh")
 
 
 def load_module(data_dir, ledger_path, home_dir=None):
@@ -41,14 +47,22 @@ class WeeklyAgentReportTests(unittest.TestCase):
     def setUp(self):
         self._orig_env = {
             k: os.environ.get(k)
-            for k in ("HOME", "AGY_DATA_DIR", "AGY_TELEMETRY_LEDGER", "AGY_TELEMETRY_TZ", "AGY_TELEMETRY_PRICING")
+            for k in (
+                "HOME", "AGY_DATA_DIR", "AGY_TELEMETRY_LEDGER", "AGY_TELEMETRY_TZ",
+                "AGY_TELEMETRY_PRICING", "AGY_TELEMETRY_SCOPE", "AGY_TELEMETRY_SURFACE",
+                "AGY_TELEMETRY_HOST", "AGY_TELEMETRY_SNAPSHOTS_DIR",
+            )
         }
         self.tmp = tempfile.TemporaryDirectory()
         self.data_dir = self.tmp.name
         self.home_dir = os.path.join(self.tmp.name, "fake_home")
         os.makedirs(self.home_dir, exist_ok=True)
         os.environ["HOME"] = self.home_dir
-        os.environ.pop("AGY_TELEMETRY_PRICING", None)
+        for k in (
+            "AGY_TELEMETRY_PRICING", "AGY_TELEMETRY_SCOPE", "AGY_TELEMETRY_SURFACE",
+            "AGY_TELEMETRY_HOST", "AGY_TELEMETRY_SNAPSHOTS_DIR",
+        ):
+            os.environ.pop(k, None)
         self.ledger_path = os.path.join(self.data_dir, "spec_changes.jsonl")
         self.db_path = os.path.join(self.data_dir, "conversation_summaries.db")
         self.conn = sqlite3.connect(self.db_path)
@@ -1214,6 +1228,823 @@ class WeeklyAgentReportTests(unittest.TestCase):
         self.assertEqual(neg_res["edits"], 3)
         self.assertEqual(neg_res["edit_fails"], 2)
         self.assertEqual(neg_res["code_edits"], 3)
+
+    def _clean_cli_env(self, home_dir=None, data_dir=None, ledger_path=None):
+        env = os.environ.copy()
+        for k in (
+            "AGY_DATA_DIR", "AGY_TELEMETRY_PRICING", "AGY_TELEMETRY_SCOPE",
+            "AGY_TELEMETRY_SURFACE", "AGY_TELEMETRY_HOST", "AGY_TELEMETRY_SNAPSHOTS_DIR",
+        ):
+            env.pop(k, None)
+        env["HOME"] = home_dir or self.home_dir
+        if data_dir is not None:
+            env["AGY_DATA_DIR"] = data_dir
+        env["AGY_TELEMETRY_LEDGER"] = ledger_path or self.ledger_path
+        env["AGY_TELEMETRY_TZ"] = "UTC"
+        return env
+
+    def _init_surface_db(self, surface_dir, with_source=False):
+        os.makedirs(surface_dir, exist_ok=True)
+        conn = sqlite3.connect(os.path.join(surface_dir, "conversation_summaries.db"))
+        cols = (
+            "conversation_id TEXT, title TEXT, preview TEXT, "
+            "last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT"
+        )
+        if with_source:
+            cols += ", source TEXT DEFAULT ''"
+        conn.execute(f"CREATE TABLE conversation_summaries ({cols})")
+        conn.commit()
+        return conn
+
+    def test_multi_surface_dedup_cross_surface_parent_and_surface_cli(self):
+        fake_home = os.path.join(self.tmp.name, "multi_home")
+        app_dir = os.path.join(fake_home, ".gemini", "antigravity")
+        cli_dir = os.path.join(fake_home, ".gemini", "antigravity-cli")
+        ide_dir = os.path.join(fake_home, ".gemini", "antigravity-ide")
+        app_conn = self._init_surface_db(app_dir)
+        cli_conn = self._init_surface_db(cli_dir)
+        ide_conn = self._init_surface_db(ide_dir)
+        t0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        try:
+            # shared-cid: app lists metadata only (no transcript), cli owns transcript -> counted once under cli
+            app_conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                ("shared-cid", "CLI task", "CLI task", t0.isoformat().replace("+00:00", "Z"), '["file:///tmp/repo"]', None),
+            )
+            write_session(
+                cli_dir, cli_conn, "shared-cid", t0, "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": t0.isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-4-neon-high", "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            # newer-cid: both have transcripts; cli strictly newer -> cli wins
+            write_session(
+                app_dir, app_conn, "newer-cid", t0, "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": t0.isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-4-neon-high", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            write_session(
+                cli_dir, cli_conn, "newer-cid", t0 + timedelta(minutes=5), "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": (t0 + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-4-neon-high", "input_tokens": 500_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            # tie-cid: both have transcripts with identical lmt -> canonical app > cli order wins
+            write_session(
+                app_dir, app_conn, "tie-cid", t0, "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": t0.isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-helium-medium", "input_tokens": 200_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            write_session(
+                cli_dir, cli_conn, "tie-cid", t0, "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": t0.isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-helium-medium", "input_tokens": 900_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            # Cross-surface parent (app) + child (cli) -> linked
+            write_session(
+                app_dir, app_conn, "x-root", t0, "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": t0.isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-4-neon-high", "input_tokens": 300_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            write_session(
+                cli_dir, cli_conn, "x-child", t0 + timedelta(minutes=1), "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": (t0 + timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-helium-medium", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0}],
+                parent="x-root",
+            )
+            # IDE surface session + path-traversal cid (must be ignored)
+            write_session(
+                ide_dir, ide_conn, "ide-cid", t0, "repo",
+                [{"type": "PLANNER_RESPONSE", "created_at": t0.isoformat().replace("+00:00", "Z"),
+                  "model": "gemini-helium-medium", "input_tokens": 50_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+            ide_conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                ("../escape", "bad", "bad", t0.isoformat().replace("+00:00", "Z"), '["file:///tmp/repo"]', None),
+            )
+            app_conn.commit()
+            cli_conn.commit()
+            ide_conn.commit()
+        finally:
+            app_conn.close()
+            cli_conn.close()
+            ide_conn.close()
+
+        mod = load_module(app_dir, self.ledger_path, home_dir=fake_home)
+        discovered = mod.resolve_data_dirs(surface="all")
+        self.assertEqual([n for n, _ in discovered], ["app", "cli", "ide"])
+        self.assertEqual([n for n, _ in mod.resolve_data_dirs(surface="ide")], ["ide"])
+        sessions = {s["id"]: s for s in mod.build_sessions(t0 - timedelta(hours=1), t0 + timedelta(hours=1), data_dirs=discovered)}
+        self.assertEqual(set(sessions.keys()), {"shared-cid", "newer-cid", "tie-cid", "x-root", "ide-cid"})
+        self.assertEqual(sessions["ide-cid"]["surface"], "ide")
+        self.assertEqual(sessions["shared-cid"]["surface"], "cli")
+        self.assertEqual(sessions["newer-cid"]["surface"], "cli")
+        self.assertEqual(sessions["newer-cid"]["fresh"], 500_000)
+        self.assertEqual(sessions["tie-cid"]["surface"], "app")
+        self.assertEqual(sessions["tie-cid"]["fresh"], 200_000)
+        self.assertEqual(sessions["x-root"]["surface"], "app")
+        self.assertEqual(sessions["x-root"]["children"], 1)
+        self.assertEqual(sessions["x-root"]["fresh"], 400_000)
+
+        # CLI without AGY_DATA_DIR discovers all 3 surfaces and prints BY_SURFACE_THIS_WEEK
+        env = self._clean_cli_env(home_dir=fake_home)
+        proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--since", "2026-12-09", "--until", "2026-12-12", "--tz", "UTC"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("SCOPE\tmode=laptop\t", proc.stdout)
+        self.assertIn("\tsurfaces=app,cli,ide\t", proc.stdout)
+        self.assertIn("=== BY_SURFACE_THIS_WEEK ===", proc.stdout)
+        self.assertIn("\ncli\t2\t0\t2\t", proc.stdout)
+        self.assertIn("\napp\t2\t1\t3\t", proc.stdout)
+        self.assertIn("\nide\t1\t0\t1\t", proc.stdout)
+
+        # --surface cli filters to cli only
+        cli_only = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--since", "2026-12-09", "--until", "2026-12-12", "--tz", "UTC", "--surface", "cli"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("\tsurfaces=cli\t", cli_only.stdout)
+
+        # AGY_DATA_DIR + --surface cli exits non-zero
+        bad_env = self._clean_cli_env(home_dir=fake_home, data_dir=app_dir)
+        bad = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--surface", "cli", "--tz", "UTC"],
+            env=bad_env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_local_only_session_filtering(self):
+        self.conn.execute("ALTER TABLE conversation_summaries ADD COLUMN source TEXT DEFAULT ''")
+        t0 = datetime(2026, 12, 11, 10, 0, 0, tzinfo=timezone.utc)
+        t_old = datetime(2026, 11, 1, 10, 0, 0, tzinfo=timezone.utc)
+        t_future = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+
+        def add(cid, ws_raw, source="", parent=None, write_tx=True, dt=t0):
+            ts = dt.isoformat().replace("+00:00", "Z")
+            self.conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, cid, cid, ts, ws_raw, parent, source),
+            )
+            if write_tx:
+                tx_dir = os.path.join(self.data_dir, "brain", cid, ".system_generated", "logs")
+                os.makedirs(tx_dir, exist_ok=True)
+                with open(os.path.join(tx_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        "type": "PLANNER_RESPONSE", "created_at": ts,
+                        "model": "gemini-4-neon-high", "input_tokens": 1000, "output_tokens": 100,
+                    }) + "\n")
+
+        # Excluded roots in window with transcript -> counted
+        add("rem-src", '["file:///tmp/ok"]', source="CORTEX_TRAJECTORY_SOURCE_REMOTE")
+        add("rem-ssh-ws", '["ssh://devbox.example/srv/app"]')
+        add("rem-file-host", '["file://remotehost/share/repo"]')
+        # Excluded roots NOT counted (missing transcript or outside window)
+        add("rem-no-tx", "[]", source="CLOUD_WORKER", write_tx=False)
+        add("rem-old", '["file:///tmp/ok"]', source="CORTEX_TRAJECTORY_SOURCE_REMOTE", dt=t_old)
+        add("rem-future", '["file:///tmp/ok"]', source="CORTEX_TRAJECTORY_SOURCE_REMOTE", dt=t_future)
+        # Kept roots (including wsl.localhost, mixed file+ssh, malformed URI)
+        add("loc-empty", "[]")
+        add("loc-file", '["file:///tmp/local-proj"]')
+        add("loc-localhost", '["file://localhost/tmp/lh-proj"]')
+        add("loc-wsl", '["file://wsl.localhost/Ubuntu/repo"]')
+        add("loc-mixed", '["file:///tmp/local-proj", "ssh://devbox.example/srv/app"]')
+        add("loc-malformed", '["file://[foo/bar"]')
+        # Excluded non-local child in window with transcript -> counted
+        add("rem-child", '["file:///tmp/local-proj"]', source="SSH_SUBAGENT", parent="loc-empty")
+        # Root with 0 in-window turns (only pre-window turn) + non-local child -> dropped, must NOT inflate excluded_nonlocal
+        self.conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("loc-zero-inwin", "zero", "zero", t0.isoformat().replace("+00:00", "Z"), '["file:///tmp/local-proj"]', None, ""),
+        )
+        z_dir = os.path.join(self.data_dir, "brain", "loc-zero-inwin", ".system_generated", "logs")
+        os.makedirs(z_dir, exist_ok=True)
+        with open(os.path.join(z_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": (t0 - timedelta(days=5)).isoformat().replace("+00:00", "Z"),
+                "model": "gemini-4-neon-high", "input_tokens": 1000, "output_tokens": 100,
+            }) + "\n")
+        add("rem-child-zero", '["file:///tmp/local-proj"]', source="SSH_SUBAGENT", parent="loc-zero-inwin")
+        self.conn.commit()
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        self.assertFalse(mod._is_nonlocal_session({"ws_raw": '["file://wsl.localhost/Ubuntu/repo"]'}))
+        self.assertFalse(mod._is_nonlocal_session({"ws_raw": '["file:///tmp/a", "ssh://box/b"]'}))
+        self.assertFalse(mod._is_nonlocal_session({"ws_raw": '["file://[foo/bar"]'}))
+        stats = {}
+        sessions = {s["id"]: s for s in mod.build_sessions(t0 - timedelta(hours=1), t0 + timedelta(hours=1), stats_out=stats)}
+        self.assertEqual(
+            set(sessions.keys()),
+            {"loc-empty", "loc-file", "loc-localhost", "loc-wsl", "loc-mixed", "loc-malformed"},
+        )
+        self.assertEqual(sessions["loc-empty"]["children"], 0)
+        self.assertEqual(stats["excluded_nonlocal"], 4)
+        self.assertEqual(stats["excluded_nonlocal_ids"], {"rem-src", "rem-ssh-ws", "rem-file-host", "rem-child"})
+
+        env = self._clean_cli_env(data_dir=self.data_dir)
+        proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--since", "2026-12-10", "--until", "2026-12-12", "--tz", "UTC"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("excluded_nonlocal=4", proc.stdout)
+
+        # --include-nonlocal includes the 3 in-window nonlocal roots and 1 nonlocal child (plus loc-zero-inwin via its child)
+        inc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--since", "2026-12-10", "--until", "2026-12-12", "--tz", "UTC", "--include-nonlocal"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("excluded_nonlocal=0", inc.stdout)
+        self.assertIn("top_level_sessions\t10\t0\t+10", inc.stdout)
+        self.assertIn("subagent_swarm_children\t2\t0\t+2", inc.stdout)
+
+    def test_snapshot_export_privacy_and_laptop_scope_ignores_peers(self):
+        t0 = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        ts = t0.isoformat().replace("+00:00", "Z")
+        secret_cid = "cid-secret-9f8e7d6c"
+        secret_title = "TopSecret Roadmap Alpha"
+        secret_ws = "private-client-vault"
+        secret_file = "secret_key_handler.py"
+        write_session(
+            self.data_dir, self.conn, secret_cid, t0, secret_ws,
+            [
+                {
+                    "type": "PLANNER_RESPONSE", "created_at": ts, "model": "gemini-4-neon-high",
+                    "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": f"/tmp/{secret_ws}/src/{secret_file}"}}],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+            ],
+            title=secret_title,
+        )
+        self.conn.commit()
+
+        snaps_dir = os.path.join(self.tmp.name, "snapshots")
+        os.makedirs(snaps_dir, exist_ok=True)
+        # Seed a valid peer snapshot matching the exact same window
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        s_this = datetime(2026, 12, 11, 0, 0, 0, tzinfo=timezone.utc)
+        e_this = datetime(2026, 12, 14, 0, 0, 0, tzinfo=timezone.utc)
+        s_prior = datetime(2026, 12, 8, 0, 0, 0, tzinfo=timezone.utc)
+        e_prior = s_this
+        local_w = mod.aggregate_window(mod.build_sessions(s_this, e_this))
+        empty_w = mod.aggregate_window([])
+        peer_snap = mod.build_host_snapshot("peer-box", ["app"], local_w, empty_w, s_this, e_this, s_prior, e_prior, generated_at=t0)
+        mod.write_host_snapshot(peer_snap, os.path.join(snaps_dir, "peer-box.json"), snaps_dir)
+
+        env = self._clean_cli_env(data_dir=self.data_dir)
+        proc = subprocess.run(
+            [
+                sys.executable, SCRIPT_PATH,
+                "--since", "2026-12-11", "--until", "2026-12-13", "--tz", "UTC",
+                "--snapshots-dir", snaps_dir, "--export-snapshot",
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        # Laptop scope ignores peer snapshots and omits BY_HOST_THIS_WEEK
+        self.assertIn("peer_hosts=0\tskipped_peers=0", proc.stdout)
+        self.assertIn("top_level_sessions\t1\t0\t+1", proc.stdout)
+        self.assertNotIn("=== BY_HOST_THIS_WEEK ===", proc.stdout)
+        m = re.search(r"host=(host-[0-9a-f]{16})\t", proc.stdout)
+        self.assertIsNotNone(m, proc.stdout)
+        default_hid = m.group(1)
+
+        # Persisted host_id file is 0600 and reused stably on repeated calls
+        hid_path = os.path.join(self.home_dir, ".gemini", "config", "sidecars", "weekly-agent-telemetry", "host_id")
+        self.assertTrue(os.path.isfile(hid_path))
+        self.assertEqual(stat.S_IMODE(os.stat(hid_path).st_mode), 0o600)
+        with open(hid_path, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), default_hid)
+        self.assertEqual(mod.default_host_id(), default_hid)
+
+        exported_path = os.path.join(snaps_dir, f"{default_hid}.json")
+        self.assertTrue(os.path.isfile(exported_path))
+        self.assertEqual(stat.S_IMODE(os.stat(exported_path).st_mode), 0o600)
+        with open(exported_path, encoding="utf-8") as f:
+            raw_text = f.read()
+        for forbidden in (secret_cid, secret_title, secret_ws, secret_file):
+            self.assertNotIn(forbidden, raw_text)
+        raw_hostname = socket.gethostname().strip()
+        if len(raw_hostname) >= 6 and raw_hostname != default_hid:
+            self.assertNotIn(raw_hostname, raw_text)
+        parsed = json.loads(raw_text)
+        self.assertEqual(parsed["schema_version"], 1)
+        self.assertEqual(parsed["host_id"], default_hid)
+        self.assertEqual(parsed["surface_filter"], "all")
+        self.assertNotIn("by_ws", parsed["this_week"])
+        self.assertNotIn("hot_files", parsed["this_week"])
+
+        # Trailing-slash target creates a new 0700 directory and writes <host_id>.json inside it
+        new_dir = os.path.join(self.tmp.name, "fresh_export_dir")
+        subprocess.run(
+            [
+                sys.executable, SCRIPT_PATH,
+                "--since", "2026-12-11", "--until", "2026-12-13", "--tz", "UTC",
+                "--export-snapshot", new_dir + os.sep,
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(stat.S_IMODE(os.stat(new_dir).st_mode), 0o700)
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, f"{default_hid}.json")))
+
+        # Existing non-.json file as --export-snapshot target exits cleanly via argparse error (no traceback)
+        plain_file = os.path.join(self.tmp.name, "existing_plain_file")
+        with open(plain_file, "w", encoding="utf-8") as f:
+            f.write("keep me")
+        bad_exp = subprocess.run(
+            [
+                sys.executable, SCRIPT_PATH,
+                "--since", "2026-12-11", "--until", "2026-12-13", "--tz", "UTC",
+                "--export-snapshot", plain_file,
+            ],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_exp.returncode, 0)
+        self.assertNotIn("Traceback", bad_exp.stderr)
+        self.assertIn("without a .json suffix", bad_exp.stderr)
+
+    def test_global_merge_weighted_rates_ast_avg_and_peer_guards(self):
+        s_this = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
+        e_this = datetime(2026, 12, 14, 0, 0, 0, tzinfo=timezone.utc)
+        s_prior = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+        e_prior = s_this
+        t0 = datetime(2026, 12, 12, 10, 0, 0, tzinfo=timezone.utc)
+        ts = t0.isoformat().replace("+00:00", "Z")
+
+        # Local host: 1 coding session, 1 frontier turn ($3.00), strong AST score (S_local)
+        write_session(
+            self.data_dir, self.conn, "loc-1", t0, "local-ws",
+            [
+                {
+                    "type": "PLANNER_RESPONSE", "created_at": ts, "model": "gemini-4-neon-high",
+                    "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline src/a.ts --workspace /tmp/local-ws"}},
+                        {"name": "run_command", "args": {"CommandLine": "node ~/.gemini/config/plugins/ast-graph/dist/cli.js symbol Foo --workspace /tmp/local-ws"}},
+                        {"name": "run_command", "args": {"CommandLine": "node ~/.gemini/config/plugins/ast-graph/dist/cli.js refs Foo --workspace /tmp/local-ws"}},
+                    ],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+            ],
+        )
+        self.conn.commit()
+
+        # Peer host: 3 coding sessions, 3 helium turns ($4.50 total), lower AST score (S_peer)
+        peer_dir = os.path.join(self.tmp.name, "peer_data")
+        peer_conn = self._init_surface_db(peer_dir)
+        try:
+            for i in range(3):
+                write_session(
+                    peer_dir, peer_conn, f"peer-s-{i}", t0 + timedelta(minutes=i), "peer-only-ws",
+                    [
+                        {
+                            "type": "PLANNER_RESPONSE", "created_at": ts, "model": "gemini-helium-medium",
+                            "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0,
+                            "tool_calls": [
+                                {"name": "run_command", "args": {"CommandLine": "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline src/b.ts --workspace /tmp/peer-only-ws"}},
+                                {"name": "grep_search", "args": {}},
+                                {"name": "grep_search", "args": {}},
+                                {"name": "grep_search", "args": {}},
+                            ],
+                        },
+                        {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                        {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                        {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                        {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                    ],
+                )
+            peer_conn.commit()
+        finally:
+            peer_conn.close()
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        local_w = mod.aggregate_window(mod.build_sessions(s_this, e_this))
+        peer_w = mod.aggregate_window(mod.build_sessions(s_this, e_this, data_dirs=[("cli", peer_dir)]))
+        empty_w = mod.aggregate_window([])
+        s_local = local_w["ast_score_sum"] / local_w["ast_score_count"]
+        s_peer = peer_w["ast_score_sum"] / peer_w["ast_score_count"]
+        self.assertNotEqual(round(s_local, 1), round(s_peer, 1))
+        expected_ast_avg = (s_local + 3 * s_peer) / 4.0
+
+        snaps_dir = os.path.join(self.tmp.name, "global_snaps")
+        os.makedirs(snaps_dir, exist_ok=True)
+        # 1. Self-host snapshot -> skipped:local_host (not counted in skipped_peers, not double-counted)
+        self_snap = mod.build_host_snapshot("host-local", ["local"], local_w, empty_w, s_this, e_this, s_prior, e_prior, generated_at=t0)
+        mod.write_host_snapshot(self_snap, os.path.join(snaps_dir, "host-local.json"), snaps_dir)
+        # 2. Duplicate peer-a: older (wrong counts) vs newer (real peer_w)
+        old_snap = mod.build_host_snapshot("peer-a", ["cli"], empty_w, empty_w, s_this, e_this, s_prior, e_prior, generated_at=t0 - timedelta(hours=2))
+        mod.write_host_snapshot(old_snap, os.path.join(snaps_dir, "peer-a-old.json"), snaps_dir)
+        new_snap = mod.build_host_snapshot("peer-a", ["cli"], peer_w, empty_w, s_this, e_this, s_prior, e_prior, generated_at=t0)
+        new_path = mod.write_host_snapshot(new_snap, os.path.join(snaps_dir, "peer-a-new.json"), snaps_dir)
+        # 3. Window mismatch (shifted 48h > 24h)
+        skew_snap = mod.build_host_snapshot(
+            "peer-skew", ["app"], peer_w, empty_w,
+            s_this - timedelta(hours=48), e_this - timedelta(hours=48),
+            s_prior - timedelta(hours=48), e_prior - timedelta(hours=48),
+            generated_at=t0,
+        )
+        mod.write_host_snapshot(skew_snap, os.path.join(snaps_dir, "peer-skew.json"), snaps_dir)
+        # 4. Invalid JSON
+        with open(os.path.join(snaps_dir, "broken.json"), "w", encoding="utf-8") as f:
+            f.write("{not valid")
+        # 5. Invalid schema
+        with open(os.path.join(snaps_dir, "bad-schema.json"), "w", encoding="utf-8") as f:
+            json.dump({"schema_version": 2, "host_id": "x"}, f)
+        # 6. Symlink
+        os.symlink(new_path, os.path.join(snaps_dir, "link.json"))
+
+        # Direct merge_windows check for exact weighted AST average, rates, and non-mutation of local_w
+        local_models_before = copy.deepcopy(local_w["by_model"])
+        local_surfaces_before = copy.deepcopy(local_w["by_surface"])
+        local_cost_before = local_w["cost_usd"]
+        merged = mod.merge_windows(local_w, [new_snap["this_week"]])
+        self.assertEqual(local_w["by_model"], local_models_before)
+        self.assertEqual(local_w["by_surface"], local_surfaces_before)
+        self.assertEqual(local_w["cost_usd"], local_cost_before)
+        self.assertEqual(merged["metrics"]["helium_turn_pct"], 75.0)
+        self.assertEqual(merged["metrics"]["cost_per_priced_turn"], 1.875)
+        self.assertEqual(merged["metrics"]["ast_graph_avg_score"], round(expected_ast_avg, 2))
+        self.assertNotIn("peer-only-ws", merged["by_ws"])
+
+        # CLI global run + --export-snapshot writes strictly LOCAL counts
+        export_out = os.path.join(self.tmp.name, "exported_local.json")
+        env = self._clean_cli_env(data_dir=self.data_dir)
+        proc = subprocess.run(
+            [
+                sys.executable, SCRIPT_PATH,
+                "--scope", "global", "--host-label", "host-local",
+                "--since", "2026-12-10", "--until", "2026-12-13", "--tz", "UTC",
+                "--snapshots-dir", snaps_dir, "--export-snapshot", export_out,
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = proc.stdout
+        self.assertIn("SCOPE\tmode=global\thost=host-local\t", out)
+        self.assertIn("\tpeer_hosts=1\tskipped_peers=5\texcluded_nonlocal=0", out)
+        self.assertIn("top_level_sessions\t4\t0\t+4", out)
+        self.assertIn("est_cost_usd\t$7.50\t$0.00\t+$7.50", out)
+        self.assertIn("cost_per_priced_turn\t$1.8750\tN/A\t—", out)
+        self.assertIn("helium_turn_pct\t75.0%\tN/A\t—", out)
+        self.assertIn(f"ast_graph_avg_score\t{expected_ast_avg:.1f}%\t", out)
+        self.assertIn("=== BY_HOST_THIS_WEEK ===", out)
+        for marker in (
+            "host-local\tlocal\t",
+            "host-local\tskipped:local_host\t",
+            "peer-a\tmerged\tcli\t3\t3\t$4.50\t$1.5000\t100.0%\t",
+            "peer-a\tskipped:duplicate_host\t",
+            "peer-skew\tskipped:window_mismatch\t",
+            "broken.json\tskipped:invalid_json\t",
+            "bad-schema.json\tskipped:invalid_schema\t",
+            "link.json\tskipped:symlink\t",
+        ):
+            self.assertIn(marker, out)
+        self.assertNotIn("peer-only-ws", out)
+
+        with open(export_out, encoding="utf-8") as f:
+            exported = json.load(f)
+        self.assertEqual(exported["this_week"]["counts"]["roots"], 1)
+        self.assertEqual(exported["this_week"]["counts"]["turns"], 1)
+        self.assertAlmostEqual(exported["this_week"]["counts"]["cost_usd"], 3.0, places=4)
+
+        # --snapshot-14d combined with --scope global or --export-snapshot exits non-zero
+        bad_g = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--snapshot-14d", "--scope", "global", "--tz", "UTC"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_g.returncode, 0)
+        bad_e = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--snapshot-14d", "--export-snapshot", "--tz", "UTC"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_e.returncode, 0)
+
+        # --scope global / --export-snapshot require --surface all; huge tolerance rejected
+        no_data_env = self._clean_cli_env()
+        for bad_args in (
+            ["--scope", "global", "--surface", "cli", "--tz", "UTC"],
+            ["--export-snapshot", "--surface", "cli", "--tz", "UTC"],
+            ["--scope", "global", "--snapshot-tolerance-hours", "1e9", "--tz", "UTC"],
+        ):
+            r_bad = subprocess.run([sys.executable, SCRIPT_PATH] + bad_args, env=no_data_env, capture_output=True, text=True)
+            self.assertNotEqual(r_bad.returncode, 0, bad_args)
+
+        # Missing --snapshots-dir in global scope prints stderr note and shows local host only
+        missing_snaps = os.path.join(self.tmp.name, "does_not_exist_snaps")
+        miss_proc = subprocess.run(
+            [
+                sys.executable, SCRIPT_PATH,
+                "--scope", "global", "--host-label", "host-local",
+                "--since", "2026-12-10", "--until", "2026-12-13", "--tz", "UTC",
+                "--snapshots-dir", missing_snaps,
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("Snapshots directory not found", miss_proc.stderr)
+        self.assertIn("top_level_sessions\t1\t0\t+1", miss_proc.stdout)
+
+        # --snapshot-14d in laptop scope includes host_id, scope, surfaces
+        ok_14 = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--snapshot-14d", "--host-label", "host-local", "--tz", "UTC"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        s14 = json.loads(ok_14.stdout)
+        self.assertEqual(s14["host_id"], "host-local")
+        self.assertEqual(s14["scope"], "laptop")
+        self.assertIsInstance(s14["surfaces"], list)
+        self.assertIn("metrics", s14)
+
+    def test_snapshot_validation_edge_cases_and_tolerance_boundaries(self):
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        now_utc = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        s_this = datetime(2026, 12, 7, 0, 0, 0, tzinfo=timezone.utc)
+        e_this = datetime(2026, 12, 14, 0, 0, 0, tzinfo=timezone.utc)
+        s_prior = datetime(2026, 11, 30, 0, 0, 0, tzinfo=timezone.utc)
+        e_prior = s_this
+        empty_w = mod.aggregate_window([])
+
+        def base_snap(hid, gen=now_utc, shift=timedelta(0), sf="all"):
+            return mod.build_host_snapshot(
+                hid, ["app"], empty_w, empty_w,
+                s_this + shift, e_this + shift, s_prior + shift, e_prior + shift,
+                generated_at=gen, surface_filter=sf,
+            )
+
+        snaps_dir = os.path.join(self.tmp.name, "val_snaps")
+        os.makedirs(snaps_dir, exist_ok=True)
+
+        def write_raw(fname, text):
+            with open(os.path.join(snaps_dir, fname), "w", encoding="utf-8") as f:
+                f.write(text)
+
+        def write_obj(fname, obj):
+            write_raw(fname, json.dumps(obj))
+
+        # Invalid schema cases (NaN, Infinity, bool, negative, fractional, >1e12, start>=end, bad surface_filter)
+        write_raw("nan.json", json.dumps(base_snap("h-nan")).replace('"cost_usd": 0.0', '"cost_usd": NaN', 1))
+        write_raw("inf.json", json.dumps(base_snap("h-inf")).replace('"cost_usd": 0.0', '"cost_usd": Infinity', 1))
+        s = base_snap("h-bool-int"); s["this_week"]["counts"]["roots"] = True; write_obj("bool-int.json", s)
+        s = base_snap("h-bool-flt"); s["this_week"]["counts"]["cost_usd"] = True; write_obj("bool-flt.json", s)
+        s = base_snap("h-neg"); s["this_week"]["counts"]["turns"] = -1; write_obj("neg.json", s)
+        s = base_snap("h-frac-m")
+        s["this_week"]["by_model"]["gemini-4-neon"] = {
+            "sessions": 1, "turns": 1.5, "in": 1, "fresh": 1, "cache": 0, "out": 0, "cost_usd": 0.0, "priced": True,
+        }
+        write_obj("frac-m.json", s)
+        s = base_snap("h-frac-s")
+        s["this_week"]["by_surface"]["cli"] = {"sessions": 1.5, "children": 0, "turns": 1, "in": 1, "out": 0, "cost_usd": 0.0}
+        write_obj("frac-s.json", s)
+        s = base_snap("h-huge"); s["this_week"]["counts"]["cost_usd"] = 1e13; write_obj("huge.json", s)
+        s = base_snap("h-range"); s["this_week"]["end_utc"] = s["this_week"]["start_utc"]; write_obj("range.json", s)
+        s = base_snap("h-badsf"); s["surface_filter"] = 123; write_obj("badsf.json", s)
+
+        # Surface mismatch
+        write_obj("slice.json", base_snap("h-slice", sf="cli"))
+
+        # Future timestamp (must not beat valid snapshot for same host_id)
+        write_obj("dup-a-future.json", base_snap("dup-host", gen=now_utc + timedelta(hours=25)))
+        write_obj("dup-b-valid.json", base_snap("dup-host", gen=now_utc))
+
+        # Tolerance boundaries: exact 24h accepted, 24h + 1s rejected
+        write_obj("tol-exact.json", base_snap("tol-exact", shift=timedelta(hours=24)))
+        write_obj("tol-over.json", base_snap("tol-over", shift=timedelta(hours=24, seconds=1)))
+
+        # Integer cap (> 10**15) -> invalid_schema
+        s = base_snap("h-huge-int"); s["this_week"]["counts"]["turns"] = 10**16; write_obj("huge-int.json", s)
+
+        # sanitize_tsv key collisions in by_model and by_surface -> invalid_schema
+        s = base_snap("h-col-m")
+        s["this_week"]["by_model"] = {
+            "model\ta": {"sessions": 1, "turns": 1, "in": 1, "fresh": 1, "cache": 0, "out": 0, "cost_usd": 0.0, "priced": True},
+            "model a": {"sessions": 1, "turns": 1, "in": 1, "fresh": 1, "cache": 0, "out": 0, "cost_usd": 0.0, "priced": True},
+        }
+        write_obj("col-m.json", s)
+        s = base_snap("h-col-s")
+        s["this_week"]["by_surface"] = {
+            "cli\t1": {"sessions": 1, "children": 0, "turns": 1, "in": 1, "out": 0, "cost_usd": 0.0},
+            "cli 1": {"sessions": 1, "children": 0, "turns": 1, "in": 1, "out": 0, "cost_usd": 0.0},
+        }
+        write_obj("col-s.json", s)
+
+        # Duplicate raw JSON key inside by_model -> skipped:invalid_json
+        dup_base = json.dumps(base_snap("h-dup-key"))
+        dup_entry = '{"sessions":1,"turns":1,"in":1,"fresh":1,"cache":0,"out":0,"cost_usd":0.0,"priced":true}'
+        write_raw("dup-key.json", dup_base.replace('"by_model": {}', f'"by_model": {{"m": {dup_entry}, "m": {dup_entry}}}', 1))
+
+        # Deeply nested JSON -> RecursionError caught as invalid_json
+        write_raw("deep.json", "[" * 100000)
+
+        # Directory ending in .json -> silently skipped (not in peer_rows)
+        os.makedirs(os.path.join(snaps_dir, "dir.json"))
+
+        # FIFO named pipe -> skipped:unreadable without hanging
+        has_fifo = hasattr(os, "mkfifo")
+        if has_fifo:
+            os.mkfifo(os.path.join(snaps_dir, "pipe.json"))
+
+        # Too large (> 10 MB sparse file)
+        with open(os.path.join(snaps_dir, "too-large.json"), "wb") as f:
+            f.seek(10 * 1024 * 1024 + 1)
+            f.write(b"\0")
+
+        merged, rows = mod.load_peer_snapshots(
+            snaps_dir, "local-host", s_this, e_this, s_prior, e_prior, tolerance_hours=24.0, now_utc=now_utc,
+        )
+        self.assertEqual({m["host_id"] for m in merged}, {"dup-host", "tol-exact"})
+        statuses = [(r["host"], r["status"]) for r in rows]
+        for expected in (
+            ("h-nan", "skipped:invalid_schema"),
+            ("h-inf", "skipped:invalid_schema"),
+            ("h-bool-int", "skipped:invalid_schema"),
+            ("h-bool-flt", "skipped:invalid_schema"),
+            ("h-neg", "skipped:invalid_schema"),
+            ("h-frac-m", "skipped:invalid_schema"),
+            ("h-frac-s", "skipped:invalid_schema"),
+            ("h-huge", "skipped:invalid_schema"),
+            ("h-huge-int", "skipped:invalid_schema"),
+            ("h-col-m", "skipped:invalid_schema"),
+            ("h-col-s", "skipped:invalid_schema"),
+            ("h-range", "skipped:invalid_schema"),
+            ("h-badsf", "skipped:invalid_schema"),
+            ("h-slice", "skipped:surface_mismatch"),
+            ("dup-host", "skipped:future_timestamp"),
+            ("dup-host", "merged"),
+            ("tol-exact", "merged"),
+            ("tol-over", "skipped:window_mismatch"),
+            ("dup-key.json", "skipped:invalid_json"),
+            ("deep.json", "skipped:invalid_json"),
+            ("too-large.json", "skipped:too_large"),
+        ):
+            self.assertIn(expected, statuses)
+        self.assertFalse(any(r["host"] == "dir.json" for r in rows))
+        if has_fifo:
+            self.assertIn(("pipe.json", "skipped:unreadable"), statuses)
+
+    def test_install_sidecar_scope_and_surface_validation(self):
+        fake_home = os.path.join(self.tmp.name, "inst_home")
+        sidecar_dir = os.path.join(self.tmp.name, "inst_sidecar")
+        os.makedirs(fake_home, exist_ok=True)
+        env = self._clean_cli_env(home_dir=fake_home)
+
+        proc = subprocess.run(
+            [
+                "bash", INSTALL_SCRIPT_PATH,
+                "--sidecar-dir", sidecar_dir, "--tz", "UTC",
+                "--scope", "global", "--surface", "all", "--force-sidecar-json",
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("SCOPE=global, SURFACE=all", proc.stdout)
+        sc_path = os.path.join(sidecar_dir, "sidecar.json")
+        with open(sc_path, encoding="utf-8") as f:
+            raw = f.read()
+        sc = json.loads(raw)
+        self.assertEqual(
+            [(a["key"], a["string_arg"]["default_value"]) for a in sc["arguments"]],
+            [("scope", "global"), ("surface", "all")],
+        )
+        for a in sc["arguments"]:
+            self.assertNotIn("default", a["description"].lower())
+        self.assertNotIn("{{", raw)
+        self.assertIn('weekly_agent_report.sh" --scope ${scope} --surface ${surface}', sc["args"][-1])
+        self.assertIn("Before running the command, verify that scope is strictly", sc["args"][-1])
+        self.assertFalse(os.path.exists(os.path.join(fake_home, ".gemini", "config", "config.json")))
+
+        # Passing --scope without --force-sidecar-json warns on stderr and keeps existing file
+        warn_proc = subprocess.run(
+            ["bash", INSTALL_SCRIPT_PATH, "--sidecar-dir", sidecar_dir, "--scope", "laptop"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("ignored without --force-sidecar-json", warn_proc.stderr)
+        with open(sc_path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["arguments"][0]["string_arg"]["default_value"], "global")
+
+        # Invalid --scope, --surface, and --scope global + --surface cli exit non-zero
+        for bad_args in (
+            ["--scope", "global", "--surface", "cli", "--force-sidecar-json"],
+            ["--scope", "cloud", "--force-sidecar-json"],
+            ["--surface", "web", "--force-sidecar-json"],
+        ):
+            r_bad = subprocess.run(
+                ["bash", INSTALL_SCRIPT_PATH, "--sidecar-dir", sidecar_dir] + bad_args,
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0, bad_args)
+
+    def test_lineage_surface_filter(self):
+        fake_home = os.path.join(self.tmp.name, "lin_home")
+        app_dir = os.path.join(fake_home, ".gemini", "antigravity")
+        cli_dir = os.path.join(fake_home, ".gemini", "antigravity-cli")
+        app_conn = self._init_surface_db(app_dir)
+        cli_conn = self._init_surface_db(cli_dir)
+        now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+        change_ts = now - timedelta(days=2)
+
+        def glob_tx(has_err):
+            return [
+                {
+                    "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 5000, "cache_read_tokens": 0, "output_tokens": 500,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls *.missing"}}],
+                },
+                {"type": "TOOL_RESPONSE", "content": "zsh: no matches found: *.missing" if has_err else "ok", "exit_code": 1 if has_err else 0},
+            ]
+
+        try:
+            for i in range(2):
+                # cli improves: errors before, clean after
+                write_session(cli_dir, cli_conn, f"cli-pre-{i}", change_ts - timedelta(hours=2 + i), "repo", glob_tx(True))
+                write_session(cli_dir, cli_conn, f"cli-post-{i}", change_ts + timedelta(hours=2 + i), "repo", glob_tx(False))
+                # app unchanged: errors before and after
+                write_session(app_dir, app_conn, f"app-pre-{i}", change_ts - timedelta(hours=2 + i), "repo", glob_tx(True))
+                write_session(app_dir, app_conn, f"app-post-{i}", change_ts + timedelta(hours=2 + i), "repo", glob_tx(True))
+            app_conn.commit()
+            cli_conn.commit()
+        finally:
+            app_conn.close()
+            cli_conn.close()
+
+        with open(self.ledger_path, "w", encoding="utf-8") as f:
+            for surf in ("cli", "app", "web"):
+                f.write(json.dumps({
+                    "change_id": f"chg-{surf}",
+                    "timestamp": change_ts.isoformat().replace("+00:00", "Z"),
+                    "title": f"Glob fix on {surf}",
+                    "surface_filter": surf,
+                    "min_post_sessions": 2,
+                    "primary_metrics": [{"metric": "zsh_glob_errors_per_100_cmds", "direction": "down", "min_effect": 10.0}],
+                }) + "\n")
+
+        mod = load_module(app_dir, self.ledger_path, home_dir=fake_home)
+        evals = {ev["change_id"]: ev for ev in mod.evaluate_change_lineage(now, data_dirs=[("app", app_dir), ("cli", cli_dir)])}
+        self.assertEqual(evals["chg-cli"]["pre_n"], 2)
+        self.assertEqual(evals["chg-cli"]["post_n"], 2)
+        self.assertEqual(evals["chg-cli"]["verdict"], "BENEFIT")
+        self.assertEqual(evals["chg-app"]["pre_n"], 2)
+        self.assertEqual(evals["chg-app"]["post_n"], 2)
+        self.assertEqual(evals["chg-app"]["verdict"], "NEUTRAL")
+        self.assertEqual(evals["chg-web"]["verdict"], "INVALID_ENTRY")
+        self.assertIn("invalid surface_filter", evals["chg-web"]["details"])
+
+    def test_host_id_recovery_concurrency_and_require_persistent(self):
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        hid_re = re.compile(r"^host-[0-9a-f]{16}$")
+
+        # Corrupt host_id file is atomically replaced and reused
+        corrupt_p = os.path.join(self.tmp.name, "corrupt_dir", "host_id")
+        os.makedirs(os.path.dirname(corrupt_p), exist_ok=True)
+        with open(corrupt_p, "w", encoding="utf-8") as f:
+            f.write("bad id!\n")
+        recovered = mod.default_host_id(host_id_path=corrupt_p)
+        self.assertRegex(recovered, hid_re)
+        self.assertEqual(mod.default_host_id(host_id_path=corrupt_p), recovered)
+
+        # Symlink at host_id is atomically replaced without modifying target
+        victim = os.path.join(self.tmp.name, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("do-not-touch")
+        sym_p = os.path.join(self.tmp.name, "sym_dir", "host_id")
+        os.makedirs(os.path.dirname(sym_p), exist_ok=True)
+        os.symlink(victim, sym_p)
+        replaced = mod.default_host_id(host_id_path=sym_p)
+        self.assertRegex(replaced, hid_re)
+        self.assertFalse(os.path.islink(sym_p))
+        self.assertEqual(mod.default_host_id(host_id_path=sym_p), replaced)
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "do-not-touch")
+
+        # Concurrent first-time creation yields a single persisted ID across all threads
+        conc_p = os.path.join(self.tmp.name, "conc_dir", "host_id")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = list(pool.map(lambda _: mod.default_host_id(host_id_path=conc_p), range(8)))
+        self.assertEqual(len(set(ids)), 1)
+        self.assertRegex(ids[0], hid_re)
+        self.assertEqual(stat.S_IMODE(os.stat(conc_p).st_mode), 0o600)
+
+        # require_persistent=True raises OSError when parent path is blocked by a regular file
+        blocker = os.path.join(self.tmp.name, "blocker_file")
+        with open(blocker, "w", encoding="utf-8") as f:
+            f.write("x")
+        blocked_p = os.path.join(blocker, "host_id")
+        with self.assertRaises(OSError):
+            mod.default_host_id(host_id_path=blocked_p, require_persistent=True)
+
+        # CLI --export-snapshot exits non-zero cleanly (no traceback) when host_id cannot be persisted
+        bad_home = os.path.join(self.tmp.name, "blocked_home")
+        os.makedirs(bad_home, exist_ok=True)
+        with open(os.path.join(bad_home, ".gemini"), "w", encoding="utf-8") as f:
+            f.write("not a dir")
+        env = self._clean_cli_env(home_dir=bad_home, data_dir=self.data_dir)
+        bad = subprocess.run(
+            [
+                sys.executable, SCRIPT_PATH,
+                "--since", "2026-12-10", "--until", "2026-12-12", "--tz", "UTC",
+                "--export-snapshot", os.path.join(self.tmp.name, "out.json"),
+            ],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertNotIn("Traceback", bad.stderr)
+        self.assertIn("Cannot export snapshot without a persisted host ID", bad.stderr)
 
 
 if __name__ == "__main__":

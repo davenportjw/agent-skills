@@ -5,8 +5,10 @@ Local session telemetry, 7-dimension A–F grading report (last 7 days vs prior 
 ## Privacy & Portability
 
 All personal and machine-local state stays **outside** git:
-- Antigravity transcripts are read locally from `~/.gemini/antigravity/` (override with `AGY_DATA_DIR`, e.g. `AGY_DATA_DIR=~/.gemini/antigravity-cli` for Antigravity CLI sessions).
+- Antigravity transcripts are read locally from `~/.gemini/antigravity/` (app), `~/.gemini/antigravity-cli/` (cli), and `~/.gemini/antigravity-ide/` (ide), automatically deduplicated by conversation ID (preferring the surface holding `transcript.jsonl`, or strictly newer `last_modified_time`). Override with `AGY_DATA_DIR` to point at a single directory (cannot be combined with `--surface` other than `all`).
+- Non-local sessions (e.g., `REMOTE` / `CLOUD` / `SSH` sources, non-`file://` workspace URIs such as `ssh://` or `vscode-remote://`, or `file://<remote-host>/...` URIs outside `localhost` / `127.0.0.1` / `::1` / `wsl.localhost` / this machine's hostname) are excluded automatically (malformed URIs and mixed local `file://` + remote URI lists are treated as local); the distinct in-window count (with local transcripts) is printed in the `SCOPE` header as `excluded_nonlocal`. Pass `--include-nonlocal` when exporting on a remote/SSH host whose DB tags its own sessions as `REMOTE` or `SSH`.
 - Your change-attribution ledger (`spec_changes.jsonl`) stays strictly machine-local at `~/.gemini/config/sidecars/weekly-agent-telemetry/spec_changes.jsonl` (override with `AGY_TELEMETRY_LEDGER` or `--ledger`).
+- Optional pseudonymous peer snapshots for `--scope global` live in `~/.gemini/config/sidecars/weekly-agent-telemetry/snapshots/` (override with `AGY_TELEMETRY_SNAPSHOTS_DIR` or `--snapshots-dir`). Newly created snapshot directories use mode `0700`, and snapshot files are written atomically (`fsync` + `os.replace`) with mode `0600`. They contain **only** additive counts, per-model totals, and per-surface totals — never conversation IDs, titles, previews, workspace names, file paths, or raw hostnames. Note that `by_model` keys pass through unchanged (including any internal/preview model IDs present in local transcripts). By default, each host generates and persists a random `host-<16-hex>` pseudonymous ID in `~/.gemini/config/sidecars/weekly-agent-telemetry/host_id` (mode `0600`) so DHCP hostname changes never cause self-double-counting (override with `--host-label` or `AGY_TELEMETRY_HOST`).
 - Timezone auto-detects from the host OS (override with `AGY_TELEMETRY_TZ` or `--tz`).
 
 ## Install
@@ -22,11 +24,13 @@ ln -sfn "$(pwd)/plugins/weekly-agent-telemetry" "$dst"
 ./plugins/weekly-agent-telemetry/scripts/install-sidecar.sh
 ```
 
-To regenerate `sidecar.json` with a specific timezone, cron schedule, or updated report prompt on an existing install:
+To regenerate `sidecar.json` with a specific timezone, cron schedule, default scope/surface, or updated report prompt on an existing install:
 
 ```bash
-./plugins/weekly-agent-telemetry/scripts/install-sidecar.sh --tz UTC --cron '30 8 * * 1' --force-sidecar-json
+./plugins/weekly-agent-telemetry/scripts/install-sidecar.sh --tz UTC --cron '30 8 * * 1' --scope laptop --surface all --force-sidecar-json
 ```
+
+`install-sidecar.sh` does not modify `~/.gemini/config/config.json`; newly installed sidecars start paused in Antigravity's **Automations** tab until you turn them on.
 
 ## Usage
 
@@ -39,9 +43,28 @@ To regenerate `sidecar.json` with a specific timezone, cron schedule, or updated
 ~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --since 2026-12-07T08:30
 ~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --since 2026-12-04 --until 2026-12-06
 
-# Capture a 14-day JSON baseline snapshot when logging a new spec/hook change
+# Capture a 14-day JSON baseline snapshot when logging a new spec/hook change (laptop scope only)
 ~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --snapshot-14d
+
+# Restrict to a single local surface (all | app | cli | ide)
+~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --surface cli
+
+# Export a pseudonymous snapshot of this machine's local counts (writes <snapshots-dir>/<host_id>.json, mode 0600)
+~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --export-snapshot
+~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --host-label work-laptop --export-snapshot /path/to/snapshots/
+
+# Cross-machine rollup combining this laptop + pseudonymous peer snapshots in --snapshots-dir
+~/.gemini/config/sidecars/weekly-agent-telemetry/weekly_agent_report.sh --scope global --snapshots-dir /path/to/snapshots/ --snapshot-tolerance-hours 24
 ```
+
+### Laptop vs. Global Scope
+
+- **`--scope laptop` (default, or `AGY_TELEMETRY_SCOPE=laptop`):** Combines local App + CLI + IDE data directories on this machine, excludes non-local remote/SSH sessions, and performs zero network calls or peer-snapshot merges.
+- **`--scope global` (or `AGY_TELEMETRY_SCOPE=global`):** Requires `--surface all` (as does `--export-snapshot`) so single-surface slices are never mixed into cross-machine rollups; peer snapshots with `surface_filter != "all"` are skipped as `skipped:surface_mismatch`. Starts from this machine's local windows and merges valid pseudonymous peer snapshots (`*.json`, `<=10 MB`, opened with `O_NOFOLLOW` + `fstat`, skipping symlinks, invalid JSON/schema, future-dated `generated_at` as `skipped:future_timestamp`, and windows skewing more than `--snapshot-tolerance-hours`, default `24.0`, max `87600`, on either `this_week` or `prior_week`). Your own host's snapshot is skipped as `skipped:local_host` (zero self-double-counting and excluded from `skipped_peers`), and duplicate peer `host_id` files keep the newest `generated_at`. All rate metrics, weighted AST averages, and grades are recomputed from summed additive counts (never naive averages of percentages).
+- **What stays strictly local in `global` scope:** `BY_WORKSPACE_THIS_WEEK`, `BY_WORKSPACE_MODEL_THIS_WEEK`, `TOP_5_SESSIONS_THIS_WEEK`, `TOP_5_REREAD_FILES_THIS_WEEK`, and `FIX_LINEAGE_EVALUATION` always reflect only this laptop's sessions. Passing `--export-snapshot` while running `--scope global` always exports strictly local counts (never merged totals).
+- **Remote Agents & SSH hosts:** Remote Agents and SSH transcripts live off-laptop and are not read over the network. To include them in a `--scope global` rollup, run the report with `--export-snapshot` (adding `--include-nonlocal` if the remote host's DB tags its own sessions as `REMOTE`/`SSH`) on each remote host and sync the snapshots folder using your preferred transport (`scp`, `rsync`, iCloud, or cloud storage).
+- **Host label & surface flags:** `--host-label` (or `AGY_TELEMETRY_HOST`) overrides the persisted random `host-<16-hex>` identifier; `--surface` (or `AGY_TELEMETRY_SURFACE`) accepts `all`, `app`, `cli`, or `ide` (mutually exclusive with `AGY_DATA_DIR` unless `all`). `--snapshot-14d` cannot be combined with `--scope global` or `--export-snapshot`.
+- **Change-lineage surface filter:** `evaluate_change_lineage` and `--snapshot-14d` combine all discovered local surfaces (add `"surface_filter": "app"` to keep legacy App-only ledger entries like-for-like). Ledger entries in `spec_changes.jsonl` accept an optional `"surface_filter"` string (`"app"`, `"cli"`, `"ide"`, or `"local"`), alongside `"workspace_filter"`, to restrict Before/After evaluation to a single surface; any other non-empty string is reported as `INVALID_ENTRY`.
 
 ### Model Token & Estimated Cost Breakdown
 
