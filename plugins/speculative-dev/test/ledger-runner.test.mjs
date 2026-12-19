@@ -9,6 +9,8 @@ import { harvestCandidates, listLiveGitBranches, makeCandidate } from '../script
 import {
   archiveDeletedBranchProposals,
   buildFeedbackSummary,
+  buildSessionLookupIndex,
+  buildTournamentMatrices,
   buildViewPayload,
   clearProposalsInState,
   emptyState,
@@ -2936,4 +2938,229 @@ test('pruneOrphanedReadyBranches expires deleted ready branches safely, settles 
     fs.rmSync(cfg.dir, { recursive: true, force: true });
     fs.rmSync(brainDir, { recursive: true, force: true });
   }
+});
+
+test('buildViewPayload recovers truncated titles for active and stale proposals without mutating id or fingerprint', () => {
+  const cfg = makeTempConfigPaths();
+  try {
+    const config = loadConfig(cfg);
+    const state = emptyState();
+    const now = new Date('2026-12-18T12:00:00Z');
+    const activeProposal = {
+      id: 'spec_active_01',
+      fingerprint: 'fp_active_01',
+      status: 'proposed',
+      sourceKind: 'conversation',
+      title: 'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region...',
+      evidence:
+        'Deferred user request (1234abcd): "Next we should store `PENDING_COMMIT_TIMESTAMP` on every mutation audit row across multi-region clusters"',
+      proposedAt: now.toISOString(),
+    };
+    const staleProposal = {
+      id: 'spec_stale_01',
+      fingerprint: 'fp_stale_01',
+      status: 'stale',
+      sourceKind: 'assistant_offer',
+      title: 'Migrate the PENDING_COMMIT_TIMESTAMP backfill helper to reuse the shared batch...',
+      evidence:
+        'Assistant closing offer (1234abcd): "Would you like me to migrate the `PENDING_COMMIT_TIMESTAMP` backfill helper to reuse the shared batch writer right now?"',
+      proposedAt: now.toISOString(),
+      staleAt: now.toISOString(),
+    };
+    state.proposals.push(activeProposal, staleProposal);
+
+    const view = buildViewPayload(state, config, {}, { now });
+    const viewActive = view.activeProposals.find((p) => p.id === 'spec_active_01');
+    const viewStale = view.staleProposals.find((p) => p.id === 'spec_stale_01');
+
+    assert.ok(viewActive);
+    assert.equal(
+      viewActive.title,
+      'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters',
+    );
+    assert.equal(viewActive.id, 'spec_active_01');
+    assert.equal(viewActive.fingerprint, 'fp_active_01');
+
+    assert.ok(viewStale);
+    assert.equal(
+      viewStale.title,
+      'Migrate the PENDING_COMMIT_TIMESTAMP backfill helper to reuse the shared batch writer',
+    );
+    assert.equal(viewStale.id, 'spec_stale_01');
+    assert.equal(viewStale.fingerprint, 'fp_stale_01');
+
+    // Original persisted proposal objects are not mutated in place
+    assert.ok(activeProposal.title.endsWith('...'));
+    assert.ok(staleProposal.title.endsWith('...'));
+  } finally {
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('upsertProposals merges a full-title candidate into an existing legacy truncated proposal without duplicating', () => {
+  const repoPath = '/tmp/demo-repo';
+  const fullTitle =
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters safely';
+  const legacyTitle = `${fullTitle.slice(0, 81).trimEnd()}...`;
+  const legacyCand = makeCandidate({ repoPath, title: legacyTitle });
+  const fullCand = makeCandidate({ repoPath, title: fullTitle, evidence: `User: "${fullTitle}"` });
+  assert.notEqual(legacyCand.fingerprint, fullCand.fingerprint);
+
+  const now = new Date('2026-12-19T06:00:00Z');
+  const initialState = {
+    ...emptyState(),
+    proposals: [
+      {
+        ...legacyCand,
+        id: 'spec_legacy_id',
+        status: 'proposed',
+        proposedAt: '2026-12-18T10:00:00Z',
+        createdAt: '2026-12-18T10:00:00Z',
+        updatedAt: '2026-12-18T10:00:00Z',
+      },
+    ],
+    droppedFingerprints: {
+      [legacyCand.fingerprint]: { at: '2026-12-18T11:00:00Z', title: legacyTitle, reason: 'old' },
+    },
+  };
+
+  const next = upsertProposals(
+    initialState,
+    [{ ...fullCand, gate: { action: 'propose', effectivePAdopt: 0.75 } }],
+    { now },
+  );
+  assert.equal(next.proposals.length, 1, 'Should merge instead of duplicating');
+  assert.equal(next.proposals[0].id, 'spec_legacy_id', 'Should preserve existing id');
+  assert.equal(next.proposals[0].fingerprint, legacyCand.fingerprint, 'Should preserve existing fingerprint');
+  assert.equal(next.proposals[0].title, fullTitle, 'Should update title to full untruncated title');
+  assert.equal(next.droppedFingerprints[legacyCand.fingerprint], undefined, 'Should clear legacy dropped key');
+});
+
+test('buildTournamentMatrices recovers a truncated tournament title from evidence', () => {
+  const fullTitle =
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters';
+  const legacyTitle = 'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region...';
+  const evidence = `Deferred user request (1234abcd): "Next we should store \`PENDING_COMMIT_TIMESTAMP\` on every mutation audit row across multi-region clusters"`;
+  const matrices = buildTournamentMatrices([
+    {
+      id: 'spec_t1',
+      status: 'ready_branch',
+      title: `${legacyTitle} [Variant A]`,
+      evidence,
+      tournament: { id: 'tour_1', title: legacyTitle, variantLabel: 'Variant A', approach: 'Direct' },
+      build: { branch: 'spec/t1', diffLines: 12, testExitCode: 0, latencyMs: 1000 },
+    },
+  ]);
+  assert.equal(matrices.length, 1);
+  assert.equal(matrices[0].title, fullTitle);
+});
+
+test('upsertProposals does not duplicate a repaired legacy proposal on second scan', () => {
+  const repoPath = '/tmp/demo-repo';
+  const fullTitle =
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters safely';
+  const legacyTitle = `${fullTitle.slice(0, 81).trimEnd()}...`;
+  const legacyCand = makeCandidate({ repoPath, title: legacyTitle });
+  const fullCand = makeCandidate({ repoPath, title: fullTitle, evidence: `User: "${fullTitle}"` });
+  assert.notEqual(legacyCand.fingerprint, fullCand.fingerprint);
+
+  const initialState = {
+    ...emptyState(),
+    proposals: [
+      {
+        ...legacyCand,
+        id: 'spec_legacy_two_scan',
+        status: 'proposed',
+        proposedAt: '2026-12-18T10:00:00Z',
+        createdAt: '2026-12-18T10:00:00Z',
+        updatedAt: '2026-12-18T10:00:00Z',
+      },
+    ],
+  };
+
+  const afterScan1 = upsertProposals(
+    initialState,
+    [{ ...fullCand, gate: { action: 'propose', effectivePAdopt: 0.78 } }],
+    { now: new Date('2026-12-19T06:00:00Z') },
+  );
+  assert.equal(afterScan1.proposals.length, 1);
+  assert.equal(afterScan1.proposals[0].id, 'spec_legacy_two_scan');
+  assert.equal(afterScan1.proposals[0].fingerprint, legacyCand.fingerprint);
+  assert.equal(afterScan1.proposals[0].title, fullTitle);
+
+  const afterScan2 = upsertProposals(
+    afterScan1,
+    [{ ...fullCand, gate: { action: 'propose', effectivePAdopt: 0.8 } }],
+    { now: new Date('2026-12-19T06:15:00Z') },
+  );
+  assert.equal(afterScan2.proposals.length, 1, 'Second scan must not duplicate the repaired proposal');
+  assert.equal(afterScan2.proposals[0].id, 'spec_legacy_two_scan');
+  assert.equal(afterScan2.proposals[0].fingerprint, legacyCand.fingerprint);
+  assert.equal(afterScan2.proposals[0].title, fullTitle);
+});
+
+test('upsertProposals never resurrects a discarded repaired legacy proposal on rescan', () => {
+  const repoPath = '/tmp/demo-repo';
+  const fullTitle =
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters safely';
+  const legacyTitle = `${fullTitle.slice(0, 81).trimEnd()}...`;
+  const legacyCand = makeCandidate({ repoPath, title: legacyTitle });
+  const fullCand = makeCandidate({ repoPath, title: fullTitle, evidence: `User: "${fullTitle}"` });
+
+  const initialState = {
+    ...emptyState(),
+    proposals: [
+      {
+        ...legacyCand,
+        id: 'spec_legacy_discard',
+        status: 'proposed',
+        proposedAt: '2026-12-18T10:00:00Z',
+        createdAt: '2026-12-18T10:00:00Z',
+        updatedAt: '2026-12-18T10:00:00Z',
+      },
+    ],
+  };
+
+  const afterScan1 = upsertProposals(
+    initialState,
+    [{ ...fullCand, gate: { action: 'propose', effectivePAdopt: 0.78 } }],
+    { now: new Date('2026-12-19T06:00:00Z') },
+  );
+  const discardedState = {
+    ...afterScan1,
+    proposals: afterScan1.proposals.map((p) => ({
+      ...p,
+      status: 'discarded',
+      discardedAt: '2026-12-19T06:05:00Z',
+    })),
+  };
+
+  const afterRescan = upsertProposals(
+    discardedState,
+    [{ ...fullCand, gate: { action: 'propose', effectivePAdopt: 0.85 } }],
+    { now: new Date('2026-12-19T06:20:00Z') },
+  );
+  assert.equal(afterRescan.proposals.length, 1);
+  assert.equal(afterRescan.proposals[0].status, 'discarded');
+  assert.equal(afterRescan.proposals[0].id, 'spec_legacy_discard');
+});
+
+test('resolveProposalProvenance prefers untruncated label from sessionIndex over truncated linkedSessions label', () => {
+  const convId = 'aaaa1111-2222-3333-4444-555566667777';
+  const fullLabel = 'Refactor speculative scan deduplication for legacy truncated proposal titles';
+  const sessionIndex = buildSessionLookupIndex([
+    {
+      conversationId: convId,
+      label: fullLabel,
+      observedAt: '2026-12-19T05:00:00Z',
+    },
+  ]);
+  const provenance = resolveProposalProvenance(
+    {
+      linkedSessions: [{ id: convId, label: 'Refactor speculative scan deduplication…' }],
+    },
+    sessionIndex,
+  );
+  assert.equal(provenance.sessions.length, 1);
+  assert.equal(provenance.sessions[0].label, fullLabel);
 });

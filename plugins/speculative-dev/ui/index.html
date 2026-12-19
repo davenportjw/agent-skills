@@ -502,12 +502,52 @@
       gap: 8px;
     }
 
+    .card-title-wrap {
+      flex: 1;
+      min-width: 0;
+    }
+
     .card-title {
+      flex: 1;
+      min-width: 0;
       margin: 0;
       font-size: 13.5px;
       font-weight: 600;
       color: var(--ui-fg);
       word-break: break-word;
+      text-wrap: pretty;
+    }
+
+    .card-title-clamped {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 3;
+      overflow: hidden;
+    }
+
+    .card-title-toggle {
+      margin-top: 2px;
+      padding: 0;
+      min-inline-size: 0;
+      min-block-size: 0;
+      border: 0;
+      border-radius: 0;
+      background: none;
+      color: var(--ui-accent, var(--ui-muted));
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .card-title-toggle:hover:not(:disabled) {
+      background: none;
+      text-decoration: underline;
+    }
+
+    .card-title-toggle:focus-visible {
+      outline: 3px solid var(--ui-focus);
+      outline-offset: 2px;
     }
 
     .card-rationale {
@@ -595,6 +635,13 @@
 
     .session-topic {
       color: var(--ui-muted);
+    }
+
+    .session-topic-toggle {
+      display: inline;
+      margin-top: 0;
+      margin-left: 4px;
+      font-style: normal;
     }
 
     .provenance-detail {
@@ -3664,6 +3711,74 @@
       }
     }
 
+    const TITLE_COLLAPSE_THRESHOLD = 180;
+    let fallbackTitleIdSeq = 0;
+    const titleOverflowSyncMap = new WeakMap();
+    const titleOverflowObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const sync = titleOverflowSyncMap.get(entry.target);
+              if (sync) sync();
+            }
+          })
+        : null;
+
+    function buildExpandableTitle(tagName, text, proposalId) {
+      const str = String(text || '');
+      if (str.length <= TITLE_COLLAPSE_THRESHOLD) {
+        return el(tagName, { className: 'card-title', textContent: str });
+      }
+      const hasId = Boolean(proposalId);
+      const titleKey = hasId ? `title:${proposalId}` : '';
+      let isExpanded = hasId && openDetailsKeys.has(titleKey);
+      const titleId = hasId
+        ? `card-title-${safeDomId(proposalId)}`
+        : `card-title-anon-${++fallbackTitleIdSeq}`;
+      const heading = el(tagName, {
+        id: titleId,
+        className: isExpanded ? 'card-title' : 'card-title card-title-clamped',
+        textContent: str,
+      });
+      const toggleBtn = el('button', {
+        type: 'button',
+        className: 'card-title-toggle',
+        'aria-expanded': String(isExpanded),
+        'aria-controls': titleId,
+        textContent: isExpanded ? 'Show less' : 'Show more',
+      });
+      toggleBtn.hidden = !isExpanded;
+      const syncOverflow = () => {
+        if (!isExpanded && heading.scrollHeight <= heading.clientHeight + 1) {
+          toggleBtn.hidden = true;
+        } else {
+          toggleBtn.hidden = false;
+        }
+      };
+      toggleBtn.addEventListener('click', () => {
+        isExpanded = !isExpanded;
+        if (hasId) {
+          if (isExpanded) openDetailsKeys.add(titleKey);
+          else openDetailsKeys.delete(titleKey);
+          persistOpenDetailsKeys();
+        }
+        heading.classList.toggle('card-title-clamped', !isExpanded);
+        toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+        toggleBtn.textContent = isExpanded ? 'Show less' : 'Show more';
+        syncOverflow();
+      });
+      if (titleOverflowObserver) {
+        titleOverflowSyncMap.set(heading, syncOverflow);
+        titleOverflowObserver.observe(heading);
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(syncOverflow);
+      } else {
+        syncOverflow();
+      }
+      return el('div', { className: 'card-title-wrap' }, [heading, toggleBtn]);
+    }
+
     const DEFAULT_PREF_CATALOG = {
       impactFocus: [
         { id: 'new_features', label: 'Net-new features & capabilities' },
@@ -4522,8 +4637,36 @@
         const s = prov.sessions[0];
         originChildren.push('From session ', buildSessionTokenEl(s));
         if (!compact && s.label) {
-          const shortTopic = s.label.length > 48 ? `${s.label.slice(0, 47).trimEnd()}…` : s.label;
-          originChildren.push(el('span', { className: 'session-topic', textContent: `“${shortTopic}”` }));
+          if (s.label.length <= 72) {
+            originChildren.push(el('span', { className: 'session-topic', title: s.label, textContent: `“${s.label}”` }));
+          } else {
+            const shortTopic = `${s.label.slice(0, 64).trimEnd()}…`;
+            const topicKey = proposal?.id ? `topic:${proposal.id}:${s.id || s.shortId || ''}` : '';
+            let isExpanded = Boolean(topicKey && openDetailsKeys.has(topicKey));
+            const quoteSpan = el('span', {
+              className: 'session-topic',
+              title: s.label,
+              textContent: isExpanded ? `“${s.label}”` : `“${shortTopic}”`,
+            });
+            const toggleBtn = el('button', {
+              type: 'button',
+              className: 'card-title-toggle session-topic-toggle',
+              'aria-expanded': String(isExpanded),
+              textContent: isExpanded ? 'Show less' : 'Show more',
+            });
+            toggleBtn.addEventListener('click', () => {
+              isExpanded = !isExpanded;
+              if (topicKey) {
+                if (isExpanded) openDetailsKeys.add(topicKey);
+                else openDetailsKeys.delete(topicKey);
+                persistOpenDetailsKeys();
+              }
+              quoteSpan.textContent = isExpanded ? `“${s.label}”` : `“${shortTopic}”`;
+              toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+              toggleBtn.textContent = isExpanded ? 'Show less' : 'Show more';
+            });
+            originChildren.push(quoteSpan, toggleBtn);
+          }
         }
       } else if (prov.sessions.length >= 2) {
         originChildren.push(`From ${prov.sessions.length} sessions:`);
@@ -4984,7 +5127,7 @@
       const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
       const cardChildren = [
         el('div', { className: 'card-head' }, [
-          el('h2', { className: 'card-title', textContent: proposal.title }),
+          buildExpandableTitle('h2', proposal.title, proposal.id),
           el('div', { className: 'card-badges' }, [
             el('span', {
               className: sizeMeta.cls,
@@ -5067,7 +5210,7 @@
       const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
       const children = [
         el('div', { className: 'card-head' }, [
-          el('h3', { className: 'card-title', textContent: proposal.title }),
+          buildExpandableTitle('h3', proposal.title, proposal.id),
           el('div', { className: 'card-badges' }, [
             el('span', {
               className: sizeMeta.cls,

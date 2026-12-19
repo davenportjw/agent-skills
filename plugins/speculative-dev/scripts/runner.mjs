@@ -36,6 +36,7 @@ import {
   collectRepoProjectLaws,
   collectRepoReviewDebt,
   collectRepoRoadmapDocs,
+  computeLegacyTruncatedFingerprints,
   detectTestCommand,
   discoverLocalRepos,
   discoverRecentTranscripts,
@@ -45,6 +46,7 @@ import {
   hasUserTurnFast,
   inspectRepoContext,
   isEphemeralRepoFile,
+  isLegacyTruncatedFingerprintMatch,
   isNonBuildableUiShortcut,
   listLiveGitBranches,
   makeCandidate,
@@ -6358,20 +6360,35 @@ export async function runSpeculativeScan(options = {}) {
   });
 
   for (const rawCandidate of candidates) {
-    const existing = existingByFingerprint.get(rawCandidate.fingerprint);
+    const legacyFingerprints = computeLegacyTruncatedFingerprints(rawCandidate.repoPath, rawCandidate.title);
+    let existing = existingByFingerprint.get(rawCandidate.fingerprint);
+    let matchedLegacy = false;
+    if (!existing && legacyFingerprints.length > 0) {
+      for (const legacyFp of legacyFingerprints) {
+        const legacyExisting = existingByFingerprint.get(legacyFp);
+        if (legacyExisting && isLegacyTruncatedFingerprintMatch(legacyExisting, rawCandidate.title)) {
+          existing = legacyExisting;
+          matchedLegacy = true;
+          break;
+        }
+      }
+    }
     if (existing && TERMINAL_STATUSES.has(existing.status)) {
       continue;
     }
     if (
       !existing &&
       options.includeDropped !== true &&
-      state.droppedFingerprints?.[rawCandidate.fingerprint]
+      (state.droppedFingerprints?.[rawCandidate.fingerprint] ||
+        legacyFingerprints.some((fp) => state.droppedFingerprints?.[fp]))
     ) {
       continue;
     }
 
     // Enrich candidate with fast read-only AST blast radius + targeted tests + compact Project Laws
-    let candidate = rawCandidate;
+    let candidate = matchedLegacy
+      ? { ...rawCandidate, fingerprint: existing.fingerprint, id: existing.id }
+      : rawCandidate;
     if (candidate.repoPath && fs.existsSync(candidate.repoPath)) {
       const enrich = {};
       if (astEnabled && Array.isArray(candidate.files) && candidate.files.length > 0 && !candidate.astBlastRadius) {

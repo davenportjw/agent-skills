@@ -7,20 +7,26 @@ import test from 'node:test';
 import {
   buildCrossRepoContext,
   buildCrossSessionSnapshot,
+  cleanTitle,
   collectRepoProjectLaws,
   collectRepoReviewDebt,
   collectRepoRoadmapDocs,
+  computeLegacyTruncatedFingerprints,
   detectTestCommand,
   discoverLocalRepos,
   discoverRecentTranscripts,
   extractCandidatesFromTranscript,
   harvestCandidates,
   inspectRepoContext,
+  isLegacyTruncatedFingerprintMatch,
   isNonBuildableGitAction,
   isNonBuildableUiShortcut,
+  makeCandidate,
   mergeLinkedSessions,
   normalizeRepoFilePath,
   parseTranscriptFile,
+  pickBetterSessionLabel,
+  recoverTruncatedTitle,
   resolvePrimaryRepoRoot,
   sanitizeSessionLabel,
 } from '../scripts/harvester.mjs';
@@ -801,4 +807,234 @@ test('harvester extracts session labels, merges multi-session candidates, and ke
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(brainDir, { recursive: true, force: true });
   }
+});
+
+test('cleanTitle preserves 94-200 char messages and truncates >400 chars on a word boundary with ellipsis', () => {
+  const msg94 =
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region cluster deploys';
+  assert.ok(msg94.length >= 94 && msg94.length <= 200);
+  assert.equal(cleanTitle(msg94), msg94);
+
+  const msg180 =
+    'Migrate the speculative worker retry loop to track jittered exponential backoff budgets per repository while keeping concurrent branch verification checks completely deterministic';
+  assert.ok(msg180.length >= 160 && msg180.length <= 200);
+  assert.equal(cleanTitle(msg180), msg180);
+
+  const over400 = Array.from({ length: 70 }, (_, i) => `token${String(i).padStart(2, '0')}`).join(' ');
+  assert.ok(over400.length > 400);
+  const truncated = cleanTitle(over400);
+  assert.ok(truncated.length <= 400);
+  assert.ok(truncated.endsWith('…'));
+  const head = truncated.slice(0, -1).toLowerCase();
+  assert.ok(over400.startsWith(head));
+  assert.equal(over400[head.length], ' ', 'Expected word-boundary truncation');
+});
+
+test('extractCandidatesFromTranscript preserves ~160-char deferred user turns and assistant closing offers', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-harv-long-'));
+  try {
+    const txPath = path.join(dir, 'transcript.jsonl');
+    const longDeferred =
+      'Next we should persist normalized per-repository retry budgets alongside cached transcript fingerprints so ambient scans avoid rescoring unchanged work queues';
+    const longOffer =
+      'Would you like me to refactor the speculative worktree cleanup helper to prune orphaned temporary directories after verification finishes cleanly right now?';
+    assert.ok(longDeferred.length >= 140 && longDeferred.length <= 200);
+    assert.ok(longOffer.length >= 140 && longOffer.length <= 200);
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ type: 'USER_INPUT', content: longDeferred }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: `Done.\n\n${longOffer}` }),
+      ].join('\n') + '\n',
+    );
+    const parsed = parseTranscriptFile(txPath);
+    const candidates = extractCandidatesFromTranscript(parsed, {
+      repoPath: '/tmp/demo',
+      repoName: 'demo',
+    });
+    const deferredCand = candidates.find((c) => /per-repository retry budgets/i.test(c.title));
+    assert.ok(deferredCand, 'Expected long deferred user candidate');
+    assert.ok(deferredCand.title.includes('unchanged work queues'), `Expected full deferred title, got: ${deferredCand.title}`);
+    assert.equal(deferredCand.title.endsWith('...'), false);
+
+    const offerCand = candidates.find((c) => /worktree cleanup helper/i.test(c.title));
+    assert.ok(offerCand, 'Expected long assistant offer candidate');
+    assert.ok(offerCand.title.includes('verification finishes cleanly'), `Expected full offer title, got: ${offerCand.title}`);
+    assert.equal(offerCand.title.endsWith('...'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('recoverTruncatedTitle recovers legacy truncated titles safely and rejects invalid matches', () => {
+  const userEvidence =
+    'Deferred user request (1234abcd): "Next we should store `PENDING_COMMIT_TIMESTAMP` on every mutation audit row across multi-region clusters"';
+  const legacyUserTitle = 'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region...';
+  assert.equal(
+    recoverTruncatedTitle(legacyUserTitle, userEvidence),
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters',
+  );
+
+  const offerEvidence =
+    'Assistant closing offer (1234abcd): "Would you like me to migrate the `PENDING_COMMIT_TIMESTAMP` backfill helper to reuse the shared batch writer right now?"';
+  const legacyOfferTitle = 'Migrate the PENDING_COMMIT_TIMESTAMP backfill helper to reuse the shared batch...';
+  assert.equal(
+    recoverTruncatedTitle(legacyOfferTitle, offerEvidence),
+    'Migrate the PENDING_COMMIT_TIMESTAMP backfill helper to reuse the shared batch writer',
+  );
+
+  // Untruncated title stays unchanged
+  const untruncated = 'Store PENDING_COMMIT_TIMESTAMP on every row';
+  assert.equal(recoverTruncatedTitle(untruncated, userEvidence), untruncated);
+
+  // Prefix mismatch stays unchanged
+  const mismatched = 'Completely different prefix that does not match the evidence string at all...';
+  assert.equal(recoverTruncatedTitle(mismatched, userEvidence), mismatched);
+
+  // Prefix shorter than 12 chars stays unchanged
+  const shortPrefix = 'Store PEN...';
+  assert.equal(recoverTruncatedTitle(shortPrefix, userEvidence), shortPrefix);
+
+  // Tournament variant suffix is preserved while recovering the truncated base title
+  const variantTitle = `${legacyUserTitle} [Variant B · Modular Helper]`;
+  assert.equal(
+    recoverTruncatedTitle(variantTitle, userEvidence),
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters [Variant B · Modular Helper]',
+  );
+
+  // Missing or unquoted evidence stays unchanged
+  assert.equal(recoverTruncatedTitle(legacyUserTitle, ''), legacyUserTitle);
+  assert.equal(recoverTruncatedTitle(legacyUserTitle, 'No quotes here'), legacyUserTitle);
+  assert.equal(recoverTruncatedTitle(null, userEvidence), null);
+});
+
+test('computeLegacyTruncatedFingerprints matches legacy 84-char fingerprints and returns [] for <= 84 chars', () => {
+  const repoPath = '/tmp/demo-repo';
+  assert.deepEqual(computeLegacyTruncatedFingerprints(repoPath, ''), []);
+  assert.deepEqual(computeLegacyTruncatedFingerprints(repoPath, 'a'.repeat(84)), []);
+
+  const longTitle =
+    'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters safely';
+  assert.ok(longTitle.length > 84);
+  const charLegacyTitle = `${longTitle.slice(0, 81).trimEnd()}...`;
+  const slice = longTitle.slice(0, 81);
+  const lastSpace = slice.lastIndexOf(' ');
+  const wordLegacyTitle = `${slice.slice(0, lastSpace).replace(/[,;:\s]+$/, '')}...`;
+  assert.notEqual(charLegacyTitle, wordLegacyTitle);
+
+  const charLegacyFp = makeCandidate({ repoPath, title: charLegacyTitle }).fingerprint;
+  const wordLegacyFp = makeCandidate({ repoPath, title: wordLegacyTitle }).fingerprint;
+  const legacyFps = computeLegacyTruncatedFingerprints(repoPath, longTitle);
+  assert.ok(legacyFps.includes(charLegacyFp), 'Expected char-81 legacy fingerprint');
+  assert.ok(legacyFps.includes(wordLegacyFp), 'Expected word-84 legacy fingerprint');
+  assert.equal(new Set(legacyFps).size, legacyFps.length, 'Expected unique legacy fingerprints');
+  assert.ok(legacyFps.every((fp) => fp.length === 14));
+});
+
+test('harvestCandidates skips a long candidate when its legacy 84-char fingerprint is excluded', () => {
+  const dir = makeTempGitRepo();
+  try {
+    const longTodo =
+      'handle exponential backoff on 429 responses with jittered retry budgets across background workers';
+    assert.ok(longTodo.length > 84);
+    fs.writeFileSync(
+      path.join(dir, 'src', 'retry.mjs'),
+      `export function retry() {\n  // TODO: ${longTodo}\n  return true;\n}\n`,
+    );
+    const initial = harvestCandidates({ workspaceRoot: dir, transcripts: [], maxCandidates: 10 });
+    const target = initial.find((c) => c.title.length > 84 && c.title.toLowerCase().includes('jittered retry budgets'));
+    assert.ok(target, `Expected long TODO candidate, got: ${initial.map((c) => c.title).join(' | ')}`);
+
+    const legacyCharTitle = `${target.title.slice(0, 81).trimEnd()}...`;
+    const legacyFp = makeCandidate({ repoPath: target.repoPath, title: legacyCharTitle }).fingerprint;
+    assert.notEqual(legacyFp, target.fingerprint);
+
+    const filtered = harvestCandidates({
+      workspaceRoot: dir,
+      transcripts: [],
+      maxCandidates: 10,
+      excludeFingerprints: new Set([legacyFp]),
+    });
+    assert.equal(
+      filtered.some((c) => c.fingerprint === target.fingerprint),
+      false,
+      'Candidate matching legacy 84-char fingerprint in excludeFingerprints should be skipped',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pickBetterSessionLabel prefers untruncated and longer labels', () => {
+  assert.equal(pickBetterSessionLabel('', 'Fresh label'), 'Fresh label');
+  assert.equal(pickBetterSessionLabel('Existing label', ''), 'Existing label');
+  assert.equal(
+    pickBetterSessionLabel('Investigate flaky retries…', 'Investigate flaky retries across worker queue'),
+    'Investigate flaky retries across worker queue',
+  );
+  assert.equal(
+    pickBetterSessionLabel('Investigate flaky retries...', 'Investigate flaky retries'),
+    'Investigate flaky retries',
+  );
+  assert.equal(
+    pickBetterSessionLabel('Short…', 'Much longer truncated label...'),
+    'Much longer truncated label...',
+  );
+  assert.equal(
+    pickBetterSessionLabel(
+      'Short untruncated',
+      'Much longer truncated label that should not overwrite untruncated…',
+    ),
+    'Short untruncated',
+  );
+});
+
+test('mergeLinkedSessions heals a truncated stored label when an incoming untruncated or longer label arrives', () => {
+  const id = '11112222-3333-4444-5555-666677778888';
+  const merged = mergeLinkedSessions(
+    [{ id, label: 'Investigate flaky retries in queue…' }],
+    [{ id, label: 'Investigate flaky retries in queue worker after timeout' }],
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].label, 'Investigate flaky retries in queue worker after timeout');
+
+  const keptUntruncated = mergeLinkedSessions(
+    [{ id, label: 'Investigate flaky retries in queue' }],
+    [{ id, label: 'Investigate flaky retries in queue worker after timeout…' }],
+  );
+  assert.equal(keptUntruncated[0].label, 'Investigate flaky retries in queue');
+});
+
+test('sanitizeSessionLabel preserves 245-char message without ellipsis and truncates >1000 chars on word boundary', () => {
+  const msg245 = `${'alpha '.repeat(40)}omega`;
+  assert.equal(msg245.length, 245);
+  const kept = sanitizeSessionLabel(msg245);
+  assert.equal(kept, msg245);
+  assert.equal(kept.includes('…'), false);
+
+  const over1000 = Array.from({ length: 160 }, (_, i) => `word${String(i).padStart(3, '0')}`).join(' ');
+  assert.ok(over1000.length > 1000);
+  const truncated = sanitizeSessionLabel(over1000);
+  assert.ok(truncated.length <= 1000, `Expected <= 1000 chars, got ${truncated.length}`);
+  assert.ok(truncated.endsWith('…'));
+  const withoutEllipsis = truncated.slice(0, -1);
+  assert.ok(over1000.startsWith(withoutEllipsis));
+  assert.equal(over1000[withoutEllipsis.length], ' ', 'Expected truncation on a word boundary');
+
+  assert.equal(sanitizeSessionLabel(over1000, 0), over1000);
+  assert.equal(sanitizeSessionLabel(over1000, -10), over1000);
+});
+
+test('isLegacyTruncatedFingerprintMatch matches truncated and already-repaired titles only', () => {
+  const full = 'Store PENDING_COMMIT_TIMESTAMP on every mutation audit row across multi-region clusters';
+  assert.equal(isLegacyTruncatedFingerprintMatch({ title: 'Store PENDING_COMMIT_TIMESTAMP...' }, full), true);
+  assert.equal(isLegacyTruncatedFingerprintMatch({ title: 'Store PENDING_COMMIT_TIMESTAMP…' }, full), true);
+  assert.equal(
+    isLegacyTruncatedFingerprintMatch({ title: full.toLowerCase().replace(/_/g, ' ') }, full),
+    true,
+  );
+  assert.equal(
+    isLegacyTruncatedFingerprintMatch({ title: 'Completely different full title without ellipsis' }, full),
+    false,
+  );
 });
