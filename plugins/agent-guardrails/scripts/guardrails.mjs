@@ -11,7 +11,7 @@
  *   - pre-read       (PreToolUse: read_file|view_file)
  *       Auto-expand adjacent <=260-line micro-slicing loops to 700 lines (or deny when autoExpandMicroLoop=false) and flag >=4 unedited re-reads
  *   - session-start  (SessionStart)
- *       Emit a compact [GUARDRAIL: QUOTA] notice only when a quota bucket is already AMBER/RED (silent when GREEN)
+ *       Emit a [GUARDRAIL: QUOTA] notice listing all available buckets (and save the local bucket list) only when a quota bucket is already AMBER/RED (silent when GREEN)
  *   - pre-edit       (PreToolUse: edit_file|write_file)
  *       Root-edit latch: redirect frontier root edits past rootEditBudget distinct code files to builder / run_workflow
  *   - pre-swarm      (PreToolUse: swarm|invoke_subagent)
@@ -24,7 +24,7 @@
  *       Reset read counters for edited files and record confirmed root code edits
  *   - pre-invocation (PreInvocation)
  *       Inject non-blocking 380K/420K context boundary advisories (preserving hot-file read counts across compaction,
- *       with optional repeat advisories via ctxRepeatStep), transition-only quota advisories, truncated-log quarantine,
+ *       with optional repeat advisories via ctxRepeatStep), transition-only quota advisories listing all available buckets, truncated-log quarantine,
  *       and swarm-polling nudges
  *
  * Machine-local / private overrides (never committed to git):
@@ -63,13 +63,15 @@ import { fileURLToPath } from "node:url";
 import {
   evaluateSnapshot,
   findGroupForModel,
+  formatAvailableBucketsList,
   formatDurationShort,
   formatQuotaEntry,
   isBelowFloorModel,
   isDisallowedAlias,
-  pickHealthiestAlternateGroup,
   readQuotaSnapshot,
   resolveRoleModel,
+  sanitizeInline,
+  saveLocalAvailableBuckets,
 } from "./quota-governor.mjs";
 
 const STATE_DIR = process.env.AGY_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "agy-guardrails");
@@ -978,19 +980,65 @@ function isCodeFilePath(filePath) {
   return CODE_EXT_RE.test(lower);
 }
 
-function formatRedBucketAdvice(group, evaluated) {
+function formatLowQuotaNotice(evaluated, opts = {}) {
+  const summary = evaluated.announcements.map(formatQuotaEntry).join("; ");
+  const lines = [`[GUARDRAIL: QUOTA] ${summary}.`];
+  const eligible = formatAvailableBucketsList(evaluated, {
+    includeBelowFloor: false,
+    includeModels: true,
+  });
+  if (eligible) {
+    lines.push(`Available buckets:\n${eligible}`);
+  }
+  const belowFloor = formatAvailableBucketsList(evaluated, {
+    onlyBelowFloor: true,
+    includeModels: true,
+  });
+  if (belowFloor) {
+    lines.push(`Below floor (do not route):\n${belowFloor}`);
+  }
+  const footer = [
+    opts.bucketsPath ? `Saved local bucket list to ${opts.bucketsPath}.` : "",
+    opts.includeSwitchHint ? "Switch via /model or use compact scopes." : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (footer) {
+    lines.push(footer);
+  }
+  return lines.join("\n");
+}
+
+function formatRedBucketAdvice(group, evaluated, opts = {}) {
   const pct = Math.round((group.worst.bucket.remainingFraction ?? 0) * 100);
   const reset =
     group.worst.remainingMs != null ? ` (resets in ${formatDurationShort(group.worst.remainingMs)})` : "";
-  const alt = pickHealthiestAlternateGroup(evaluated, group.name);
-  const altNote = alt
-    ? ` Healthiest alternate: ${alt.name} (${Math.round((alt.worst.bucket.remainingFraction ?? 0) * 100)}%, ${alt.worst.state}).`
-    : "";
-  return `Quota bucket "${group.name}" is RED at ${pct}%${reset}.${altNote}`;
+  const eligible = formatAvailableBucketsList(evaluated, {
+    excludeGroupName: group.name,
+    includeBelowFloor: false,
+    includeModels: true,
+  });
+  const belowFloor = formatAvailableBucketsList(evaluated, {
+    excludeGroupName: group.name,
+    onlyBelowFloor: true,
+    includeModels: true,
+  });
+  let msg = `Quota bucket "${sanitizeInline(group.name)}" is RED at ${pct}%${reset}.`;
+  if (eligible) {
+    msg += ` Available alternate buckets:\n${eligible}`;
+  }
+  if (belowFloor) {
+    msg += `\nBelow floor (do not route):\n${belowFloor}`;
+  }
+  if (opts.bucketsPath) {
+    msg += `\nSaved local bucket list to ${opts.bucketsPath}.`;
+  }
+  return msg;
 }
 
 function loadEvaluatedQuota(cfg, state, opts = {}) {
-  if (isDisabled(cfg, "quota-governor")) return { snapshot: null, evaluated: null };
+  if (isDisabled(cfg, "quota-governor")) return { snapshot: null, evaluated: null, bucketsPath: null };
+  const nowMs = opts.nowMs ?? Date.now();
   const snapshot =
     opts.quotaSnapshot !== undefined
       ? opts.quotaSnapshot
@@ -999,14 +1047,32 @@ function loadEvaluatedQuota(cfg, state, opts = {}) {
           skipRefresh: opts.skipQuotaRefresh,
           nowMs: opts.nowMs,
         });
-  if (!snapshot) return { snapshot: null, evaluated: null };
+  if (!snapshot) return { snapshot: null, evaluated: null, bucketsPath: null };
   const evaluated = evaluateSnapshot(
     snapshot,
     state.quotaBucketStates || {},
-    opts.nowMs ?? Date.now(),
+    nowMs,
     state.quotaAnnouncedStates || {}
   );
-  return { snapshot, evaluated };
+  const canPersistBuckets =
+    opts.persistBuckets === true ||
+    opts.quotaSnapshot === undefined ||
+    opts.quotaStatePath !== undefined ||
+    opts.quotaBucketsPath !== undefined;
+  let bucketsPath = null;
+  if (canPersistBuckets) {
+    const savedPath = saveLocalAvailableBuckets(snapshot, evaluated, {
+      statePath: opts.quotaStatePath,
+      bucketsPath: opts.quotaBucketsPath,
+      nowMs,
+      force: false,
+      updateIfExists: true,
+    });
+    if (evaluated.nonGreen.length > 0) {
+      bucketsPath = savedPath;
+    }
+  }
+  return { snapshot, evaluated, bucketsPath };
 }
 
 function isSwarmMonitorAssignment(rawName, rawBrief) {
@@ -1124,7 +1190,7 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
   const nowMs = opts.nowMs ?? Date.now();
   const state = loadState(cid);
   let stateDirty = false;
-  const { snapshot, evaluated } = loadEvaluatedQuota(cfg, state, opts);
+  const { snapshot, evaluated, bucketsPath } = loadEvaluatedQuota(cfg, state, opts);
 
   const isInvokeSubagent =
     toolName === "invoke_subagent" ||
@@ -1239,7 +1305,7 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
     let decision = "allow";
     if (group && group.worst.state === "RED") {
       decision = "ask";
-      reasons.push(formatRedBucketAdvice(group, evaluated));
+      reasons.push(formatRedBucketAdvice(group, evaluated, { bucketsPath }));
     }
 
     if (decision !== "allow" || Object.keys(overwrite).length > 0) {
@@ -1452,7 +1518,7 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
     const { group } = getModelBucketState(snapshot, evaluated, finalSwarmModel);
     if (group && group.worst.state === "RED") {
       decision = "ask";
-      reasons.push(formatRedBucketAdvice(group, evaluated));
+      reasons.push(formatRedBucketAdvice(group, evaluated, { bucketsPath }));
     }
   }
 
@@ -1771,7 +1837,7 @@ function syncQuotaState(state, evaluated) {
 }
 
 /**
- * Evaluate SessionStart (silent when all buckets are GREEN; 1-line notice if any bucket enters AMBER/RED).
+ * Evaluate SessionStart (silent when all buckets are GREEN; lists all available buckets and saves the local bucket list if any bucket is AMBER/RED).
  */
 export function handleSessionStart(payload, opts = {}) {
   const cfg = opts.config || loadConfig();
@@ -1779,7 +1845,7 @@ export function handleSessionStart(payload, opts = {}) {
   const cid = String(payload?.conversationId || "default").trim() || "default";
   return withStateLock(cid, () => {
     const state = loadState(cid);
-    const { evaluated } = loadEvaluatedQuota(cfg, state, opts);
+    const { evaluated, bucketsPath } = loadEvaluatedQuota(cfg, state, opts);
     if (!evaluated) return {};
 
     if (syncQuotaState(state, evaluated)) {
@@ -1789,12 +1855,14 @@ export function handleSessionStart(payload, opts = {}) {
     if (evaluated.announcements.length === 0) {
       return {};
     }
-    const summary = evaluated.announcements.map(formatQuotaEntry).join("; ");
     return {
       injectSteps: [
         {
           systemMessage: {
-            systemMessage: `[GUARDRAIL: QUOTA] ${summary}. Prefer Gemini Helium (Low) / compact scopes or switch via /model.`,
+            systemMessage: formatLowQuotaNotice(evaluated, {
+              bucketsPath,
+              includeSwitchHint: true,
+            }),
           },
         },
       ],
@@ -2043,14 +2111,13 @@ function handlePreInvocationLocked(payload, opts, cfg, cid, records) {
 
   // 3b. Transition-only quota governor advisory (zero tokens when GREEN or unchanged)
   if (!isDisabled(cfg, "quota-governor")) {
-    const { evaluated } = loadEvaluatedQuota(cfg, state, opts);
+    const { evaluated, bucketsPath } = loadEvaluatedQuota(cfg, state, opts);
     if (evaluated) {
       if (syncQuotaState(state, evaluated)) {
         dirty = true;
       }
       if (evaluated.announcements.length > 0) {
-        const summary = evaluated.announcements.map(formatQuotaEntry).join("; ");
-        notices.push(`[GUARDRAIL: QUOTA] ${summary}.`);
+        notices.push(formatLowQuotaNotice(evaluated, { bucketsPath, includeSwitchHint: false }));
       }
     }
   }

@@ -1,21 +1,33 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_QUOTA_BUCKETS_PATH,
   classifyBucketState,
   evaluateSnapshot,
   findGroupForModel,
+  formatAvailableBucketsList,
   formatDurationShort,
+  formatQuotaEntry,
+  getQuotaBucketsPath,
   isBelowFloorModel,
+  isGroupBelowFloor,
+  listAvailableGroups,
   normalizeModelKey,
   parseModelsOutput,
   parseUsageJson,
   parseWindowSeconds,
   pickHealthiestAlternateGroup,
+  readLocalAvailableBuckets,
   readQuotaSnapshot,
+  refreshQuotaSnapshot,
   resolveRoleModel,
+  sanitizeInline,
+  saveLocalAvailableBuckets,
 } from "./quota-governor.mjs";
 import { formatStatusline } from "./quota-statusline.mjs";
 
@@ -366,4 +378,534 @@ test("resolveRoleModel enforces Helium floor, steps up when effort missing, and 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-quota-test-"));
   const missing = readQuotaSnapshot({}, { statePath: path.join(tmpDir, "missing.json"), skipRefresh: true });
   assert.equal(missing, null);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("getQuotaBucketsPath follows precedence order and ignores blank values", (t) => {
+  const prevBuckets = process.env.AGY_QUOTA_BUCKETS_PATH;
+  const prevState = process.env.AGY_QUOTA_STATE_PATH;
+  t.after(() => {
+    if (prevBuckets === undefined) delete process.env.AGY_QUOTA_BUCKETS_PATH;
+    else process.env.AGY_QUOTA_BUCKETS_PATH = prevBuckets;
+    if (prevState === undefined) delete process.env.AGY_QUOTA_STATE_PATH;
+    else process.env.AGY_QUOTA_STATE_PATH = prevState;
+  });
+
+  process.env.AGY_QUOTA_BUCKETS_PATH = "/env/buckets/custom.json";
+  process.env.AGY_QUOTA_STATE_PATH = "/env/state/state.json";
+
+  assert.equal(
+    getQuotaBucketsPath({ bucketsPath: " /opt/buckets.json ", statePath: "/opt/state/state.json" }),
+    "/opt/buckets.json"
+  );
+  assert.equal(
+    getQuotaBucketsPath({ bucketsPath: "   ", statePath: "/opt/state/state.json" }),
+    "/env/buckets/custom.json"
+  );
+
+  process.env.AGY_QUOTA_BUCKETS_PATH = "  ";
+  assert.equal(
+    getQuotaBucketsPath({ statePath: "/opt/state/state.json" }),
+    path.join("/opt/state", "buckets.local.json")
+  );
+
+  assert.equal(
+    getQuotaBucketsPath({ statePath: "" }),
+    path.join("/env/state", "buckets.local.json")
+  );
+
+  delete process.env.AGY_QUOTA_BUCKETS_PATH;
+  delete process.env.AGY_QUOTA_STATE_PATH;
+  assert.equal(getQuotaBucketsPath(), DEFAULT_QUOTA_BUCKETS_PATH);
+});
+
+test("listAvailableGroups ranks and filters groups, and formatAvailableBucketsList compresses models and tags metadata", () => {
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const snapshot = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [],
+    groups: [
+      {
+        name: "Legacy Lite",
+        models: ["Gemini 3.5 Flash Lite", "gemini-3.8-flash"],
+        buckets: [
+          { id: "l-20h", key: "Legacy Lite::l-20h", window: "20h", windowSec: 72000, remainingFraction: 1.0, resetTime: "2026-12-20T06:00:00Z" },
+        ],
+      },
+      {
+        name: "Gemini Models",
+        models: [
+          "Gemini Helium (Medium)",
+          "gemini-helium-low",
+          "Gemini Helium (High)",
+          "GEMINI-HELIUM-XHIGH",
+          "Gemini 4 Neon (High)",
+        ],
+        buckets: [
+          { id: "g-5h", key: "Gemini Models::g-5h", window: "5h", windowSec: 18000, remainingFraction: 0.90, resetTime: "2026-12-19T14:00:00Z" },
+          { id: "g-7d", key: "Gemini Models::g-7d", window: "7d", windowSec: 604800, remainingFraction: 0.08, resetTime: "2026-12-25T10:00:00Z" },
+        ],
+      },
+      {
+        name: "Beta Pool",
+        models: ["GPT-6.2 Sol (High)"],
+        buckets: [
+          // pace = 0.80 / 0.80 = 1.0
+          { id: "b-20h", key: "Beta Pool::b-20h", window: "20h", windowSec: 72000, remainingFraction: 0.80, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Alpha Pool",
+        models: ["GPT-6.2 Sol (Medium)"],
+        buckets: [
+          // Same pace (1.0) and remainingFraction (0.80) -> beats Beta Pool alphabetically
+          { id: "a-20h", key: "Alpha Pool::a-20h", window: "20h", windowSec: 72000, remainingFraction: 0.80, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Same Pace Lower Rem",
+        models: ["GPT-6.2 Sol (Low)"],
+        buckets: [
+          // pace = 0.50 / 0.50 = 1.0, lower remainingFraction than Alpha/Beta
+          { id: "s-20h", key: "Same Pace Lower Rem::s-20h", window: "20h", windowSec: 72000, remainingFraction: 0.50, resetTime: "2026-12-19T20:00:00Z" },
+        ],
+      },
+      {
+        name: "Amber Pool",
+        models: [],
+        buckets: [
+          { id: "am-20h", key: "Amber Pool::am-20h", window: "20h", windowSec: 72000, remainingFraction: 0.25, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Static No Meta",
+        models: [
+          "Model A (High)",
+          "Model B (Low)",
+          "Model C (Medium)",
+          "Model D-high",
+          "Model E-low",
+          "Model F (Max)",
+          "Model G (None)",
+          "Model H (Extra)",
+        ],
+        buckets: [
+          // paceHeadroom null -> fallback remainingFraction = 0.60
+          { id: "st", key: "Static No Meta::st", window: "", windowSec: null, remainingFraction: 0.60, resetTime: "" },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(isGroupBelowFloor(snapshot.groups[0]), true);
+  assert.equal(isGroupBelowFloor({ models: ["Gemini 3.5 Flash Lite", "Gemini Helium (Low)"] }), false);
+  assert.equal(isGroupBelowFloor({ models: [] }), false);
+  assert.equal(isGroupBelowFloor(null), false);
+
+  const ev = evaluateSnapshot(snapshot, {}, now, {});
+  const geminiEv = ev.groups.find((g) => g.name === "Gemini Models");
+  assert.equal(geminiEv?.buckets.length, 2);
+
+  const ranked = listAvailableGroups(ev);
+  assert.deepEqual(
+    ranked.map((g) => g.name),
+    [
+      "Alpha Pool",
+      "Beta Pool",
+      "Same Pace Lower Rem",
+      "Static No Meta",
+      "Amber Pool",
+      "Gemini Models",
+      "Legacy Lite",
+    ]
+  );
+  assert.equal(ranked.at(-1).belowFloor, true);
+
+  const filtered = listAvailableGroups(ev, {
+    excludeGroupName: "Alpha Pool",
+    excludeGroupNames: new Set(["Beta Pool"]),
+    includeBelowFloor: false,
+  });
+  assert.deepEqual(
+    filtered.map((g) => g.name),
+    ["Same Pace Lower Rem", "Static No Meta", "Amber Pool", "Gemini Models"]
+  );
+  assert.equal(pickHealthiestAlternateGroup(ev, "Alpha Pool")?.name, "Beta Pool");
+
+  const formatted = formatAvailableBucketsList(ev, {
+    excludeGroupNames: ["Alpha Pool", "Beta Pool", "Same Pace Lower Rem"],
+  });
+  const lines = formatted.split("\n");
+  assert.deepEqual(lines, [
+    "- Static No Meta: 60% GREEN [Model A, Model B, Model C, Model D, Model E, Model F, +2 more]",
+    "- Amber Pool: 25% AMBER (resets 16h)",
+    "- Gemini Models: 8% RED (resets 6d) [Gemini Helium, Gemini 4 Neon]",
+    "- Legacy Lite: 100% GREEN (resets 20h, below floor) [Gemini 3.5 Flash Lite, gemini-3.8-flash]",
+  ]);
+
+  // includeModels: false omits bracketed model list
+  assert.equal(
+    formatAvailableBucketsList(ev, {
+      excludeGroupNames: [
+        "Alpha Pool",
+        "Beta Pool",
+        "Same Pace Lower Rem",
+        "Static No Meta",
+        "Amber Pool",
+        "Legacy Lite",
+      ],
+      includeModels: false,
+    }),
+    "- Gemini Models: 8% RED (resets 6d)"
+  );
+
+  // string excludeGroupNames excludes the whole group name (not individual characters)
+  assert.deepEqual(
+    listAvailableGroups(ev, { excludeGroupNames: "Alpha Pool", includeBelowFloor: false }).map((g) => g.name),
+    ["Beta Pool", "Same Pace Lower Rem", "Static No Meta", "Amber Pool", "Gemini Models"]
+  );
+
+  // onlyBelowFloor overrides includeBelowFloor: false and suppresses duplicate tag by default
+  assert.equal(
+    formatAvailableBucketsList(ev, { includeBelowFloor: false, onlyBelowFloor: true }),
+    "- Legacy Lite: 100% GREEN (resets 20h) [Gemini 3.5 Flash Lite, gemini-3.8-flash]"
+  );
+  assert.equal(
+    formatAvailableBucketsList(ev, { onlyBelowFloor: true, includeBelowFloorTag: true }),
+    "- Legacy Lite: 100% GREEN (resets 20h, below floor) [Gemini 3.5 Flash Lite, gemini-3.8-flash]"
+  );
+
+  // Expired + below-floor group shows "reset pending, below floor"
+  const expEv = evaluateSnapshot(
+    {
+      groups: [
+        {
+          name: "Legacy Lite",
+          models: ["Gemini 3.5 Flash Lite"],
+          buckets: [
+            { id: "e", key: "Legacy Lite::e", window: "20h", windowSec: 72000, remainingFraction: 0.02, resetTime: "2026-12-19T09:00:00Z" },
+          ],
+        },
+      ],
+    },
+    {},
+    now,
+    {}
+  );
+  assert.equal(
+    formatAvailableBucketsList(expEv),
+    "- Legacy Lite: 2% GREEN (reset pending, below floor) [Gemini 3.5 Flash Lite]"
+  );
+  assert.equal(formatAvailableBucketsList(expEv, { includeBelowFloor: false }), "");
+});
+
+test("saveLocalAvailableBuckets and readLocalAvailableBuckets gate on low quota, set 0o600, dedupe writes, and fail open", (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-buckets-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const bucketsPath = path.join(tmpDir, "nested", "buckets.local.json");
+  const now = Date.parse("2026-12-19T10:00:00Z");
+
+  const makeSnap = (geminiRem, fetchedAt = "2026-12-19T10:00:00.000Z") => ({
+    version: 1,
+    fetchedAt,
+    models: [],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)"],
+        buckets: [
+          { id: "g-5h", key: "Gemini Models::g-5h", window: "5h", windowSec: 18000, remainingFraction: geminiRem, resetTime: "2026-12-19T14:00:00Z" },
+          { id: "g-7d", key: "Gemini Models::g-7d", window: "7d", windowSec: 604800, remainingFraction: geminiRem, resetTime: "2026-12-25T10:00:00Z" },
+        ],
+      },
+      {
+        name: "Third-Party Models",
+        models: ["GPT-6.2 Sol (High)"],
+        buckets: [
+          { id: "tp-exp", key: "Third-Party Models::tp-exp", window: "20h", windowSec: 72000, remainingFraction: 0.01, resetTime: "2026-12-19T09:00:00Z" },
+        ],
+      },
+      {
+        name: "No Reset Pool",
+        models: [],
+        buckets: [
+          { id: "nr", key: "No Reset Pool::nr", window: "", windowSec: null, remainingFraction: 0.75, resetTime: "" },
+        ],
+      },
+    ],
+  });
+
+  // GREEN snapshot does not create file when force=false, even when updateIfExists=true
+  const greenSnap = makeSnap(0.95);
+  const greenEv = evaluateSnapshot(greenSnap, {}, now, {});
+  assert.equal(saveLocalAvailableBuckets(greenSnap, greenEv, { bucketsPath, nowMs: now }), null);
+  assert.equal(
+    saveLocalAvailableBuckets(greenSnap, greenEv, { bucketsPath, nowMs: now, updateIfExists: true }),
+    null
+  );
+  assert.equal(fs.existsSync(bucketsPath), false);
+
+  // Empty groups returns null
+  assert.equal(saveLocalAvailableBuckets({ groups: [] }, evaluateSnapshot({ groups: [] }, {}, now, {}), { bucketsPath, force: true }), null);
+
+  // Low snapshot writes 0o600 file with expected structure and deduplicated lowBuckets
+  const lowSnap = makeSnap(0.08);
+  const lowEv = evaluateSnapshot(lowSnap, {}, now, {});
+  assert.equal(saveLocalAvailableBuckets(lowSnap, lowEv, { bucketsPath, nowMs: now }), bucketsPath);
+  const st1 = fs.lstatSync(bucketsPath);
+  if (process.platform !== "win32") {
+    assert.equal(st1.mode & 0o777, 0o600);
+  }
+  const saved = readLocalAvailableBuckets({ bucketsPath });
+  assert.equal(saved.version, 1);
+  assert.equal(saved.fetchedAt, "2026-12-19T10:00:00.000Z");
+  assert.deepEqual(saved.lowBuckets, ["Gemini Models"]);
+  assert.equal(saved.groups.length, 3);
+  const geminiRec = saved.groups.find((g) => g.name === "Gemini Models");
+  assert.equal(geminiRec.remainingPct, 8);
+  assert.equal(geminiRec.buckets.length, 2);
+  assert.equal(saved.groups.find((g) => g.name === "Third-Party Models").resetsIn, "now");
+  assert.equal(saved.groups.find((g) => g.name === "No Reset Pool").resetsIn, null);
+
+  // Unchanged write with later nowMs is deduped (same inode & mtimeMs)
+  assert.equal(saveLocalAvailableBuckets(lowSnap, lowEv, { bucketsPath, nowMs: now + 60_000 }), bucketsPath);
+  const st2 = fs.lstatSync(bucketsPath);
+  assert.equal(st2.ino, st1.ino);
+  assert.equal(st2.mtimeMs, st1.mtimeMs);
+  assert.equal(readLocalAvailableBuckets({ bucketsPath }).updatedAt, saved.updatedAt);
+
+  // Changed remainingPct rewrites file (new updatedAt & remainingPct)
+  const changedSnap = makeSnap(0.05);
+  const changedEv = evaluateSnapshot(changedSnap, {}, now + 120_000, {});
+  assert.equal(saveLocalAvailableBuckets(changedSnap, changedEv, { bucketsPath, nowMs: now + 120_000 }), bucketsPath);
+  const updated = readLocalAvailableBuckets({ bucketsPath });
+  assert.equal(updated.groups.find((g) => g.name === "Gemini Models").remainingPct, 5);
+  assert.equal(updated.updatedAt, new Date(now + 120_000).toISOString());
+
+  // Sub-bucket change (worst bucket unchanged, same fetchedAt) still triggers rewrite
+  const subChangedSnap = {
+    ...changedSnap,
+    groups: changedSnap.groups.map((g) =>
+      g.name === "Gemini Models"
+        ? {
+            ...g,
+            buckets: g.buckets.map((b) => (b.id === "g-5h" ? { ...b, remainingFraction: 0.65 } : b)),
+          }
+        : g
+    ),
+  };
+  const subChangedEv = evaluateSnapshot(subChangedSnap, {}, now + 180_000, {});
+  assert.equal(
+    saveLocalAvailableBuckets(subChangedSnap, subChangedEv, { bucketsPath, nowMs: now + 180_000 }),
+    bucketsPath
+  );
+  const subUpdated = readLocalAvailableBuckets({ bucketsPath });
+  assert.equal(
+    subUpdated.groups.find((g) => g.name === "Gemini Models").buckets.find((b) => b.id === "g-5h").remainingPct,
+    65
+  );
+
+  // Recovery to GREEN updates existing file when updateIfExists=true and dedupes subsequent unchanged GREEN writes
+  assert.equal(
+    saveLocalAvailableBuckets(greenSnap, greenEv, { bucketsPath, nowMs: now + 240_000, updateIfExists: true }),
+    bucketsPath
+  );
+  const recovered = readLocalAvailableBuckets({ bucketsPath });
+  assert.deepEqual(recovered.lowBuckets, []);
+  assert.equal(recovered.groups.find((g) => g.name === "Gemini Models").state, "GREEN");
+  const stRec1 = fs.lstatSync(bucketsPath);
+  assert.equal(
+    saveLocalAvailableBuckets(greenSnap, greenEv, { bucketsPath, nowMs: now + 300_000, updateIfExists: true }),
+    bucketsPath
+  );
+  const stRec2 = fs.lstatSync(bucketsPath);
+  assert.equal(stRec2.ino, stRec1.ino);
+  assert.equal(stRec2.mtimeMs, stRec1.mtimeMs);
+
+  // Invalid nowMs fails open inside try/catch without throwing
+  assert.equal(
+    saveLocalAvailableBuckets(lowSnap, lowEv, { bucketsPath, nowMs: Number.NaN, force: true }),
+    null
+  );
+
+  // Fail-open on missing, symlink, invalid JSON, and invalid schema
+  assert.equal(readLocalAvailableBuckets({ bucketsPath: path.join(tmpDir, "missing.json") }), null);
+  const linkPath = path.join(tmpDir, "link.json");
+  fs.symlinkSync(bucketsPath, linkPath);
+  assert.equal(readLocalAvailableBuckets({ bucketsPath: linkPath }), null);
+  const badJson = path.join(tmpDir, "bad.json");
+  fs.writeFileSync(badJson, "{not-json");
+  assert.equal(readLocalAvailableBuckets({ bucketsPath: badJson }), null);
+  const badSchema = path.join(tmpDir, "bad-schema.json");
+  fs.writeFileSync(badSchema, JSON.stringify({ version: 1 }));
+  assert.equal(readLocalAvailableBuckets({ bucketsPath: badSchema }), null);
+});
+
+test("refreshQuotaSnapshot writes sibling buckets.local.json only when at least one bucket is low", (t) => {
+  const prevBuckets = process.env.AGY_QUOTA_BUCKETS_PATH;
+  t.after(() => {
+    if (prevBuckets === undefined) delete process.env.AGY_QUOTA_BUCKETS_PATH;
+    else process.env.AGY_QUOTA_BUCKETS_PATH = prevBuckets;
+  });
+  delete process.env.AGY_QUOTA_BUCKETS_PATH;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-refresh-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-19T10:00:00Z");
+
+  const makeFakeAgy = (name, geminiRem) => {
+    const payload = JSON.stringify({
+      groups: [
+        {
+          name: "Gemini Models",
+          models: ["Gemini Helium (Medium)"],
+          buckets: [
+            { id: "g-20h", window: "20h", remaining_fraction: geminiRem, reset_time: "2026-12-20T02:00:00Z" },
+          ],
+        },
+        {
+          name: "Third-Party Models",
+          models: ["GPT-6.2 Sol (High)"],
+          buckets: [
+            { id: "tp-20h", window: "20h", remaining_fraction: 0.90, reset_time: "2026-12-20T02:00:00Z" },
+          ],
+        },
+      ],
+    });
+    const scriptPath = path.join(tmpDir, name);
+    fs.writeFileSync(
+      scriptPath,
+      `#!/bin/sh\nif [ "$1" = "usage" ]; then\n  printf '%s\\n' '${payload}'\nelse\n  printf 'gemini-helium-medium\\tGemini Helium (Medium)\\n'\nfi\n`,
+      { mode: 0o755 }
+    );
+    return scriptPath;
+  };
+
+  const stateDir = path.join(tmpDir, "cache");
+  const statePath = path.join(stateDir, "state.json");
+  const siblingBuckets = path.join(stateDir, "buckets.local.json");
+
+  const greenBin = makeFakeAgy("agy-green", 0.92);
+  assert.ok(refreshQuotaSnapshot({ statePath, agyBin: greenBin, nowMs: now, force: true }));
+  assert.equal(fs.existsSync(statePath), true);
+  assert.equal(fs.existsSync(siblingBuckets), false);
+
+  const lowBin = makeFakeAgy("agy-low", 0.20);
+  assert.ok(refreshQuotaSnapshot({ statePath, agyBin: lowBin, nowMs: now + 1000, force: true }));
+  assert.equal(fs.existsSync(siblingBuckets), true);
+  const saved = readLocalAvailableBuckets({ statePath });
+  assert.deepEqual(saved?.lowBuckets, ["Gemini Models"]);
+  assert.deepEqual(saved?.groups.map((g) => g.name), ["Third-Party Models", "Gemini Models"]);
+
+  // Recovery refresh to GREEN updates existing sibling buckets.local.json with lowBuckets: []
+  assert.ok(refreshQuotaSnapshot({ statePath, agyBin: greenBin, nowMs: now + 2000, force: true }));
+  const recovered = readLocalAvailableBuckets({ statePath });
+  assert.deepEqual(recovered?.lowBuckets, []);
+  assert.equal(recovered?.groups.find((g) => g.name === "Gemini Models")?.state, "GREEN");
+});
+
+test("sanitizeInline strips newlines in formatted output while preserving raw names in saved records", (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sanitize-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const bucketsPath = path.join(tmpDir, "buckets.local.json");
+  const now = Date.parse("2026-12-19T10:00:00Z");
+
+  assert.equal(sanitizeInline("  Gemini\r\n  Models\nPool  "), "Gemini Models Pool");
+
+  const snap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [],
+    groups: [
+      {
+        name: "Gemini\nModels\r\nPool",
+        models: ["Gemini Helium\n(Medium)", "Gemini 4\r\nNeon (High)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini\nModels\r\nPool::g-20h", window: "20h", windowSec: 72000, remainingFraction: 0.25, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+  const ev = evaluateSnapshot(snap, {}, now, {});
+  assert.equal(
+    formatAvailableBucketsList(ev),
+    "- Gemini Models Pool: 25% AMBER (resets 16h) [Gemini Helium, Gemini 4 Neon]"
+  );
+  assert.equal(formatQuotaEntry(ev.nonGreen[0]), "Gemini Models Pool=AMBER (25% resets 16h)");
+
+  assert.equal(saveLocalAvailableBuckets(snap, ev, { bucketsPath, nowMs: now }), bucketsPath);
+  const saved = readLocalAvailableBuckets({ bucketsPath });
+  assert.equal(saved.groups[0].name, "Gemini\nModels\r\nPool");
+});
+
+test("CLI --buckets prints live snapshot, falls back to saved buckets.local.json, supports --json, and exits 0 silently when absent", (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cli-buckets-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "quota-governor.mjs");
+  const statePath = path.join(tmpDir, "state.json");
+  const bucketsPath = path.join(tmpDir, "buckets.local.json");
+  const env = {
+    ...process.env,
+    AGY_QUOTA_STATE_PATH: statePath,
+    AGY_QUOTA_BUCKETS_PATH: bucketsPath,
+    AGY_QUOTA_SKIP_REFRESH: "1",
+  };
+  const runCli = (...args) =>
+    execFileSync(process.execPath, ["--no-warnings", scriptPath, ...args], { env, encoding: "utf8" });
+
+  // Neither file exists -> silent exit 0
+  assert.equal(runCli("--buckets"), "");
+  assert.equal(runCli("--buckets", "--json"), "");
+
+  // Live snapshot with eligible + below-floor group
+  const futureReset = new Date(Date.now() + 16 * 3600_000).toISOString();
+  const snap = {
+    version: 1,
+    fetchedAt: new Date().toISOString(),
+    models: [],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini Models::g-20h", window: "20h", windowSec: 72000, remainingFraction: 0.25, resetTime: futureReset },
+        ],
+      },
+      {
+        name: "Third-Party Models",
+        models: ["GPT-6.2 Sol (High)"],
+        buckets: [
+          { id: "tp-20h", key: "Third-Party Models::tp-20h", window: "20h", windowSec: 72000, remainingFraction: 0.90, resetTime: futureReset },
+        ],
+      },
+      {
+        name: "Legacy Lite",
+        models: ["Gemini 3.5 Flash Lite"],
+        buckets: [
+          { id: "l-20h", key: "Legacy Lite::l-20h", window: "20h", windowSec: 72000, remainingFraction: 1.0, resetTime: futureReset },
+        ],
+      },
+    ],
+  };
+  fs.writeFileSync(statePath, JSON.stringify(snap));
+
+  const liveText = runCli("--buckets");
+  assert.match(liveText, /- Third-Party Models: 90% GREEN/);
+  assert.match(liveText, /- Gemini Models: 25% AMBER/);
+  assert.match(liveText, /\nBelow floor \(do not route\):\n- Legacy Lite: 100% GREEN/);
+  const liveJson = JSON.parse(runCli("--buckets", "--json"));
+  assert.equal(liveJson.version, 1);
+  assert.deepEqual(liveJson.lowBuckets, ["Gemini Models"]);
+  assert.equal(liveJson.groups.length, 3);
+
+  // Remove live state, persist saved buckets.local.json -> CLI falls back cleanly
+  fs.unlinkSync(statePath);
+  fs.writeFileSync(bucketsPath, JSON.stringify(liveJson));
+  const fallbackText = runCli("--buckets");
+  assert.match(fallbackText, /- Third-Party Models: 90% GREEN/);
+  assert.match(fallbackText, /- Gemini Models: 25% AMBER/);
+  assert.match(fallbackText, /\nBelow floor \(do not route\):\n- Legacy Lite: 100% GREEN/);
+  const fallbackJson = JSON.parse(runCli("--buckets", "--json"));
+  assert.deepEqual(fallbackJson.lowBuckets, ["Gemini Models"]);
 });

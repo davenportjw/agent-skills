@@ -1390,3 +1390,239 @@ test("session-start and pre-invocation emit transition-only quota notices", () =
   // Recovery to GREEN does NOT emit a notice
   assert.deepEqual(handlePreInvocation({ conversationId: "conv-q-2", invocationNum: 3 }, { quotaSnapshot: snap(0.92), nowMs: now }), {});
 });
+
+test("low-quota notices list all available buckets and skip writing env AGY_QUOTA_BUCKETS_PATH for inline quotaSnapshot", (t) => {
+  const prevBuckets = process.env.AGY_QUOTA_BUCKETS_PATH;
+  t.after(() => {
+    if (prevBuckets === undefined) delete process.env.AGY_QUOTA_BUCKETS_PATH;
+    else process.env.AGY_QUOTA_BUCKETS_PATH = prevBuckets;
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gr-buckets-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const envBucketsPath = path.join(dir, "env-buckets.local.json");
+  process.env.AGY_QUOTA_BUCKETS_PATH = envBucketsPath;
+
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const makeSnap = (geminiRem) => ({
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)", "Gemini Helium (Low)", "Gemini 4 Neon (High)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini Models::g-20h", window: "20h", windowSec: 72000, remainingFraction: geminiRem, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Third-Party Models",
+        models: ["GPT-6.2 Sol (High)"],
+        buckets: [
+          { id: "tp-20h", key: "Third-Party Models::tp-20h", window: "20h", windowSec: 72000, remainingFraction: 0.90, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Legacy Lite",
+        models: ["Gemini 3.5 Flash Lite"],
+        buckets: [
+          { id: "l-20h", key: "Legacy Lite::l-20h", window: "20h", windowSec: 72000, remainingFraction: 1.0, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+    ],
+  });
+
+  // Inline quotaSnapshot with no path options must NOT write env AGY_QUOTA_BUCKETS_PATH
+  const inlineRes = handleSessionStart(
+    { conversationId: "conv-q-inline" },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+  );
+  const inlineMsg = inlineRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(inlineMsg, /^\[GUARDRAIL: QUOTA\] Gemini Models=AMBER/);
+  assert.match(inlineMsg, /Available buckets:/);
+  assert.match(inlineMsg, /- Third-Party Models: 90% GREEN \(resets 16h\) \[GPT-6\.2 Sol\]/);
+  assert.match(inlineMsg, /- Gemini Models: 25% AMBER \(resets 16h\) \[Gemini Helium, Gemini 4 Neon\]/);
+  assert.match(inlineMsg, /\nBelow floor \(do not route\):\n- Legacy Lite: 100% GREEN \(resets 16h\) \[Gemini 3\.5 Flash Lite\]/);
+  assert.match(inlineMsg, /Switch via \/model or use compact scopes\./);
+  assert.doesNotMatch(inlineMsg, /Saved local bucket list/);
+  assert.equal(fs.existsSync(envBucketsPath), false);
+
+  // Explicit quotaBucketsPath persists and includes the saved path in the notice
+  const explicitBucketsPath = path.join(dir, "explicit-buckets.local.json");
+  const persistedRes = handleSessionStart(
+    { conversationId: "conv-q-persist" },
+    { quotaSnapshot: makeSnap(0.25), quotaBucketsPath: explicitBucketsPath, nowMs: now }
+  );
+  const persistedMsg = persistedRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.ok(persistedMsg.includes(`Saved local bucket list to ${explicitBucketsPath}. Switch via /model or use compact scopes.`));
+  assert.equal(fs.existsSync(explicitBucketsPath), true);
+
+  // PreInvocation reading from quotaStatePath writes sibling buckets.local.json and omits switch hint
+  delete process.env.AGY_QUOTA_BUCKETS_PATH;
+  const statePath = path.join(dir, "state-dir", "state.json");
+  const siblingBucketsPath = path.join(dir, "state-dir", "buckets.local.json");
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify(makeSnap(0.08)));
+
+  const preInvRes = handlePreInvocation(
+    { conversationId: "conv-q-preinv", invocationNum: 1 },
+    { quotaStatePath: statePath, skipQuotaRefresh: true, nowMs: now }
+  );
+  const preInvMsg = preInvRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(preInvMsg, /Available buckets:/);
+  assert.match(preInvMsg, /Third-Party Models/);
+  assert.match(preInvMsg, /Gemini Models/);
+  assert.match(preInvMsg, /Legacy Lite/);
+  assert.ok(preInvMsg.includes(`Saved local bucket list to ${siblingBucketsPath}.`));
+  assert.doesNotMatch(preInvMsg, /Switch via \/model/);
+  assert.equal(fs.existsSync(siblingBucketsPath), true);
+
+  // Recovery to GREEN via quotaStatePath updates existing sibling buckets.local.json with lowBuckets: []
+  fs.writeFileSync(statePath, JSON.stringify(makeSnap(0.95)));
+  const recoveredRes = handlePreInvocation(
+    { conversationId: "conv-q-preinv", invocationNum: 2 },
+    { quotaStatePath: statePath, skipQuotaRefresh: true, nowMs: now + 60_000 }
+  );
+  assert.deepEqual(recoveredRes, {});
+  const recoveredRecord = JSON.parse(fs.readFileSync(siblingBucketsPath, "utf8"));
+  assert.deepEqual(recoveredRecord.lowBuckets, []);
+
+  // Inline GREEN quotaSnapshot recovery does NOT touch env AGY_QUOTA_BUCKETS_PATH
+  process.env.AGY_QUOTA_BUCKETS_PATH = explicitBucketsPath;
+  const beforeInlineRec = JSON.parse(fs.readFileSync(explicitBucketsPath, "utf8"));
+  assert.deepEqual(beforeInlineRec.lowBuckets, ["Gemini Models"]);
+  assert.deepEqual(
+    handleSessionStart(
+      { conversationId: "conv-q-inline-rec" },
+      { quotaSnapshot: makeSnap(0.95), nowMs: now + 120_000 }
+    ),
+    {}
+  );
+  assert.deepEqual(JSON.parse(fs.readFileSync(explicitBucketsPath, "utf8")).lowBuckets, ["Gemini Models"]);
+});
+
+test("handlePreSwarm lists all alternate buckets on RED for invoke_subagent and swarm add", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gr-swarm-red-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bucketsPath = path.join(dir, "buckets.local.json");
+  const now = Date.parse("2026-12-19T10:00:00Z");
+
+  const snap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+      { slug: "gemini-4-neon-high", display: "Gemini 4 Neon (High)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)", "Gemini Helium (Low)", "Gemini 4 Neon (High)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini Models::g-20h", window: "20h", windowSec: 72000, remainingFraction: 0.08, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Third-Party Models",
+        models: ["GPT-6.2 Sol (High)"],
+        buckets: [
+          { id: "tp-20h", key: "Third-Party Models::tp-20h", window: "20h", windowSec: 72000, remainingFraction: 0.90, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Secondary Pool",
+        models: ["GPT-6.2 Sol (Low)"],
+        buckets: [
+          { id: "sp-20h", key: "Secondary Pool::sp-20h", window: "20h", windowSec: 72000, remainingFraction: 0.25, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Legacy Lite",
+        models: ["Gemini 3.5 Flash Lite"],
+        buckets: [
+          { id: "l-20h", key: "Legacy Lite::l-20h", window: "20h", windowSec: 72000, remainingFraction: 1.0, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+
+  const checkReason = (reason) => {
+    assert.match(reason, /Quota bucket "Gemini Models" is RED at 8% \(resets in 16h\)\. Available alternate buckets:\n/);
+    const afterAlt = reason.split("Available alternate buckets:\n")[1] || "";
+    const [eligibleSection, belowSection = ""] = afterAlt.split("\nBelow floor (do not route):\n");
+    assert.match(eligibleSection, /- Third-Party Models: 90% GREEN/);
+    assert.match(eligibleSection, /- Secondary Pool: 25% AMBER/);
+    assert.doesNotMatch(eligibleSection, /Legacy Lite/);
+    assert.doesNotMatch(eligibleSection, /- Gemini Models:/);
+    assert.ok(eligibleSection.indexOf("Third-Party Models") < eligibleSection.indexOf("Secondary Pool"));
+    assert.match(belowSection, /- Legacy Lite: 100% GREEN \(resets 16h\) \[Gemini 3\.5 Flash Lite\]/);
+    assert.doesNotMatch(belowSection, /below floor\)/);
+    assert.ok(reason.includes(`Saved local bucket list to ${bucketsPath}.`));
+  };
+
+  const subRes = handlePreSwarm(
+    {
+      conversationId: "conv-red-sub",
+      transcriptPath: "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "builder", Prompt: "Scope: a.ts\nVerify: npm test" },
+      },
+    },
+    { quotaSnapshot: snap, quotaBucketsPath: bucketsPath, nowMs: now }
+  );
+  assert.equal(subRes.decision, "ask");
+  checkReason(subRes.reason);
+
+  const swarmRes = handlePreSwarm(
+    {
+      conversationId: "conv-red-swarm",
+      toolCall: {
+        name: "swarm",
+        args: { action: "add", name: "worker-1", brief: "Implement fix" },
+      },
+    },
+    { quotaSnapshot: snap, quotaBucketsPath: bucketsPath, nowMs: now }
+  );
+  assert.equal(swarmRes.decision, "ask");
+  checkReason(swarmRes.reason);
+  assert.equal(fs.existsSync(bucketsPath), true);
+
+  // Newlines in RED group name and alternate names/models are sanitized inline
+  const nlSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [],
+    groups: [
+      {
+        name: "Gemini\r\nModels",
+        models: ["Gemini Helium (Medium)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini\r\nModels::g-20h", window: "20h", windowSec: 72000, remainingFraction: 0.08, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Third-Party\nModels",
+        models: ["GPT-6.2\nSol (High)"],
+        buckets: [
+          { id: "tp-20h", key: "Third-Party\nModels::tp-20h", window: "20h", windowSec: 72000, remainingFraction: 0.90, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+  const nlRes = handlePreSwarm(
+    {
+      conversationId: "conv-red-nl",
+      toolCall: {
+        name: "swarm",
+        args: { action: "add", name: "worker-2", model: "gemini-helium-medium", brief: "Fix" },
+      },
+    },
+    { quotaSnapshot: nlSnap, nowMs: now }
+  );
+  assert.equal(nlRes.decision, "ask");
+  assert.match(nlRes.reason, /Quota bucket "Gemini Models" is RED at 8%/);
+  assert.match(nlRes.reason, /- Third-Party Models: 90% GREEN \(resets 16h\) \[GPT-6\.2 Sol\]/);
+});

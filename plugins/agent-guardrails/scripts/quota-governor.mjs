@@ -25,6 +25,12 @@ export const DEFAULT_QUOTA_STATE_PATH = path.join(
   "agy-quota-governor",
   "state.json"
 );
+export const DEFAULT_QUOTA_BUCKETS_PATH = path.join(
+  os.homedir(),
+  ".cache",
+  "agy-quota-governor",
+  "buckets.local.json"
+);
 
 const LOCK_STALE_MS = 120_000; // 4x worst-case two 15s CLI calls; avoids reclaiming live locks
 const ERROR_BACKOFF_MS = 30_000;
@@ -34,6 +40,8 @@ export const SEVERITY = { GREEN: 0, AMBER: 1, RED: 2 };
 export const BELOW_FLOOR_MODEL_RE =
   /(?:^|[-_.\s/:])(?:gemini[-_.\s]?3\.[58]|flash[-_.\s]?lite)(?:$|[-_.\s/:])/i;
 const EFFORT_SUFFIX_RE = /\s+(?:xhigh|high|medium|low|max|none|minimal|extra)$/;
+const DISPLAY_EFFORT_SUFFIX_RE =
+  /\s*(?:\((?:xhigh|high|medium|low|max|none|minimal|extra)\)|-(?:xhigh|high|medium|low|max|none|minimal|extra))\s*$/i;
 
 export function getQuotaStatePath(opts = {}) {
   if (typeof opts.statePath === "string" && opts.statePath.trim()) {
@@ -43,6 +51,28 @@ export function getQuotaStatePath(opts = {}) {
     return process.env.AGY_QUOTA_STATE_PATH.trim();
   }
   return DEFAULT_QUOTA_STATE_PATH;
+}
+
+export function getQuotaBucketsPath(opts = {}) {
+  if (typeof opts.bucketsPath === "string" && opts.bucketsPath.trim()) {
+    return opts.bucketsPath.trim();
+  }
+  if (
+    typeof process.env.AGY_QUOTA_BUCKETS_PATH === "string" &&
+    process.env.AGY_QUOTA_BUCKETS_PATH.trim()
+  ) {
+    return process.env.AGY_QUOTA_BUCKETS_PATH.trim();
+  }
+  if (typeof opts.statePath === "string" && opts.statePath.trim()) {
+    return path.join(path.dirname(opts.statePath.trim()), "buckets.local.json");
+  }
+  if (
+    typeof process.env.AGY_QUOTA_STATE_PATH === "string" &&
+    process.env.AGY_QUOTA_STATE_PATH.trim()
+  ) {
+    return path.join(path.dirname(process.env.AGY_QUOTA_STATE_PATH.trim()), "buckets.local.json");
+  }
+  return DEFAULT_QUOTA_BUCKETS_PATH;
 }
 
 /**
@@ -308,6 +338,7 @@ export function evaluateSnapshot(
   const nonGreen = [];
 
   for (const g of snapshot.groups) {
+    const groupEntries = [];
     let worst = null;
     for (const b of g.buckets || []) {
       const prev = prevBucketStates[b.key] || null;
@@ -320,6 +351,7 @@ export function evaluateSnapshot(
         expired: cls.expired,
         remainingMs: cls.remainingMs,
       };
+      groupEntries.push(entry);
       nextBucketStates[b.key] = { state: cls.state, resetTime: b.resetTime || "" };
 
       const lastAnnounced =
@@ -349,6 +381,7 @@ export function evaluateSnapshot(
         name: g.name,
         models: g.models || [],
         worst,
+        buckets: groupEntries,
       });
     }
   }
@@ -442,24 +475,228 @@ export function findGroupForModel(snapshot, evaluated, modelRef) {
   return worstGroup;
 }
 
-export function pickHealthiestAlternateGroup(evaluated, excludeGroupName = "") {
-  if (!evaluated || !Array.isArray(evaluated.groups)) return null;
-  const candidates = evaluated.groups.filter((g) => {
-    if (g.name === excludeGroupName) return false;
-    if (g.models.length > 0 && g.models.every((m) => isBelowFloorModel(m))) return false;
-    return true;
-  });
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => {
-    if (SEVERITY[a.worst.state] !== SEVERITY[b.worst.state]) {
-      return SEVERITY[a.worst.state] - SEVERITY[b.worst.state];
+export function isGroupBelowFloor(group) {
+  return (
+    Array.isArray(group?.models) &&
+    group.models.length > 0 &&
+    group.models.every((m) => isBelowFloorModel(m))
+  );
+}
+
+export function listAvailableGroups(evaluated, opts = {}) {
+  if (!evaluated || !Array.isArray(evaluated.groups)) return [];
+  const {
+    excludeGroupName = "",
+    excludeGroupNames = null,
+    includeBelowFloor = true,
+  } = opts;
+  const excluded = new Set();
+  if (typeof excludeGroupName === "string" && excludeGroupName) {
+    excluded.add(excludeGroupName);
+  }
+  if (excludeGroupNames) {
+    const names = typeof excludeGroupNames === "string" ? [excludeGroupNames] : excludeGroupNames;
+    for (const name of names) {
+      if (typeof name === "string" && name) excluded.add(name);
     }
-    const pa = a.worst.paceHeadroom ?? a.worst.bucket.remainingFraction;
-    const pb = b.worst.paceHeadroom ?? b.worst.bucket.remainingFraction;
+  }
+  const results = [];
+  for (const g of evaluated.groups) {
+    if (!g || !g.worst || excluded.has(g.name)) continue;
+    const belowFloor = isGroupBelowFloor(g);
+    if (!includeBelowFloor && belowFloor) continue;
+    results.push({ ...g, belowFloor });
+  }
+  results.sort((a, b) => {
+    if (a.belowFloor !== b.belowFloor) {
+      return a.belowFloor ? 1 : -1;
+    }
+    const sa = SEVERITY[a.worst.state] ?? 0;
+    const sb = SEVERITY[b.worst.state] ?? 0;
+    if (sa !== sb) return sa - sb;
+    const ra = a.worst.bucket?.remainingFraction ?? 0;
+    const rb = b.worst.bucket?.remainingFraction ?? 0;
+    const pa = a.worst.paceHeadroom ?? ra;
+    const pb = b.worst.paceHeadroom ?? rb;
     if (pb !== pa) return pb - pa;
-    return b.worst.bucket.remainingFraction - a.worst.bucket.remainingFraction;
+    if (rb !== ra) return rb - ra;
+    return String(a.name || "").localeCompare(String(b.name || ""));
   });
-  return candidates[0];
+  return results;
+}
+
+export function pickHealthiestAlternateGroup(evaluated, excludeGroupName = "") {
+  return listAvailableGroups(evaluated, { excludeGroupName, includeBelowFloor: false })[0] || null;
+}
+
+export function sanitizeInline(s) {
+  return String(s || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function formatAvailableBucketsList(evaluated, opts = {}) {
+  const {
+    excludeGroupName = "",
+    excludeGroupNames = null,
+    includeBelowFloor = true,
+    onlyBelowFloor = false,
+    includeBelowFloorTag = !onlyBelowFloor,
+    includeModels = true,
+  } = opts;
+  let groups = listAvailableGroups(evaluated, {
+    excludeGroupName,
+    excludeGroupNames,
+    includeBelowFloor: onlyBelowFloor ? true : includeBelowFloor,
+  });
+  if (onlyBelowFloor) {
+    groups = groups.filter((g) => g.belowFloor === true);
+  }
+  if (groups.length === 0) return "";
+  return groups
+    .map((g) => {
+      const pct = Math.round((g.worst.bucket?.remainingFraction ?? 0) * 100);
+      const metaParts = [
+        g.worst.expired
+          ? "reset pending"
+          : g.worst.remainingMs != null
+            ? `resets ${formatDurationShort(g.worst.remainingMs)}`
+            : "",
+        g.belowFloor && includeBelowFloorTag ? "below floor" : "",
+      ].filter(Boolean);
+      const meta = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
+      let modelsStr = "";
+      if (includeModels && Array.isArray(g.models) && g.models.length > 0) {
+        const seen = new Set();
+        const families = [];
+        for (const m of g.models) {
+          const raw = sanitizeInline(m);
+          if (!raw) continue;
+          const family = sanitizeInline(raw.replace(DISPLAY_EFFORT_SUFFIX_RE, "").trim() || raw);
+          const key = normalizeModelKey(family);
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          families.push(family);
+        }
+        if (families.length > 0) {
+          const shown = families.slice(0, 6);
+          const extra = families.length - shown.length;
+          modelsStr = ` [${shown.join(", ")}${extra > 0 ? `, +${extra} more` : ""}]`;
+        }
+      }
+      return `- ${sanitizeInline(g.name)}: ${pct}% ${g.worst.state}${meta}${modelsStr}`;
+    })
+    .join("\n");
+}
+
+export function buildLocalBucketsRecord(snapshot, evaluated, nowMs = Date.now()) {
+  const updatedAt = new Date(nowMs).toISOString();
+  const fetchedAt =
+    typeof snapshot?.fetchedAt === "string" && snapshot.fetchedAt ? snapshot.fetchedAt : null;
+  const lowBuckets = Array.from(
+    new Set((evaluated?.nonGreen || []).map((e) => e?.groupName).filter(Boolean))
+  );
+  const groups = listAvailableGroups(evaluated, { includeBelowFloor: true }).map((g) => {
+    const worst = g.worst;
+    const rem = worst.bucket?.remainingFraction ?? 0;
+    const resetsIn = worst.expired
+      ? "now"
+      : worst.remainingMs != null
+        ? formatDurationShort(worst.remainingMs)
+        : null;
+    const subBuckets = Array.isArray(g.buckets) ? g.buckets : [worst];
+    return {
+      name: g.name,
+      state: worst.state,
+      remainingPct: Math.round(rem * 100),
+      remainingFraction: rem,
+      window: worst.bucket?.window || "",
+      resetTime: worst.bucket?.resetTime || "",
+      resetsIn,
+      expired: Boolean(worst.expired),
+      belowFloor: Boolean(g.belowFloor),
+      models: Array.isArray(g.models) ? [...g.models] : [],
+      buckets: subBuckets.map((b) => ({
+        id: b.bucket?.id || "",
+        window: b.bucket?.window || "",
+        state: b.state,
+        remainingPct: Math.round((b.bucket?.remainingFraction ?? 0) * 100),
+        remainingFraction: b.bucket?.remainingFraction ?? 0,
+        resetTime: b.bucket?.resetTime || "",
+        expired: Boolean(b.expired),
+      })),
+    };
+  });
+  return {
+    version: 1,
+    updatedAt,
+    fetchedAt,
+    lowBuckets,
+    groups,
+  };
+}
+
+function localBucketsSignature(rec) {
+  if (!rec || typeof rec !== "object" || !Array.isArray(rec.groups)) return null;
+  return JSON.stringify({
+    fetchedAt: rec.fetchedAt ?? null,
+    lowBuckets: Array.isArray(rec.lowBuckets) ? rec.lowBuckets : [],
+    groups: rec.groups.map((g) => [
+      g?.name ?? "",
+      g?.state ?? "",
+      g?.remainingPct ?? null,
+      Boolean(g?.belowFloor),
+      Boolean(g?.expired),
+      g?.resetTime ?? "",
+      Array.isArray(g?.buckets)
+        ? g.buckets.map((b) => [b?.id ?? "", b?.state ?? "", b?.remainingPct ?? null, Boolean(b?.expired)])
+        : [],
+    ]),
+  });
+}
+
+export function readLocalAvailableBuckets(opts = {}) {
+  const bucketsPath = getQuotaBucketsPath(opts);
+  try {
+    const st = fs.lstatSync(bucketsPath);
+    if (!st.isFile()) return null;
+    const raw = fs.readFileSync(bucketsPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.groups)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalAvailableBuckets(snapshot, evaluated, opts = {}) {
+  if (!evaluated || !Array.isArray(evaluated.groups) || evaluated.groups.length === 0) {
+    return null;
+  }
+  const force = opts.force === true;
+  const updateIfExists = opts.updateIfExists === true;
+  const isLow = Array.isArray(evaluated.nonGreen) && evaluated.nonGreen.length > 0;
+  if (!force && !isLow && !updateIfExists) {
+    return null;
+  }
+  try {
+    const nowMs = opts.nowMs ?? Date.now();
+    const bucketsPath = getQuotaBucketsPath(opts);
+    const existing = !force ? readLocalAvailableBuckets({ bucketsPath }) : null;
+    if (!force && !isLow && !existing) {
+      return null;
+    }
+    const record = buildLocalBucketsRecord(snapshot, evaluated, nowMs);
+    if (record.groups.length === 0) return null;
+    if (existing && localBucketsSignature(existing) === localBucketsSignature(record)) {
+      return bucketsPath;
+    }
+    ensurePrivateDir(path.dirname(bucketsPath));
+    atomicWritePrivateFile(bucketsPath, `${JSON.stringify(record, null, 2)}\n`);
+    return bucketsPath;
+  } catch {
+    return null;
+  }
 }
 
 export function formatDurationShort(ms) {
@@ -479,7 +716,7 @@ export function formatDurationShort(ms) {
 export function formatQuotaEntry(entry) {
   const pct = Math.round((entry.bucket.remainingFraction ?? 0) * 100);
   const reset = entry.remainingMs != null ? ` resets ${formatDurationShort(entry.remainingMs)}` : "";
-  return `${entry.groupName}=${entry.state} (${pct}%${reset})`;
+  return `${sanitizeInline(entry.groupName)}=${entry.state} (${pct}%${reset})`;
 }
 
 /**
@@ -862,6 +1099,18 @@ export function refreshQuotaSnapshot(opts = {}) {
     } catch {
       // ignore
     }
+    try {
+      const evaluated = evaluateSnapshot(snapshot, {}, nowMs, {});
+      saveLocalAvailableBuckets(snapshot, evaluated, {
+        statePath,
+        bucketsPath: opts.bucketsPath,
+        nowMs,
+        force: false,
+        updateIfExists: true,
+      });
+    } catch {
+      // fail open
+    }
     return snapshot;
   } catch {
     try {
@@ -884,6 +1133,44 @@ function isMainModule() {
   }
 }
 
+function evaluatedFromLocalBucketsRecord(record, nowMs = Date.now()) {
+  if (!record || !Array.isArray(record.groups)) return null;
+  const groups = [];
+  for (const g of record.groups) {
+    if (!g || typeof g !== "object" || !g.name) continue;
+    const rem =
+      typeof g.remainingFraction === "number" && Number.isFinite(g.remainingFraction)
+        ? g.remainingFraction
+        : typeof g.remainingPct === "number" && Number.isFinite(g.remainingPct)
+          ? g.remainingPct / 100
+          : 0;
+    const resetMs = g.resetTime ? Date.parse(g.resetTime) : NaN;
+    const remainingMs = Number.isFinite(resetMs) ? Math.max(0, resetMs - nowMs) : null;
+    const expired = Boolean(g.expired) || (Number.isFinite(resetMs) && remainingMs === 0);
+    const state = expired ? "GREEN" : g.state === "RED" || g.state === "AMBER" ? g.state : "GREEN";
+    groups.push({
+      name: g.name,
+      models: Array.isArray(g.models) ? g.models : [],
+      worst: {
+        groupName: g.name,
+        state,
+        expired,
+        remainingMs,
+        paceHeadroom: null,
+        bucket: {
+          remainingFraction: rem,
+          window: g.window || "",
+          resetTime: g.resetTime || "",
+        },
+      },
+    });
+  }
+  return {
+    groups,
+    nonGreen: groups.filter((g) => g.worst.state !== "GREEN").map((g) => g.worst),
+  };
+}
+
 if (isMainModule()) {
   if (process.argv.includes("--refresh")) {
     const force = process.argv.includes("--force");
@@ -892,6 +1179,42 @@ if (isMainModule()) {
       process.stdout.write(`${JSON.stringify(snap, null, 2)}\n`);
     }
     process.exit(snap ? 0 : 1);
+  } else if (process.argv.includes("--buckets")) {
+    const nowMs = Date.now();
+    const snap = readQuotaSnapshot();
+    let evaluated = null;
+    let record = null;
+    if (snap) {
+      evaluated = evaluateSnapshot(snap, {}, nowMs, {});
+      record = buildLocalBucketsRecord(snap, evaluated, nowMs);
+    } else {
+      record = readLocalAvailableBuckets();
+      if (record) {
+        evaluated = evaluatedFromLocalBucketsRecord(record, nowMs);
+      }
+    }
+    if (!record) {
+      process.exit(0);
+    }
+    if (process.argv.includes("--json")) {
+      process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
+    } else {
+      const eligible = formatAvailableBucketsList(evaluated, {
+        includeBelowFloor: false,
+        includeModels: true,
+      });
+      const belowFloor = formatAvailableBucketsList(evaluated, {
+        onlyBelowFloor: true,
+        includeModels: true,
+      });
+      const sections = [];
+      if (eligible) sections.push(eligible);
+      if (belowFloor) sections.push(`Below floor (do not route):\n${belowFloor}`);
+      if (sections.length > 0) {
+        process.stdout.write(`${sections.join("\n")}\n`);
+      }
+    }
+    process.exit(0);
   } else {
     const snap = readQuotaSnapshot();
     process.stdout.write(`${JSON.stringify(snap || {}, null, 2)}\n`);
