@@ -1988,7 +1988,7 @@ function handlePreInvocationLocked(payload, opts, cfg, cid, records) {
         notices.push(
           `[GUARDRAIL: LOG QUARANTINE] The previous tool output was truncated. ` +
           `Pipe verbose test/build/log commands to a scratch file (> /tmp/cmd.log 2>&1) and inspect only the last 40 lines, ` +
-          `or delegate log/DOM/transcript triage to a read-only subagent with Model: "flash".`
+          `or delegate log/DOM/transcript triage to a \`scout\` subagent (default \`Gemini Helium (Low)\`, or \`inherit\` on alias-only CLI/IDE).`
         );
       }
     }

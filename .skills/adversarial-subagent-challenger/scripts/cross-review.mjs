@@ -194,7 +194,6 @@ export function normalizeFamily(raw = '') {
     s === 'opus' ||
     s.startsWith('claude-') ||
     s.startsWith('opus-') ||
-    s.startsWith('fable-') ||
     s.startsWith('sonnet-') ||
     s.startsWith('haiku-')
   ) {
@@ -205,7 +204,7 @@ export function normalizeFamily(raw = '') {
 
 export function inferFamilyFromModel(modelSlug = '') {
   const s = String(modelSlug).trim().toLowerCase();
-  if (/^(?:claude-|opus-|fable-|sonnet-|haiku-)/.test(s)) return 'claude';
+  if (/^(?:claude-|opus-|sonnet-|haiku-)/.test(s)) return 'claude';
   if (/^(?:gemini-|hydrogen-)/.test(s)) return 'gemini';
   return '';
 }
@@ -248,7 +247,7 @@ function compareVersionDesc(a, b) {
 
 /**
  * Selects the best live opposite-family frontier model slug from `agy models`.
- * Never selects flash, lite, sonnet, haiku, fable, or legacy (<4) Gemini models.
+ * Never selects flash, lite, sonnet, haiku, or legacy (<4) Gemini models.
  */
 export function selectOppositeModel(availableSlugs = [], authorFamily = '', effort = 'high') {
   const target = oppositeFamily(authorFamily);

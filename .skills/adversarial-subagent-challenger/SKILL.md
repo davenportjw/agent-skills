@@ -19,7 +19,7 @@ Always launch standalone cross-family reviews via the bundled runner (which disc
 node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs run \
   --repo /abs/path/to/repo \
   --author-family gemini \
-  --author-model gemini-4-neon-2-xhigh \
+  --author-model gemini-4-neon-xhigh \
   --author-conversation "<conversation-id>" \
   --tier auto \
   --launch "npm run dev -> http://127.0.0.1:3000" \

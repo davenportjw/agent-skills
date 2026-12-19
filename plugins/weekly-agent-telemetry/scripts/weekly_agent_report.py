@@ -79,8 +79,6 @@ DEFAULT_MODEL_PRICING = {
     },
     "gemini-2.5-flash-lite": {"input": 0.10, "cache_read": 0.01, "output": 0.40},
     "gemini-2.5-flash": {"input": 0.30, "cache_read": 0.03, "output": 2.50},
-    "claude-fable": {"input": 8.00, "cache_read": 0.20, "output": 40.00},
-    "claude-mythos": {"input": 8.00, "cache_read": 0.20, "output": 40.00},
     "claude-opus-5-5": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
     "claude-opus-5": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
     "claude-opus-4-6": {"input": 5.00, "cache_read": 0.50, "output": 25.00},

@@ -59,15 +59,15 @@ test('selectOppositeModel picks frontier opposite-family model by effort and nev
   assert.equal(selectOppositeModel(slugs, 'claude', 'medium'), 'gemini-4-neon-medium');
   // Never downgrades to sonnet or flash if frontier is absent
   assert.equal(selectOppositeModel(['claude-sonnet-5-5-high'], 'gemini', 'high'), null);
-  assert.equal(selectOppositeModel(['fable-5.2-high'], 'gemini', 'high'), null);
+  assert.equal(selectOppositeModel(['sonnet-5.5-high'], 'gemini', 'high'), null);
   assert.equal(selectOppositeModel(['gemini-3.8-flash-high'], 'claude', 'high'), null);
 
-  // Matches unprefixed opus-5.5-* slugs, newest revisions, low effort, and gemini-4-neon-2-*
+  // Matches unprefixed opus-5.5-* slugs, synthetic newer numeric revisions, and low effort
   const modernSlugs = [
     'gemini-4-neon-high',
-    'gemini-4-neon-2-high',
-    'gemini-4-neon-2-low',
-    'fable-5.2-high',
+    'gemini-4-neon-99-high',
+    'gemini-4-neon-99-low',
+    'sonnet-5.5-high',
     'opus-5.0-high',
     'opus-5.5-max',
     'opus-5.5-high',
@@ -77,11 +77,11 @@ test('selectOppositeModel picks frontier opposite-family model by effort and nev
   assert.equal(selectOppositeModel(modernSlugs, 'gemini', 'high'), 'opus-5.5-high');
   assert.equal(selectOppositeModel(modernSlugs, 'gemini', 'medium'), 'opus-5.5-medium');
   assert.equal(selectOppositeModel(modernSlugs, 'gemini', 'low'), 'opus-5.5-low');
-  assert.equal(selectOppositeModel(modernSlugs, 'claude', 'high'), 'gemini-4-neon-2-high');
-  assert.equal(selectOppositeModel(modernSlugs, 'claude', 'low'), 'gemini-4-neon-2-low');
+  assert.equal(selectOppositeModel(modernSlugs, 'claude', 'high'), 'gemini-4-neon-99-high');
+  assert.equal(selectOppositeModel(modernSlugs, 'claude', 'low'), 'gemini-4-neon-99-low');
   assert.equal(inferFamilyFromModel('opus-5.5-high'), 'claude');
-  assert.equal(inferFamilyFromModel('fable-5.2-high'), 'claude');
-  assert.equal(inferFamilyFromModel('hydrogen-l-tf-high'), 'gemini');
+  assert.equal(inferFamilyFromModel('sonnet-5.5-high'), 'claude');
+  assert.equal(inferFamilyFromModel('gemini-4-hydrogen-high'), 'gemini');
 });
 
 test('selectTierForChange chooses quick/lib/surface tiers conditionally by non-generated diff size and risk', () => {
