@@ -1090,6 +1090,12 @@ test('resolveAgyModelSlug, resolveAgyBinary precedence, buildAgyPromptText, and 
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'xhigh'), 'gemini-4-hydrogen-xhigh');
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'bogus'), 'gemini-4-hydrogen-medium');
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen-low', 'high'), 'gemini-4-hydrogen-low');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'low'), 'gemini-helium-low');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'medium'), 'gemini-helium-medium');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'high'), 'gemini-helium-high');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'xhigh'), 'gemini-helium-xhigh');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'bogus'), 'gemini-helium-medium');
+  assert.equal(resolveAgyModelSlug('gemini-helium-low', 'high'), 'gemini-helium-low');
   assert.equal(resolveAgyModelSlug('claude-opus-4-6', 'low'), 'claude-opus-4-6');
 
   // Binary resolution precedence: SPECULATIVE_DEV_AGY_BIN > AGY_BIN > ideatorConfig.agyPath > PATH > fallbacks

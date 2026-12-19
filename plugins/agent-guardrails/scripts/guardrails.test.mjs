@@ -9,12 +9,17 @@ import { fileURLToPath } from "node:url";
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guardrails-test-"));
 process.env.AGY_GUARDRAILS_STATE_DIR = path.join(tmpRoot, "state");
 process.env.AGY_GUARDRAILS_LOG_DIR = path.join(tmpRoot, "logs");
+process.env.AGY_QUOTA_STATE_PATH = path.join(tmpRoot, "quota-state.json");
+process.env.AGY_QUOTA_SKIP_REFRESH = "1";
 
 const {
   handlePreCommand,
   handlePreRead,
+  handlePreEdit,
   handlePreSwarm,
+  handlePostSwarm,
   handlePostEdit,
+  handleSessionStart,
   handlePreInvocation,
   loadConfig,
 } = await import("./guardrails.mjs");
@@ -272,11 +277,14 @@ test("distant symbol reads are allowed while contiguous micro-slicing is denied,
 });
 
 test("CLI entry point works from paths with spaces and via symlinks", () => {
-  const scriptSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), "guardrails.mjs");
+  const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptSrc = path.join(scriptsDir, "guardrails.mjs");
+  const quotaSrc = path.join(scriptsDir, "quota-governor.mjs");
   const spacedDir = path.join(tmpRoot, "My Repos", "agent-guardrails");
   fs.mkdirSync(spacedDir, { recursive: true });
   const copied = path.join(spacedDir, "guardrails.mjs");
   fs.copyFileSync(scriptSrc, copied);
+  fs.copyFileSync(quotaSrc, path.join(spacedDir, "quota-governor.mjs"));
   const linkPath = path.join(tmpRoot, "linked-guardrails.mjs");
   fs.symlinkSync(copied, linkPath);
 
@@ -536,14 +544,25 @@ test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit' and passes va
   assert.equal(rewritten.reason, "Rewrote Model: 'pro' to 'inherit' per delegation policy.");
   assert.deepEqual(rewritten.overwrite, { Model: "inherit" });
 
-  const allowed = handlePreSwarm({
+  const allowedBrowser = handlePreSwarm({
+    toolCall: {
+      name: "invoke_subagent",
+      args: { TypeName: "browser", Role: "UI Checker", Model: "flash", Prompt: "Open page" },
+    },
+  });
+  assert.equal(allowedBrowser.decision, "allow");
+  assert.equal(allowedBrowser.overwrite, undefined);
+
+  const appTx = "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl";
+  const pinnedResearch = handlePreSwarm({
+    transcriptPath: appTx,
     toolCall: {
       name: "invoke_subagent",
       args: { TypeName: "research", Role: "Log Triager", Model: "flash", Prompt: "Summarize log" },
     },
   });
-  assert.equal(allowed.decision, "allow");
-  assert.equal(allowed.overwrite, undefined);
+  assert.equal(pinnedResearch.decision, "allow");
+  assert.deepEqual(pinnedResearch.overwrite, { Model: "Gemini Helium (Low)" });
 });
 
 test("pre-swarm validates swarm add worker names (chars, reserved names, 24-char & sharded length limits) with clean suggested slugs", () => {
@@ -600,7 +619,7 @@ test("pre-swarm validates swarm add worker names (chars, reserved names, 24-char
 });
 
 test("pre-swarm normalizes known display models (with or without parens), distinguishes monitors vs builders, and composes ast-graph CLI into worker hygiene", () => {
-  // 1. Monitor names (monitor, monitor-2, monitor-r3) & positive role assignment -> gemini-4-hydrogen-low + monitor hygiene
+  // 1. Monitor names (monitor, monitor-2, monitor-r3) & positive role assignment -> gemini-helium-low + monitor hygiene
   for (const monName of ["monitor", "monitor-2", "monitor-r3"]) {
     const mon = handlePreSwarm({
       toolCall: {
@@ -614,7 +633,7 @@ test("pre-swarm normalizes known display models (with or without parens), distin
       },
     });
     assert.equal(mon.decision, "allow");
-    assert.equal(mon.overwrite?.model, "gemini-4-hydrogen-low");
+    assert.equal(mon.overwrite?.model, "gemini-helium-low");
     assert.match(mon.overwrite?.brief || "", /\[SWARM MONITOR HYGIENE\] Schedule at most ONE cron job/);
   }
 
@@ -630,19 +649,19 @@ test("pre-swarm normalizes known display models (with or without parens), distin
     },
   });
   assert.equal(monDashboard.decision, "allow");
-  assert.equal(monDashboard.overwrite?.model, "gemini-4-neon-high");
+  assert.equal(monDashboard.overwrite?.model, "gemini-helium-medium");
   assert.match(monDashboard.overwrite?.brief || "", /\[SWARM WORKER HYGIENE\]/);
   assert.match(monDashboard.overwrite?.brief || "", /ast-graph\/dist\/cli\.js/);
   assert.doesNotMatch(monDashboard.overwrite?.brief || "", /\[SWARM MONITOR HYGIENE\]/);
 
-  // Idempotent when monitor hygiene already present & model is cheap ("flash")
+  // Idempotent when monitor hygiene already present & model is already gemini-helium-low
   const monClean = handlePreSwarm({
     toolCall: {
       name: "swarm",
       args: {
         action: "add",
         name: "monitor-1",
-        model: "flash",
+        model: "gemini-helium-low",
         brief: "Role: Swarm Monitor\n\n[SWARM MONITOR HYGIENE] Schedule at most ONE cron job (check manage_task list first; never stack duplicate crons) and cancel/exit cleanly once active workers finish.",
       },
     },
@@ -650,7 +669,13 @@ test("pre-swarm normalizes known display models (with or without parens), distin
   assert.equal(monClean.decision, "allow");
   assert.equal(monClean.overwrite, undefined);
 
-  // 2. Non-monitor builder with omitted model -> defaults to gemini-4-neon-high + [SWARM WORKER HYGIENE] including ast-graph CLI
+  // Monitor using "flash" alias or GPT-6.2 Sol gets repinned to gemini-helium-low
+  const monSol = handlePreSwarm({
+    toolCall: { name: "swarm", args: { action: "model", name: "monitor", model: "GPT-6.2 Sol (High)" } },
+  });
+  assert.deepEqual(monSol.overwrite, { model: "gemini-helium-low" });
+
+  // 2. Non-monitor builder with omitted model -> defaults to gemini-helium-medium + [SWARM WORKER HYGIENE] including ast-graph CLI
   const builderDefault = handlePreSwarm({
     toolCall: {
       name: "swarm",
@@ -662,7 +687,7 @@ test("pre-swarm normalizes known display models (with or without parens), distin
     },
   });
   assert.equal(builderDefault.decision, "allow");
-  assert.equal(builderDefault.overwrite?.model, "gemini-4-neon-high");
+  assert.equal(builderDefault.overwrite?.model, "gemini-helium-medium");
   assert.match(builderDefault.overwrite?.brief || "", /\[SWARM WORKER HYGIENE\]/);
   assert.match(builderDefault.overwrite?.brief || "", /ast-graph\/dist\/cli\.js outline\|symbol\|refs\|search\|blast\|tests/);
   assert.match(builderDefault.overwrite?.brief || "", /<=65 turns \(hard ceiling 80\)/);
@@ -707,7 +732,7 @@ test("pre-swarm normalizes known display models (with or without parens), distin
       args: { action: "model", name: "monitor", model: "Gemini 4 Carbon (High)" },
     },
   });
-  assert.deepEqual(monitorUpgradeAttempt.overwrite, { model: "gemini-4-hydrogen-low" });
+  assert.deepEqual(monitorUpgradeAttempt.overwrite, { model: "gemini-helium-low" });
 
   // 5. disableChecks: ["swarm-process"] bypasses pre-swarm
   const disabled = handlePreSwarm(
@@ -727,4 +752,584 @@ test("pre-swarm normalizes known display models (with or without parens), distin
     }).trim()
   );
   assert.deepEqual(cliOut.overwrite, { model: "gemini-4-hydrogen-medium" });
+});
+
+test("pre-swarm enforces builder Work Order verify check, preserves explicit escalations, enforces fan-out caps, and gates RED buckets", () => {
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const makeSnap = (geminiRem, tpRem = 0.90) => ({
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+      { slug: "gemini-4-neon-high", display: "Gemini 4 Neon (High)" },
+      { slug: "gpt-6.2-sol-high", display: "GPT-6.2 Sol (High)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)", "Gemini Helium (Low)", "Gemini 4 Neon (High)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini Models::g-20h", window: "20h", windowSec: 72000, remainingFraction: geminiRem, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Third-Party Models",
+        models: ["GPT-6.2 Sol (High)"],
+        buckets: [
+          { id: "tp-20h", key: "Third-Party Models::tp-20h", window: "20h", windowSec: 72000, remainingFraction: tpRem, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+    ],
+  });
+
+  // Missing verify command in builder prompt -> denied
+  const missingVerify = handlePreSwarm(
+    {
+      conversationId: "conv-builder-1",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "builder", Role: "Refactorer", Prompt: "Update src/foo.ts cleanly." },
+      },
+    },
+    { quotaSnapshot: makeSnap(0.9), nowMs: now }
+  );
+  assert.equal(missingVerify.decision, "deny");
+  assert.match(missingVerify.reason, /Verify/i);
+
+  // Valid builder prompt on App path with omitted model -> Gemini Helium (Medium) in GREEN, Low in AMBER
+  const appTx = "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl";
+  const greenBuilder = handlePreSwarm(
+    {
+      conversationId: "conv-builder-1",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "builder", Role: "Refactorer", Prompt: "Scope: src/foo.ts. Verify: npm test." },
+      },
+    },
+    { quotaSnapshot: makeSnap(0.9), nowMs: now }
+  );
+  assert.equal(greenBuilder.decision, "allow");
+  assert.deepEqual(greenBuilder.overwrite, { Model: "Gemini Helium (Medium)" });
+
+  const amberBuilder = handlePreSwarm(
+    {
+      conversationId: "conv-builder-1",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "builder", Role: "Refactorer", Prompt: "Scope: src/foo.ts. Verify: npm test." },
+      },
+    },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+  );
+  assert.equal(amberBuilder.decision, "allow");
+  assert.deepEqual(amberBuilder.overwrite, { Model: "Gemini Helium (Low)" });
+
+  // Explicit escalation on builder in AMBER is preserved
+  const escalated = handlePreSwarm(
+    {
+      conversationId: "conv-builder-1",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "builder", Model: "Gemini 4 Neon (High)", Prompt: "Scope: src/foo.ts. Verify: npm test." },
+      },
+    },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+  );
+  assert.equal(escalated.decision, "allow");
+  assert.equal(escalated.overwrite, undefined);
+
+  // RED bucket triggers `ask` and suggests Third-Party Models
+  const redBuilder = handlePreSwarm(
+    {
+      conversationId: "conv-builder-1",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "builder", Prompt: "Scope: src/foo.ts. Verify: npm test." },
+      },
+    },
+    { quotaSnapshot: makeSnap(0.08), nowMs: now }
+  );
+  assert.equal(redBuilder.decision, "ask");
+  assert.match(redBuilder.reason, /RED/);
+  assert.match(redBuilder.reason, /Third-Party Models/);
+
+  // Swarm fan-out cap in AMBER (max 2) using PostToolUse tracking
+  const swarmCid = "conv-swarm-cap";
+  handlePostSwarm({ conversationId: swarmCid, toolCall: { args: { action: "add", name: "w1", brief: "Work 1" } } });
+  handlePostSwarm({ conversationId: swarmCid, toolCall: { args: { action: "add", name: "w2", brief: "Work 2" } } });
+  // Monitor does not count toward builder cap
+  handlePostSwarm({ conversationId: swarmCid, toolCall: { args: { action: "add", name: "monitor", brief: "Watch" } } });
+
+  const overCap = handlePreSwarm(
+    {
+      conversationId: swarmCid,
+      toolCall: { name: "swarm", args: { action: "add", name: "w3", brief: "Work 3" } },
+    },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+  );
+  assert.equal(overCap.decision, "ask");
+  assert.match(overCap.reason, /cap \(2 in AMBER\)/);
+
+  // Killing w2 drops count back to 1 -> allowed
+  handlePostSwarm({ conversationId: swarmCid, toolCall: { args: { action: "kill", name: "w2" } } });
+  const underCap = handlePreSwarm(
+    {
+      conversationId: swarmCid,
+      toolCall: { id: "add-w3", name: "swarm", args: { action: "add", name: "w3", brief: "Work 3" } },
+    },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+  );
+  assert.equal(underCap.decision, "allow");
+
+  // Concurrent add before PostToolUse sees pending reservation -> ask
+  const concurrentOver = handlePreSwarm(
+    {
+      conversationId: swarmCid,
+      toolCall: { id: "add-w4", name: "swarm", args: { action: "add", name: "w4", brief: "Work 4" } },
+    },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now + 50 }
+  );
+  assert.equal(concurrentOver.decision, "ask");
+
+  // Failed PostToolUse releases w3's pending reservation
+  handlePostSwarm({ conversationId: swarmCid, error: "spawn failed", toolCall: { id: "add-w3", args: { action: "add", name: "w3" } } });
+
+  // Sharded add & base-name kill removes all numbered shards
+  const shardCid = "conv-swarm-shard";
+  handlePostSwarm({ conversationId: shardCid, toolCall: { args: { action: "add", name: "worker", n: 2, brief: "Slice" } } });
+  handlePostSwarm({ conversationId: shardCid, toolCall: { args: { action: "kill", name: "worker" } } });
+  const afterBaseKill = handlePreSwarm(
+    {
+      conversationId: shardCid,
+      toolCall: { id: "add-after", name: "swarm", args: { action: "add", name: "fresh", brief: "Slice" } },
+    },
+    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+  );
+  assert.equal(afterBaseKill.decision, "allow");
+
+  // Uncapped huge n triggers ask without allocating huge array (use empty name to bypass slug check)
+  const hugeN = handlePreSwarm(
+    {
+      conversationId: "conv-huge-n",
+      toolCall: { name: "swarm", args: { action: "add", n: 999_999_999, brief: "Slice" } },
+    },
+    { quotaSnapshot: makeSnap(0.9), nowMs: now }
+  );
+  assert.equal(hugeN.decision, "ask");
+});
+
+test("pre-swarm enforces strict Verify: field, CLI alias mode, and final-decision floor checks", () => {
+  // "Do not touch tests", blank prompts, empty Verify across newline, and <command> placeholder must NOT pass
+  for (const badPrompt of [
+    "",
+    "   ",
+    "Scope: src/a.ts. Do not touch tests.",
+    "Verify: none",
+    "Verify: TBD",
+    "Verify: <command>",
+    "Verify:\nDo not touch: src/b.ts",
+  ]) {
+    const r = handlePreSwarm({
+      toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: badPrompt } },
+    });
+    assert.equal(r.decision, "deny", `expected deny for prompt: ${JSON.stringify(badPrompt)}`);
+  }
+
+  // CLI transcriptPath clamps even subagentModelMode: "explicit" to "inherit"
+  const cliBuilder = handlePreSwarm(
+    {
+      transcriptPath: "/Users/example/.gemini/antigravity-cli/brain/abc/transcript.jsonl",
+      modelName: "gemini-4-neon-high",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: "Scope: a.ts\nVerify: npm test" } },
+    },
+    { config: { ...loadConfig(), subagentModelMode: "explicit" } }
+  );
+  assert.equal(cliBuilder.decision, "allow");
+  assert.deepEqual(cliBuilder.overwrite, { Model: "inherit" });
+
+  // Missing transcriptPath in "auto" mode also defaults safely to "inherit"
+  const unknownSurface = handlePreSwarm({
+    modelName: "gemini-4-neon-high",
+    toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: "Scope: a.ts\nVerify: npm test" } },
+  });
+  assert.equal(unknownSurface.decision, "allow");
+  assert.deepEqual(unknownSurface.overwrite, { Model: "inherit" });
+
+  // Swarm replacement of "inherit" is stripped; explicit "inherit" checks coordinator model floor
+  const swarmInheritBadCoord = handlePreSwarm({
+    modelName: "gemini-3.5-flash-lite",
+    toolCall: { name: "swarm", args: { action: "add", name: "w1", model: "inherit", brief: "Work" } },
+  });
+  assert.equal(swarmInheritBadCoord.decision, "deny");
+
+  // Oversized fan-out (>1024) confirmed in PostToolUse is tracked via overflow; out-of-range & duplicate kills don't undercount
+  const ovCid = "conv-swarm-overflow";
+  handlePostSwarm({ conversationId: ovCid, toolCall: { args: { action: "add", name: "bulk", n: 1025, brief: "Batch" } } });
+  handlePostSwarm({ conversationId: ovCid, toolCall: { args: { action: "add", name: "bulk-2048", brief: "Solo" } } });
+  handlePostSwarm({ conversationId: ovCid, toolCall: { args: { action: "kill", name: "bulk-2048" } } });
+  handlePostSwarm({ conversationId: ovCid, toolCall: { args: { action: "kill", name: "bulk-1" } } });
+  handlePostSwarm({ conversationId: ovCid, toolCall: { args: { action: "kill", name: "bulk-1" } } });
+  const ovState = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${ovCid}.json`), "utf8"));
+  assert.equal(ovState.activeSwarmWorkers.length, 0);
+  assert.equal(ovState.activeSwarmOverflow[0].count, 1024);
+  const overOv = handlePreSwarm({
+    conversationId: ovCid,
+    toolCall: { name: "swarm", args: { action: "add", name: "one-more", brief: "Work" } },
+  });
+  assert.equal(overOv.decision, "ask");
+  handlePostSwarm({ conversationId: ovCid, toolCall: { args: { action: "kill", name: "bulk" } } });
+  const afterOvKill = handlePreSwarm({
+    conversationId: ovCid,
+    toolCall: { name: "swarm", args: { action: "add", name: "one-more", brief: "Work" } },
+  });
+  assert.equal(afterOvKill.decision, "allow");
+
+  // Below-floor parent model cannot be inherited
+  const badParent = handlePreSwarm({
+    modelName: "gemini-3.5-flash-lite",
+    toolCall: { name: "invoke_subagent", args: { TypeName: "self", Model: "pro", Prompt: "Do work" } },
+  });
+  assert.equal(badParent.decision, "deny");
+
+  // Below-floor swarm request denied when catalog has no Helium/Hydrogen replacement
+  const noHeliumSnap = { models: [{ slug: "gemini-4-neon-high", display: "Gemini 4 Neon (High)" }], groups: [] };
+  const deniedSwarm = handlePreSwarm(
+    { toolCall: { name: "swarm", args: { action: "add", name: "w1", model: "gemini-3.8-flash", brief: "Work" } } },
+    { quotaSnapshot: noHeliumSnap }
+  );
+  assert.equal(deniedSwarm.decision, "deny");
+});
+
+test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/executors and triggers past budget", () => {
+  const cid = "conv-root-latch";
+  const artDir = path.join(tmpRoot, "artifacts");
+  const now = 1_700_000_000_000;
+
+  // Subagent always allowed
+  assert.equal(
+    handlePreEdit({
+      conversationId: "conv-child",
+      rootConversationId: cid,
+      modelName: "gemini-4-neon-high",
+      toolCall: { args: { Path: "/repo/a.ts" } },
+    }).decision,
+    "allow"
+  );
+
+  // Artifact and markdown allowed without spending budget
+  assert.equal(
+    handlePreEdit({
+      conversationId: cid,
+      rootConversationId: cid,
+      artifactDirectoryPath: artDir,
+      modelName: "gemini-4-neon-high",
+      toolCall: { args: { Path: path.join(artDir, "plan.ts") } },
+    }).decision,
+    "allow"
+  );
+  assert.equal(
+    handlePreEdit({
+      conversationId: cid,
+      rootConversationId: cid,
+      modelName: "gemini-4-neon-high",
+      toolCall: { args: { Path: "/repo/README.md" } },
+    }).decision,
+    "allow"
+  );
+
+  // Executor model allowed
+  assert.equal(
+    handlePreEdit({
+      conversationId: cid,
+      rootConversationId: cid,
+      modelName: "gemini-helium-medium",
+      toolCall: { args: { Path: "/repo/exec.ts" } },
+    }).decision,
+    "allow"
+  );
+
+  // First code file on frontier root allowed
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Update handlers",
+        toolCall: { id: "t1", args: { Path: "/repo/a.ts" } },
+      },
+      { nowMs: now }
+    ).decision,
+    "allow"
+  );
+
+  // Re-editing same file allowed
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Update handlers",
+        toolCall: { id: "t1b", args: { Path: "/repo/a.ts" } },
+      },
+      { nowMs: now + 100 }
+    ).decision,
+    "allow"
+  );
+
+  // Second distinct code file in parallel triggers ask (and does not consume budget)
+  const second = handlePreEdit(
+    {
+      conversationId: cid,
+      rootConversationId: cid,
+      modelName: "gemini-4-neon-high",
+      lastUserInput: "Update handlers",
+      toolCall: { id: "t2", args: { Path: "/repo/b.ts" } },
+    },
+    { nowMs: now + 200 }
+  );
+  assert.equal(second.decision, "ask");
+  assert.match(second.reason, /Root edit budget \(1 code file\/turn\)/);
+
+  // Failing only t1 while t1b is still live on /repo/a.ts keeps /repo/a.ts reserved!
+  handlePostEdit({
+    conversationId: cid,
+    rootConversationId: cid,
+    error: "Edit failed",
+    toolCall: { id: "t1", args: { Path: "/repo/a.ts" } },
+  });
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Update handlers",
+        toolCall: { id: "t2b", args: { Path: "/repo/b.ts" } },
+      },
+      { nowMs: now + 250 }
+    ).decision,
+    "ask"
+  );
+
+  // Now failing t1b too releases /repo/a.ts so /repo/b.ts is allowed
+  handlePostEdit({
+    conversationId: cid,
+    rootConversationId: cid,
+    error: "Edit failed",
+    toolCall: { id: "t1b", args: { Path: "/repo/a.ts" } },
+  });
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Update handlers",
+        toolCall: { id: "t3", args: { Path: "/repo/b.ts" } },
+      },
+      { nowMs: now + 300 }
+    ).decision,
+    "allow"
+  );
+  handlePostEdit({
+    conversationId: cid,
+    rootConversationId: cid,
+    toolCall: { id: "t3", args: { Path: "/repo/b.ts" } },
+  });
+
+  // Orchestrator slug capped at "ask" even when rootEditAction is "deny"
+  const orch = handlePreEdit(
+    {
+      conversationId: cid,
+      rootConversationId: cid,
+      modelName: "gemini-pro-orchestrator",
+      lastUserInput: "Update handlers",
+      toolCall: { id: "t4", args: { Path: "/repo/c.ts" } },
+    },
+    { config: { ...loadConfig(), rootEditAction: "deny" }, nowMs: now + 400 }
+  );
+  assert.equal(orch.decision, "ask");
+
+  // direct: opt-out bypasses latch
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "direct: fix both files",
+        toolCall: { id: "t5", args: { Path: "/repo/c.ts" } },
+      },
+      { config: { ...loadConfig(), rootEditAction: "deny" }, nowMs: now + 500 }
+    ).decision,
+    "allow"
+  );
+
+  // New user prompt resets budget; late PostToolUse from prior turn cannot pollute new turn
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Now refactor another file",
+        toolCall: { id: "t6", args: { Path: "/repo/d.ts" } },
+      },
+      { nowMs: now + 600 }
+    ).decision,
+    "allow"
+  );
+  // Start a newer turn while t6 is still pending
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Third turn",
+        toolCall: { id: "t7", args: { Path: "/repo/e.ts" } },
+      },
+      { nowMs: now + 700 }
+    ).decision,
+    "allow"
+  );
+  // Late t6 finishes on /repo/d.ts -> ignored; cancel t7 -> budget stays 0 in Third turn
+  handlePostEdit({ conversationId: cid, rootConversationId: cid, toolCall: { id: "t6", args: { Path: "/repo/d.ts" } } });
+  handlePostEdit({ conversationId: cid, rootConversationId: cid, error: "cancelled", toolCall: { id: "t7", args: { Path: "/repo/e.ts" } } });
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Third turn",
+        toolCall: { id: "t8", args: { Path: "/repo/f.ts" } },
+      },
+      { nowMs: now + 800 }
+    ).decision,
+    "allow"
+  );
+
+  // Symlink inside artifact directory pointing to real repo code file is NOT exempted
+  const realRepo = path.join(tmpRoot, "real-repo");
+  const realArt = path.join(tmpRoot, "real-art");
+  fs.mkdirSync(realRepo, { recursive: true });
+  fs.mkdirSync(realArt, { recursive: true });
+  const realCode = path.join(realRepo, "secret.ts");
+  fs.writeFileSync(realCode, "export const x = 1;\n");
+  const symInArt = path.join(realArt, "escape.ts");
+  fs.symlinkSync(realCode, symInArt);
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        artifactDirectoryPath: realArt,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Third turn",
+        toolCall: { id: "t9", args: { Path: symInArt } },
+      },
+      { nowMs: now + 900 }
+    ).decision,
+    "ask"
+  );
+
+  // Dangling symlink inside artifact directory pointing to non-existent repo code file is NOT exempted
+  const danglingInArt = path.join(realArt, "dangling.ts");
+  fs.symlinkSync(path.join(realRepo, "brand-new.ts"), danglingInArt);
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        artifactDirectoryPath: realArt,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Third turn",
+        toolCall: { id: "t10", args: { Path: danglingInArt } },
+      },
+      { nowMs: now + 950 }
+    ).decision,
+    "ask"
+  );
+
+  // Dangling symlink with `..` after a symlinked directory: linkdir/../missing -> realRepo/missing (NOT exempted!)
+  const realSub = path.join(realRepo, "subdir");
+  fs.mkdirSync(realSub, { recursive: true });
+  const linkDir = path.join(realArt, "linkdir");
+  fs.symlinkSync(realSub, linkDir);
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        artifactDirectoryPath: realArt,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Third turn",
+        toolCall: { id: "t10b", args: { Path: `${linkDir}/../missing.ts` } },
+      },
+      { nowMs: now + 960 }
+    ).decision,
+    "ask"
+  );
+  const freshCid = "conv-unmatched-post";
+  handlePostEdit({
+    conversationId: freshCid,
+    rootConversationId: freshCid,
+    toolCall: { id: "expired-call-1", args: { Path: "/repo/old.ts" } },
+  });
+  assert.equal(
+    handlePreEdit({
+      conversationId: freshCid,
+      rootConversationId: freshCid,
+      modelName: "gemini-4-neon-high",
+      lastUserInput: "Fresh turn",
+      toolCall: { id: "fresh-call-1", args: { Path: "/repo/new.ts" } },
+    }).decision,
+    "allow"
+  );
+});
+
+test("session-start and pre-invocation emit transition-only quota notices", () => {
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const snap = (rem) => ({
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini Models::g-20h", window: "20h", windowSec: 72000, remainingFraction: rem, resetTime: "2026-12-20T02:00:00Z" },
+        ],
+      },
+    ],
+  });
+
+  // GREEN session start -> silent
+  assert.deepEqual(handleSessionStart({ conversationId: "conv-q-1" }, { quotaSnapshot: snap(0.9), nowMs: now }), {});
+
+  // AMBER session start -> 1 notice
+  const startAmber = handleSessionStart({ conversationId: "conv-q-2" }, { quotaSnapshot: snap(0.25), nowMs: now });
+  assert.match(startAmber.injectSteps?.[0]?.systemMessage?.systemMessage || "", /\[GUARDRAIL: QUOTA\].*AMBER/);
+
+  // Repeated PreInvocation while still AMBER -> silent
+  const repeatAmber = handlePreInvocation({ conversationId: "conv-q-2", invocationNum: 1 }, { quotaSnapshot: snap(0.24), nowMs: now });
+  assert.deepEqual(repeatAmber, {});
+
+  // Drop to RED -> 1 notice
+  const toRed = handlePreInvocation({ conversationId: "conv-q-2", invocationNum: 2 }, { quotaSnapshot: snap(0.08), nowMs: now });
+  assert.match(toRed.injectSteps?.[0]?.systemMessage?.systemMessage || "", /\[GUARDRAIL: QUOTA\].*RED/);
+
+  // Re-running SessionStart while still RED does NOT reinject unchanged state
+  assert.deepEqual(handleSessionStart({ conversationId: "conv-q-2" }, { quotaSnapshot: snap(0.08), nowMs: now }), {});
+
+  // Recovery to GREEN does NOT emit a notice
+  assert.deepEqual(handlePreInvocation({ conversationId: "conv-q-2", invocationNum: 3 }, { quotaSnapshot: snap(0.92), nowMs: now }), {});
 });

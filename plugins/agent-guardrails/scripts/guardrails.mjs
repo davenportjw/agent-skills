@@ -10,14 +10,22 @@
  *       4. Auto-quarantine un-redirected verbose commands not compressed by rtk
  *   - pre-read       (PreToolUse: read_file|view_file)
  *       Auto-expand adjacent <=260-line micro-slicing loops to 700 lines (or deny when autoExpandMicroLoop=false) and flag >=4 unedited re-reads
+ *   - session-start  (SessionStart)
+ *       Emit a compact [GUARDRAIL: QUOTA] notice only when a quota bucket is already AMBER/RED (silent when GREEN)
+ *   - pre-edit       (PreToolUse: edit_file|write_file)
+ *       Root-edit latch: redirect frontier root edits past rootEditBudget distinct code files to builder / run_workflow
  *   - pre-swarm      (PreToolUse: swarm|invoke_subagent)
- *       Validate swarm worker names, normalize display model names, enforce cheap monitor model + single-cron hygiene,
- *       pin default builder model, inject worker hygiene blocks, and rewrite invoke_subagent Model: 'pro' -> 'inherit'
+ *       Validate swarm worker names, normalize display model names, enforce Helium floor + monitor pinning + single-cron hygiene,
+ *       apply dynamic quota-governor defaults/fan-out caps/RED bucket ask gates, inject worker hygiene blocks,
+ *       auto-pin builder/scout invoke_subagent models, and check builder Work Order verification step
+ *   - post-swarm     (PostToolUse: swarm)
+ *       Track confirmed active non-monitor swarm workers for fan-out caps
  *   - post-edit      (PostToolUse: edit/write tools)
- *       Reset read counters for edited files
+ *       Reset read counters for edited files and record confirmed root code edits
  *   - pre-invocation (PreInvocation)
  *       Inject non-blocking 380K/420K context boundary advisories (preserving hot-file read counts across compaction,
- *       with optional repeat advisories via ctxRepeatStep), truncated-log quarantine, and swarm-polling nudges
+ *       with optional repeat advisories via ctxRepeatStep), transition-only quota advisories, truncated-log quarantine,
+ *       and swarm-polling nudges
  *
  * Machine-local / private overrides (never committed to git):
  *   Place optional JSON at `~/.gemini/config/agent-guardrails.local.json` (or set `AGY_GUARDRAILS_CONFIG`):
@@ -30,17 +38,39 @@
  *     "microLoopTriggerCount": 2,
  *     "repeatReadWarnCount": 4,
  *     "quarantineTailLines": 120,
- *     "monitorModel": "gemini-4-hydrogen-low",
- *     "defaultSwarmBuilderModel": "gemini-4-neon-high",
- *     "disableChecks": [],            // e.g. ["missing-rg", "sed-code", "structural-grep", "log-quarantine", "micro-loop", "swarm-process", "context", "swarm-poll"]
+ *     "monitorModel": "gemini-helium-low",
+ *     "defaultSwarmBuilderModel": "gemini-helium-medium",
+ *     "amberSwarmBuilderModel": "gemini-helium-low",
+ *     "defaultSubagentBuilderModel": "Gemini Helium (Medium)",
+ *     "amberSubagentBuilderModel": "Gemini Helium (Low)",
+ *     "defaultSubagentScoutModel": "Gemini Helium (Low)",
+ *     "maxSwarmWorkersGreen": 4,
+ *     "maxSwarmWorkersAmber": 2,
+ *     "quotaCacheTtlSec": 90,
+ *     "rootEditBudget": 1,
+ *     "rootEditAction": "ask",
+ *     "requireBuilderWorkOrder": true,
+ *     "disableChecks": [],            // e.g. ["missing-rg", "sed-code", "structural-grep", "log-quarantine", "micro-loop", "swarm-process", "quota-governor", "root-edit-latch", "builder-work-order", "context", "swarm-poll"]
  *     "blockedExecutables": [],       // extra machine-specific executables to deny
  *     "extraVerbosePrefixes": []      // extra command prefixes (e.g. ["bazel test"]) to auto-quarantine
  *   }
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  evaluateSnapshot,
+  findGroupForModel,
+  formatDurationShort,
+  formatQuotaEntry,
+  isBelowFloorModel,
+  isDisallowedAlias,
+  pickHealthiestAlternateGroup,
+  readQuotaSnapshot,
+  resolveRoleModel,
+} from "./quota-governor.mjs";
 
 const STATE_DIR = process.env.AGY_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "agy-guardrails");
 const LOG_DIR = process.env.AGY_GUARDRAILS_LOG_DIR || path.join(STATE_DIR, "logs");
@@ -67,8 +97,19 @@ export function loadConfig() {
     microLoopTriggerCount: 2, // Deny once on the 3rd small slice when autoExpandMicroLoop is false
     repeatReadWarnCount: 4,
     quarantineTailLines: 120,
-    monitorModel: "gemini-4-hydrogen-low",
-    defaultSwarmBuilderModel: "gemini-4-neon-high",
+    monitorModel: "gemini-helium-low",
+    defaultSwarmBuilderModel: "gemini-helium-medium",
+    amberSwarmBuilderModel: "gemini-helium-low",
+    defaultSubagentBuilderModel: "Gemini Helium (Medium)",
+    amberSubagentBuilderModel: "Gemini Helium (Low)",
+    defaultSubagentScoutModel: "Gemini Helium (Low)",
+    subagentModelMode: "auto", // "auto" | "explicit" | "alias"
+    maxSwarmWorkersGreen: 4,
+    maxSwarmWorkersAmber: 2,
+    quotaCacheTtlSec: 90,
+    rootEditBudget: 1,
+    rootEditAction: "ask",
+    requireBuilderWorkOrder: true,
     disableChecks: [],
     blockedExecutables: [],
     extraVerbosePrefixes: [],
@@ -77,6 +118,11 @@ export function loadConfig() {
   try {
     if (!fs.existsSync(cfgPath)) return defaults;
     const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    const strOr = (val, fallback) => (typeof val === "string" && val.trim() ? val.trim() : fallback);
+    const nonNegIntOr = (val, fallback) =>
+      Number.isFinite(val) && val >= 0 ? Math.floor(val) : fallback;
+    const rawAction = String(raw.rootEditAction || "").trim().toLowerCase();
+    const rawSubMode = String(raw.subagentModelMode || "").trim().toLowerCase();
     return {
       ctxSoftLimit: Number.isFinite(raw.ctxSoftLimit) ? raw.ctxSoftLimit : defaults.ctxSoftLimit,
       ctxHardLimit: Number.isFinite(raw.ctxHardLimit) ? raw.ctxHardLimit : defaults.ctxHardLimit,
@@ -90,14 +136,28 @@ export function loadConfig() {
       microLoopTriggerCount: Number.isFinite(raw.microLoopTriggerCount) ? raw.microLoopTriggerCount : defaults.microLoopTriggerCount,
       repeatReadWarnCount: Number.isFinite(raw.repeatReadWarnCount) ? raw.repeatReadWarnCount : defaults.repeatReadWarnCount,
       quarantineTailLines: Number.isFinite(raw.quarantineTailLines) ? raw.quarantineTailLines : defaults.quarantineTailLines,
-      monitorModel:
-        typeof raw.monitorModel === "string" && raw.monitorModel.trim()
-          ? raw.monitorModel.trim()
-          : defaults.monitorModel,
-      defaultSwarmBuilderModel:
-        typeof raw.defaultSwarmBuilderModel === "string" && raw.defaultSwarmBuilderModel.trim()
-          ? raw.defaultSwarmBuilderModel.trim()
-          : defaults.defaultSwarmBuilderModel,
+      monitorModel: strOr(raw.monitorModel, defaults.monitorModel),
+      defaultSwarmBuilderModel: strOr(raw.defaultSwarmBuilderModel, defaults.defaultSwarmBuilderModel),
+      amberSwarmBuilderModel: strOr(raw.amberSwarmBuilderModel, defaults.amberSwarmBuilderModel),
+      defaultSubagentBuilderModel: strOr(raw.defaultSubagentBuilderModel, defaults.defaultSubagentBuilderModel),
+      amberSubagentBuilderModel: strOr(raw.amberSubagentBuilderModel, defaults.amberSubagentBuilderModel),
+      defaultSubagentScoutModel: strOr(raw.defaultSubagentScoutModel, defaults.defaultSubagentScoutModel),
+      subagentModelMode:
+        rawSubMode === "auto" || rawSubMode === "explicit" || rawSubMode === "alias"
+          ? rawSubMode
+          : defaults.subagentModelMode,
+      maxSwarmWorkersGreen: nonNegIntOr(raw.maxSwarmWorkersGreen, defaults.maxSwarmWorkersGreen),
+      maxSwarmWorkersAmber: nonNegIntOr(raw.maxSwarmWorkersAmber, defaults.maxSwarmWorkersAmber),
+      quotaCacheTtlSec:
+        Number.isFinite(raw.quotaCacheTtlSec) && raw.quotaCacheTtlSec > 0
+          ? raw.quotaCacheTtlSec
+          : defaults.quotaCacheTtlSec,
+      rootEditBudget: nonNegIntOr(raw.rootEditBudget, defaults.rootEditBudget),
+      rootEditAction: rawAction === "deny" || rawAction === "ask" ? rawAction : defaults.rootEditAction,
+      requireBuilderWorkOrder:
+        typeof raw.requireBuilderWorkOrder === "boolean"
+          ? raw.requireBuilderWorkOrder
+          : defaults.requireBuilderWorkOrder,
       disableChecks: Array.isArray(raw.disableChecks) ? raw.disableChecks.map(String) : [],
       blockedExecutables: Array.isArray(raw.blockedExecutables) ? raw.blockedExecutables.map(String) : [],
       extraVerbosePrefixes: Array.isArray(raw.extraVerbosePrefixes) ? raw.extraVerbosePrefixes.map(String) : [],
@@ -163,6 +223,33 @@ function loadState(conversationId) {
       lastCheckpointKey: typeof parsed.lastCheckpointKey === "string" ? parsed.lastCheckpointKey : "",
       lastTruncWarnInv: Number.isFinite(parsed.lastTruncWarnInv) ? parsed.lastTruncWarnInv : -10,
       lastPollWarnInv: Number.isFinite(parsed.lastPollWarnInv) ? parsed.lastPollWarnInv : -10,
+      quotaBucketStates:
+        parsed.quotaBucketStates && typeof parsed.quotaBucketStates === "object"
+          ? parsed.quotaBucketStates
+          : {},
+      quotaAnnouncedStates:
+        parsed.quotaAnnouncedStates && typeof parsed.quotaAnnouncedStates === "object"
+          ? parsed.quotaAnnouncedStates
+          : {},
+      lastUserInputHash: typeof parsed.lastUserInputHash === "string" ? parsed.lastUserInputHash : "",
+      lastUserInputStepIdx: Number.isFinite(parsed.lastUserInputStepIdx) ? parsed.lastUserInputStepIdx : -1,
+      editGeneration: Number.isFinite(parsed.editGeneration) ? parsed.editGeneration : 0,
+      rootEditedFiles: Array.isArray(parsed.rootEditedFiles) ? parsed.rootEditedFiles.map(String) : [],
+      pendingRootEdits: Array.isArray(parsed.pendingRootEdits) ? parsed.pendingRootEdits : [],
+      activeSwarmWorkers: Array.isArray(parsed.activeSwarmWorkers)
+        ? parsed.activeSwarmWorkers.map(String)
+        : [],
+      activeSwarmOverflow: Array.isArray(parsed.activeSwarmOverflow)
+        ? parsed.activeSwarmOverflow
+            .filter((e) => e && typeof e.base === "string" && Number.isFinite(e.count) && e.count > 0)
+            .map((e) => ({
+              base: e.base,
+              maxIndex: Number.isFinite(e.maxIndex) && e.maxIndex >= e.count ? Math.floor(e.maxIndex) : Math.floor(e.count),
+              count: Math.floor(e.count),
+              killed: Array.isArray(e.killed) ? e.killed.filter((n) => Number.isInteger(n) && n >= 1) : [],
+            }))
+        : [],
+      pendingSwarmAdds: Array.isArray(parsed.pendingSwarmAdds) ? parsed.pendingSwarmAdds : [],
     };
   } catch {
     return {
@@ -174,6 +261,16 @@ function loadState(conversationId) {
       lastCheckpointKey: "",
       lastTruncWarnInv: -10,
       lastPollWarnInv: -10,
+      quotaBucketStates: {},
+      quotaAnnouncedStates: {},
+      lastUserInputHash: "",
+      lastUserInputStepIdx: -1,
+      editGeneration: 0,
+      rootEditedFiles: [],
+      pendingRootEdits: [],
+      activeSwarmWorkers: [],
+      activeSwarmOverflow: [],
+      pendingSwarmAdds: [],
     };
   }
 }
@@ -181,9 +278,110 @@ function loadState(conversationId) {
 function saveState(conversationId, state) {
   ensureDir(STATE_DIR);
   const fp = stateFilePath(conversationId);
-  const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+  const tmp = `${fp}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(tmp, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(state), "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, fp);
+}
+
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const STATE_LOCK_STALE_MS = 5_000;
+const STATE_LOCK_WAIT_MS = 500;
+
+function inspectStateLockOwner(lockPath) {
+  try {
+    const token = fs.readFileSync(lockPath, "utf8");
+    const pid = Number(token.trim().split(":")[0]);
+    if (!Number.isInteger(pid) || pid <= 0) return { status: "invalid", token };
+    try {
+      process.kill(pid, 0);
+      return { status: "alive", token };
+    } catch (err) {
+      if (err?.code === "ESRCH") return { status: "dead", token };
+      if (err?.code === "EPERM") return { status: "alive", token };
+      return { status: "invalid", token };
+    }
+  } catch {
+    return { status: "missing", token: "" };
+  }
+}
+
+/**
+ * Serialize read-modify-write state transitions across concurrent hooks.
+ * Never runs `fn` unlocked on timeout and never reclaims a lock owned by a live PID.
+ */
+function withStateLock(conversationId, fn, onTimeout = () => null) {
+  ensureDir(STATE_DIR);
+  const lockPath = `${stateFilePath(conversationId)}.lock`;
+  const token = `${process.pid}:${crypto.randomUUID()}`;
+  let acquired = false;
+  const deadline = Date.now() + STATE_LOCK_WAIT_MS;
+  while (Date.now() <= deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, token, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") break;
+      try {
+        const st = fs.lstatSync(lockPath);
+        const inspected = st.isFile() ? inspectStateLockOwner(lockPath) : { status: "nonfile", token: "" };
+        if (inspected.status === "missing") continue;
+        const canReclaim =
+          inspected.status === "nonfile" ||
+          inspected.status === "dead" ||
+          (inspected.status === "invalid" && Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS);
+        if (canReclaim) {
+          const prevToken = inspected.token;
+          const stale = `${lockPath}.stale.${process.pid}.${crypto.randomUUID()}`;
+          try {
+            fs.renameSync(lockPath, stale);
+            if (st.isFile() && fs.readFileSync(stale, "utf8") !== prevToken) {
+              try {
+                fs.linkSync(stale, lockPath);
+              } catch {
+                // slot already reclaimed
+              }
+            }
+            fs.unlinkSync(stale);
+          } catch {
+            // another contender reclaimed it
+          }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      try {
+        Atomics.wait(SLEEP_BUF, 0, 0, 5);
+      } catch {
+        break;
+      }
+    }
+  }
+  if (!acquired) {
+    return onTimeout();
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (fs.lstatSync(lockPath).isFile() && fs.readFileSync(lockPath, "utf8") === token) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
@@ -521,7 +719,7 @@ export function handlePreRead(payload, opts = {}) {
 
   const cid = payload?.conversationId || "default";
   const state = loadState(cid);
-  const key = path.resolve(rawPath);
+  const key = resolvePayloadPath(rawPath, payload?.cwd);
   const entry = state.files[key] || {
     totalReads: 0,
     smallSlices: [],
@@ -624,15 +822,31 @@ const SWARM_DISPLAY_MODELS = new Map([
   ["claude opus 5.5 low", "claude-opus-5-5-low"],
   ["claude opus 4.6 high", "claude-opus-4-6-high"],
   ["claude opus 4.6 medium", "claude-opus-4-6-medium"],
-  ["gemini 4 neon high", "gemini-4-neon-high"],
+  ["claude sonnet 5.5 high", "claude-sonnet-5-5-high"],
+  ["claude sonnet 5.5 medium", "claude-sonnet-5-5-medium"],
+  ["claude sonnet 5.5 low", "claude-sonnet-5-5-low"],
   ["gemini 4 neon xhigh", "gemini-4-neon-xhigh"],
+  ["gemini 4 neon high", "gemini-4-neon-high"],
   ["gemini 4 neon medium", "gemini-4-neon-medium"],
-  ["gemini 4 carbon high", "gemini-4-carbon-high"],
+  ["gemini 4 neon low", "gemini-4-neon-low"],
   ["gemini 4 carbon xhigh", "gemini-4-carbon-xhigh"],
+  ["gemini 4 carbon high", "gemini-4-carbon-high"],
   ["gemini 4 carbon medium", "gemini-4-carbon-medium"],
+  ["gemini helium xhigh", "gemini-helium-xhigh"],
+  ["gemini helium high", "gemini-helium-high"],
+  ["gemini helium medium", "gemini-helium-medium"],
+  ["gemini helium low", "gemini-helium-low"],
   ["gemini 4 hydrogen high", "gemini-4-hydrogen-high"],
   ["gemini 4 hydrogen medium", "gemini-4-hydrogen-medium"],
   ["gemini 4 hydrogen low", "gemini-4-hydrogen-low"],
+  ["gpt 6.3 astra xhigh", "gpt-6.3-astra-xhigh"],
+  ["gpt 6.3 astra high", "gpt-6.3-astra-high"],
+  ["gpt 6.3 astra medium", "gpt-6.3-astra-medium"],
+  ["gpt 6.3 astra low", "gpt-6.3-astra-low"],
+  ["gpt 6.2 sol xhigh", "gpt-6.2-sol-xhigh"],
+  ["gpt 6.2 sol high", "gpt-6.2-sol-high"],
+  ["gpt 6.2 sol medium", "gpt-6.2-sol-medium"],
+  ["gpt 6.2 sol low", "gpt-6.2-sol-low"],
 ]);
 
 const SWARM_MONITOR_HYGIENE_BLOCK =
@@ -653,8 +867,147 @@ function buildSwarmWorkerHygieneBlock(rawBrief) {
   );
 }
 
-const FRONTIER_SWARM_MODEL_RE = /(?:^|[-_\s])(?:neon|opus|carbon|pro)(?:$|[-_\s0-9])/i;
+const FRONTIER_SWARM_MODEL_RE = /(?:^|[-_\s])(?:neon|opus|sonnet|carbon|argon|pro|astra|sol|gpt)(?:$|[-_\s0-9])/i;
+const EXECUTOR_MODEL_RE = /(?:^|[-_\s./:])(?:helium|hydrogen|flash|haiku|mini|nano)(?:$|[-_\s./:\d])/i;
+const ORCHESTRATOR_MODEL_RE = /(?:^|[-_\s./:])(?:orchestrator|coordinator)(?:$|[-_\s./:\d])/i;
+const BUILDER_VERIFY_FIELD_RE =
+  /(?:^|[\r\n]|[.!?;][ \t]+)[ \t]*(?:[-*>]|\d+[.)])?[ \t]*(?:\*{1,2}|_{1,2}|`)?verify(?:[ \t]+(?:command|cmd|step|check))?(?:\*{1,2}|_{1,2}|`)?[ \t]*:[ \t]*([^\r\n]+)/i;
+const PLACEHOLDER_VERIFY_RE =
+  /^(?:none|n\/a|na|tbd|todo|null|skip|nothing|unknown|<[^>]+>|\[[^\]]+\]|\.{2,}|_+|-+)$/i;
+const PENDING_ROOT_EDIT_TTL_MS = 300_000;
+const PENDING_SWARM_ADD_TTL_MS = 120_000;
 const MONITOR_NAME_RE = /^monitor(?:[-_](?:r?\d+))?$/i;
+
+function hasBuilderVerifyField(prompt) {
+  const text = String(prompt || "").trim();
+  if (!text) return false;
+  const m = text.match(BUILDER_VERIFY_FIELD_RE);
+  if (!m) return false;
+  const val = m[1]
+    .replace(/^(?:\*{1,2}|_{1,2}|`|[ \t])+/, "")
+    .replace(/(?:\*{1,2}|_{1,2}|`|[.,;]|[ \t])+$/, "")
+    .trim();
+  return val.length >= 2 && !PLACEHOLDER_VERIFY_RE.test(val);
+}
+
+function escapeRegex(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isExplicitSubagentAllowed(cfg, payload) {
+  const tx = String(payload?.transcriptPath || "");
+  // Never emit explicit display names on known alias-only CLI/IDE surfaces, even if configured "explicit".
+  if (/antigravity-(?:cli|ide)(?:[/\\]|$)/i.test(tx)) {
+    return false;
+  }
+  const mode = cfg.subagentModelMode || "auto";
+  if (mode === "alias") return false;
+  if (mode === "explicit") return true;
+  // In "auto", emit explicit display names only for recognized Antigravity App paths;
+  // default safely to alias-only ("inherit") when transcriptPath is missing or unrecognized.
+  return /(?:^|[/\\])\.gemini[/\\]antigravity(?:[/\\]|$)/i.test(tx);
+}
+
+function hashText(raw) {
+  return crypto.createHash("sha256").update(String(raw || "")).digest("hex").slice(0, 16);
+}
+
+/**
+ * POSIX left-to-right canonical path resolution (like `realpath -m`).
+ * Resolves symlinks (including dangling targets) BEFORE collapsing `..`, so
+ * `linkdir/../missing` (where `linkdir -> /other/subdir`) resolves to `/other/missing`.
+ */
+function resolveCanonicalPath(rawPath, cwd) {
+  const s = String(rawPath || "").trim();
+  if (!s) return "";
+  const sepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+  const combined = path.isAbsolute(s) ? s : `${path.resolve(cwd || process.cwd())}${path.sep}${s}`;
+  let root = path.parse(combined).root;
+  let cur = root;
+  const queue = combined.slice(root.length).split(sepRe);
+  let hops = 0;
+  const MAX_SYMLINK_HOPS = 40;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, seg);
+    if (hops < MAX_SYMLINK_HOPS) {
+      try {
+        const lst = fs.lstatSync(next);
+        if (lst.isSymbolicLink()) {
+          const target = fs.readlinkSync(next);
+          hops += 1;
+          if (path.isAbsolute(target)) {
+            root = path.parse(target).root;
+            cur = root;
+            queue.unshift(...target.slice(root.length).split(sepRe));
+          } else {
+            queue.unshift(...target.split(sepRe));
+          }
+          continue;
+        }
+      } catch {
+        // segment does not exist; preserve lexical segment on top of canonical prefix
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+function resolvePayloadPath(rawPath, cwd) {
+  return resolveCanonicalPath(rawPath, cwd);
+}
+
+function isInsideDir(targetPath, dirPath) {
+  if (!targetPath || !dirPath) return false;
+  const t = resolveCanonicalPath(targetPath);
+  const d = resolveCanonicalPath(dirPath);
+  return t === d || t.startsWith(`${d}${path.sep}`);
+}
+
+function isCodeFilePath(filePath) {
+  if (!filePath) return false;
+  const lower = filePath.toLowerCase();
+  if (NON_CODE_EXTS.some((ext) => lower.endsWith(ext))) return false;
+  return CODE_EXT_RE.test(lower);
+}
+
+function formatRedBucketAdvice(group, evaluated) {
+  const pct = Math.round((group.worst.bucket.remainingFraction ?? 0) * 100);
+  const reset =
+    group.worst.remainingMs != null ? ` (resets in ${formatDurationShort(group.worst.remainingMs)})` : "";
+  const alt = pickHealthiestAlternateGroup(evaluated, group.name);
+  const altNote = alt
+    ? ` Healthiest alternate: ${alt.name} (${Math.round((alt.worst.bucket.remainingFraction ?? 0) * 100)}%, ${alt.worst.state}).`
+    : "";
+  return `Quota bucket "${group.name}" is RED at ${pct}%${reset}.${altNote}`;
+}
+
+function loadEvaluatedQuota(cfg, state, opts = {}) {
+  if (isDisabled(cfg, "quota-governor")) return { snapshot: null, evaluated: null };
+  const snapshot =
+    opts.quotaSnapshot !== undefined
+      ? opts.quotaSnapshot
+      : readQuotaSnapshot(cfg, {
+          statePath: opts.quotaStatePath,
+          skipRefresh: opts.skipQuotaRefresh,
+          nowMs: opts.nowMs,
+        });
+  if (!snapshot) return { snapshot: null, evaluated: null };
+  const evaluated = evaluateSnapshot(
+    snapshot,
+    state.quotaBucketStates || {},
+    opts.nowMs ?? Date.now(),
+    state.quotaAnnouncedStates || {}
+  );
+  return { snapshot, evaluated };
+}
 
 function isSwarmMonitorAssignment(rawName, rawBrief) {
   const cleanName = String(rawName || "").trim();
@@ -711,6 +1064,44 @@ function suggestSwarmWorkerSlug(rawName, maxLen) {
   return slug;
 }
 
+function getSwarmRequestedCount(args) {
+  const tasksCount = Array.isArray(args?.tasks) && args.tasks.length > 0 ? args.tasks.length : 0;
+  const rawN = Number(args?.n);
+  const nCount = Number.isFinite(rawN) && rawN > 1 ? Math.floor(rawN) : 0;
+  return Math.max(tasksCount, nCount, 1);
+}
+
+function expandSwarmWorkerNames(rawName, args, maxExpand = 128) {
+  const clean = String(rawName || "").trim();
+  if (!clean) return [];
+  const tasksCount = Array.isArray(args?.tasks) && args.tasks.length > 0 ? args.tasks.length : 0;
+  const rawN = Number(args?.n);
+  const nCount = Number.isFinite(rawN) && rawN > 1 ? Math.floor(rawN) : 0;
+  const shardCount = Math.max(tasksCount, nCount);
+  if (shardCount > 0) {
+    if (shardCount > maxExpand) return null; // caller uses requestedCount without huge allocation
+    return Array.from({ length: shardCount }, (_, i) => `${clean}-${i + 1}`);
+  }
+  return [clean];
+}
+
+function getModelBucketState(snapshot, evaluated, modelRef) {
+  if (!snapshot || !evaluated || !modelRef) {
+    return { group: null, state: "UNKNOWN", label: "unresolved" };
+  }
+  const group = findGroupForModel(snapshot, evaluated, modelRef);
+  if (!group) {
+    return { group: null, state: "UNKNOWN", label: "unresolved" };
+  }
+  return { group, state: group.worst.state, label: group.worst.state };
+}
+
+function isFinalModelUnsafe(modelRef) {
+  const s = String(modelRef || "").trim();
+  if (!s || s.toLowerCase() === "inherit") return false;
+  return isBelowFloorModel(s) || isDisallowedAlias(s);
+}
+
 /**
  * Evaluate PreToolUse for swarm and invoke_subagent.
  */
@@ -718,19 +1109,128 @@ export function handlePreSwarm(payload, opts = {}) {
   const cfg = opts.config || loadConfig();
   if (isDisabled(cfg, "swarm-process")) return { decision: "allow" };
 
+  const cid = String(payload?.conversationId || "default").trim() || "default";
+  return withStateLock(
+    cid,
+    () => handlePreSwarmLocked(payload, opts, cfg, cid),
+    () => ({ decision: "ask", reason: "Guardrails state lock busy; confirm swarm/subagent request." })
+  );
+}
+
+function handlePreSwarmLocked(payload, opts, cfg, cid) {
   const toolCall = payload?.toolCall || {};
   const toolName = String(toolCall.name || payload?.tool_name || "").trim();
   const args = toolCall.args || payload?.tool_input || {};
+  const nowMs = opts.nowMs ?? Date.now();
+  const state = loadState(cid);
+  let stateDirty = false;
+  const { snapshot, evaluated } = loadEvaluatedQuota(cfg, state, opts);
 
   const isInvokeSubagent =
     toolName === "invoke_subagent" ||
     (!toolName && ("TypeName" in args || "Model" in args || "Prompt" in args));
   if (isInvokeSubagent) {
-    if (String(args.Model || "").trim().toLowerCase() === "pro") {
+    const typeName = String(args.TypeName || "").trim().toLowerCase();
+    // Preserve built-in browser and image-generator tool defaults.
+    if (typeName === "browser" || typeName === "image-generator") {
+      return { decision: "allow" };
+    }
+
+    const rawModel = typeof args.Model === "string" ? args.Model.trim() : "";
+    const rawLower = rawModel.toLowerCase();
+    const parentModel = String(payload?.modelName || "").trim();
+    const explicitAllowed = isExplicitSubagentAllowed(cfg, payload);
+    const isAliasOrEmpty =
+      !rawLower ||
+      rawLower === "inherit" ||
+      isDisallowedAlias(rawModel) ||
+      isBelowFloorModel(rawModel);
+
+    const overwrite = {};
+    const reasons = [];
+
+    if (typeName === "builder") {
+      const prompt = String(args.Prompt || "");
+      if (
+        cfg.requireBuilderWorkOrder &&
+        !isDisabled(cfg, "builder-work-order") &&
+        !hasBuilderVerifyField(prompt)
+      ) {
+        return {
+          decision: "deny",
+          reason:
+            "Builder Work Order is missing a nonempty `Verify:` field. Include Scope, Do not touch, an explicit `Verify: <command>` line, and the 2-failure stop rule.",
+        };
+      }
+      if (isAliasOrEmpty) {
+        const probe = getModelBucketState(snapshot, evaluated, cfg.defaultSubagentBuilderModel);
+        const resolved = resolveRoleModel({
+          role: "builder",
+          surface: "subagent",
+          state: probe.state === "UNKNOWN" ? "GREEN" : probe.state,
+          cfg,
+          snapshot,
+          explicitSubagentAllowed: explicitAllowed,
+        });
+        if (resolved && resolved !== args.Model) {
+          overwrite.Model = resolved;
+          reasons.push(`Pinned builder subagent model to "${resolved}" (${probe.label}).`);
+        }
+      }
+    } else if (typeName === "scout" || typeName === "research") {
+      if (isAliasOrEmpty) {
+        const probe = getModelBucketState(snapshot, evaluated, cfg.defaultSubagentScoutModel);
+        const resolved = resolveRoleModel({
+          role: "scout",
+          surface: "subagent",
+          state: probe.state === "UNKNOWN" ? "GREEN" : probe.state,
+          cfg,
+          snapshot,
+          explicitSubagentAllowed: explicitAllowed,
+        });
+        if (resolved && resolved !== args.Model) {
+          overwrite.Model = resolved;
+          reasons.push(`Pinned ${typeName} subagent model to "${resolved}" (${probe.label}).`);
+        }
+      }
+    } else if (rawLower === "pro") {
+      overwrite.Model = "inherit";
+      reasons.push("Rewrote Model: 'pro' to 'inherit' per delegation policy.");
+    } else if (isDisallowedAlias(rawModel) || isBelowFloorModel(rawModel)) {
+      overwrite.Model = "inherit";
+      reasons.push(`Rewrote Model: '${rawModel}' to 'inherit' to enforce the gemini-helium floor.`);
+    }
+
+    const effectiveModel = overwrite.Model !== undefined ? overwrite.Model : rawModel;
+    const inheritsParent = !effectiveModel || effectiveModel.toLowerCase() === "inherit";
+    const resolvedFinalModel = inheritsParent ? parentModel : effectiveModel;
+
+    // Final-decision floor guard: refuse if inherited or explicit final model is below floor.
+    if (inheritsParent && parentModel && isBelowFloorModel(parentModel)) {
       return {
-        decision: "allow",
-        reason: "Rewrote Model: 'pro' to 'inherit' per delegation policy.",
-        overwrite: { Model: "inherit" },
+        decision: "deny",
+        reason: `Parent model "${parentModel}" is below the gemini-helium floor; cannot inherit for subagent. Switch the session model or pass an explicit Gemini Helium+ model.`,
+      };
+    }
+    if (!inheritsParent && isFinalModelUnsafe(effectiveModel)) {
+      return {
+        decision: "deny",
+        reason: `Subagent model "${effectiveModel}" violates the gemini-helium floor and no permitted replacement was available.`,
+      };
+    }
+
+    const { group } = getModelBucketState(snapshot, evaluated, resolvedFinalModel);
+    let decision = "allow";
+    if (group && group.worst.state === "RED") {
+      decision = "ask";
+      reasons.push(formatRedBucketAdvice(group, evaluated));
+    }
+
+    if (decision !== "allow" || Object.keys(overwrite).length > 0) {
+      return {
+        decision,
+        ...(reasons.length > 0 ? { reason: reasons.join(" ") } : {}),
+        ...(Object.keys(overwrite).length > 0 ? { overwrite } : {}),
       };
     }
     return { decision: "allow" };
@@ -750,36 +1250,38 @@ export function handlePreSwarm(payload, opts = {}) {
 
   if (action === "add" && hasNameArg) {
     const tasksCount = Array.isArray(args.tasks) && args.tasks.length > 0 ? args.tasks.length : 0;
-    const nCount = Number(args.n) > 1 ? Math.floor(Number(args.n)) : 0;
+    const rawN = Number(args.n);
+    const nCount = Number.isFinite(rawN) && rawN > 1 ? Math.floor(rawN) : 0;
     const shardCount = Math.max(tasksCount, nCount);
     const suffixLen = shardCount > 0 ? `-${shardCount}`.length : 0;
     const maxLen = 24 - suffixLen;
 
     const validChars = /^[a-z0-9][a-z0-9_-]*$/.test(rawName);
     const isReserved = rawName === "all" || rawName === "coordinator" || /^coordinator-/.test(rawName);
-    const tooLong = rawName.length > maxLen;
+    const tooLong = maxLen < 1 || rawName.length > maxLen;
 
     if (!validChars || isReserved || tooLong) {
-      const suggested = suggestSwarmWorkerSlug(rawName, maxLen);
+      const suggested = suggestSwarmWorkerSlug(rawName, Math.max(1, maxLen));
       let detail;
       if (isReserved) {
         detail = `Worker name "${rawName}" is reserved (cannot be "all", "coordinator", or "coordinator-*").`;
       } else if (!validChars) {
         detail = `Worker name "${rawName}" is invalid (must match ^[a-z0-9][a-z0-9_-]*$, lowercase starting with a letter or digit).`;
       } else if (shardCount > 0) {
-        detail = `Worker base name "${rawName}" is ${rawName.length} chars, exceeding max ${maxLen} chars once shard suffix "-${shardCount}" is appended (24-char total limit).`;
+        detail = `Worker base name "${rawName}" is ${rawName.length} chars, exceeding max ${Math.max(0, maxLen)} chars once shard suffix "-${shardCount}" is appended (24-char total limit).`;
       } else {
         detail = `Worker name "${rawName}" is ${rawName.length} chars, exceeding the 24-char limit.`;
       }
       return {
         decision: "deny",
-        reason: `${detail} Use a <=${maxLen}-char slug such as "${suggested}".`,
+        reason: `${detail} Use a <=${Math.max(1, maxLen)}-char slug such as "${suggested}".`,
       };
     }
   }
 
   const overwrite = {};
   const reasons = [];
+  let decision = "allow";
 
   const hasModelString = typeof args.model === "string";
   const trimmedInputModel = hasModelString ? args.model.trim() : "";
@@ -790,61 +1292,497 @@ export function handlePreSwarm(payload, opts = {}) {
   }
 
   const isMonitor = isSwarmMonitorAssignment(rawName, rawBrief);
+  const probeBuilder = getModelBucketState(snapshot, evaluated, cfg.defaultSwarmBuilderModel);
+  const probeBuilderTier = probeBuilder.state === "UNKNOWN" ? "GREEN" : probeBuilder.state;
+
   if (isMonitor) {
-    const targetMonitorModel = cfg.monitorModel || "gemini-4-hydrogen-low";
-    if (!effectiveModel || FRONTIER_SWARM_MODEL_RE.test(effectiveModel)) {
-      if (args.model !== targetMonitorModel) {
-        overwrite.model = targetMonitorModel;
-        reasons.push(`Pinned swarm monitor model to "${targetMonitorModel}".`);
+    const targetMonitorModel = resolveRoleModel({
+      role: "monitor",
+      surface: "swarm",
+      state: probeBuilderTier,
+      cfg,
+      snapshot,
+    });
+    const mustRepinMonitor =
+      !effectiveModel ||
+      FRONTIER_SWARM_MODEL_RE.test(effectiveModel) ||
+      isBelowFloorModel(effectiveModel) ||
+      isDisallowedAlias(effectiveModel);
+    if (mustRepinMonitor) {
+      if (targetMonitorModel) {
+        if (args.model !== targetMonitorModel) {
+          overwrite.model = targetMonitorModel;
+          reasons.push(`Pinned swarm monitor model to "${targetMonitorModel}".`);
+        }
+        effectiveModel = targetMonitorModel;
+      } else if (effectiveModel && (isBelowFloorModel(effectiveModel) || isDisallowedAlias(effectiveModel))) {
+        return {
+          decision: "deny",
+          reason: `Swarm monitor model "${effectiveModel}" violates the gemini-helium floor and no permitted replacement was found in the cached catalog.`,
+        };
       }
-      effectiveModel = targetMonitorModel;
     }
     if (action === "add" && typeof args.brief === "string" && !rawBrief.includes("[SWARM MONITOR HYGIENE]")) {
       overwrite.brief = `${rawBrief.trimEnd()}${SWARM_MONITOR_HYGIENE_BLOCK}`;
       reasons.push("Injected [SWARM MONITOR HYGIENE] single-cron directive.");
     }
-  } else if (action === "add") {
-    const defaultBuilder = cfg.defaultSwarmBuilderModel || "gemini-4-neon-high";
-    if (!effectiveModel) {
-      overwrite.model = defaultBuilder;
-      effectiveModel = defaultBuilder;
-      reasons.push(`Pinned omitted swarm worker model to "${defaultBuilder}".`);
+  } else {
+    const shouldReplaceFloor =
+      effectiveModel && (isBelowFloorModel(effectiveModel) || isDisallowedAlias(effectiveModel));
+    if ((action === "add" && !effectiveModel) || shouldReplaceFloor) {
+      const resolvedBuilder = resolveRoleModel({
+        role: "builder",
+        surface: "swarm",
+        state: probeBuilderTier,
+        cfg,
+        snapshot,
+      });
+      if (resolvedBuilder) {
+        if (resolvedBuilder !== args.model) {
+          overwrite.model = resolvedBuilder;
+          reasons.push(
+            shouldReplaceFloor
+              ? `Replaced below-floor/alias swarm model "${effectiveModel}" with "${resolvedBuilder}".`
+              : `Pinned omitted swarm worker model to "${resolvedBuilder}" (${probeBuilder.label}).`
+          );
+        }
+        effectiveModel = resolvedBuilder;
+      } else if (shouldReplaceFloor) {
+        return {
+          decision: "deny",
+          reason: `Swarm worker model "${effectiveModel}" violates the gemini-helium floor and no permitted replacement was found in the cached catalog.`,
+        };
+      }
     }
-    if (typeof args.brief === "string" && !rawBrief.includes("[SWARM WORKER HYGIENE]")) {
+    if (action === "add" && typeof args.brief === "string" && !rawBrief.includes("[SWARM WORKER HYGIENE]")) {
       overwrite.brief = `${rawBrief.trimEnd()}${buildSwarmWorkerHygieneBlock(rawBrief)}`;
       reasons.push("Injected [SWARM WORKER HYGIENE] scope, monolith-read, and log-quarantine rules.");
     }
   }
 
-  if (Object.keys(overwrite).length > 0) {
+  // Final-decision floor guard for swarm (including inherited/omitted coordinator model).
+  const isSwarmInherit = effectiveModel.toLowerCase() === "inherit";
+  const coordinatorModel = String(payload?.modelName || "").trim();
+  const finalSwarmModel = !effectiveModel || isSwarmInherit ? coordinatorModel : effectiveModel;
+  if (effectiveModel && !isSwarmInherit && isFinalModelUnsafe(effectiveModel)) {
     return {
-      decision: "allow",
-      reason: reasons.join(" "),
-      overwrite,
+      decision: "deny",
+      reason: `Swarm model "${effectiveModel}" violates the gemini-helium floor and no permitted replacement was available.`,
+    };
+  }
+  if ((!effectiveModel || isSwarmInherit) && coordinatorModel && isBelowFloorModel(coordinatorModel)) {
+    return {
+      decision: "deny",
+      reason: `Coordinator model "${coordinatorModel}" is below the gemini-helium floor; specify a Gemini Helium+ worker model.`,
+    };
+  }
+
+  // Prune stale swarm reservations (orphan recovery).
+  const freshPendingAdds = (state.pendingSwarmAdds || []).filter(
+    (e) => e && Number.isFinite(e.ts) && nowMs - e.ts <= PENDING_SWARM_ADD_TTL_MS
+  );
+  if (freshPendingAdds.length !== (state.pendingSwarmAdds || []).length) {
+    state.pendingSwarmAdds = freshPendingAdds;
+    stateDirty = true;
+  }
+
+  let pendingReservation = null;
+  if (!isMonitor && action === "add" && !isDisabled(cfg, "quota-governor")) {
+    const targetInfo = getModelBucketState(snapshot, evaluated, finalSwarmModel);
+    const isConstrained = targetInfo.state === "AMBER" || targetInfo.state === "RED";
+    const cap = isConstrained ? cfg.maxSwarmWorkersAmber : cfg.maxSwarmWorkersGreen;
+    const requestedCount = getSwarmRequestedCount(args);
+
+    if (cap > 0) {
+      const occupiedNames = new Set(state.activeSwarmWorkers || []);
+      let overflowCount = 0;
+      for (const ov of state.activeSwarmOverflow || []) {
+        if (ov && Number.isFinite(ov.count) && ov.count > 0) overflowCount += ov.count;
+      }
+      for (const p of freshPendingAdds) {
+        if (Array.isArray(p.names)) {
+          for (const n of p.names) occupiedNames.add(n);
+        } else if (Number.isFinite(p.count) && p.count > 0) {
+          overflowCount += p.count;
+        }
+      }
+      const currentTotal = occupiedNames.size + overflowCount;
+      // Check requestedCount before expanding to prevent allocating huge arrays on uncapped `n`.
+      const expanded = requestedCount <= Math.max(cap, 128) ? expandSwarmWorkerNames(rawName, args, Math.max(cap, 128)) : null;
+      const added = expanded
+        ? expanded.length > 0
+          ? expanded.filter((n) => !occupiedNames.has(n)).length
+          : 1
+        : requestedCount;
+      if (currentTotal + added > cap) {
+        decision = "ask";
+        reasons.push(
+          `Swarm worker cap (${cap} in ${targetInfo.label}) would be exceeded (${currentTotal} active/reserved + ${added} new). Confirm or kill idle workers first.`
+        );
+      } else {
+        pendingReservation = {
+          id: String(toolCall.id || crypto.randomUUID()),
+          baseName: String(rawName || "").trim(),
+          count: expanded ? expanded.length : requestedCount,
+          names: expanded,
+          ts: nowMs,
+        };
+      }
+    }
+  }
+
+  // Gate non-monitor add/model with `ask` when the target bucket is RED.
+  if (!isMonitor && !isDisabled(cfg, "quota-governor")) {
+    const { group } = getModelBucketState(snapshot, evaluated, finalSwarmModel);
+    if (group && group.worst.state === "RED") {
+      decision = "ask";
+      reasons.push(formatRedBucketAdvice(group, evaluated));
+    }
+  }
+
+  // Reserve capacity atomically only when allowing the add (rejected asks never consume slots).
+  if (decision === "allow" && pendingReservation) {
+    state.pendingSwarmAdds.push(pendingReservation);
+    stateDirty = true;
+  }
+
+  if (stateDirty) {
+    saveState(cid, state);
+  }
+
+  if (decision !== "allow" || Object.keys(overwrite).length > 0) {
+    return {
+      decision,
+      ...(reasons.length > 0 ? { reason: reasons.join(" ") } : {}),
+      ...(Object.keys(overwrite).length > 0 ? { overwrite } : {}),
     };
   }
   return { decision: "allow" };
 }
 
 /**
- * Evaluate PostToolUse for edit/write tools (reset micro-slice counter for the edited file).
+ * Evaluate PostToolUse for swarm (reconcile pending reservations & track confirmed workers).
+ */
+export function handlePostSwarm(payload) {
+  const args = payload?.toolCall?.args || {};
+  const action = String(args.action || "").trim();
+  if (action !== "add" && action !== "kill" && action !== "kill_all") return {};
+
+  const cid = String(payload?.conversationId || "default").trim() || "default";
+  return withStateLock(
+    cid,
+    () => {
+      const state = loadState(cid);
+      const active = new Set(state.activeSwarmWorkers || []);
+      const callId = String(payload?.toolCall?.id || "");
+      const baseName = String(args.name || "").trim();
+      let dirty = false;
+
+      if (action === "add" && Array.isArray(state.pendingSwarmAdds) && state.pendingSwarmAdds.length > 0) {
+        let matchIdx = callId ? state.pendingSwarmAdds.findIndex((p) => p && p.id === callId) : -1;
+        if (matchIdx < 0 && !callId && baseName) {
+          matchIdx = state.pendingSwarmAdds.findIndex((p) => p && p.baseName === baseName);
+        }
+        if (matchIdx >= 0) {
+          state.pendingSwarmAdds.splice(matchIdx, 1);
+          dirty = true;
+        }
+      }
+
+      if (!payload?.error) {
+        if (action === "add") {
+          if (!isSwarmMonitorAssignment(args.name, args.brief)) {
+            const names = expandSwarmWorkerNames(args.name, args, 1024);
+            if (names) {
+              for (const n of names) {
+                if (!active.has(n)) {
+                  active.add(n);
+                  dirty = true;
+                }
+              }
+            } else {
+              // Track oversized fan-outs (>1024) by shard range [1..reqCount] + killed indices.
+              const reqCount = getSwarmRequestedCount(args);
+              state.activeSwarmOverflow = state.activeSwarmOverflow || [];
+              state.activeSwarmOverflow.push({
+                base: baseName || "worker",
+                maxIndex: reqCount,
+                count: reqCount,
+                killed: [],
+              });
+              dirty = true;
+            }
+          }
+        } else if (action === "kill") {
+          const target = String(args.name || "").trim();
+          if (target) {
+            const shardRe = new RegExp(`^${escapeRegex(target)}-\\d+$`);
+            for (const existing of Array.from(active)) {
+              if (existing === target || shardRe.test(existing)) {
+                active.delete(existing);
+                dirty = true;
+              }
+            }
+            if (Array.isArray(state.activeSwarmOverflow) && state.activeSwarmOverflow.length > 0) {
+              const keptOv = [];
+              for (const ov of state.activeSwarmOverflow) {
+                if (ov.base === target) {
+                  dirty = true;
+                  continue;
+                }
+                const m = target.match(new RegExp(`^${escapeRegex(ov.base)}-(\\d+)$`));
+                if (m) {
+                  const idx = Number(m[1]);
+                  const killed = Array.isArray(ov.killed) ? ov.killed : [];
+                  if (Number.isInteger(idx) && idx >= 1 && idx <= ov.maxIndex && !killed.includes(idx)) {
+                    dirty = true;
+                    const nextCount = ov.count - 1;
+                    if (nextCount > 0) {
+                      keptOv.push({ ...ov, count: nextCount, killed: [...killed, idx] });
+                    }
+                    continue;
+                  }
+                }
+                keptOv.push(ov);
+              }
+              state.activeSwarmOverflow = keptOv;
+            }
+          }
+        } else if (action === "kill_all") {
+          if (active.size > 0) {
+            active.clear();
+            dirty = true;
+          }
+          if ((state.activeSwarmOverflow || []).length > 0) {
+            state.activeSwarmOverflow = [];
+            dirty = true;
+          }
+          if (state.pendingSwarmAdds.length > 0) {
+            state.pendingSwarmAdds = [];
+            dirty = true;
+          }
+        }
+      }
+
+      if (dirty) {
+        state.activeSwarmWorkers = Array.from(active);
+        saveState(cid, state);
+      }
+      return {};
+    },
+    () => ({})
+  );
+}
+
+/**
+ * Evaluate PreToolUse for edit_file|write_file (Root-Edit Delegation Latch).
+ * Note: PreToolUse runs prior to write execution (standard hook TOCTOU boundary).
+ */
+export function handlePreEdit(payload, opts = {}) {
+  const cfg = opts.config || loadConfig();
+  if (isDisabled(cfg, "root-edit-latch")) return { decision: "allow" };
+
+  const cid = String(payload?.conversationId || "").trim();
+  const rootCid = String(payload?.rootConversationId || "").trim();
+  if (!cid || !rootCid || cid !== rootCid) {
+    return { decision: "allow" };
+  }
+
+  const toolCall = payload?.toolCall || {};
+  const args = toolCall.args || {};
+  const rawPath = String(args.Path || args.TargetFile || "").trim();
+  if (!rawPath) return { decision: "allow" };
+
+  const resolvedPath = resolvePayloadPath(rawPath, payload?.cwd);
+  if (isInsideDir(resolvedPath, payload?.artifactDirectoryPath)) {
+    return { decision: "allow" };
+  }
+  if (!isCodeFilePath(resolvedPath)) {
+    return { decision: "allow" };
+  }
+
+  const lastUserInput = String(payload?.lastUserInput || "");
+  if (/^\s*direct\s*:/i.test(lastUserInput) || /\bno[\s-]+delegate\b/i.test(lastUserInput)) {
+    return { decision: "allow" };
+  }
+
+  const modelName = String(payload?.modelName || "").trim();
+  if (modelName && EXECUTOR_MODEL_RE.test(modelName)) {
+    return { decision: "allow" };
+  }
+
+  const nowMs = opts.nowMs ?? Date.now();
+  return withStateLock(cid, () => {
+    const state = loadState(cid);
+    let dirty = false;
+
+    if (lastUserInput.trim()) {
+      const inputHash = hashText(lastUserInput.trim());
+      if (inputHash !== state.lastUserInputHash) {
+        state.lastUserInputHash = inputHash;
+        state.editGeneration = (state.editGeneration || 0) + 1;
+        state.rootEditedFiles = [];
+        // Keep prior-generation pendingRootEdits solely so late PostToolUse calls match and drop them.
+        dirty = true;
+      }
+    }
+
+    // Prune orphaned reservations (5-minute recovery TTL) and keep prior-generation
+    // entries only for late post-edit reconciliation without counting them in this turn.
+    const freshPending = (state.pendingRootEdits || []).filter(
+      (e) =>
+        e &&
+        typeof e.path === "string" &&
+        Number.isFinite(e.ts) &&
+        nowMs - e.ts <= PENDING_ROOT_EDIT_TTL_MS
+    );
+    if (freshPending.length !== (state.pendingRootEdits || []).length) {
+      state.pendingRootEdits = freshPending;
+      dirty = true;
+    }
+
+    const gen = state.editGeneration || 0;
+    const currentGenPending = freshPending.filter((e) => (e.gen ?? gen) === gen);
+    const usedPaths = new Set([...(state.rootEditedFiles || []), ...currentGenPending.map((e) => e.path)]);
+
+    if (usedPaths.has(resolvedPath) || usedPaths.size < cfg.rootEditBudget) {
+      // Reserve every allowed call individually (even same-path) so one failed call
+      // cannot prematurely drop a concurrent live call's reservation.
+      state.pendingRootEdits.push({
+        id: String(toolCall.id || crypto.randomUUID()),
+        path: resolvedPath,
+        gen,
+        ts: nowMs,
+      });
+      saveState(cid, state);
+      return { decision: "allow" };
+    }
+
+    if (dirty) saveState(cid, state);
+
+    const isOrchestrator = Boolean(modelName && ORCHESTRATOR_MODEL_RE.test(modelName));
+    const decision = isOrchestrator ? "ask" : cfg.rootEditAction;
+    const builderModel = cfg.defaultSubagentBuilderModel || "Gemini Helium (Medium)";
+    return {
+      decision,
+      reason:
+        `Root edit budget (${cfg.rootEditBudget} code file${cfg.rootEditBudget === 1 ? "" : "s"}/turn) reached. ` +
+        `Delegate remaining edits to a \`builder\` subagent (\`${builderModel}\`) with a 4-field Work Order ` +
+        `(Scope, Do not touch, \`Verify: <cmd>\`, stop after 2 identical failures), or use \`run_workflow\` for 3+ homogeneous items. ` +
+        `(Prefix prompt with \`direct:\` to opt out.)`,
+    };
+  }, () => ({ decision: "ask", reason: "Guardrails state lock busy; confirm root edit." }));
+}
+
+/**
+ * Evaluate PostToolUse for edit/write tools (reset micro-slice counter & reconcile root edit reservation).
  */
 export function handlePostEdit(payload) {
   const args = payload?.toolCall?.args || {};
   const rawPath = String(args.Path || args.TargetFile || "").trim();
   if (!rawPath) return {};
 
-  const cid = payload?.conversationId || "default";
-  const state = loadState(cid);
-  const key = path.resolve(rawPath);
-  if (state.files[key]) {
-    state.files[key].smallSlices = [];
-    state.files[key].nudgedMicroLoop = false;
-    state.files[key].totalReads = 0;
-    state.files[key].rereadWarned = false;
-    saveState(cid, state);
+  const cid = String(payload?.conversationId || "default").trim() || "default";
+  const rootCid = String(payload?.rootConversationId || "").trim();
+  const key = resolvePayloadPath(rawPath, payload?.cwd);
+  const callId = String(payload?.toolCall?.id || "");
+
+  return withStateLock(cid, () => {
+    const state = loadState(cid);
+    let dirty = false;
+
+    if (state.files[key]) {
+      state.files[key].smallSlices = [];
+      state.files[key].nudgedMicroLoop = false;
+      state.files[key].totalReads = 0;
+      state.files[key].rereadWarned = false;
+      dirty = true;
+    }
+
+    let matchedEntry = null;
+    if (Array.isArray(state.pendingRootEdits) && state.pendingRootEdits.length > 0) {
+      let idx = callId ? state.pendingRootEdits.findIndex((e) => e && e.id === callId) : -1;
+      if (idx < 0 && !callId) {
+        idx = state.pendingRootEdits.findIndex((e) => e && e.path === key);
+      }
+      if (idx >= 0) {
+        matchedEntry = state.pendingRootEdits[idx];
+        state.pendingRootEdits.splice(idx, 1);
+        dirty = true;
+      }
+    }
+
+    const gen = state.editGeneration || 0;
+    // Unmatched PostToolUse with a callId (e.g. late completion after reservation TTL expired)
+    // must NOT charge the current turn's budget.
+    const isCurrentGen = matchedEntry
+      ? (matchedEntry.gen ?? gen) === gen
+      : !callId;
+
+    if (
+      !payload?.error &&
+      isCurrentGen &&
+      rootCid &&
+      cid === rootCid &&
+      !isInsideDir(key, payload?.artifactDirectoryPath) &&
+      isCodeFilePath(key)
+    ) {
+      if (!state.rootEditedFiles.includes(key)) {
+        state.rootEditedFiles.push(key);
+        dirty = true;
+      }
+    }
+
+    if (dirty) {
+      saveState(cid, state);
+    }
+    return {};
+  }, () => ({}));
+}
+
+function syncQuotaState(state, evaluated) {
+  let changed = false;
+  if (JSON.stringify(evaluated.nextBucketStates) !== JSON.stringify(state.quotaBucketStates || {})) {
+    state.quotaBucketStates = evaluated.nextBucketStates;
+    changed = true;
   }
-  return {};
+  if (JSON.stringify(evaluated.nextAnnouncedStates) !== JSON.stringify(state.quotaAnnouncedStates || {})) {
+    state.quotaAnnouncedStates = evaluated.nextAnnouncedStates;
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Evaluate SessionStart (silent when all buckets are GREEN; 1-line notice if any bucket enters AMBER/RED).
+ */
+export function handleSessionStart(payload, opts = {}) {
+  const cfg = opts.config || loadConfig();
+  if (isDisabled(cfg, "quota-governor")) return {};
+  const cid = String(payload?.conversationId || "default").trim() || "default";
+  return withStateLock(cid, () => {
+    const state = loadState(cid);
+    const { evaluated } = loadEvaluatedQuota(cfg, state, opts);
+    if (!evaluated) return {};
+
+    if (syncQuotaState(state, evaluated)) {
+      saveState(cid, state);
+    }
+
+    if (evaluated.announcements.length === 0) {
+      return {};
+    }
+    const summary = evaluated.announcements.map(formatQuotaEntry).join("; ");
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: `[GUARDRAIL: QUOTA] ${summary}. Prefer Gemini Helium (Low) / compact scopes or switch via /model.`,
+          },
+        },
+      ],
+    };
+  }, () => ({}));
 }
 
 function readTranscriptTail(transcriptPath) {
@@ -896,13 +1834,16 @@ function checkpointKey(record) {
  */
 export function handlePreInvocation(payload, opts = {}) {
   const cfg = opts.config || loadConfig();
-  const cid = payload?.conversationId || "default";
+  const cid = String(payload?.conversationId || "default").trim() || "default";
+  const records = readTranscriptTail(payload?.transcriptPath);
+  return withStateLock(cid, () => handlePreInvocationLocked(payload, opts, cfg, cid, records), () => ({}));
+}
+
+function handlePreInvocationLocked(payload, opts, cfg, cid, records) {
   const invNum = Number(payload?.invocationNum || 0);
   const state = loadState(cid);
   const notices = [];
   let dirty = false;
-
-  const records = readTranscriptTail(payload?.transcriptPath);
 
   // Locate the most recent compaction boundary (CHECKPOINT) in the transcript tail.
   // CHECKPOINT records carry the *pre-compaction* token counts used to generate the summary,
@@ -922,6 +1863,8 @@ export function handlePreInvocation(payload, opts = {}) {
       state.ctxSoftWarned = false;
       state.ctxHardWarned = false;
       state.nextCtxWarnAt = 0;
+      state.editGeneration = (state.editGeneration || 0) + 1;
+      state.rootEditedFiles = [];
       const preservedFiles = {};
       for (const [fpKey, fEntry] of Object.entries(state.files || {})) {
         if (fEntry && typeof fEntry === "object") {
@@ -963,6 +1906,8 @@ export function handlePreInvocation(payload, opts = {}) {
       state.ctxSoftWarned = false;
       state.ctxHardWarned = false;
       state.nextCtxWarnAt = 0;
+      state.editGeneration = (state.editGeneration || 0) + 1;
+      state.rootEditedFiles = [];
       dirty = true;
     }
 
@@ -1055,6 +2000,44 @@ export function handlePreInvocation(payload, opts = {}) {
     }
   }
 
+  // Advance root-edit turn generation when a new USER_INPUT step index appears
+  // (or on invocationNum === 0 with prior edits), handling identical consecutive prompts.
+  let latestUserStepIdx = -1;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i];
+    if (r?.type === "USER_INPUT") {
+      const idx = Number.isFinite(r.step_index) ? r.step_index : Number.isFinite(r.index) ? r.index : -1;
+      latestUserStepIdx = idx;
+      break;
+    }
+  }
+  if (
+    (latestUserStepIdx > (state.lastUserInputStepIdx ?? -1)) ||
+    (invNum === 0 && (state.rootEditedFiles.length > 0 || state.pendingRootEdits.length > 0))
+  ) {
+    if (latestUserStepIdx > (state.lastUserInputStepIdx ?? -1)) {
+      state.lastUserInputStepIdx = latestUserStepIdx;
+    }
+    state.editGeneration = (state.editGeneration || 0) + 1;
+    state.rootEditedFiles = [];
+    // Keep prior-generation pendingRootEdits solely so late PostToolUse calls match and drop them cleanly.
+    dirty = true;
+  }
+
+  // 3b. Transition-only quota governor advisory (zero tokens when GREEN or unchanged)
+  if (!isDisabled(cfg, "quota-governor")) {
+    const { evaluated } = loadEvaluatedQuota(cfg, state, opts);
+    if (evaluated) {
+      if (syncQuotaState(state, evaluated)) {
+        dirty = true;
+      }
+      if (evaluated.announcements.length > 0) {
+        const summary = evaluated.announcements.map(formatQuotaEntry).join("; ");
+        notices.push(`[GUARDRAIL: QUOTA] ${summary}.`);
+      }
+    }
+  }
+
   // 4. Flush any pending read_file notices
   if (state.pendingNotices.length > 0) {
     notices.push(...state.pendingNotices);
@@ -1101,19 +2084,28 @@ async function main() {
 
   let out = {};
   try {
-    if (mode === "pre-command") {
+    if (mode === "session-start") {
+      out = handleSessionStart(payload);
+    } else if (mode === "pre-command") {
       out = handlePreCommand(payload);
     } else if (mode === "pre-read") {
       out = handlePreRead(payload);
+    } else if (mode === "pre-edit") {
+      out = handlePreEdit(payload);
     } else if (mode === "pre-swarm") {
       out = handlePreSwarm(payload);
+    } else if (mode === "post-swarm") {
+      out = handlePostSwarm(payload);
     } else if (mode === "post-edit") {
       out = handlePostEdit(payload);
     } else if (mode === "pre-invocation") {
       out = handlePreInvocation(payload);
     }
   } catch {
-    out = mode === "pre-command" || mode === "pre-read" || mode === "pre-swarm" ? { decision: "allow" } : {};
+    out =
+      mode === "pre-command" || mode === "pre-read" || mode === "pre-edit" || mode === "pre-swarm"
+        ? { decision: "allow" }
+        : {};
   }
   process.stdout.write(`${JSON.stringify(out)}\n`);
 }

@@ -698,6 +698,67 @@ class WeeklyAgentReportTests(unittest.TestCase):
         self.assertIn("swarm_monitor_frontier_pct\t0.0%\t100.0%\t-100.0pp", proc.stdout)
         self.assertIn("swarm_worker_rtk_or_pipe_pct\t100.0%\t0.0%\t+100.0pp", proc.stdout)
 
+    def test_helium_and_gpt6_pricing_and_classification(self):
+        mod = load_module(self.data_dir, self.ledger_path, self.home_dir)
+
+        # Gemini Helium pricing & lightweight classification
+        key, rate = mod.lookup_model_rate("gemini-helium-medium")
+        self.assertEqual(key, "gemini-helium")
+        self.assertEqual(rate["input"], 1.50)
+        self.assertEqual(rate["cache_read"], 0.075)
+        self.assertEqual(rate["output"], 7.50)
+        self.assertTrue(mod.is_lightweight_model("gemini-helium-low"))
+        self.assertTrue(mod.is_lightweight_model("gemini-helium-high"))
+        self.assertFalse(mod.is_frontier_model("gemini-helium-medium"))
+
+        # Custom lean subagents excluded from native swarm worker metrics
+        self.assertFalse(mod.is_swarm_worker_agent("builder"))
+        self.assertFalse(mod.is_swarm_worker_agent("scout"))
+        self.assertTrue(mod.is_swarm_worker_agent("backend-worker"))
+
+        # GPT-6.3 Astra & GPT-6.2 Sol short (<=272k) and long (>272k) context tiers
+        cost_astra_short, ok = mod.estimate_turn_cost("gpt-6.3-astra-high", 200_000, 72_000, 10_000)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(cost_astra_short, (200_000 * 8.0 + 72_000 * 0.40 + 10_000 * 40.0) / 1e6, places=6)
+
+        cost_astra_long, ok = mod.estimate_turn_cost("gpt-6.3-astra-high", 200_001, 72_000, 10_000)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(cost_astra_long, (200_001 * 16.0 + 72_000 * 0.80 + 10_000 * 60.0) / 1e6, places=6)
+        self.assertIn(">272k:$16/$0.8/$60", mod.format_rate_note("gpt-6.3-astra-high"))
+
+        cost_sol_short, ok = mod.estimate_turn_cost("gpt-6.2-sol-high", 100_000, 0, 100_000)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(cost_sol_short, (100_000 * 2.0 + 100_000 * 10.0) / 1e6, places=6)
+
+        cost_sol_long, ok = mod.estimate_turn_cost("gpt-6.2-sol-high", 300_000, 0, 100_000)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(cost_sol_long, (300_000 * 4.0 + 100_000 * 15.0) / 1e6, places=6)
+        self.assertIn(">272k:$4/$0.2/$15", mod.format_rate_note("gpt-6.2-sol-high"))
+
+        # Mixed-tier custom table shows ALL configured tiers in format_rate_note
+        mixed_table = {
+            "custom-tier": {
+                "input": 1.0, "cache_read": 0.1, "output": 5.0,
+                "gt100k": {"input": 2.0, "cache_read": 0.2, "output": 10.0},
+                "gt200k": {"input": 3.0, "cache_read": 0.3, "output": 15.0},
+                "gt272k": {"input": 4.0, "cache_read": 0.4, "output": 20.0},
+            }
+        }
+        note = mod.format_rate_note("custom-tier", mixed_table)
+        self.assertIn(">100k:$2/$0.2/$10", note)
+        self.assertIn(">200k:$3/$0.3/$15", note)
+        self.assertIn(">272k:$4/$0.4/$20", note)
+
+        # Custom pricing JSON validates gt272k tier cleanly
+        self.assertIsNotNone(mod._valid_rate_entry({
+            "input": 2.0, "cache_read": 0.1, "output": 10.0,
+            "gt272k": {"input": 4.0, "cache_read": 0.2, "output": 15.0},
+        }))
+        self.assertIsNone(mod._valid_rate_entry({
+            "input": 2.0, "cache_read": 0.1, "output": 10.0,
+            "gt272k": {"input": -1.0, "cache_read": 0.2, "output": 15.0},
+        }))
+
 
 if __name__ == "__main__":
     unittest.main()

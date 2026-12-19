@@ -58,6 +58,7 @@ LEDGER_PATH = resolve_ledger_path()
 # ~/.gemini/config/sidecars/weekly-agent-telemetry/model_pricing.json.
 DEFAULT_MODEL_PRICING = {
     "gemini-4-neon": {"input": 3.00, "cache_read": 0.15, "output": 15.00},
+    "gemini-helium": {"input": 1.50, "cache_read": 0.075, "output": 7.50},
     "gemini-4-hydrogen": {"input": 1.50, "cache_read": 0.075, "output": 7.50},
     "gemini-4-carbon": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
     "gemini-4-argon": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
@@ -93,6 +94,14 @@ DEFAULT_MODEL_PRICING = {
         "gt100k": {"input": 0.50, "cache_read": 0.05, "output": 2.50},
     },
     "claude-haiku-4": {"input": 0.80, "cache_read": 0.08, "output": 4.00},
+    "gpt-6.3-astra": {
+        "input": 8.00, "cache_read": 0.40, "output": 40.00,
+        "gt272k": {"input": 16.00, "cache_read": 0.80, "output": 60.00},
+    },
+    "gpt-6.2-sol": {
+        "input": 2.00, "cache_read": 0.10, "output": 10.00,
+        "gt272k": {"input": 4.00, "cache_read": 0.20, "output": 15.00},
+    },
 }
 
 
@@ -106,7 +115,7 @@ def _valid_rate_entry(entry, allow_tiers=True):
             return None
         out[k] = float(v)
     if allow_tiers:
-        for tier in ("gt100k", "gt200k"):
+        for tier in ("gt100k", "gt200k", "gt272k"):
             if tier in entry:
                 sub = _valid_rate_entry(entry[tier], allow_tiers=False)
                 if sub is None:
@@ -191,7 +200,9 @@ def estimate_turn_cost(model_name, fresh_in, cache_in, out_tok, pricing_table=No
         return 0.0, False
     ctx = fresh_in + cache_in
     active = rate
-    if ctx > 200_000 and "gt200k" in rate:
+    if ctx > 272_000 and "gt272k" in rate:
+        active = rate["gt272k"]
+    elif ctx > 200_000 and "gt200k" in rate:
         active = rate["gt200k"]
     elif ctx > 100_000 and "gt100k" in rate:
         active = rate["gt100k"]
@@ -213,12 +224,13 @@ def format_rate_note(model_name, pricing_table=None):
     if rate is None:
         return "unpriced"
     base = f"{_fmt_rate_num(rate['input'])}/{_fmt_rate_num(rate['cache_read'])}/{_fmt_rate_num(rate['output'])}"
-    if "gt200k" in rate:
-        r2 = rate["gt200k"]
-        base += f" (>200k:{_fmt_rate_num(r2['input'])}/{_fmt_rate_num(r2['cache_read'])}/{_fmt_rate_num(r2['output'])})"
-    elif "gt100k" in rate:
-        r2 = rate["gt100k"]
-        base += f" (>100k:{_fmt_rate_num(r2['input'])}/{_fmt_rate_num(r2['cache_read'])}/{_fmt_rate_num(r2['output'])})"
+    tiers = []
+    for tier_key, label in (("gt100k", ">100k"), ("gt200k", ">200k"), ("gt272k", ">272k")):
+        if tier_key in rate:
+            r2 = rate[tier_key]
+            tiers.append(f"{label}:{_fmt_rate_num(r2['input'])}/{_fmt_rate_num(r2['cache_read'])}/{_fmt_rate_num(r2['output'])}")
+    if tiers:
+        base += f" ({', '.join(tiers)})"
     return f"{base}/1M"
 
 
@@ -375,8 +387,8 @@ def parse_ast_cli(cmd):
 
 # Built-in invoke_subagent types are excluded so custom roster names count as native swarm workers;
 # custom define_subagent names share the agent_name column and would also match this heuristic.
-NON_SWARM_SUBAGENTS = frozenset({"self", "research", "browser", "image-generator"})
-LIGHTWEIGHT_MODEL_RE = re.compile(r"(?:^|[-_./:])(?:flash|hydrogen|haiku|mini|nano)(?:$|[-_./:\d])", re.I)
+NON_SWARM_SUBAGENTS = frozenset({"self", "research", "browser", "image-generator", "builder", "scout"})
+LIGHTWEIGHT_MODEL_RE = re.compile(r"(?:^|[-_./:])(?:flash|helium|hydrogen|haiku|mini|nano)(?:$|[-_./:\d])", re.I)
 RTK_CMD_RE = re.compile(r"(?:^|[;&|\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*rtk(?!\s+bypass\b)\s+")
 LOG_PIPE_RE = re.compile(r"(?:>\s*[^\s;&|]+[\s\S]*?(?:[;&\n]\s*)(?:tail|head)\b|\|\s*(?:tail|head|tee)\b)")
 

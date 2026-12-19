@@ -196,12 +196,14 @@ export function scrubSecrets(text) {
   return out;
 }
 
+const EFFORT_EXPANDABLE_MODELS = new Set(['gemini-4-hydrogen', 'gemini-helium']);
+
 export function resolveAgyModelSlug(model = DEFAULT_IDEATOR_MODEL, thinkingLevel = 'medium') {
   const rawModel = String(model || DEFAULT_IDEATOR_MODEL).trim() || DEFAULT_IDEATOR_MODEL;
-  if (rawModel === 'gemini-4-hydrogen') {
+  if (EFFORT_EXPANDABLE_MODELS.has(rawModel)) {
     const rawEffort = String(thinkingLevel || 'medium').trim().toLowerCase();
     const effort = VALID_AGY_EFFORTS.has(rawEffort) ? rawEffort : 'medium';
-    return `gemini-4-hydrogen-${effort}`;
+    return `${rawModel}-${effort}`;
   }
   return rawModel;
 }
