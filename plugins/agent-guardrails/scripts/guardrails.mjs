@@ -17,7 +17,7 @@
  *   - pre-swarm      (PreToolUse: swarm|invoke_subagent)
  *       Validate swarm worker names, normalize display model names, enforce Helium floor + monitor pinning + single-cron hygiene,
  *       apply dynamic quota-governor defaults/fan-out caps/RED bucket ask gates, inject worker hygiene blocks,
- *       auto-pin builder/scout invoke_subagent models, and check builder Work Order verification step
+ *       default omitted/disallowed builder/scout invoke_subagent models while preserving explicit eligible choices (including inherit), and check builder Work Order verification step
  *   - post-swarm     (PostToolUse: swarm)
  *       Track confirmed active non-monitor swarm workers for fan-out caps
  *   - post-edit      (PostToolUse: edit/write tools)
@@ -1140,9 +1140,25 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
     const rawLower = rawModel.toLowerCase();
     const parentModel = String(payload?.modelName || "").trim();
     const explicitAllowed = isExplicitSubagentAllowed(cfg, payload);
-    const isAliasOrEmpty =
+
+    // On known alias-only CLI/IDE surfaces (or when subagentModelMode === "alias"), reject
+    // any explicit non-alias display name BEFORE defaulting/rewriting (even if below floor)
+    // so callers are told to use `inherit` instead of getting a silent substitution.
+    const txPath = String(payload?.transcriptPath || "");
+    const isKnownAliasOnlySurface =
+      /antigravity-(?:cli|ide)(?:[/\\]|$)/i.test(txPath) || cfg.subagentModelMode === "alias";
+    if (rawModel && rawLower !== "inherit" && !isDisallowedAlias(rawModel) && isKnownAliasOnlySurface) {
+      return {
+        decision: "deny",
+        reason: `Explicit subagent model "${rawModel}" is not supported on alias-only CLI/IDE surfaces. Omit \`Model\` or pass \`Model: "inherit"\` instead (switch the session model to change tier).`,
+      };
+    }
+
+    // Only supply a default when Model is omitted, a disallowed alias, or below floor.
+    // Preserve explicit eligible choices—including `inherit`—so the main agent has full
+    // latitude to match model tier to task complexity and available quota.
+    const shouldDefaultModel =
       !rawLower ||
-      rawLower === "inherit" ||
       isDisallowedAlias(rawModel) ||
       isBelowFloorModel(rawModel);
 
@@ -1162,7 +1178,7 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
             "Builder Work Order is missing a nonempty `Verify:` field. Include Scope, Do not touch, an explicit `Verify: <command>` line, and the 2-failure stop rule.",
         };
       }
-      if (isAliasOrEmpty) {
+      if (shouldDefaultModel) {
         const probe = getModelBucketState(snapshot, evaluated, cfg.defaultSubagentBuilderModel);
         const resolved = resolveRoleModel({
           role: "builder",
@@ -1178,7 +1194,7 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
         }
       }
     } else if (typeName === "scout" || typeName === "research") {
-      if (isAliasOrEmpty) {
+      if (shouldDefaultModel) {
         const probe = getModelBucketState(snapshot, evaluated, cfg.defaultSubagentScoutModel);
         const resolved = resolveRoleModel({
           role: "scout",
@@ -1667,7 +1683,8 @@ export function handlePreEdit(payload, opts = {}) {
       decision,
       reason:
         `Root edit budget (${cfg.rootEditBudget} code file${cfg.rootEditBudget === 1 ? "" : "s"}/turn) reached. ` +
-        `Delegate remaining edits to a \`builder\` subagent (\`${builderModel}\`) with a 4-field Work Order ` +
+        `Delegate remaining edits to a \`builder\` subagent (omit \`Model\` for the quota-aware default \`${builderModel}\`, ` +
+        `or pick an explicit eligible tier / \`inherit\` based on complexity and available quota) with a 4-field Work Order ` +
         `(Scope, Do not touch, \`Verify: <cmd>\`, stop after 2 identical failures), or use \`run_workflow\` for 3+ homogeneous items. ` +
         `(Prefix prompt with \`direct:\` to opt out.)`,
     };

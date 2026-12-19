@@ -3,8 +3,9 @@ name: builder
 description: >-
   Lean implementation subagent for bounded edits, tests, docs, and spec'd slices.
   Uses a minimal toolset and executes a 4-field Work Order (scope, do-not-touch,
-  verify command, stop-after-2-identical-failures). Prefer Gemini Helium (Medium)
-  when invoked.
+  verify command, stop-after-2-identical-failures). Defaults to Gemini Helium (Medium)
+  when Model is omitted; the planner may select any eligible tier (or inherit) based
+  on task complexity and available quota.
 tools:
   - read_file
   - edit_file

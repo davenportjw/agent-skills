@@ -3,8 +3,9 @@ name: scout
 description: >-
   Lean inspection subagent (no edit/write tools) for verbose logs, failing test
   suites, DOM dumps, transcript forensics, and codebase sweeps. Read-only by
-  policy; uses sandboxed run_command only for inspection. Prefer Gemini Helium
-  (Low) when invoked.
+  policy; uses sandboxed run_command only for inspection. Defaults to Gemini Helium
+  (Low) when Model is omitted; the planner may select a stronger eligible tier (or
+  inherit) for complex analysis when quota allows.
 tools:
   - read_file
   - run_command

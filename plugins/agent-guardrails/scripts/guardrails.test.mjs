@@ -827,19 +827,51 @@ test("pre-swarm enforces builder Work Order verify check, preserves explicit esc
   assert.equal(amberBuilder.decision, "allow");
   assert.deepEqual(amberBuilder.overwrite, { Model: "Gemini Helium (Low)" });
 
-  // Explicit escalation on builder in AMBER is preserved
-  const escalated = handlePreSwarm(
+  // Explicit escalation AND explicit "inherit" on builder/scout/research are preserved in GREEN and AMBER
+  for (const [typeName, model] of [
+    ["builder", "Gemini 4 Neon (High)"],
+    ["builder", "Gemini Helium (High)"],
+    ["builder", "inherit"],
+    ["scout", "Gemini 4 Neon (Medium)"],
+    ["scout", "inherit"],
+    ["research", "inherit"],
+  ]) {
+    const kept = handlePreSwarm(
+      {
+        conversationId: "conv-builder-1",
+        transcriptPath: appTx,
+        modelName: "gemini-4-neon-high",
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: typeName, Model: model, Prompt: "Scope: src/foo.ts. Verify: npm test." },
+        },
+      },
+      { quotaSnapshot: makeSnap(0.25), nowMs: now }
+    );
+    assert.equal(kept.decision, "allow", `expected allow for ${typeName}/${model}`);
+    assert.equal(kept.overwrite, undefined, `expected no overwrite for explicit ${typeName}/${model}`);
+  }
+
+  // Explicit "inherit" on builder still enforces RED ask gate and below-floor parent deny
+  const inheritRed = handlePreSwarm(
     {
       conversationId: "conv-builder-1",
-      toolCall: {
-        name: "invoke_subagent",
-        args: { TypeName: "builder", Model: "Gemini 4 Neon (High)", Prompt: "Scope: src/foo.ts. Verify: npm test." },
-      },
+      transcriptPath: appTx,
+      modelName: "gemini-4-neon-high",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Model: "inherit", Prompt: "Scope: a.ts. Verify: npm test." } },
     },
-    { quotaSnapshot: makeSnap(0.25), nowMs: now }
+    { quotaSnapshot: makeSnap(0.08), nowMs: now }
   );
-  assert.equal(escalated.decision, "allow");
-  assert.equal(escalated.overwrite, undefined);
+  assert.equal(inheritRed.decision, "ask");
+  assert.equal(inheritRed.overwrite, undefined);
+
+  const inheritBadParent = handlePreSwarm({
+    conversationId: "conv-builder-1",
+    transcriptPath: appTx,
+    modelName: "gemini-3.5-flash-lite",
+    toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Model: "inherit", Prompt: "Scope: a.ts. Verify: npm test." } },
+  });
+  assert.equal(inheritBadParent.decision, "deny");
 
   // RED bucket triggers `ask` and suggests Third-Party Models
   const redBuilder = handlePreSwarm(
@@ -951,7 +983,32 @@ test("pre-swarm enforces strict Verify: field, CLI alias mode, and final-decisio
   assert.equal(cliBuilder.decision, "allow");
   assert.deepEqual(cliBuilder.overwrite, { Model: "inherit" });
 
-  // Missing transcriptPath in "auto" mode also defaults safely to "inherit"
+  // Explicit display name on alias-only CLI/IDE surface is denied with clear instruction (not silently substituted)
+  const cliExplicit = handlePreSwarm({
+    transcriptPath: "/Users/example/.gemini/antigravity-cli/brain/abc/transcript.jsonl",
+    modelName: "gemini-4-neon-high",
+    toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Model: "Gemini 4 Neon (High)", Prompt: "Scope: a.ts\nVerify: npm test" } },
+  });
+  assert.equal(cliExplicit.decision, "deny");
+  assert.match(cliExplicit.reason, /alias-only CLI\/IDE/);
+
+  // Below-floor explicit display name on CLI/IDE is also denied BEFORE defaulting (no silent substitution)
+  const cliBelowFloorExplicit = handlePreSwarm({
+    transcriptPath: "/Users/example/.gemini/antigravity-cli/brain/abc/transcript.jsonl",
+    modelName: "gemini-4-neon-high",
+    toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Model: "Gemini 3.8 Flash", Prompt: "Scope: a.ts\nVerify: npm test" } },
+  });
+  assert.equal(cliBelowFloorExplicit.decision, "deny");
+  assert.match(cliBelowFloorExplicit.reason, /alias-only CLI\/IDE/);
+
+  // Explicit "inherit" on alias-only CLI/IDE surface is allowed untouched
+  const cliInherit = handlePreSwarm({
+    transcriptPath: "/Users/example/.gemini/antigravity-cli/brain/abc/transcript.jsonl",
+    modelName: "gemini-4-neon-high",
+    toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Model: "inherit", Prompt: "Scope: a.ts\nVerify: npm test" } },
+  });
+  assert.equal(cliInherit.decision, "allow");
+  assert.equal(cliInherit.overwrite, undefined);
   const unknownSurface = handlePreSwarm({
     modelName: "gemini-4-neon-high",
     toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: "Scope: a.ts\nVerify: npm test" } },
