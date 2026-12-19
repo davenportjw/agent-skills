@@ -1,6 +1,6 @@
 # Weekly Agent Telemetry Plugin
 
-Local session telemetry, 7-dimension A–F grading report (last 7 days vs prior 7 days), dedicated `SWARM_WORKER_METRICS`, and strict Before/After `FIX_LINEAGE_EVALUATION` attribution for Google Antigravity sessions.
+Local session telemetry, 7-dimension A–F grading report (last 7 days vs prior 7 days), dedicated `SWARM_WORKER_METRICS` and `DELEGATION_METRICS`, and strict Before/After `FIX_LINEAGE_EVALUATION` attribution for Google Antigravity sessions.
 
 ## Privacy & Portability
 
@@ -47,7 +47,7 @@ To regenerate `sidecar.json` with a specific timezone, cron schedule, or updated
 
 The report filters turns by per-turn `created_at` timestamps and outputs `BY_MODEL_THIS_WEEK` and `BY_WORKSPACE_MODEL_THIS_WEEK` tables alongside per-workspace and overall `est_cost_usd` estimates (using standard API list pricing per 1M fresh input / cached input / output tokens). Note that Antigravity transcripts record `input_tokens`, `cache_read_tokens`, and `output_tokens` (not separate prompt-cache write surcharges), so Anthropic cache-creation premiums are not billed separately in these estimates.
 
-To override or extend rates locally without modifying git, place a JSON map at `~/.gemini/config/sidecars/weekly-agent-telemetry/model_pricing.json` (or pass `--pricing <path>` / `AGY_TELEMETRY_PRICING`):
+To override rates, extend rates, or map short CLI aliases locally without modifying git, place a JSON map at `~/.gemini/config/sidecars/weekly-agent-telemetry/model_pricing.json` (or pass `--pricing <path>` / `AGY_TELEMETRY_PRICING`):
 
 ```json
 {
@@ -66,6 +66,9 @@ In addition to core metrics (`ast_graph_adoption_coding`, `ast_graph_avg_score`,
 - `swarm_worker_turns_over_400k`, `swarm_worker_turns_over_200k`, `swarm_worker_over_80_turns_pct`, `swarm_worker_auto_compacts_per_10_workers`
 - `swarm_worker_truncated_per_100_cmds`, `swarm_worker_rtk_or_pipe_pct`, `swarm_worker_legacy_per_100_cmds`, `swarm_worker_reread_rate`, `swarm_worker_cost_per_turn`
 - `swarm_monitor_frontier_pct`, `swarm_monitor_cost_usd`
+- `cost_per_priced_turn`, `lightweight_turn_pct`, `helium_turn_pct`
+- `root_code_edit_share_pct`, `delegated_per_10_code_roots` (counts delegated subagents under coding roots only), `delegated_cost_per_priced_turn`, `delegated_lightweight_pct`, `delegated_helium_pct`, `delegated_turns_over_200k`, `delegated_edit_error_rate`
+- `quota_notices_per_10_roots` (the `DELEGATION_METRICS` table also reports raw `quota_notices`, `root_edit_latch_denies`, and `work_order_denies` counters; `quota_notices` counts `SYSTEM_MESSAGE`/`EPHEMERAL_MESSAGE` records containing `[GUARDRAIL: QUOTA]`, and `root_edit_latch_denies` only counts actual pre-tool hook denies, not approved `ask` prompts)
 
 ## Tests
 

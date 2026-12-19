@@ -386,6 +386,13 @@ def parse_ast_cli(cmd):
 # Built-in invoke_subagent types are excluded so custom roster names count as native swarm workers;
 # custom define_subagent names share the agent_name column and would also match this heuristic.
 NON_SWARM_SUBAGENTS = frozenset({"self", "research", "browser", "image-generator", "builder", "scout"})
+DELEGATED_SUBAGENTS = frozenset({"builder", "scout"})
+HELIUM_MODEL_RE = re.compile(r"(?:^|[-_./:])helium(?:$|[-_./:\d])", re.I)
+HOOK_DENY_ERR_RE = re.compile(r"^tool call denied by pre-tool hook:\s*(.*)$", re.S)
+HOOK_DENY_CONTENT_RE = re.compile(
+    r"^(?:(?:Created|Completed) At:[^\n]*\n)*Encountered error in step execution:\s*tool call denied by pre-tool hook:\s*(.*)$",
+    re.S,
+)
 LIGHTWEIGHT_MODEL_RE = re.compile(r"(?:^|[-_./:])(?:flash|helium|hydrogen|haiku|mini|nano)(?:$|[-_./:\d])", re.I)
 RTK_CMD_RE = re.compile(r"(?:^|[;&|\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*rtk(?!\s+bypass\b)\s+")
 LOG_PIPE_RE = re.compile(r"(?:>\s*[^\s;&|]+[\s\S]*?(?:[;&\n]\s*)(?:tail|head)\b|\|\s*(?:tail|head|tee)\b)")
@@ -403,7 +410,7 @@ def is_lightweight_model(model_name):
 
 def is_frontier_model(model_name):
     norm = (model_name or "").strip().lower()
-    return bool(norm) and norm != "unknown" and not is_lightweight_model(norm)
+    return bool(norm) and norm not in ("unknown", "auto") and not is_lightweight_model(norm)
 
 
 def is_compact_user_input(rec):
@@ -428,7 +435,7 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
         "cost_usd": 0.0, "unpriced_turns": 0,
         "turns_gt200k": 0, "turns_gt400k": 0, "cache_busts": 0, "cache_bust_fresh": 0,
         "swarm_poll_turns": 0, "swarm_poll_in": 0,
-        "flash_turns": 0, "frontier_turns": 0, "lightweight_turns": 0,
+        "flash_turns": 0, "helium_turns": 0, "frontier_turns": 0, "lightweight_turns": 0,
         "models": Counter(), "model_usage": {},
         "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_subcmds": Counter(),
         "ast_errs": 0, "hook_kills": 0,
@@ -439,6 +446,7 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
         "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
         "truncated_cmd": 0, "truncated_board": 0,
         "auto_compacts": 0, "manual_compacts": 0,
+        "quota_notices": 0, "root_edit_latch_denies": 0, "work_order_denies": 0,
         "last_in_window_utc": None,
     }
     if not os.path.exists(tx_path):
@@ -493,6 +501,9 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 r["manual_compacts"] += 1
             else:
                 r["auto_compacts"] += 1
+        if in_window and d.get("type") in ("SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"):
+            if "[GUARDRAIL: QUOTA]" in str(d.get("content") or ""):
+                r["quota_notices"] += 1
 
         if "input_tokens" in d or "output_tokens" in d:
             try:
@@ -542,6 +553,8 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                         r["lightweight_turns"] += 1
                     elif is_frontier_model(mdl):
                         r["frontier_turns"] += 1
+                    if HELIUM_MODEL_RE.search(mdl):
+                        r["helium_turns"] += 1
                 if prev_ctx >= 40_000 and fi >= 35_000 and ci < 0.3 * prev_ctx:
                     r["cache_busts"] += 1
                     r["cache_bust_fresh"] += fi
@@ -573,6 +586,23 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
             err = str(rs.get("error", "") or "")
             ec = rs.get("exit_code")
             failed = bool(err) or (ec is not None and ec != 0) or bool(re.search(r"Command exited with code [1-9]\d*", rc))
+            err_deny = HOOK_DENY_ERR_RE.match(err.lstrip())
+            rc_deny = (
+                HOOK_DENY_CONTENT_RE.match(rc.lstrip())
+                if (not err.strip() and rs.get("status") in ("ERROR", "REJECTED", "CANCELED"))
+                else None
+            )
+            is_hook_denied = bool(err_deny or rc_deny)
+            if is_hook_denied:
+                deny_reason = (err_deny.group(1).strip() if err_deny else "") or (
+                    rc_deny.group(1).strip() if rc_deny else ""
+                )
+                if not deny_reason and err_deny and rs.get("status") in ("ERROR", "REJECTED", "CANCELED"):
+                    deny_reason = rc.strip()
+                if name in ("edit_file", "write_file") and deny_reason.startswith("Root edit budget ("):
+                    r["root_edit_latch_denies"] += 1
+                elif name == "invoke_subagent" and deny_reason.startswith("Builder Work Order is missing"):
+                    r["work_order_denies"] += 1
 
             if "The tool's output was truncated" in rc:
                 if name == "run_command":
@@ -660,13 +690,14 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 else:
                     r["read_unscoped"] += 1
             elif name in ("edit_file", "replace_file_content", "multi_replace_file_content", "write_file", "write_to_file"):
-                fp = unquote(args.get("Path") or args.get("TargetFile") or "")
-                if CODE_EXT_RE.search(fp):
-                    r["code_edits"] += 1
-                if name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
-                    r["edits"] += 1
-                    if failed:
-                        r["edit_fails"] += 1
+                if not is_hook_denied:
+                    fp = unquote(args.get("Path") or args.get("TargetFile") or "")
+                    if CODE_EXT_RE.search(fp):
+                        r["code_edits"] += 1
+                    if name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+                        r["edits"] += 1
+                        if failed:
+                            r["edit_fails"] += 1
 
     for fn, ranges in file_ranges.items():
         if len(ranges) >= 4:
@@ -702,18 +733,25 @@ def aggregate_window(sessions):
         "turns_gt200k": 0, "turns_gt400k": 0,
         "cost_usd": 0.0, "unpriced_turns": 0,
         "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
-        "flash_turns": 0, "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
+        "flash_turns": 0, "helium_turns": 0, "lightweight_turns": 0, "frontier_turns": 0,
+        "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
         "hook_kills": 0, "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
-        "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0, "rereads": 0, "micro_loops": 0,
+        "code_legacy": 0, "code_edits": 0, "read_scoped": 0, "read_unscoped": 0, "rereads": 0, "micro_loops": 0,
         "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0,
         "truncated_cmd": 0, "truncated_board": 0,
+        "quota_notices": 0, "root_edit_latch_denies": 0, "work_order_denies": 0,
         "kids_code": 0, "kids_ast": 0, "cross_family_roots": 0,
         "root_turns": 0, "root_turns_gt200k": 0, "root_turns_gt400k": 0, "root_auto_compacts": 0, "root_manual_compacts": 0,
+        "root_code_edits": 0,
         "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0, "sw_turns_gt400k": 0,
         "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
         "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
         "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
         "sw_mon_count": 0, "sw_mon_turns": 0, "sw_mon_known_turns": 0, "sw_mon_frontier_turns": 0, "sw_mon_cost_usd": 0.0,
+        "del_count": 0, "del_count_code_roots": 0, "del_builder_count": 0, "del_scout_count": 0,
+        "del_turns": 0, "del_priced_turns": 0, "del_cost_usd": 0.0,
+        "del_known_turns": 0, "del_lightweight_turns": 0, "del_helium_turns": 0,
+        "del_turns_gt200k": 0, "del_edits": 0, "del_edit_fails": 0,
         "ast_scores": [], "hot_files": Counter(), "by_ws": defaultdict(list),
         "by_model": {}, "by_ws_model": defaultdict(dict),
     }
@@ -722,6 +760,7 @@ def aggregate_window(sessions):
         w["children"] += s["children"]
         if s["is_code"]:
             w["code_roots"] += 1
+            w["del_count_code_roots"] += s.get("del_count", 0)
         if s["ast_total"] > 0:
             w["ast_roots"] += 1
             w["ast_scores"].append(s["ast_score"])
@@ -730,17 +769,25 @@ def aggregate_window(sessions):
         for k in ("in", "fresh", "cache", "out", "turns", "planner_turns", "turns_gt200k", "turns_gt400k",
                   "cost_usd", "unpriced_turns",
                   "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
-                  "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
+                  "flash_turns", "helium_turns", "lightweight_turns", "frontier_turns",
+                  "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
                   "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
-                  "code_legacy", "read_scoped", "read_unscoped", "rereads", "micro_loops",
+                  "code_legacy", "code_edits", "read_scoped", "read_unscoped", "rereads", "micro_loops",
                   "edits", "edit_fails", "cmds", "cmd_fails",
-                  "truncated_cmd", "truncated_board", "kids_code", "kids_ast",
+                  "truncated_cmd", "truncated_board",
+                  "quota_notices", "root_edit_latch_denies", "work_order_denies",
+                  "kids_code", "kids_ast",
                   "root_turns", "root_turns_gt200k", "root_turns_gt400k", "root_auto_compacts", "root_manual_compacts",
+                  "root_code_edits",
                   "sw_count", "sw_over_80_turns", "sw_turns", "sw_turns_gt200k", "sw_turns_gt400k",
                   "sw_cost_usd", "sw_in", "sw_poll_turns", "sw_poll_in",
                   "sw_cmds", "sw_rtk_or_pipe_cmds", "sw_truncated_cmd", "sw_code_legacy",
                   "sw_reads", "sw_rereads", "sw_auto_compacts",
-                  "sw_mon_count", "sw_mon_turns", "sw_mon_known_turns", "sw_mon_frontier_turns", "sw_mon_cost_usd"):
+                  "sw_mon_count", "sw_mon_turns", "sw_mon_known_turns", "sw_mon_frontier_turns", "sw_mon_cost_usd",
+                  "del_count", "del_builder_count", "del_scout_count",
+                  "del_turns", "del_priced_turns", "del_cost_usd",
+                  "del_known_turns", "del_lightweight_turns", "del_helium_turns",
+                  "del_turns_gt200k", "del_edits", "del_edit_fails"):
             w[k] += s.get(k, 0)
         w["hot_files"].update(s["file_reads"])
         _merge_model_usage(w["by_model"], s["model_usage"], add_session=True)
@@ -798,6 +845,9 @@ def aggregate_window(sessions):
     dims = [x for x in (g_ast, g_prop, g_ctx, g_reads, g_hygiene, g_swarm, g_exec) if x is not None]
     gpa = round(sum(dims) / len(dims)) if dims else None
 
+    priced_turns = max(0, w["turns"] - w["unpriced_turns"])
+    known_model_turns = w["lightweight_turns"] + w["frontier_turns"]
+
     # Rate-normalized metrics dictionary (used for both weekly summary AND fix-quality attribution)
     w["metrics"] = {
         "ast_graph_adoption_coding": round(ast_adopt, 2),
@@ -837,6 +887,17 @@ def aggregate_window(sessions):
         "swarm_worker_auto_compacts_per_10_workers": round(10.0 * w["sw_auto_compacts"] / w["sw_count"], 2) if w["sw_count"] else None,
         "swarm_monitor_frontier_pct": round(sw_mon_frontier_pct, 2) if sw_mon_frontier_pct is not None else None,
         "swarm_monitor_cost_usd": round(w["sw_mon_cost_usd"], 2),
+        "cost_per_priced_turn": round(w["cost_usd"] / priced_turns, 4) if priced_turns > 0 else None,
+        "lightweight_turn_pct": round(100.0 * w["lightweight_turns"] / known_model_turns, 2) if known_model_turns > 0 else None,
+        "helium_turn_pct": round(100.0 * w["helium_turns"] / known_model_turns, 2) if known_model_turns > 0 else None,
+        "root_code_edit_share_pct": round(100.0 * w["root_code_edits"] / w["code_edits"], 2) if w["code_edits"] > 0 else None,
+        "delegated_per_10_code_roots": round(10.0 * w["del_count_code_roots"] / w["code_roots"], 2) if w["code_roots"] > 0 else None,
+        "delegated_cost_per_priced_turn": round(w["del_cost_usd"] / w["del_priced_turns"], 4) if w["del_priced_turns"] > 0 else None,
+        "delegated_lightweight_pct": round(100.0 * w["del_lightweight_turns"] / w["del_known_turns"], 2) if w["del_known_turns"] > 0 else None,
+        "delegated_helium_pct": round(100.0 * w["del_helium_turns"] / w["del_known_turns"], 2) if w["del_known_turns"] > 0 else None,
+        "delegated_turns_over_200k": round(100.0 * w["del_turns_gt200k"] / w["del_turns"], 2) if w["del_turns"] > 0 else None,
+        "delegated_edit_error_rate": round(100.0 * w["del_edit_fails"] / w["del_edits"], 2) if w["del_edits"] > 0 else None,
+        "quota_notices_per_10_roots": round(10.0 * w["quota_notices"] / w["roots"], 2) if w["roots"] > 0 else None,
     }
     w["grades"] = {
         "ast": g_ast, "prop": g_prop, "ctx": g_ctx,
@@ -958,30 +1019,39 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "turns_gt200k": 0, "turns_gt400k": 0,
             "cost_usd": 0.0, "unpriced_turns": 0,
             "cache_busts": 0, "cache_bust_fresh": 0, "swarm_poll_turns": 0, "swarm_poll_in": 0,
-            "flash_turns": 0, "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
+            "flash_turns": 0, "helium_turns": 0, "lightweight_turns": 0, "frontier_turns": 0,
+            "ast_cli": 0, "ast_mcp": 0, "ast_nav": 0, "ast_tests": 0, "ast_errs": 0,
             "hook_kills": 0, "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
             "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0, "code_reads": 0, "code_edits": 0,
             "rereads": 0, "micro_loops": 0, "edits": 0, "edit_fails": 0,
             "cmds": 0, "cmd_fails": 0, "truncated_cmd": 0, "truncated_board": 0,
+            "quota_notices": 0, "root_edit_latch_denies": 0, "work_order_denies": 0,
             "root_turns": direct["planner_turns"], "root_turns_gt200k": direct["planner_turns_gt200k"],
             "root_turns_gt400k": direct["planner_turns_gt400k"],
             "root_auto_compacts": direct["auto_compacts"], "root_manual_compacts": direct["manual_compacts"],
+            "root_code_edits": direct["code_edits"],
             "sw_count": 0, "sw_over_80_turns": 0, "sw_turns": 0, "sw_turns_gt200k": 0, "sw_turns_gt400k": 0,
             "sw_cost_usd": 0.0, "sw_in": 0, "sw_poll_turns": 0, "sw_poll_in": 0,
             "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
             "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
             "sw_mon_count": 0, "sw_mon_turns": 0, "sw_mon_known_turns": 0, "sw_mon_frontier_turns": 0, "sw_mon_cost_usd": 0.0,
+            "del_count": 0, "del_builder_count": 0, "del_scout_count": 0,
+            "del_turns": 0, "del_priced_turns": 0, "del_cost_usd": 0.0,
+            "del_known_turns": 0, "del_lightweight_turns": 0, "del_helium_turns": 0,
+            "del_turns_gt200k": 0, "del_edits": 0, "del_edit_fails": 0,
             "ast_subcmds": Counter(), "models": Counter(), "model_usage": {}, "file_reads": Counter(),
         }
         for idx_p, (src_cid, p) in enumerate([(cid, direct)] + kid_pairs):
             for k in ("in", "fresh", "cache", "out", "turns", "planner_turns", "turns_gt200k", "turns_gt400k",
                       "cost_usd", "unpriced_turns",
                       "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
-                      "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
+                      "flash_turns", "helium_turns", "lightweight_turns", "frontier_turns",
+                      "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
                       "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
                       "code_legacy", "read_scoped", "read_unscoped", "code_reads", "code_edits",
                       "rereads", "edits", "edit_fails", "cmds", "cmd_fails",
-                      "truncated_cmd", "truncated_board"):
+                      "truncated_cmd", "truncated_board",
+                      "quota_notices", "root_edit_latch_denies", "work_order_denies"):
                 agg[k] += p[k]
             agg["micro_loops"] += len(p["micro_loops"])
             agg["ast_subcmds"].update(p["ast_subcmds"])
@@ -996,6 +1066,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
                     if k_ast > 0:
                         agg["kids_ast"] += 1
                 k_agent = meta.get(src_cid, {}).get("agent_name", "")
+                k_norm = (k_agent or "").strip().lower()
                 if is_swarm_worker_agent(k_agent) and (p["in"] > 0 or p["out"] > 0 or p["turns"] > 0):
                     agg["sw_count"] += 1
                     if p["planner_turns"] > 80:
@@ -1014,12 +1085,27 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
                     agg["sw_reads"] += p["read_scoped"] + p["read_unscoped"]
                     agg["sw_rereads"] += p["rereads"]
                     agg["sw_auto_compacts"] += p["auto_compacts"]
-                    if "monitor" in k_agent.lower():
+                    if "monitor" in k_norm:
                         agg["sw_mon_count"] += 1
                         agg["sw_mon_turns"] += p["planner_turns"]
                         agg["sw_mon_known_turns"] += p["frontier_turns"] + p["lightweight_turns"]
                         agg["sw_mon_frontier_turns"] += p["frontier_turns"]
                         agg["sw_mon_cost_usd"] += p["cost_usd"]
+                elif k_norm in DELEGATED_SUBAGENTS and (p["in"] > 0 or p["out"] > 0 or p["turns"] > 0):
+                    agg["del_count"] += 1
+                    if k_norm == "builder":
+                        agg["del_builder_count"] += 1
+                    elif k_norm == "scout":
+                        agg["del_scout_count"] += 1
+                    agg["del_turns"] += p["planner_turns"]
+                    agg["del_priced_turns"] += max(0, p["turns"] - p["unpriced_turns"])
+                    agg["del_cost_usd"] += p["cost_usd"]
+                    agg["del_known_turns"] += p["lightweight_turns"] + p["frontier_turns"]
+                    agg["del_lightweight_turns"] += p["lightweight_turns"]
+                    agg["del_helium_turns"] += p["helium_turns"]
+                    agg["del_turns_gt200k"] += p["planner_turns_gt200k"]
+                    agg["del_edits"] += p["edits"]
+                    agg["del_edit_fails"] += p["edit_fails"]
 
         if agg["in"] == 0 and agg["out"] == 0:
             continue
@@ -1047,6 +1133,17 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
                 agg["ast_score"] = max(0, min(100, round((share_pts + read_pts + depth_pts + exec_pts) * (100.0 / 95.0))))
         results.append(agg)
     return results
+
+
+def _raw_cost_rate(w, mk):
+    if mk == "cost_per_priced_turn":
+        denom = max(0, w["turns"] - w["unpriced_turns"])
+        return (w["cost_usd"] / denom) if denom > 0 else None
+    if mk == "delegated_cost_per_priced_turn":
+        return (w["del_cost_usd"] / w["del_priced_turns"]) if w["del_priced_turns"] > 0 else None
+    if mk == "swarm_worker_cost_per_turn":
+        return (w["sw_cost_usd"] / w["sw_turns"]) if w["sw_turns"] > 0 else None
+    return None
 
 
 def evaluate_change_lineage(now_local):
@@ -1173,11 +1270,15 @@ def evaluate_change_lineage(now_local):
                     continue
                 if not isinstance(av, (int, float)) or isinstance(av, bool) or not math.isfinite(av):
                     continue
-                delta = av - bv
-                good = (delta <= -min_eff) if direction == "down" else (delta >= min_eff)
-                bad = (delta >= min_eff) if direction == "down" else (delta <= -min_eff)
+                raw_bv_opt = _raw_cost_rate(pre_w, mk) if pre_s else None
+                raw_av_opt = _raw_cost_rate(post_w, mk)
+                raw_bv = raw_bv_opt if raw_bv_opt is not None else bv
+                raw_av = raw_av_opt if raw_av_opt is not None else av
+                raw_delta = raw_av - raw_bv
+                good = (raw_delta <= -min_eff) if direction == "down" else (raw_delta >= min_eff)
+                bad = (raw_delta >= min_eff) if direction == "down" else (raw_delta <= -min_eff)
                 # Special case: if baseline was >0 and post hit 0.0 on a "down" error metric, that's a full elimination
-                if direction == "down" and bv > 0 and av == 0:
+                if direction == "down" and raw_bv > 0 and raw_av == 0:
                     good = True
                     bad = False
                 if good:
@@ -1186,7 +1287,9 @@ def evaluate_change_lineage(now_local):
                     worsened += 1
                 else:
                     neutral += 1
-                metric_notes.append(f"{mk}: {bv:.2f} -> {av:.2f} ({delta:+.2f})")
+                prec = 4 if (mk.endswith("_per_turn") or mk.endswith("_per_priced_turn")) else 2
+                delta = raw_delta
+                metric_notes.append(f"{mk}: {bv:.{prec}f} -> {av:.{prec}f} ({delta:+.{prec}f})")
 
                 # Concrete weekly impact estimates
                 if mk.endswith("_per_100_cmds"):
@@ -1203,6 +1306,12 @@ def evaluate_change_lineage(now_local):
                     saved_tok = (bv - av) / 100.0 * post_w["in"]
                     if abs(saved_tok) >= 500_000:
                         est_parts.append(f"{fmt_short(saved_tok)} poll tok saved")
+                elif mk == "cost_per_priced_turn":
+                    post_priced = max(0, post_w["turns"] - post_w["unpriced_turns"])
+                    if post_priced > 0:
+                        saved_usd = (raw_bv - raw_av) * post_priced
+                        if abs(saved_usd) >= 1.0:
+                            est_parts.append(f"{fmt_usd(saved_usd)} est. saved" if saved_usd > 0 else f"{fmt_usd(-saved_usd)} est. more")
 
             for gm in guardrail_metrics:
                 mk = gm.get("metric") if isinstance(gm, dict) else None
@@ -1223,10 +1332,16 @@ def evaluate_change_lineage(now_local):
                     continue
                 if not isinstance(av, (int, float)) or isinstance(av, bool) or not math.isfinite(av):
                     continue
-                delta = av - bv
-                regressed = (delta >= max_reg) if direction == "down" else (delta <= -max_reg)
+                raw_bv_opt = _raw_cost_rate(pre_w, mk) if pre_s else None
+                raw_av_opt = _raw_cost_rate(post_w, mk)
+                raw_bv = raw_bv_opt if raw_bv_opt is not None else bv
+                raw_av = raw_av_opt if raw_av_opt is not None else av
+                raw_delta = raw_av - raw_bv
+                regressed = (raw_delta >= max_reg) if direction == "down" else (raw_delta <= -max_reg)
                 if regressed:
-                    guardrail_trips.append(f"GUARDRAIL {mk}: {bv:.2f} -> {av:.2f} ({delta:+.2f})")
+                    prec = 4 if (mk.endswith("_per_turn") or mk.endswith("_per_priced_turn")) else 2
+                    delta = raw_delta
+                    guardrail_trips.append(f"GUARDRAIL {mk}: {bv:.{prec}f} -> {av:.{prec}f} ({delta:+.{prec}f})")
 
             if guardrail_trips:
                 verdict = "DRAWBACK (guardrail regressed)"
@@ -1395,6 +1510,7 @@ def main():
     row("tokens_out_total", tw["out"], pw["out"])
     row("est_cost_usd", tw["cost_usd"], pw["cost_usd"], "usd")
     row("unpriced_turns", tw["unpriced_turns"], pw["unpriced_turns"])
+    row("cost_per_priced_turn", tm["cost_per_priced_turn"], pm["cost_per_priced_turn"], "usd4")
     row("cache_hit_rate", tm["cache_hit_rate"], pm["cache_hit_rate"], "pct")
     row("turns_over_200k_ctx", tm["turns_over_200k_ctx"], pm["turns_over_200k_ctx"], "pct")
     row("turns_over_400k_ctx", tm["turns_over_400k_ctx"], pm["turns_over_400k_ctx"], "pct")
@@ -1408,6 +1524,8 @@ def main():
     row("file_reread_rate", tm["file_reread_rate"], pm["file_reread_rate"], "pct")
     row("micro_loops_per_10_sessions", tm["micro_loops_per_10_sessions"], pm["micro_loops_per_10_sessions"], "rate")
     row("flash_quarantine_turns", tw["flash_turns"], pw["flash_turns"])
+    row("lightweight_turn_pct", tm["lightweight_turn_pct"], pm["lightweight_turn_pct"], "pct")
+    row("helium_turn_pct", tm["helium_turn_pct"], pm["helium_turn_pct"], "pct")
     row("truncated_cmd_per_100_cmds", tm["truncated_cmd_per_100_cmds"], pm["truncated_cmd_per_100_cmds"], "rate")
     row("truncated_board_reads", tw["truncated_board"], pw["truncated_board"])
     row("edit_error_rate", tm["edit_error_rate"], pm["edit_error_rate"], "pct")
@@ -1437,6 +1555,22 @@ def main():
     row("swarm_worker_reread_rate", tm["swarm_worker_reread_rate"], pm["swarm_worker_reread_rate"], "pct")
     row("swarm_monitor_frontier_pct", tm["swarm_monitor_frontier_pct"], pm["swarm_monitor_frontier_pct"], "pct")
     row("swarm_monitor_cost_usd", tw["sw_mon_cost_usd"], pw["sw_mon_cost_usd"], "usd")
+
+    print("\n=== DELEGATION_METRICS ===")
+    print("metric\tthis_week\tprior_week\tdelta")
+    row("builder_subagents", tw["del_builder_count"], pw["del_builder_count"])
+    row("scout_subagents", tw["del_scout_count"], pw["del_scout_count"])
+    row("delegated_per_10_code_roots", tm["delegated_per_10_code_roots"], pm["delegated_per_10_code_roots"], "rate")
+    row("root_code_edit_share_pct", tm["root_code_edit_share_pct"], pm["root_code_edit_share_pct"], "pct")
+    row("delegated_est_cost_usd", tw["del_cost_usd"], pw["del_cost_usd"], "usd")
+    row("delegated_cost_per_priced_turn", tm["delegated_cost_per_priced_turn"], pm["delegated_cost_per_priced_turn"], "usd4")
+    row("delegated_lightweight_pct", tm["delegated_lightweight_pct"], pm["delegated_lightweight_pct"], "pct")
+    row("delegated_helium_pct", tm["delegated_helium_pct"], pm["delegated_helium_pct"], "pct")
+    row("delegated_turns_over_200k", tm["delegated_turns_over_200k"], pm["delegated_turns_over_200k"], "pct")
+    row("delegated_edit_error_rate", tm["delegated_edit_error_rate"], pm["delegated_edit_error_rate"], "pct")
+    row("quota_notices", tw["quota_notices"], pw["quota_notices"])
+    row("root_edit_latch_denies", tw["root_edit_latch_denies"], pw["root_edit_latch_denies"])
+    row("work_order_denies", tw["work_order_denies"], pw["work_order_denies"])
 
     print("\n=== GRADING_REPORT ===")
     print("dimension\tthis_week\tprior_week\tdelta")

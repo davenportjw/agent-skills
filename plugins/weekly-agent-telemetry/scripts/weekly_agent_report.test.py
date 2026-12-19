@@ -759,6 +759,462 @@ class WeeklyAgentReportTests(unittest.TestCase):
             "gt272k": {"input": -1.0, "cache_read": 0.2, "output": 15.0},
         }))
 
+    def test_delegation_helium_unit_cost_and_guardrail_metrics(self):
+        self.conn.execute("ALTER TABLE conversation_summaries ADD COLUMN agent_name TEXT DEFAULT ''")
+        self.conn.commit()
+
+        def write_with_agent(cid, dt_utc, ws, lines, parent=None, agent_name="", title="Delegation test"):
+            self.conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, title, title, dt_utc.isoformat().replace("+00:00", "Z"), f'["file:///tmp/{ws}"]', parent, agent_name),
+            )
+            tx_dir = os.path.join(self.data_dir, "brain", cid, ".system_generated", "logs")
+            os.makedirs(tx_dir, exist_ok=True)
+            tx_path = os.path.join(tx_dir, "transcript.jsonl")
+            with open(tx_path, "w", encoding="utf-8") as f:
+                for obj in lines:
+                    f.write(json.dumps(obj) + "\n")
+            return tx_path
+
+        now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        change_ts = now - timedelta(days=1)
+
+        # Pre-change: 1 claude-opus-5-5-high priced turn ($4.00) + 1 unpriced 'auto' turn (excluded from frontier & priced-turn denom)
+        t_pre = change_ts - timedelta(hours=12)
+        write_with_agent(
+            "pre-del-root", t_pre, "app",
+            [
+                {"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5-high", "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0},
+                {"type": "PLANNER_RESPONSE", "model": "auto", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 100},
+            ],
+        )
+
+        # Post-change coding root: 1 claude-opus-5-5 priced turn ($4.00) + 1 'auto' turn, quota notices, and hook denies
+        t_post = change_ts + timedelta(hours=2)
+        write_with_agent(
+            "post-del-root", t_post, "app",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": "Notice [GUARDRAIL: QUOTA] repeated [GUARDRAIL: QUOTA]"},
+                {"type": "EPHEMERAL_MESSAGE", "content": "[GUARDRAIL: QUOTA] soft limit"},
+                {"type": "GENERIC", "content": "read_file dump containing [GUARDRAIL: QUOTA]"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "claude-opus-5-5",
+                    "content": "Discussing [GUARDRAIL: QUOTA] in prose only",
+                    "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0,
+                    "tool_calls": [
+                        {"name": "edit_file", "args": {"Path": "/tmp/app/src/a.py"}},
+                        {"name": "edit_file", "args": {"Path": "/tmp/app/src/b.py"}},
+                        {"name": "write_file", "args": {"Path": "/tmp/app/src/c.py"}},
+                        {"name": "write_file", "args": {"Path": "/tmp/app/README.md"}},
+                        {"name": "invoke_subagent", "args": {"AgentName": "builder"}},
+                        {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+                        {"name": "invoke_subagent", "args": {"AgentName": "builder"}},
+                    ],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "status": "SUCCESS", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "error": "tool call denied by pre-tool hook: Root edit budget (2) exceeded", "content": "ignored", "status": "ERROR"},
+                {"type": "TOOL_RESPONSE", "content": "Encountered error in step execution: tool call denied by pre-tool hook: Root edit budget (2) exceeded", "status": "REJECTED"},
+                {"type": "TOOL_RESPONSE", "content": "Encountered error in step execution: tool call denied by pre-tool hook: Root edit budget (2) exceeded", "status": "SUCCESS"},
+                {"type": "TOOL_RESPONSE", "error": "tool call denied by pre-tool hook:", "content": "Builder Work Order is missing Scope", "status": "CANCELED"},
+                {"type": "TOOL_RESPONSE", "error": "tool call denied by pre-tool hook: Root edit budget (2) exceeded Builder Work Order is missing", "status": "ERROR"},
+                {"type": "TOOL_RESPONSE", "error": "tool call denied by pre-tool hook: Root edit budget (2) exceeded", "status": "ERROR"},
+                {"type": "PLANNER_RESPONSE", "model": "auto", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100},
+            ],
+        )
+
+        # Delegated builder: 1 helium >=200k turn ($0.30) + 1 claude-opus-5-5 turn ($0.40);
+        # 2 executed edits (1 code ok, 1 non-code fail) + 2 hook-denied edits (error-form & content-only REJECTED, both excluded)
+        write_with_agent(
+            "post-del-builder", t_post + timedelta(minutes=1), "app",
+            [
+                {
+                    "type": "PLANNER_RESPONSE", "model": "gemini-helium-low",
+                    "input_tokens": 200_000, "cache_read_tokens": 0, "output_tokens": 0,
+                    "tool_calls": [
+                        {"name": "edit_file", "args": {"Path": "/tmp/app/src/d.py"}},
+                        {"name": "edit_file", "args": {"Path": "/tmp/app/README.md"}},
+                        {"name": "edit_file", "args": {"Path": "/tmp/app/src/e.py"}},
+                        {"name": "edit_file", "args": {"Path": "/tmp/app/src/f.py"}},
+                    ],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "status": "SUCCESS", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "error": "target not found", "status": "ERROR"},
+                {"type": "TOOL_RESPONSE", "error": "tool call denied by pre-tool hook: blocked by policy", "status": "ERROR"},
+                {"type": "TOOL_RESPONSE", "content": "Encountered error in step execution: tool call denied by pre-tool hook: blocked by policy", "status": "REJECTED"},
+                {"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0},
+            ],
+            parent="post-del-root", agent_name="builder",
+        )
+
+        # Delegated scout: 1 helium ($0.15) + 1 hydrogen ($0.15) + 1 unpriced auto ($0.00)
+        write_with_agent(
+            "post-del-scout", t_post + timedelta(minutes=2), "app",
+            [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-helium-low", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0},
+                {"type": "PLANNER_RESPONSE", "model": "auto", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100},
+            ],
+            parent="post-del-root", agent_name="scout",
+        )
+
+        # Swarm worker 'builder-0': must count under swarm metrics, NOT delegated metrics ($1.00)
+        write_with_agent(
+            "post-swarm-b0", t_post + timedelta(minutes=3), "app",
+            [
+                {"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 250_000, "cache_read_tokens": 0, "output_tokens": 0},
+            ],
+            parent="post-del-root", agent_name="builder-0",
+        )
+
+        # Non-coding root ($1.85) with a scout child ($0.15): counts in scout_subagents, NOT delegated_per_10_code_roots
+        write_with_agent(
+            "post-noncode-root", t_post + timedelta(minutes=10), "docs",
+            [
+                {"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 200_000, "cache_read_tokens": 0, "output_tokens": 52_500},
+            ],
+        )
+        write_with_agent(
+            "post-noncode-scout", t_post + timedelta(minutes=11), "docs",
+            [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-helium-low", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0},
+            ],
+            parent="post-noncode-root", agent_name="scout",
+        )
+        self.conn.commit()
+
+        # Ledger entries: (1) cost_per_priced_turn drop -> BENEFIT + est. saved; (2) snapshot regression -> DRAWBACK + est. more + 4dp guardrail
+        with open(self.ledger_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "change_id": "chg-del-save",
+                "timestamp": change_ts.isoformat().replace("+00:00", "Z"),
+                "title": "Delegate builder and scout to helium",
+                "min_post_sessions": 1,
+                "primary_metrics": [
+                    {"metric": "cost_per_priced_turn", "direction": "down", "min_effect": 0.05},
+                ],
+                "guardrail_metrics": [
+                    {"metric": "delegated_edit_error_rate", "direction": "down", "max_regression": 5.0},
+                ],
+            }) + "\n")
+            f.write(json.dumps({
+                "change_id": "chg-del-reg",
+                "timestamp": change_ts.isoformat().replace("+00:00", "Z"),
+                "title": "Snapshot regression check",
+                "min_post_sessions": 1,
+                "exclude_session_ids": ["pre-del-root"],
+                "baseline_14d_snapshot": {"cost_per_priced_turn": 0.5, "swarm_worker_cost_per_turn": 0.25},
+                "primary_metrics": [
+                    {"metric": "cost_per_priced_turn", "direction": "down", "min_effect": 0.05},
+                ],
+                "guardrail_metrics": [
+                    {"metric": "swarm_worker_cost_per_turn", "direction": "down", "max_regression": 0.1},
+                ],
+            }) + "\n")
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+
+        # Canonical public pricing, auto exclusion, and HELIUM_MODEL_RE checks
+        self.assertEqual(mod.lookup_model_rate("claude-opus-5-5"), ("claude-opus-5-5", {"input": 4.00, "cache_read": 0.20, "output": 20.00}))
+        self.assertEqual(mod.lookup_model_rate("claude-opus-5-5-high")[0], "claude-opus-5-5")
+        self.assertTrue(mod.is_frontier_model("claude-opus-5-5"))
+        self.assertFalse(mod.is_frontier_model("auto"))
+        self.assertFalse(mod.is_lightweight_model("auto"))
+        self.assertEqual(mod.lookup_model_rate("auto"), (None, None))
+        self.assertIsNotNone(mod.HELIUM_MODEL_RE.search("gemini-helium-low"))
+        self.assertIsNone(mod.HELIUM_MODEL_RE.search("gemini-4-hydrogen-medium"))
+        self.assertIsNone(mod.HELIUM_MODEL_RE.search("nonhelium"))
+
+        # Mixed PLANNER_RESPONSE + CHECKPOINT transcript: each priced token record counted once; helium/lightweight exclude CHECKPOINT
+        cp_path = os.path.join(self.data_dir, "cp_mixed.jsonl")
+        with open(cp_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-helium-low", "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0}) + "\n")
+            f.write(json.dumps({"type": "CHECKPOINT", "model": "gemini-helium-low", "input_tokens": 200_000, "cache_read_tokens": 0, "output_tokens": 0}) + "\n")
+            f.write(json.dumps({"type": "CHECKPOINT", "model": "unknown", "input_tokens": 50_000, "cache_read_tokens": 0, "output_tokens": 0}) + "\n")
+        cp_res = mod.analyze_tx(cp_path)
+        self.assertEqual(cp_res["turns"], 3)
+        self.assertEqual(cp_res["unpriced_turns"], 1)
+        self.assertEqual(cp_res["planner_turns"], 1)
+        self.assertAlmostEqual(cp_res["cost_usd"], 1.80, places=4)
+        self.assertEqual(cp_res["helium_turns"], 1)
+        self.assertEqual(cp_res["lightweight_turns"], 1)
+
+        # Verify empty window and all-unpriced window + mixed checkpoint via aggregate_window
+        empty_w = mod.aggregate_window([])
+        self.assertIsNone(empty_w["metrics"]["quota_notices_per_10_roots"])
+        self.assertIsNone(empty_w["metrics"]["cost_per_priced_turn"])
+        with tempfile.TemporaryDirectory() as iso_dir:
+            iso_db = os.path.join(iso_dir, "conversation_summaries.db")
+            iso_conn = sqlite3.connect(iso_db)
+            iso_conn.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT, title TEXT, preview TEXT, "
+                "last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT)"
+            )
+            t_iso = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
+            write_session(iso_dir, iso_conn, "unpriced-only", t_iso, "iso", [
+                {"type": "PLANNER_RESPONSE", "model": "auto", "input_tokens": 1000, "output_tokens": 100},
+                {"type": "PLANNER_RESPONSE", "model": "unknown", "input_tokens": 500, "output_tokens": 50},
+            ])
+            write_session(iso_dir, iso_conn, "cp-mixed-s", t_iso + timedelta(hours=2), "iso", [
+                {"type": "PLANNER_RESPONSE", "model": "gemini-helium-low", "input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0},
+                {"type": "CHECKPOINT", "model": "gemini-helium-low", "input_tokens": 200_000, "cache_read_tokens": 0, "output_tokens": 0},
+                {"type": "CHECKPOINT", "model": "unknown", "input_tokens": 50_000, "cache_read_tokens": 0, "output_tokens": 0},
+            ])
+            iso_conn.commit()
+            iso_conn.close()
+            iso_mod = load_module(iso_dir, os.path.join(iso_dir, "ledger.jsonl"), home_dir=self.home_dir)
+            unp_w = iso_mod.aggregate_window(iso_mod.build_sessions(t_iso - timedelta(minutes=1), t_iso + timedelta(minutes=1), filter_turns=False))
+            self.assertIsNone(unp_w["metrics"]["cost_per_priced_turn"])
+            self.assertIsNone(unp_w["metrics"]["lightweight_turn_pct"])
+            self.assertIsNone(unp_w["metrics"]["helium_turn_pct"])
+            cp_w = iso_mod.aggregate_window(iso_mod.build_sessions(t_iso + timedelta(hours=1), t_iso + timedelta(hours=3), filter_turns=False))
+            self.assertEqual(cp_w["turns"], 3)
+            self.assertEqual(cp_w["unpriced_turns"], 1)
+            self.assertAlmostEqual(cp_w["cost_usd"], 1.80, places=4)
+            self.assertEqual(cp_w["metrics"]["cost_per_priced_turn"], 0.9)
+            self.assertEqual(cp_w["helium_turns"], 1)
+            self.assertEqual(cp_w["lightweight_turns"], 1)
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+
+        pre_s = mod.build_sessions(change_ts - timedelta(days=1), change_ts, filter_turns=False)
+        post_s = mod.build_sessions(change_ts, now + timedelta(seconds=1), filter_turns=False)
+        pre_w = mod.aggregate_window(pre_s)
+        post_w = mod.aggregate_window(post_s)
+
+        # Pre-change: 1 priced turn ($4.00), 1 unpriced auto turn
+        self.assertEqual(pre_w["turns"], 2)
+        self.assertEqual(pre_w["unpriced_turns"], 1)
+        self.assertAlmostEqual(pre_w["cost_usd"], 4.00, places=4)
+        self.assertEqual(pre_w["metrics"]["cost_per_priced_turn"], 4.0)
+        self.assertEqual(pre_w["metrics"]["lightweight_turn_pct"], 0.0)
+        self.assertEqual(pre_w["metrics"]["helium_turn_pct"], 0.0)
+        self.assertIsNone(pre_w["metrics"]["delegated_per_10_code_roots"])
+
+        # Post-change: 10 total turns, 2 unpriced auto -> 8 priced turns; total cost $8.00
+        self.assertEqual(post_w["roots"], 2)
+        self.assertEqual(post_w["code_roots"], 1)
+        self.assertEqual(post_w["turns"], 10)
+        self.assertEqual(post_w["unpriced_turns"], 2)
+        self.assertAlmostEqual(post_w["cost_usd"], 8.00, places=4)
+        self.assertEqual(post_w["sw_count"], 1)
+        self.assertEqual(post_w["del_count"], 3)
+        self.assertEqual(post_w["del_count_code_roots"], 2)
+        self.assertEqual(post_w["del_builder_count"], 1)
+        self.assertEqual(post_w["del_scout_count"], 2)
+        # Hook-denied edits excluded from code_edits, root_code_edits, edits, edit_fails, del_edits, del_edit_fails
+        self.assertEqual(post_w["root_code_edits"], 1)
+        self.assertEqual(post_w["code_edits"], 2)
+        self.assertEqual(post_w["edits"], 3)
+        self.assertEqual(post_w["edit_fails"], 1)
+        self.assertEqual(post_w["del_edits"], 2)
+        self.assertEqual(post_w["del_edit_fails"], 1)
+        # quota_notices counts message records (1 SYSTEM_MESSAGE with 2 markers + 1 EPHEMERAL_MESSAGE = 2)
+        self.assertEqual(post_w["quota_notices"], 2)
+        self.assertEqual(post_w["root_edit_latch_denies"], 2)
+        self.assertEqual(post_w["work_order_denies"], 1)
+
+        pm = post_w["metrics"]
+        self.assertEqual(pm["cost_per_priced_turn"], 1.0)
+        self.assertEqual(pm["lightweight_turn_pct"], 50.0)
+        self.assertEqual(pm["helium_turn_pct"], 37.5)
+        self.assertEqual(pm["root_code_edit_share_pct"], 50.0)
+        self.assertEqual(pm["edit_error_rate"], 33.33)
+        self.assertEqual(pm["delegated_per_10_code_roots"], 20.0)
+        self.assertEqual(pm["delegated_cost_per_priced_turn"], 0.23)
+        self.assertEqual(pm["delegated_lightweight_pct"], 80.0)
+        self.assertEqual(pm["delegated_helium_pct"], 60.0)
+        self.assertEqual(pm["delegated_turns_over_200k"], 16.67)
+        self.assertEqual(pm["delegated_edit_error_rate"], 50.0)
+        self.assertEqual(pm["quota_notices_per_10_roots"], 10.0)
+
+        # Lineage formatting (4 decimals) and est. saved / est. more
+        evals = {ev["change_id"]: ev for ev in mod.evaluate_change_lineage(now)}
+        self.assertEqual(evals["chg-del-save"]["verdict"], "BENEFIT")
+        self.assertIn("cost_per_priced_turn: 4.0000 -> 1.0000 (-3.0000)", evals["chg-del-save"]["details"])
+        self.assertIn("$24.00 est. saved", evals["chg-del-save"]["impact_est"])
+        self.assertEqual(evals["chg-del-reg"]["verdict"], "DRAWBACK (guardrail regressed)")
+        self.assertIn("GUARDRAIL swarm_worker_cost_per_turn: 0.2500 -> 1.0000 (+0.7500)", evals["chg-del-reg"]["details"])
+        self.assertIn("$4.00 est. more", evals["chg-del-reg"]["impact_est"])
+
+        # CLI output checks
+        env = os.environ.copy()
+        env["HOME"] = self.home_dir
+        env["AGY_DATA_DIR"] = self.data_dir
+        env["AGY_TELEMETRY_LEDGER"] = self.ledger_path
+        env["AGY_TELEMETRY_TZ"] = "UTC"
+        proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--since", change_ts.isoformat().replace("+00:00", "Z"), "--until", now.isoformat().replace("+00:00", "Z"), "--tz", "UTC"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = proc.stdout
+        self.assertIn("cost_per_priced_turn\t$1.0000\t$4.0000\t-$3.0000", out)
+        self.assertIn("lightweight_turn_pct\t50.0%\t0.0%\t+50.0pp", out)
+        self.assertIn("helium_turn_pct\t37.5%\t0.0%\t+37.5pp", out)
+        self.assertIn("=== DELEGATION_METRICS ===", out)
+        self.assertIn("builder_subagents\t1\t0\t+1", out)
+        self.assertIn("scout_subagents\t2\t0\t+2", out)
+        self.assertIn("delegated_per_10_code_roots\t20.00\tN/A\t—", out)
+        self.assertIn("root_code_edit_share_pct\t50.0%\tN/A\t—", out)
+        self.assertIn("delegated_est_cost_usd\t$1.15\t$0.00\t+$1.15", out)
+        self.assertIn("delegated_cost_per_priced_turn\t$0.2300\tN/A\t—", out)
+        self.assertIn("delegated_lightweight_pct\t80.0%\tN/A\t—", out)
+        self.assertIn("delegated_helium_pct\t60.0%\tN/A\t—", out)
+        self.assertIn("delegated_turns_over_200k\t16.7%\tN/A\t—", out)
+        self.assertIn("delegated_edit_error_rate\t50.0%\tN/A\t—", out)
+        self.assertIn("quota_notices\t2\t0\t+2", out)
+        self.assertIn("root_edit_latch_denies\t2\t0\t+2", out)
+        self.assertIn("work_order_denies\t1\t0\t+1", out)
+
+    def test_unrounded_cost_rate_lineage_verdict_and_impact(self):
+        # Pre: $0.010049/turn (rounds to 0.0100); Post: $0.010051/turn (rounds to 0.0101) over 10,001 turns.
+        # Raw diff is +$0.000002 (< 0.00005 min_effect & max_regression) and total shift is ~$0.02 (< $1.00),
+        # whereas 4dp-rounded diff would be +$0.0001 (>= 0.00005) and >$1.00 (10,001 avoids IEEE-754 0.9999999999999999).
+        self.assertGreaterEqual((0.0101 - 0.0100) * 10_001, 1.0)
+        now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        change_ts = now - timedelta(days=1)
+
+        write_session(
+            self.data_dir, self.conn, "pre-round", change_ts - timedelta(hours=2), "app",
+            [{"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 2512, "cache_read_tokens": 5, "output_tokens": 0}],
+        )
+        post_line = json.dumps({"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5", "input_tokens": 2512, "cache_read_tokens": 15, "output_tokens": 0}) + "\n"
+        self.conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+            ("post-round", "Post", "Post", (change_ts + timedelta(hours=2)).isoformat().replace("+00:00", "Z"), '["file:///tmp/app"]', None),
+        )
+        tx_dir = os.path.join(self.data_dir, "brain", "post-round", ".system_generated", "logs")
+        os.makedirs(tx_dir, exist_ok=True)
+        with open(os.path.join(tx_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(post_line * 10_001)
+        self.conn.commit()
+
+        with open(self.ledger_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "change_id": "chg-unrounded",
+                "timestamp": change_ts.isoformat().replace("+00:00", "Z"),
+                "title": "Boundary rounding test",
+                "min_post_sessions": 1,
+                "primary_metrics": [
+                    {"metric": "cost_per_priced_turn", "direction": "down", "min_effect": 0.00005},
+                ],
+                "guardrail_metrics": [
+                    {"metric": "cost_per_priced_turn", "direction": "down", "max_regression": 0.00005},
+                ],
+            }) + "\n")
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        evals = mod.evaluate_change_lineage(now)
+        self.assertEqual(len(evals), 1)
+        ev = evals[0]
+        self.assertEqual(ev["verdict"], "NEUTRAL")
+        self.assertIn("cost_per_priced_turn: 0.0100 -> 0.0101 (+0.0000)", ev["details"])
+        self.assertNotIn("GUARDRAIL", ev["details"])
+        self.assertNotIn("est. more", ev["impact_est"])
+        self.assertEqual(ev["impact_est"], "Directional rate shift")
+
+    def test_hook_denial_envelope_matching(self):
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        tx_path = os.path.join(self.data_dir, "hook_env.jsonl")
+        records = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "claude-opus-5-5",
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": "/tmp/app/src/a.py"}},
+                    {"name": "invoke_subagent", "args": {"AgentName": "builder"}},
+                    {"name": "edit_file", "args": {"Path": "/tmp/app/src/b.py"}},
+                    {"name": "edit_file", "args": {"Path": "/tmp/app/src/c.py"}},
+                ],
+            },
+            # Real step-execution envelope on ERROR -> hook denied, excluded from edits/code_edits
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "ERROR",
+                "content": (
+                    "Created At: 2026-12-19T05:00:00Z\n"
+                    "Completed At: 2026-12-19T05:00:01Z\n"
+                    "Encountered error in step execution: tool call denied by pre-tool hook: Root edit budget (2) exceeded"
+                ),
+            },
+            # Real step-execution envelope on REJECTED -> work_order_denies += 1
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "REJECTED",
+                "content": (
+                    "Created At: 2026-12-19T05:00:02Z\n"
+                    "Encountered error in step execution: tool call denied by pre-tool hook: Builder Work Order is missing Scope"
+                ),
+            },
+            # Negative: real edit_file failure quoting marker mid-string -> counted in edits, edit_fails, code_edits
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "ERROR",
+                "error": 'target not found: "tool call denied by pre-tool hook: Root edit budget (1)"',
+            },
+            # Negative: REJECTED content-only quoting marker mid-string -> NOT hook denied, counted in edits, code_edits
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "REJECTED",
+                "content": "mismatch: tool call denied by pre-tool hook: Root edit budget (1)",
+            },
+        ]
+        with open(tx_path, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+
+        res = mod.analyze_tx(tx_path)
+        self.assertEqual(res["root_edit_latch_denies"], 1)
+        self.assertEqual(res["work_order_denies"], 1)
+        self.assertEqual(res["edits"], 2)
+        self.assertEqual(res["edit_fails"], 1)
+        self.assertEqual(res["code_edits"], 2)
+
+        # Real non-hook error must not be overridden by content (bare or wrapped), and bare REJECTED content must not match
+        neg_path = os.path.join(self.data_dir, "hook_env_neg.jsonl")
+        neg_records = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "claude-opus-5-5",
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": "/tmp/app/src/d.py"}},
+                    {"name": "edit_file", "args": {"Path": "/tmp/app/src/e.py"}},
+                    {"name": "edit_file", "args": {"Path": "/tmp/app/src/f.py"}},
+                ],
+            },
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "ERROR",
+                "error": "target not found",
+                "content": "tool call denied by pre-tool hook: Root edit budget (2) exceeded",
+            },
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "ERROR",
+                "error": "target not found",
+                "content": "Encountered error in step execution: tool call denied by pre-tool hook: Root edit budget (2) exceeded",
+            },
+            {
+                "type": "TOOL_RESPONSE",
+                "status": "REJECTED",
+                "error": "",
+                "content": "tool call denied by pre-tool hook: Root edit budget (2) exceeded",
+            },
+        ]
+        with open(neg_path, "w", encoding="utf-8") as f:
+            for rec in neg_records:
+                f.write(json.dumps(rec) + "\n")
+
+        neg_res = mod.analyze_tx(neg_path)
+        self.assertEqual(neg_res["root_edit_latch_denies"], 0)
+        self.assertEqual(neg_res["edits"], 3)
+        self.assertEqual(neg_res["edit_fails"], 2)
+        self.assertEqual(neg_res["code_edits"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
