@@ -720,7 +720,7 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
     assert.equal(poll2.verified.length, 0);
     assert.equal(fs.existsSync(wtRisk.worktreePath), true);
 
-    // 4. HTTP POST /api/proposals/:id/verify with ignoreAstRisk: true accepts the preserved risk-capped worktree
+    // 4. Served UI HTML exposes Verify anyway button for risk-cap needs_attention (with aria-describedby & ignoreAstRisk)
     const srv = createSpeculativeServer({
       port: 0,
       statePath,
@@ -732,7 +732,15 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
       const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
       const html = await (await fetch(`${baseUrl}/`)).text();
+      assert.match(html, /function isRiskCapNeedsAttention\(proposal\)/);
+      assert.match(html, /'data-action':\s*'verify-ignore-ast-risk'/);
+      assert.match(html, /textContent:\s*'Verify anyway'/);
+      assert.match(html, /\{\s*ignoreAstRisk:\s*true\s*\}/);
+      assert.match(html, /'aria-describedby':\s*noticeId/);
+      assert.match(html, /builder_running:\s*'Waiting for builder conversation to finish'/);
+      assert.match(html, /fleet_build_running:\s*'Waiting for remote fleet build to finish'/);
       const csrfMatch = html.match(/name="speculative-csrf"\s+content="([^"]+)"/);
+      // HTTP POST /api/proposals/:id/verify with ignoreAstRisk: true accepts the preserved risk-capped worktree
       const acceptRes = await fetch(`${baseUrl}/api/proposals/spec_fleetrisk1/verify`, {
         method: 'POST',
         headers: {
