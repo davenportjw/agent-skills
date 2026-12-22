@@ -2346,6 +2346,20 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          if (body.force !== undefined && typeof body.force !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid force flag. Expected boolean.',
+            });
+            return;
+          }
+          if (body.ignoreAstRisk !== undefined && typeof body.ignoreAstRisk !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid ignoreAstRisk flag. Expected boolean.',
+            });
+            return;
+          }
           if (activeVerifications.has(proposalId)) {
             sendJson(res, 409, {
               ok: false,
@@ -2364,6 +2378,9 @@ export function createSpeculativeServer(options = {}) {
           try {
             result = await flushWorktreeForProposalAsync(proposalId, {
               ...runnerOpts,
+              guardActiveBuilder: true,
+              force: body.force === true,
+              ...(body.ignoreAstRisk === true ? { astRiskGate: false } : {}),
             });
           } catch (err) {
             verificationThrew = true;
@@ -2382,6 +2399,20 @@ export function createSpeculativeServer(options = {}) {
           if (result.code === 'ALREADY_RESOLVED') {
             const view = broadcast(getFreshView());
             sendJson(res, 409, { ...result, view });
+            return;
+          }
+          if (result.code === 'BUILDER_ACTIVE') {
+            const view = broadcast(getFreshView());
+            sendJson(res, 409, {
+              ok: false,
+              code: 'BUILDER_ACTIVE',
+              reason: result.reason,
+              activeTaskIds: result.activeTaskIds || [],
+              ...(result.runState ? { runState: result.runState } : {}),
+              error: result.error,
+              proposal: result.proposal,
+              view,
+            });
             return;
           }
           if (result.code === 'NO_WORKTREE') {

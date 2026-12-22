@@ -75,6 +75,7 @@ import {
   drainBuildQueue,
   enqueueSpeculativeBuild,
   flushWorktreeForProposal,
+  flushWorktreeForProposalAsync,
   forgetMemoryRule,
   launchSpeculativeBuild,
   pinMemoryRule,
@@ -118,6 +119,7 @@ export function parseArgs(argv = []) {
         'no-auto-build',
         'no-queue',
         'no-drain',
+        'no-ast-risk',
         'rescore',
         'skip',
         'verify',
@@ -552,7 +554,7 @@ function usageText() {
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  verify <id> [--test-cmd "..."] [--max-diff N] [--no-drain]',
+    '  verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--no-drain]',
     '                                                 Run Silent Flush verification gate & drain queue',
     '  adopt <id> [--reason "..."] [--force] [--no-drain] Adopt proposal, log calibration win & drain queue',
     '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
@@ -1765,13 +1767,36 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut('Missing proposal id. Usage: speculative-cli.mjs verify <id>');
       return 1;
     }
-    const res = flushWorktreeForProposal(id, {
+    const res = await flushWorktreeForProposalAsync(id, {
       ...runnerOpts,
+      guardActiveBuilder: true,
+      force: Boolean(flags.force),
+      ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
       testCommand: flags['test-cmd'] !== undefined ? String(flags['test-cmd']) : undefined,
       maxDiffLines: flags['max-diff'] !== undefined ? Number(flags['max-diff']) : undefined,
     });
-    if (res.code === 'NOT_FOUND' || res.code === 'NO_WORKTREE') {
-      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+    if (
+      res.code === 'NOT_FOUND' ||
+      res.code === 'NO_WORKTREE' ||
+      res.code === 'ALREADY_RESOLVED' ||
+      res.code === 'BUILDER_ACTIVE'
+    ) {
+      const msg =
+        res.code === 'BUILDER_ACTIVE'
+          ? `${res.error} (pass --force to override)`
+          : res.error;
+      const jsonPayload =
+        res.code === 'BUILDER_ACTIVE'
+          ? {
+              ok: false,
+              code: res.code,
+              reason: res.reason,
+              activeTaskIds: res.activeTaskIds || [],
+              ...(res.runState ? { runState: res.runState } : {}),
+              error: res.error,
+            }
+          : res;
+      errOut(flags.json ? JSON.stringify(jsonPayload, null, 2) : msg);
       return 1;
     }
     let drainedCount = 0;

@@ -1865,6 +1865,19 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
     return { earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, { reason: `${structuralRisk.reason}; flushed worktree.`, diffLines, maxDiffLines, structuralRisk }) };
   }
   if (diffLines > maxDiffLines) {
+    if (structuralRisk && diffLines <= baseMaxDiffLines && options.flushOnRiskCap !== true) {
+      return {
+        earlyResult: {
+          ok: false,
+          outcome: 'needs_attention',
+          reason: `Diff size (${diffLines} lines) is within base cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk.riskLevel}); worktree preserved for review (trim diff, or re-verify with --no-ast-risk / higher --max-diff).`,
+          diffLines,
+          maxDiffLines,
+          structuralRisk,
+          flushed: false,
+        },
+      };
+    }
     const capDesc = structuralRisk
       ? `risk-weighted cap (${maxDiffLines}, base=${baseMaxDiffLines}, risk=${structuralRisk.riskLevel})`
       : `maxDiffLines cap (${maxDiffLines})`;
@@ -5386,7 +5399,18 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           statePath,
           userConfigPath,
           defaultsPath,
+          guardActiveBuilder: false,
         });
+        // Preserve collected local worktree when AST risk-weighted cap triggers needs_attention
+        // (commits are already collected locally for review, unlike empty/unmergeable remote jobs).
+        const isPreservedRiskCapHold =
+          verRes?.outcome === 'needs_attention' &&
+          Boolean(verRes.verification?.structuralRisk) &&
+          verRes.verification?.flushed === false;
+        if (isPreservedRiskCapHold) {
+          changed = true;
+          continue;
+        }
         // Remote fleet jobs have already terminated and cleaned up their remote worktree, so an empty
         // diff or unmergeable result cannot be resumed — resolve as flushed_red to free the build slot.
         if (verRes && (verRes.outcome === 'empty_diff' || verRes.outcome === 'needs_attention')) {
@@ -5564,6 +5588,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           statePath,
           userConfigPath,
           defaultsPath,
+          guardActiveBuilder: false,
         });
       } finally {
         activeVerifications?.delete(prop.id);
@@ -5593,8 +5618,14 @@ export async function pollActiveBuildsAndDrain(options = {}) {
               autoVerifyEmptyUpdateTime: convStatus.updateTime || now.toISOString(),
               ...(verRes.outcome === 'needs_attention'
                 ? {
+                    ...(typeof verRes.verification?.diffLines === 'number'
+                      ? { diffLines: verRes.verification.diffLines }
+                      : {}),
                     verifyReason: verRes.verification?.reason || '',
                     mergeReadiness: verRes.verification?.mergeReadiness || null,
+                    ...(verRes.verification?.structuralRisk
+                      ? { structuralRisk: verRes.verification.structuralRisk }
+                      : {}),
                   }
                 : {}),
             },
@@ -5955,8 +5986,10 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         autoVerifyDeferredReason: '',
         lastVerifyOutcome: 'needs_attention',
         lastVerifyAt: nowIso,
+        ...(typeof verification.diffLines === 'number' ? { diffLines: verification.diffLines } : {}),
         verifyReason: verification.reason,
         ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
+        ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
       },
     };
     const nextProposals = [...state.proposals];
@@ -6040,6 +6073,166 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
   };
 }
 
+function formatActiveBuilderGuardMessage(reason, build = null) {
+  if (reason === 'git_index_locked') {
+    return 'Worktree git index is locked by an active operation; wait for it to finish before verifying.';
+  }
+  if (reason === 'background_task_running') {
+    return 'Builder has an active background task running (e.g. cross-review or tests); wait for it to finish before verifying.';
+  }
+  if (reason === 'background_task_active') {
+    return 'Builder background task recently wrote output; wait a moment for it to finish before verifying.';
+  }
+  if (reason === 'fleet_build_running') {
+    return `Remote fleet build (${build?.fleetJobId || 'job'}) is still running; wait for it to finish before verifying.`;
+  }
+  return 'Builder conversation is still running; wait for it to finish before verifying.';
+}
+
+/**
+ * Synchronous check for active worktree locks, unfinished builder background tasks,
+ * or in-flight remote fleet builds before manual verification runs Silent Flush.
+ */
+export function checkBuilderActiveForVerifySync(proposal, options = {}) {
+  if (!proposal || proposal.status !== 'building' || !proposal.build) {
+    return { active: false, reason: '', activeTaskIds: [], message: '' };
+  }
+  const build = proposal.build;
+
+  // Always check worktree git index.lock first (covers both local builders and cross-process fleet collect).
+  if (build.worktreePath && fs.existsSync(build.worktreePath)) {
+    const lockCheck = inspectBuilderTranscriptActivity('', build.worktreePath, {
+      ...options,
+      idleSettleMs: 0,
+    });
+    if (lockCheck.busy) {
+      return {
+        active: true,
+        reason: lockCheck.reason,
+        activeTaskIds: [],
+        message: formatActiveBuilderGuardMessage(lockCheck.reason, build),
+      };
+    }
+  }
+
+  if (build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt) {
+    const runState = String(build.builderRunState || '').trim().toUpperCase();
+    // Treat any uncollected fleet build (queued, syncing, setup, running, done/collecting, etc.)
+    // as active unless it has already reached a terminal failure/cancellation state.
+    if (runState !== 'FLEET_FAILED' && runState !== 'FLEET_CANCELLED') {
+      return {
+        active: true,
+        reason: 'fleet_build_running',
+        runState: runState || 'FLEET_RUNNING',
+        activeTaskIds: [],
+        message: formatActiveBuilderGuardMessage('fleet_build_running', build),
+      };
+    }
+    return { active: false, reason: '', activeTaskIds: [], message: '' };
+  }
+
+  const idleSettleMs = Math.max(0, Number(options.manualVerifyTaskSettleMs ?? 10_000));
+  const activity = inspectBuilderTranscriptActivity(build.conversationId || '', build.worktreePath || '', {
+    ...options,
+    idleSettleMs,
+  });
+  if (activity.busy) {
+    return {
+      active: true,
+      reason: activity.reason,
+      activeTaskIds: activity.activeTaskIds || [],
+      message: formatActiveBuilderGuardMessage(activity.reason, build),
+    };
+  }
+  return { active: false, reason: '', activeTaskIds: [], message: '' };
+}
+
+/**
+ * Async check for active local/fleet builders before manual verification runs Silent Flush.
+ * Checks worktree git locks, unfinished transcript background tasks, and live conversation runState.
+ * Note: uncollected fleet builds with live status polling are reconciled in `flushWorktreeForProposalAsync`.
+ */
+export async function checkBuilderActiveForVerifyAsync(proposal, options = {}) {
+  const build = proposal?.build;
+  if (!proposal || proposal.status !== 'building' || !build) {
+    return { active: false, reason: '', activeTaskIds: [], message: '' };
+  }
+
+  // Always check git index.lock first (covers both local and fleet worktrees).
+  if (build.worktreePath && fs.existsSync(build.worktreePath)) {
+    const lockCheck = inspectBuilderTranscriptActivity('', build.worktreePath, {
+      ...options,
+      idleSettleMs: 0,
+    });
+    if (lockCheck.busy) {
+      return {
+        active: true,
+        reason: lockCheck.reason,
+        activeTaskIds: [],
+        message: formatActiveBuilderGuardMessage(lockCheck.reason, build),
+      };
+    }
+  }
+
+  if (build.executor === 'fleet') {
+    return { active: false, reason: '', activeTaskIds: [], message: '' };
+  }
+
+  const syncCheck = checkBuilderActiveForVerifySync(proposal, options);
+  if (syncCheck.active) return syncCheck;
+
+  if (build.conversationId) {
+    const convStatus = await checkConversationRunState(build.conversationId, options);
+    if (convStatus.ok && convStatus.runState && convStatus.runState !== 'RUN_STATE_IDLE') {
+      return {
+        active: true,
+        reason: 'builder_running',
+        runState: convStatus.runState,
+        activeTaskIds: [],
+        message: formatActiveBuilderGuardMessage('builder_running', build),
+      };
+    }
+  }
+  return { active: false, reason: '', activeTaskIds: [], message: '' };
+}
+
+function buildActiveBuilderGuardResponse(state, config, statePath, proposalId, activeCheck, options) {
+  let savedState = state;
+  const idx = state.proposals.findIndex((p) => p.id === proposalId && p.status === 'building');
+  let updatedProp = idx !== -1 ? state.proposals[idx] : state.proposals.find((p) => p.id === proposalId) || null;
+  if (idx !== -1) {
+    const curBuild = state.proposals[idx].build || {};
+    const nextRunState = activeCheck.runState || curBuild.builderRunState || '';
+    if (
+      curBuild.autoVerifyDeferredReason !== activeCheck.reason ||
+      (nextRunState && curBuild.builderRunState !== nextRunState)
+    ) {
+      const nextProposals = [...state.proposals];
+      nextProposals[idx] = {
+        ...state.proposals[idx],
+        build: {
+          ...curBuild,
+          ...(nextRunState ? { builderRunState: nextRunState } : {}),
+          autoVerifyDeferredReason: activeCheck.reason,
+        },
+      };
+      savedState = writeState({ ...state, proposals: nextProposals }, statePath);
+      updatedProp = savedState.proposals[idx];
+    }
+  }
+  return {
+    ok: false,
+    code: 'BUILDER_ACTIVE',
+    reason: activeCheck.reason,
+    activeTaskIds: activeCheck.activeTaskIds || [],
+    ...(activeCheck.runState ? { runState: activeCheck.runState } : {}),
+    error: activeCheck.message,
+    proposal: updatedProp,
+    state: savedState,
+    view: buildViewPayload(savedState, config, options.env, authOpts(options)),
+  };
+}
+
 /**
  * Verifies a proposal's isolated worktree via `verifyAndGateWorktree` (Silent Flush).
  * Updates proposal to `ready_branch` when green, keeps `building` on empty diff,
@@ -6067,6 +6260,13 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
       code: 'NO_WORKTREE',
       error: `Proposal "${proposalId}" has no isolated worktree to verify.`,
     };
+  }
+
+  if (options.guardActiveBuilder === true && options.force !== true) {
+    const activeCheck = checkBuilderActiveForVerifySync(proposal, options);
+    if (activeCheck.active) {
+      return buildActiveBuilderGuardResponse(state, config, statePath, proposalId, activeCheck, options);
+    }
   }
 
   const worktreeChangedFiles = listWorktreeChangedFiles(build.worktreePath, build.baseCommit || '');
@@ -6152,6 +6352,24 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     };
   }
 
+  const guardActive = options.guardActiveBuilder === true && options.force !== true;
+  if (guardActive) {
+    const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
+    if (activeCheck.active) {
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        return buildActiveBuilderGuardResponse(
+          fresh.state,
+          fresh.config,
+          fresh.statePath,
+          proposalId,
+          activeCheck,
+          options,
+        );
+      });
+    }
+  }
+
   const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
   let activeBuild = build;
   let collectedRemoteNow = false;
@@ -6164,6 +6382,29 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     const fleetStatus = await pollFleetBuildStatus(activeBuild, config.executor, options);
     const workerSuffix = activeBuild.fleetWorker ? ` on ${activeBuild.fleetWorker}` : '';
     if (!fleetStatus.ok) {
+      if (guardActive) {
+        const storedRunState = String(activeBuild.builderRunState || '').trim().toUpperCase();
+        if (storedRunState !== 'FLEET_FAILED' && storedRunState !== 'FLEET_CANCELLED') {
+          const activeCheck = {
+            active: true,
+            reason: 'fleet_build_running',
+            runState: storedRunState || 'FLEET_RUNNING',
+            activeTaskIds: [],
+            message: `Remote fleet build (${activeBuild.fleetJobId}${workerSuffix}) is still active or unreachable (${fleetStatus.error || 'status check failed'}); wait for it to finish before verifying.`,
+          };
+          return withStateMutationLock(statePath, () => {
+            const fresh = loadSyncedStateAndConfig(options);
+            return buildActiveBuilderGuardResponse(
+              fresh.state,
+              fresh.config,
+              fresh.statePath,
+              proposalId,
+              activeCheck,
+              options,
+            );
+          });
+        }
+      }
       return {
         ok: false,
         outcome: 'needs_attention',
@@ -6238,6 +6479,27 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
       };
     }
     if (fleetStatus.status !== 'done') {
+      if (guardActive) {
+        const activeState = `FLEET_${String(fleetStatus.status || 'running').toUpperCase()}`;
+        const activeCheck = {
+          active: true,
+          reason: 'fleet_build_running',
+          runState: activeState,
+          activeTaskIds: [],
+          message: `Remote fleet build ${activeBuild.fleetJobId}${workerSuffix} is still ${fleetStatus.status || 'running'}; wait for it to finish before verifying.`,
+        };
+        return withStateMutationLock(statePath, () => {
+          const fresh = loadSyncedStateAndConfig(options);
+          return buildActiveBuilderGuardResponse(
+            fresh.state,
+            fresh.config,
+            fresh.statePath,
+            proposalId,
+            activeCheck,
+            options,
+          );
+        });
+      }
       return {
         ok: false,
         outcome: 'empty_diff',
