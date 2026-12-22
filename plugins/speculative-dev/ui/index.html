@@ -8116,7 +8116,8 @@
       const signalParts = [];
       if (proposal.status === 'ready_branch') {
         if (typeof proposal.build?.diffLines === 'number') {
-          signalParts.push(`+${proposal.build.diffLines}L`);
+          const n = proposal.build.diffLines;
+          signalParts.push(`+${n} line${n === 1 ? '' : 's'}`);
         }
         if (pVal !== null) signalParts.push(`${formatPct(pVal)} likely`);
       } else {
@@ -9959,21 +9960,21 @@
       if (daemonReconcileChip && daemonReconcileText) {
         const daemonInfo = view.daemon || {};
         const recCount = Number(daemonInfo.recoveredCount || 0);
-        const intCount = Number(daemonInfo.interruptedCount || 0);
-        const awaitingCount = (view.activeProposals || []).filter(
+        const livePaused = (view.activeProposals || []).filter((p) => isBuildInterruptedOnRestart(p)).length;
+        const liveAwaiting = (view.activeProposals || []).filter(
           (p) => p?.status === 'building' && p?.build?.recoveryState === 'awaiting_ls',
         ).length;
-        if (recCount > 0 || intCount > 0) {
+        if (recCount > 0 || livePaused > 0 || liveAwaiting > 0) {
           const bootKey = daemonInfo.lastBootId || daemonInfo.bootId || 'boot';
-          const sig = `${bootKey}:${recCount}:${intCount}:${daemonInfo.lastReconcileAt || ''}`;
+          const sig = `${bootKey}:${recCount}:${daemonInfo.lastReconcileAt || ''}`;
           if (sig !== dismissedReconcileSig) {
             const parts = [];
             if (recCount > 0) parts.push(`${recCount} already merged`);
-            if (intCount > 0) parts.push(`${intCount} paused (worktree preserved)`);
-            if (awaitingCount > 0) parts.push(`${awaitingCount} reconnecting`);
+            if (livePaused > 0) parts.push(`${livePaused} paused (worktree preserved)`);
+            if (liveAwaiting > 0) parts.push(`${liveAwaiting} reconnecting`);
             daemonReconcileText.textContent = `Recovered after restart: ${parts.join(' · ')}`;
             daemonReconcileChip.dataset.sig = sig;
-            daemonReconcileChip.dataset.tone = intCount > 0 ? 'warn' : 'ok';
+            daemonReconcileChip.dataset.tone = livePaused > 0 || liveAwaiting > 0 ? 'warn' : 'ok';
             daemonReconcileChip.hidden = false;
           } else {
             daemonReconcileChip.hidden = true;
@@ -9989,7 +9990,7 @@
       const queuedBuilds = Number(b.queuedBuilds ?? view.counts?.queued ?? 0);
       const queuePart = queuedBuilds > 0 ? ` · ${queuedBuilds} queued` : '';
       budgetInline.textContent =
-        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} builds${queuePart} · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
+        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} today${queuePart} · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
 
       const inFlightAgyTok = Math.max(0, Number(b.agyInFlightTokensApprox ?? b.inFlightTokensApprox ?? 0));
       const agyTokTotal = Number(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.agyTokensUsed ?? b.tokensUsed ?? 0);
@@ -11173,11 +11174,21 @@
             showFeedback(`Marked complete${mergeHint}${warnHint}${drainSuffix}`);
           }
         } else if (action === 'resume') {
-          showFeedback(
-            res.branch
-              ? `Resumed build on ${res.branch} in preserved worktree`
-              : 'Resumed build in preserved worktree',
-          );
+          if (res.reconciledAsAdopted) {
+            showFeedback('Branch was already merged — marked complete');
+          } else if (res.dispatched) {
+            showFeedback(
+              res.branch
+                ? `Resumed builder on ${res.branch} in preserved worktree`
+                : 'Resumed builder in preserved worktree',
+            );
+          } else {
+            showFeedback(
+              res.branch
+                ? `Worktree ready on ${res.branch} — open Details for manual handoff command`
+                : 'Worktree ready — open Details for manual handoff command',
+            );
+          }
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');
         } else if (action === 'pin') {
@@ -11206,7 +11217,12 @@
           showFeedback(busyMsg);
         } else {
           const errMsg = err.message || `Failed to ${action} proposal`;
-          const fallbackCmd = typeof err?.data?.mergeCommand === 'string' ? err.data.mergeCommand.trim() : '';
+          const fallbackCmd =
+            typeof err?.data?.mergeCommand === 'string' && err.data.mergeCommand.trim()
+              ? err.data.mergeCommand.trim()
+              : typeof err?.data?.handoffCommand === 'string' && err.data.handoffCommand.trim()
+                ? err.data.handoffCommand.trim()
+                : '';
           const nextView = err.view || currentView;
           const nextStatus =
             nextView?.activeProposals?.find((p) => p.id === proposalId)?.status ||

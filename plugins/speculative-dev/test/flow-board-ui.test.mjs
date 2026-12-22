@@ -564,7 +564,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   });
   assert.equal(readyCard.classList.contains('card-ready'), true);
   assert.match(readyCard.textContent, /Clean to merge into main · 1 commit/);
-  assert.match(readyCard.textContent, /\+42L/);
+  assert.match(readyCard.textContent, /\+42 lines/);
   assert.match(readyCard.textContent, /Merge/);
 
   // 6. Detail Drawer renders full untruncated Impact Summary, Challenge note, copy buttons, & tech breakdown
