@@ -555,7 +555,7 @@ function usageText() {
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
     '  verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--no-drain]',
-    '                                                 Run Silent Flush verification gate & drain queue',
+    '                                                 Run Silent Flush gate (guards active builders/tasks; --force/--no-ast-risk override) & drain queue',
     '  adopt <id> [--reason "..."] [--force] [--no-drain] Adopt proposal, log calibration win & drain queue',
     '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
     '  rate <id> <up|down|clear> [--note "..."]       Rate proposal to tune ideation & decision scoring',

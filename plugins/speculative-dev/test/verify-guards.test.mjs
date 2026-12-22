@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import { emptyState, writeState } from '../scripts/ledger.mjs';
 import {
+  checkBuilderActiveForVerifySync,
   createSpeculativeWorktree,
   flushWorktreeForProposalAsync,
   pollActiveBuildsAndDrain,
@@ -373,7 +374,7 @@ test('HTTP POST /api/proposals/:id/verify supports force:true override and block
       'x-speculative-csrf': csrfMatch[1],
     };
 
-    // Fleet running build -> 409 BUILDER_ACTIVE
+    // Fleet running build -> 409 BUILDER_ACTIVE (and verifyingProposalIds is cleared in returned view)
     const fleetRes = await fetch(`${baseUrl}/api/proposals/spec_fleetrun1/verify`, {
       method: 'POST',
       headers,
@@ -383,6 +384,15 @@ test('HTTP POST /api/proposals/:id/verify supports force:true override and block
     const fleetBody = await fleetRes.json();
     assert.equal(fleetBody.code, 'BUILDER_ACTIVE');
     assert.equal(fleetBody.reason, 'fleet_build_running');
+    assert.deepEqual(fleetBody.view?.ambient?.verifyingProposalIds || [], []);
+
+    // Invalid ignoreAstRisk flag -> 400
+    const badIgnoreRes = await fetch(`${baseUrl}/api/proposals/spec_forceloc1/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ignoreAstRisk: 'yes' }),
+    });
+    assert.equal(badIgnoreRes.status, 400);
 
     // Local active task overridden with force: true -> 200 ready_branch
     const forceRes = await fetch(`${baseUrl}/api/proposals/spec_forceloc1/verify`, {
@@ -555,6 +565,186 @@ test('CLI verify guards active builder, prints compact JSON on BUILDER_ACTIVE, h
     ]);
     assert.equal(alreadyRes.code, 1);
     assert.match(alreadyRes.stderr, /already adopted/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live done collect, and preserves worktree on fleet AST risk cap + HTTP ignoreAstRisk', { skip: !DatabaseSync }, async () => {
+  const tmpDir = makeTempDir('spec-verify-fleet-risk-');
+  const repoDir = seedSimpleRepo(true);
+  const statePath = path.join(tmpDir, 'state.json');
+  const userConfigPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(
+    userConfigPath,
+    JSON.stringify({
+      mode: 'propose',
+      budget: { maxDiffLines: 250 },
+      executor: { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+    }),
+  );
+
+  // 1. Sync guard treats all non-terminal uncollected fleet states as active
+  for (const st of ['', 'FLEET_QUEUED', 'FLEET_SYNCING', 'FLEET_SETUP', 'FLEET_RUNNING', 'FLEET_DONE', 'FLEET_COLLECT_RETRY']) {
+    const chk = checkBuilderActiveForVerifySync({
+      status: 'building',
+      build: { executor: 'fleet', fleetJobId: 'job-sync-check', builderRunState: st, worktreePath: '' },
+    });
+    assert.equal(chk.active, true, `expected ${st || '(empty)'} to be guarded`);
+    assert.equal(chk.reason, 'fleet_build_running');
+  }
+  for (const st of ['FLEET_FAILED', 'FLEET_CANCELLED']) {
+    const chk = checkBuilderActiveForVerifySync({
+      status: 'building',
+      build: { executor: 'fleet', fleetJobId: 'job-sync-check', builderRunState: st, worktreePath: '' },
+    });
+    assert.equal(chk.active, false, `expected ${st} not to be guarded as active`);
+  }
+
+  // 2. Async guard with live fleet status: syncing & setup return BUILDER_ACTIVE; done collects and verifies
+  const { wt: wtLive } = seedBuildingProposal(statePath, repoDir, 'fleet-live-states', {
+    id: 'spec_fleetlive1',
+    executor: 'fleet',
+    files: ['src/app.js'],
+    build: { fleetJobId: 'job-live-1', fleetWorker: 'nuc-gm1-debian', builderRunState: 'FLEET_RUNNING' },
+  });
+
+  let remoteStatus = 'syncing';
+  let collectHubRisk = false;
+  const fleetExecImpl = async (_bin, args) => {
+    const sub = args[0];
+    if (sub === 'status') {
+      return {
+        stdout: JSON.stringify({
+          job_id: args[1],
+          worker_name: 'nuc-gm1-debian',
+          status: remoteStatus,
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'collect') {
+      const branchIdx = args.indexOf('--branch');
+      const tempBranch = args[branchIdx + 1];
+      const tempWt = makeTempDir('spec-fleet-collect-sim-');
+      git(repoDir, ['worktree', 'add', '-b', tempBranch, tempWt, 'HEAD']);
+      if (collectHubRisk) {
+        const bodyLines = Array.from({ length: 150 }, (_, i) => `export const f${i} = ${i};`).join('\n') + '\n';
+        fs.writeFileSync(
+          path.join(tempWt, 'src', 'tested_hub.ts'),
+          'export function testedFn() { return 1; }\n' + bodyLines,
+        );
+        git(tempWt, ['add', 'src/tested_hub.ts']);
+      } else {
+        fs.writeFileSync(path.join(tempWt, 'src', 'app.js'), 'export function run() { return 7; }\n');
+        git(tempWt, ['add', 'src/app.js']);
+      }
+      git(tempWt, ['-c', 'user.name=Fleet', '-c', 'user.email=fleet@local', 'commit', '-m', 'feat: fleet commit']);
+      const headSha = git(tempWt, ['rev-parse', 'HEAD']);
+      git(repoDir, ['worktree', 'remove', '--force', tempWt]);
+      return {
+        stdout: JSON.stringify({ branch: tempBranch, head_sha: headSha, has_commits: true }),
+        stderr: '',
+      };
+    }
+    if (sub === 'cleanup' || sub === 'cancel') return { stdout: 'ok\n', stderr: '' };
+    throw new Error(`Unexpected fleet args: ${args.join(' ')}`);
+  };
+
+  const fleetOpts = {
+    statePath,
+    userConfigPath,
+    fleetExecImpl,
+    existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+  };
+
+  try {
+    for (const activeState of ['syncing', 'setup']) {
+      remoteStatus = activeState;
+      const blocked = await flushWorktreeForProposalAsync('spec_fleetlive1', {
+        ...fleetOpts,
+        guardActiveBuilder: true,
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.code, 'BUILDER_ACTIVE');
+      assert.equal(blocked.reason, 'fleet_build_running');
+      assert.equal(blocked.runState, `FLEET_${activeState.toUpperCase()}`);
+      assert.equal(fs.existsSync(wtLive.worktreePath), true);
+    }
+
+    // Live done status still collects & promotes to ready_branch even with guardActiveBuilder: true
+    remoteStatus = 'done';
+    const doneRes = await flushWorktreeForProposalAsync('spec_fleetlive1', {
+      ...fleetOpts,
+      guardActiveBuilder: true,
+    });
+    assert.equal(doneRes.ok, true, doneRes.verification?.reason || doneRes.error);
+    assert.equal(doneRes.outcome, 'ready_branch');
+
+    // 3. Fleet poller hitting AST risk-weighted cap preserves worktree as needs_attention (never flushes red)
+    collectHubRisk = true;
+    remoteStatus = 'done';
+    const { wt: wtRisk } = seedBuildingProposal(statePath, repoDir, 'fleet-risk-cap', {
+      id: 'spec_fleetrisk1',
+      executor: 'fleet',
+      files: ['src/tested_hub.ts'],
+      build: { fleetJobId: 'job-risk-1', fleetWorker: 'nuc-gm1-debian', builderRunState: 'FLEET_RUNNING' },
+    });
+
+    const poll1 = await pollActiveBuildsAndDrain({
+      ...fleetOpts,
+      drain: false,
+      promoteDeferred: false,
+      minAgeMs: 0,
+    });
+    const riskProp = poll1.state.proposals.find((p) => p.id === 'spec_fleetrisk1');
+    assert.equal(riskProp.status, 'building', 'fleet risk-capped build must not be flushed_red');
+    assert.equal(riskProp.build.autoVerifyStatus, 'needs_attention');
+    assert.ok(riskProp.build.fleetCollectedAt);
+    assert.equal(riskProp.build.diffLines, 150);
+    assert.equal(riskProp.build.structuralRisk?.effectiveMaxDiffLines, 125);
+    assert.match(riskProp.build.verifyReason, /worktree preserved for review/i);
+    assert.equal(fs.existsSync(wtRisk.worktreePath), true, 'fleet risk-capped worktree must stay on disk');
+
+    // Second poll is a clean no-op (fleetCollectedAt is set, does not re-collect or flush)
+    const poll2 = await pollActiveBuildsAndDrain({
+      ...fleetOpts,
+      drain: false,
+      promoteDeferred: false,
+      minAgeMs: 0,
+    });
+    assert.equal(poll2.verified.length, 0);
+    assert.equal(fs.existsSync(wtRisk.worktreePath), true);
+
+    // 4. HTTP POST /api/proposals/:id/verify with ignoreAstRisk: true accepts the preserved risk-capped worktree
+    const srv = createSpeculativeServer({
+      port: 0,
+      statePath,
+      userConfigPath,
+      ambientEnabled: false,
+      buildPollIntervalMs: 0,
+    });
+    try {
+      await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+      const html = await (await fetch(`${baseUrl}/`)).text();
+      const csrfMatch = html.match(/name="speculative-csrf"\s+content="([^"]+)"/);
+      const acceptRes = await fetch(`${baseUrl}/api/proposals/spec_fleetrisk1/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': csrfMatch[1],
+        },
+        body: JSON.stringify({ ignoreAstRisk: true }),
+      });
+      assert.equal(acceptRes.status, 200);
+      const acceptBody = await acceptRes.json();
+      assert.equal(acceptBody.ok, true);
+      assert.equal(acceptBody.outcome, 'ready_branch');
+    } finally {
+      await srv.close();
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
