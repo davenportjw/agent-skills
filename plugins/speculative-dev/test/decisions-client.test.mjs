@@ -1325,6 +1325,8 @@ test('Vertex ADC invalid_rapt returns actionable reauth guidance, does not hit D
   clearAdcTokenCache();
   assert.equal(isAdcReauthError('reauth related error (invalid_rapt)'), true);
   assert.equal(isAdcReauthError('invalid_grant'), true);
+  assert.equal(isAdcReauthError('Reauthentication failed. cannot prompt during non-interactive execution.'), true);
+  assert.equal(isAdcReauthError('ADC OAuth refresh failed: HTTP 500'), false);
   assert.equal(isAdcReauthError('HTTP 500 internal error'), false);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-adc-rapt-'));

@@ -6644,7 +6644,7 @@
       function isVertexAdcReauthError(v) {
         if (!v || v.decisionsAuthSource !== 'vertex-adc') return false;
         const msg = String(v.lastScanError || '');
-        return /\b(?:invalid_rapt|invalid_grant|rapt_required|reauth)\b|ADC OAuth|application-default login/i.test(msg);
+        return /\b(?:invalid_rapt|invalid_grant|rapt_required|reauth(?:enticat(?:e|ion))?)\b|token has been expired or revoked|application-default login/i.test(msg);
       }
 
       if (!view.decisionsConfigured) {

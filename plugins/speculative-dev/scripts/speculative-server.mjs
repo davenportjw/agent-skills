@@ -1501,7 +1501,10 @@ export function createSpeculativeServer(options = {}) {
             if (adcRes?.ok && adcRes.accessToken) {
               verified = true;
               const curState = readState(statePath);
-              if (curState.lastScanError && isAdcReauthError(curState.lastScanError)) {
+              if (
+                curState.lastScanError &&
+                (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError))
+              ) {
                 writeState(
                   {
                     ...curState,

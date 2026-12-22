@@ -280,7 +280,7 @@ function resolveDefaultAdcFilePath(env = process.env, platform = process.platfor
  *   4. `gcloud auth application-default print-access-token` CLI fallback
  */
 export function isAdcReauthError(text) {
-  return /\b(?:invalid_rapt|invalid_grant|rapt_required|reauth)\b|token has been expired or revoked|application-default login/i.test(
+  return /\b(?:invalid_rapt|invalid_grant|rapt_required|reauth(?:enticat(?:e|ion))?)\b|token has been expired or revoked|application-default login/i.test(
     String(text || ''),
   );
 }
