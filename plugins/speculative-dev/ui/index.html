@@ -3050,7 +3050,7 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-top: -3px;
+      margin-top: 2px;
       font-size: 10.5px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       color: var(--ui-muted);
@@ -4041,6 +4041,8 @@
     let autoshipDirty = false;
     let settingsSlidersTouched = false;
     let inboxAutoshipCommitTimer = null;
+    let inboxAutoshipPendingPatch = null;
+    let inboxAutoshipPendingOpts = { bumpedBuild: false };
     let inboxAutoshipSeq = 0;
     let inboxAutoshipInFlight = 0;
     let prefsDirty = false;
@@ -7865,56 +7867,67 @@
       }
     });
 
-    async function commitInboxAutoshipPatch(patch, { bumpedBuild = false } = {}) {
+    async function flushInboxAutoshipQueue() {
+      if (inboxAutoshipInFlight > 0 || !inboxAutoshipPendingPatch) return;
+      const patch = inboxAutoshipPendingPatch;
+      const opts = inboxAutoshipPendingOpts;
+      inboxAutoshipPendingPatch = null;
+      inboxAutoshipPendingOpts = { bumpedBuild: false };
       const seq = ++inboxAutoshipSeq;
       inboxAutoshipInFlight += 1;
       if (autoshipBar) autoshipBar.setAttribute('aria-busy', 'true');
       try {
         const res = await postJson('/api/autoship', patch);
-        if (seq !== inboxAutoshipSeq) return;
-        inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
-        if (inboxAutoshipInFlight === 0 && autoshipBar) {
-          autoshipBar.removeAttribute('aria-busy');
-        }
-        if (res.view) renderView(res.view);
-        const s = res.view?.autoship || res.autoship || {};
-        const effB = s.effectiveAutoBuildMaxSize || (res.mode === 'auto-budget' ? s.autoBuildMaxSize || 'S' : 'off');
-        const effM = s.effectiveAutoMergeMaxSize || 'off';
-        if (effB === 'off') {
-          showFeedback('Saved · Paused in Propose-only mode');
-        } else if (bumpedBuild && effM !== 'off') {
-          showFeedback(`Saved · Raised Auto-build to ${effB} and Auto-merge to ${effM}`);
-        } else {
-          showFeedback(
-            `Saved · Build ${effB} · Merge ${effM === 'off' ? 'off' : effM}`,
-          );
-        }
-        return;
-      } catch (err) {
-        if (seq === inboxAutoshipSeq) {
-          inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
-          if (inboxAutoshipInFlight === 0 && autoshipBar) {
-            autoshipBar.removeAttribute('aria-busy');
+        if (seq === inboxAutoshipSeq && !inboxAutoshipPendingPatch && !inboxAutoshipCommitTimer) {
+          if (res.view) renderView(res.view);
+          const s = res.view?.autoship || res.autoship || {};
+          const effB = s.effectiveAutoBuildMaxSize || (res.mode === 'auto-budget' ? s.autoBuildMaxSize || 'S' : 'off');
+          const effM = s.effectiveAutoMergeMaxSize || 'off';
+          if (effB === 'off') {
+            showFeedback('Saved · Paused in Propose-only mode');
+          } else if (opts.bumpedBuild && effM !== 'off') {
+            showFeedback(`Saved · Raised Auto-build to ${effB} and Auto-merge to ${effM}`);
+          } else {
+            showFeedback(`Saved · Build ${effB} · Merge ${effM === 'off' ? 'off' : effM}`);
           }
+        }
+      } catch (err) {
+        if (seq === inboxAutoshipSeq && !inboxAutoshipPendingPatch) {
           if (currentView) renderView(currentView);
           showFeedback(err.message || 'Failed to update autoship setting', true);
         }
-        return;
       } finally {
-        if (seq !== inboxAutoshipSeq) {
-          inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
-          if (inboxAutoshipInFlight === 0 && autoshipBar) {
-            autoshipBar.removeAttribute('aria-busy');
-          }
+        inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
+        if (inboxAutoshipPendingPatch && !inboxAutoshipCommitTimer) {
+          flushInboxAutoshipQueue();
+        } else if (inboxAutoshipInFlight === 0 && autoshipBar) {
+          autoshipBar.removeAttribute('aria-busy');
         }
       }
     }
 
     function scheduleInboxAutoshipCommit(patch, opts = {}) {
+      let bIdx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(inboxAutoBuildSlider?.value) || 0)));
+      let mIdx = Math.max(0, Math.min(AUTO_MERGE_STEPS.length - 1, Math.round(Number(inboxAutoMergeSlider?.value) || 0)));
+      if (patch.autoBuildMaxSize !== undefined) {
+        bIdx = Math.max(0, AUTO_BUILD_STEPS.indexOf(patch.autoBuildMaxSize));
+        mIdx = Math.min(mIdx, Math.min(bIdx, AUTO_MERGE_STEPS.length - 1));
+      }
+      if (patch.autoMergeMaxSize !== undefined) {
+        mIdx = Math.max(0, AUTO_MERGE_STEPS.indexOf(patch.autoMergeMaxSize));
+        if (mIdx > 0 && bIdx < mIdx) bIdx = mIdx;
+      }
+      inboxAutoshipPendingPatch = {
+        autoBuildMaxSize: AUTO_BUILD_STEPS[bIdx] || 'off',
+        autoMergeMaxSize: bIdx === 0 ? 'off' : AUTO_MERGE_STEPS[mIdx] || 'off',
+      };
+      inboxAutoshipPendingOpts = {
+        bumpedBuild: Boolean(inboxAutoshipPendingOpts.bumpedBuild || opts.bumpedBuild),
+      };
       if (inboxAutoshipCommitTimer) clearTimeout(inboxAutoshipCommitTimer);
       inboxAutoshipCommitTimer = setTimeout(() => {
         inboxAutoshipCommitTimer = null;
-        commitInboxAutoshipPatch(patch, opts);
+        flushInboxAutoshipQueue();
       }, 90);
     }
 
