@@ -314,9 +314,12 @@ export function selectFleetWorkerForProposal(workers = [], classification = {}, 
       reason: `All ${eligibleCount} matching agy-fleet worker(s) are currently at full concurrency.`,
     };
   }
+  const bestMax = Number(best.health.max_concurrent_jobs || 0);
+  const bestActive = Number(best.health.active_jobs || 0);
+  const bestFree = Math.max(0, bestMax - bestActive);
   return {
     worker: best,
-    reason: `Selected fleet worker "${best.name}" (${best.health.os}/${best.health.arch}, ${best.health.max_concurrent_jobs - best.health.active_jobs}/${best.health.max_concurrent_jobs} free slots).`,
+    reason: `Selected fleet worker "${best.name}" (${best.health.os}/${best.health.arch}, ${bestFree}/${bestMax} free slots).`,
   };
 }
 

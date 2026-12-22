@@ -5168,15 +5168,15 @@ export async function pollActiveBuildsAndDrain(options = {}) {
   }
 
   // 1b. Poll remote agy-fleet builds, sync remote token usage monotonically, collect finished
-  //     commits back into the local speculative worktree, and run Silent Flush verification.
+  //     commits back into the local speculative worktree (with bounded retries), and run Silent Flush verification.
+  const maxFleetCollectRetries = Math.max(1, Math.round(Number(options.maxFleetCollectRetries ?? 3)));
   const fleetBuilding = state.proposals.filter(
     (p) =>
       p.status === 'building' &&
       p.build?.executor === 'fleet' &&
       p.build?.fleetJobId &&
       p.build?.worktreePath &&
-      !p.build?.fleetCollectedAt &&
-      p.build?.builderRunState !== 'FLEET_COLLECT_ERROR',
+      !p.build?.fleetCollectedAt,
   );
   for (const prop of fleetBuilding) {
     if (activeVerifications?.has(prop.id)) continue;
@@ -5250,25 +5250,58 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     if (fleetStatus.status === 'done') {
       activeVerifications?.add(prop.id);
       let verRes = null;
+      let flushedReason = '';
       try {
         const colRes = await collectFleetBuildIntoWorktree(prop.build, config.executor, options);
         if (!colRes.ok) {
+          const nextAttempts = Number(prop.build.fleetCollectAttempts || 0) + 1;
+          const collectErr = colRes.error || 'Failed to collect remote fleet build.';
+          if (nextAttempts < maxFleetCollectRetries) {
+            await withStateMutationLock(statePath, () => {
+              const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+              const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+              if (idx === -1) return;
+              const nextProposals = [...fresh.state.proposals];
+              nextProposals[idx] = {
+                ...nextProposals[idx],
+                build: {
+                  ...(nextProposals[idx].build || {}),
+                  fleetCollectAttempts: nextAttempts,
+                  builderRunState: 'FLEET_COLLECT_RETRY',
+                  verifyReason: `Collect attempt ${nextAttempts}/${maxFleetCollectRetries} failed: ${collectErr}`,
+                },
+              };
+              writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+              changed = true;
+            });
+            continue;
+          }
+          // Retries exhausted: clean up remote + local worktree and flush red so the build slot is freed.
+          await cleanupFleetBuild(prop.build, config.executor, options);
+          flushedReason = `Failed to collect remote fleet build after ${nextAttempts} attempts: ${collectErr}`;
           await withStateMutationLock(statePath, () => {
             const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
             const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
             if (idx === -1) return;
-            const nextProposals = [...fresh.state.proposals];
-            nextProposals[idx] = {
-              ...nextProposals[idx],
-              build: {
-                ...(nextProposals[idx].build || {}),
-                builderRunState: 'FLEET_COLLECT_ERROR',
-                autoVerifyStatus: 'needs_attention',
-                verifyReason: colRes.error || 'Failed to collect remote fleet build.',
-              },
-            };
-            writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+            const { state: resolvedState } = resolveProposalOutcome(fresh.state, prop.id, 'flushed_red', {
+              reason: flushedReason,
+              now,
+            });
+            writeState(resolvedState, statePath);
             changed = true;
+          });
+          if (isSpeculativeWorktreePath(prop.build.worktreePath)) {
+            removeSpeculativeWorktree(
+              prop.build.repoRoot || prop.repoPath,
+              prop.build.worktreePath,
+              prop.build.branch,
+            );
+          }
+          verified.push({
+            id: prop.id,
+            outcome: 'flushed_red',
+            diffLines: 0,
+            reason: flushedReason,
           });
           continue;
         }
@@ -5294,6 +5327,38 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           userConfigPath,
           defaultsPath,
         });
+        // Remote fleet jobs have already terminated and cleaned up their remote worktree, so an empty
+        // diff or unmergeable result cannot be resumed — resolve as flushed_red to free the build slot.
+        if (verRes && (verRes.outcome === 'empty_diff' || verRes.outcome === 'needs_attention')) {
+          flushedReason =
+            verRes.verification?.reason ||
+            `Remote fleet job ${prop.build.fleetJobId} finished with ${verRes.outcome.replace('_', ' ')}.`;
+          await withStateMutationLock(statePath, () => {
+            const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+            const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+            if (idx === -1) return;
+            const { state: resolvedState } = resolveProposalOutcome(fresh.state, prop.id, 'flushed_red', {
+              reason: flushedReason,
+              now,
+            });
+            writeState(resolvedState, statePath);
+            changed = true;
+          });
+          if (isSpeculativeWorktreePath(prop.build.worktreePath)) {
+            removeSpeculativeWorktree(
+              prop.build.repoRoot || prop.repoPath,
+              prop.build.worktreePath,
+              prop.build.branch,
+            );
+          }
+          verified.push({
+            id: prop.id,
+            outcome: 'flushed_red',
+            diffLines: verRes.verification?.diffLines ?? 0,
+            reason: flushedReason,
+          });
+          continue;
+        }
       } finally {
         activeVerifications?.delete(prop.id);
       }
@@ -5305,24 +5370,6 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           outcome: verRes.outcome,
           diffLines: verRes.verification?.diffLines ?? 0,
           reason: verRes.verification?.reason || '',
-        });
-      } else if (verRes && (verRes.outcome === 'empty_diff' || verRes.outcome === 'needs_attention')) {
-        await withStateMutationLock(statePath, () => {
-          const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
-          const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
-          if (idx === -1) return;
-          const nextProposals = [...fresh.state.proposals];
-          nextProposals[idx] = {
-            ...nextProposals[idx],
-            build: {
-              ...(nextProposals[idx].build || {}),
-              autoVerifyStatus: verRes.outcome,
-              verifyReason: verRes.verification?.reason || 'Remote fleet job produced no mergeable diff.',
-              ...(verRes.verification?.mergeReadiness ? { mergeReadiness: verRes.verification.mergeReadiness } : {}),
-            },
-          };
-          writeState({ ...fresh.state, proposals: nextProposals }, statePath);
-          changed = true;
         });
       }
     } else if (fleetStatus.status === 'failed' || fleetStatus.status === 'cancelled') {

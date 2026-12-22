@@ -345,3 +345,26 @@ func TestFanoutAsyncModeSpreadsSlotsAndReportsOverflow(t *testing.T) {
 		t.Fatalf("expected overflow error on 3rd task, got %+v", sum.Results[2])
 	}
 }
+
+func TestFanoutRejectsCaseCollidingIDsAndDuplicateTargetBranches(t *testing.T) {
+	repoDir := initTestRepo(t)
+	cl := client.New(&config.CoordinatorConfig{DiscoverAllPeers: config.BoolPtr(false)})
+
+	// Case-colliding task IDs (T1 vs t1) must be rejected before dispatching to protect macOS/APFS git refs.
+	_, err := cl.Fanout(context.Background(), []types.FanoutTask{
+		{ID: "T1", Prompt: "upper"},
+		{ID: "t1", Prompt: "lower"},
+	}, client.FanoutOptions{DefaultRepoPath: repoDir})
+	if err == nil || !strings.Contains(err.Error(), "duplicate fanout task id") {
+		t.Fatalf("expected case-insensitive duplicate task id error, got %v", err)
+	}
+
+	// Duplicate explicit target branches (even with different case) must be rejected before dispatching.
+	_, err = cl.Fanout(context.Background(), []types.FanoutTask{
+		{ID: "a", Prompt: "first", Branch: "fleet/Same"},
+		{ID: "b", Prompt: "second", Branch: "fleet/same"},
+	}, client.FanoutOptions{DefaultRepoPath: repoDir})
+	if err == nil || !strings.Contains(err.Error(), "collides with task") {
+		t.Fatalf("expected duplicate target branch collision error, got %v", err)
+	}
+}

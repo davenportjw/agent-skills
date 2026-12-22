@@ -153,8 +153,12 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
   ];
 
   // Node task must select nuc-gm1-debian (jason-mini-pc-debian lacks node).
+  // Also omit active_jobs (Go omitempty when 0) to verify routing reason never prints NaN.
+  delete workers[1].health.active_jobs;
   const nodePick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['node'] });
   assert.equal(nodePick.worker?.name, 'nuc-gm1-debian');
+  assert.match(nodePick.reason, /2\/2 free slots/);
+  assert.ok(!nodePick.reason.includes('NaN'));
 
   // If nuc is busy (1/2) and task only needs python, pick jason-mini-pc-debian (2/2 free).
   workers[1].health.active_jobs = 1;
@@ -507,4 +511,133 @@ test('failed remote fleet job flushes red and releases build slot; discarding ru
   await new Promise((r) => setTimeout(r, 25));
   assert.ok(calls.some((c) => c[0] === 'cancel' && c[1] === 'job-fail-9'));
   assert.ok(calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fail-9'));
+});
+
+test('fleet collect retries transient errors, flushes red when retries exhaust, and flushes empty-diff fleet completions', async () => {
+  const dir = makeTempDir();
+  const repoDir = makeTempRepo();
+  const statePath = path.join(dir, 'state.json');
+  const userConfigPath = path.join(dir, 'config.json');
+
+  // Verify `help` output lists the new executor command.
+  const helpLines = [];
+  const helpRc = await runCli(['help'], { stdout: (s) => helpLines.push(s), stderr: () => {}, notify: false });
+  assert.equal(helpRc, 0);
+  assert.match(helpLines.join('\n'), /\bexecutor \[local\|hybrid\|fleet\]/);
+
+  // Case A: Persistent collect failure retries up to maxFleetCollectRetries (2) then flushes red & frees slot.
+  seedProposalState(
+    statePath,
+    userConfigPath,
+    {
+      id: 'spec_collect_retry',
+      slug: 'collect-retry',
+      title: 'Collect retry test',
+      status: 'proposed',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['index.mjs'],
+      createdAt: '2026-12-22T12:00:00Z',
+      updatedAt: '2026-12-22T12:00:00Z',
+    },
+    { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+  );
+
+  let collectAttempts = 0;
+  let collectMode = 'fail';
+  const calls = [];
+  const fleetExecImpl = async (_bin, args) => {
+    calls.push(args);
+    if (args[0] === 'workers') {
+      return {
+        stdout: JSON.stringify([
+          {
+            name: 'nuc-gm1-debian',
+            trusted: true,
+            reachable: true,
+            health: { os: 'linux', arch: 'amd64', cpus: 8, agy_available: true, max_concurrent_jobs: 2, toolchains: ['node'] },
+          },
+        ]),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'dispatch') {
+      return {
+        stdout: JSON.stringify({
+          worker: 'nuc-gm1-debian',
+          sync_mode: 'bundle',
+          job: { job_id: 'job-col-1', branch: 'fleet/job-col-1', status: 'running' },
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'status') {
+      return {
+        stdout: JSON.stringify({ job_id: 'job-col-1', status: 'done', commits_ahead: collectMode === 'empty' ? 0 : 1 }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'collect') {
+      collectAttempts += 1;
+      if (collectMode === 'fail') {
+        throw new Error('transient tailscale timeout');
+      }
+      return { stdout: JSON.stringify({ branch: 'fleet/spec-import-job-col-1', has_commits: false }), stderr: '' };
+    }
+    return { stdout: 'ok\n', stderr: '' };
+  };
+
+  const opts = {
+    statePath,
+    userConfigPath,
+    fleetExecImpl,
+    existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    maxFleetCollectRetries: 2,
+    now: new Date('2026-12-22T12:01:00Z'),
+  };
+
+  const launched = await launchSpeculativeBuild('spec_collect_retry', opts);
+  assert.equal(launched.ok, true);
+
+  // Poll 1: fails collect -> records retry 1/2, stays building.
+  const p1 = await pollActiveBuildsAndDrain({ ...opts, drain: false, promoteDeferred: false });
+  assert.equal(collectAttempts, 1);
+  assert.equal(p1.state.proposals[0].status, 'building');
+  assert.equal(p1.state.proposals[0].build.fleetCollectAttempts, 1);
+  assert.equal(p1.state.proposals[0].build.builderRunState, 'FLEET_COLLECT_RETRY');
+
+  // Poll 2: fails collect again -> retries exhausted (2/2), cleans remote + local worktree, flushes red!
+  const p2 = await pollActiveBuildsAndDrain({ ...opts, drain: false, promoteDeferred: false });
+  assert.equal(collectAttempts, 2);
+  assert.equal(p2.verified.length, 1);
+  assert.equal(p2.verified[0].outcome, 'flushed_red');
+  assert.equal(p2.state.proposals[0].status, 'flushed_red');
+  assert.equal(fs.existsSync(launched.worktreePath), false);
+  assert.ok(calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-col-1'));
+
+  // Case B: Finished fleet job that produced no commits (empty_diff) flushes red automatically to release slot.
+  collectMode = 'empty';
+  seedProposalState(
+    statePath,
+    userConfigPath,
+    {
+      id: 'spec_empty_fleet',
+      slug: 'empty-fleet',
+      title: 'Empty fleet build',
+      status: 'proposed',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['index.mjs'],
+      createdAt: '2026-12-22T12:00:00Z',
+      updatedAt: '2026-12-22T12:00:00Z',
+    },
+    { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+  );
+  const emptyLaunch = await launchSpeculativeBuild('spec_empty_fleet', opts);
+  assert.equal(emptyLaunch.ok, true);
+  const pEmpty = await pollActiveBuildsAndDrain({ ...opts, drain: false, promoteDeferred: false, testCommand: '' });
+  assert.equal(pEmpty.verified.length, 1);
+  assert.equal(pEmpty.verified[0].outcome, 'flushed_red');
+  assert.equal(pEmpty.state.proposals[0].status, 'flushed_red');
+  assert.equal(fs.existsSync(emptyLaunch.worktreePath), false);
 });

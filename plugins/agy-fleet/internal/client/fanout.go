@@ -182,7 +182,8 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 
 	// 1. Validate tasks and inspect each distinct local repo once.
 	prepared := make([]*preparedFanoutTask, len(tasks))
-	seenIDs := make(map[string]bool, len(tasks))
+	seenIDs := make(map[string]string, len(tasks))
+	seenBranches := make(map[string]string, len(tasks))
 	repoCache := make(map[string]*fanoutRepoBundle)
 
 	for i, t := range tasks {
@@ -193,10 +194,11 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		if id == "" {
 			id = fmt.Sprintf("task-%d", i+1)
 		}
-		if seenIDs[id] {
-			return nil, fmt.Errorf("duplicate fanout task id %q", id)
+		idKey := strings.ToLower(id)
+		if prevID, exists := seenIDs[idKey]; exists {
+			return nil, fmt.Errorf("duplicate fanout task id %q (collides case-insensitively with %q)", id, prevID)
 		}
-		seenIDs[id] = true
+		seenIDs[idKey] = id
 
 		repoPath := strings.TrimSpace(t.RepoPath)
 		if repoPath == "" {
@@ -249,6 +251,11 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		if err := types.ValidateGitRef(targetBranch); err != nil {
 			return nil, fmt.Errorf("task %q invalid branch %q: %w", id, targetBranch, err)
 		}
+		branchKey := rb.info.RootDir + "\x00" + strings.ToLower(targetBranch)
+		if prevTask, exists := seenBranches[branchKey]; exists {
+			return nil, fmt.Errorf("task %q target branch %q collides with task %q (branch names must be unique case-insensitively per repo)", id, targetBranch, prevTask)
+		}
+		seenBranches[branchKey] = id
 
 		syncMode := strings.TrimSpace(t.SyncMode)
 		if syncMode == "" {
@@ -422,9 +429,10 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			strings.EqualFold(w.URL, strings.TrimRight(name, "/"))
 	}
 
-	// Select and atomically reserve a free slot under poolMu.
-	// Returns (slot, hasEligibleWorker, eligibleReason).
-	reserveSlot := func(pt *preparedFanoutTask, excluded map[string]bool) (*workerSlot, bool, string) {
+	// Select and atomically reserve a free slot under poolMu, returning an immutable
+	// snapshot of WorkerInfo so concurrent refreshHealth updates never race with SyncRepo.
+	// Returns (slot, workerSnapshot, hasEligibleWorker, eligibleReason).
+	reserveSlot := func(pt *preparedFanoutTask, excluded map[string]bool) (*workerSlot, *types.WorkerInfo, bool, string) {
 		poolMu.Lock()
 		defer poolMu.Unlock()
 
@@ -448,16 +456,16 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 				}
 			}
 			if matched == nil {
-				return nil, false, fmt.Sprintf("worker %q not found", name)
+				return nil, nil, false, fmt.Sprintf("worker %q not found", name)
 			}
 			if err := slotEligibleForTask(matched, pt, excluded); err != nil {
-				return nil, false, err.Error()
+				return nil, nil, false, err.Error()
 			}
 			if matched.freeSlots() <= 0 {
-				return nil, true, ""
+				return nil, nil, true, ""
 			}
 			matched.reserved++
-			return matched, true, ""
+			return matched, cloneWorkerInfo(matched.info), true, ""
 		}
 
 		var best *workerSlot
@@ -502,45 +510,54 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			}
 		}
 		if eligibleCount == 0 {
-			return nil, false, "no reachable trusted worker matches the requested selector constraints"
+			return nil, nil, false, "no reachable trusted worker matches the requested selector constraints"
 		}
 		if best == nil {
-			return nil, true, ""
+			return nil, nil, true, ""
 		}
 		best.reserved++
-		return best, true, ""
+		return best, cloneWorkerInfo(best.info), true, ""
 	}
 
 	// Refresh live worker health so external jobs finishing on remote workers free slots.
 	refreshHealth := func() {
+		type refreshTarget struct {
+			slot *workerSlot
+			url  string
+			tok  string
+		}
 		poolMu.Lock()
-		snapshot := make([]*workerSlot, 0, len(slots))
+		targets := make([]refreshTarget, 0, len(slots))
 		for _, s := range slots {
 			if s.info.Trusted && s.info.Online {
-				snapshot = append(snapshot, s)
+				targets = append(targets, refreshTarget{
+					slot: s,
+					url:  s.info.URL,
+					tok:  c.tokenForWorker(s.info),
+				})
 			}
 		}
 		poolMu.Unlock()
 
 		var rwg sync.WaitGroup
-		for _, sl := range snapshot {
-			s := sl
+		for _, tgt := range targets {
+			t := tgt
 			rwg.Add(1)
 			go func() {
 				defer rwg.Done()
-				h, err := c.ProbeHealth(ctx, s.info.URL, c.tokenForWorker(s.info))
+				h, err := c.ProbeHealth(ctx, t.url, t.tok)
 				if err != nil {
 					return
 				}
 				poolMu.Lock()
-				s.info.Health = h
-				s.info.Reachable = true
-				s.maxJobs = h.MaxConcurrentJobs
-				ext := h.ActiveJobs - s.dispatched
+				t.slot.info.Health = h
+				t.slot.info.Reachable = true
+				t.slot.maxJobs = h.MaxConcurrentJobs
+				ext := h.ActiveJobs - t.slot.dispatched
 				if ext < 0 {
 					ext = 0
 				}
-				s.baselineActive = ext
+				t.slot.baselineActive = ext
 				poolMu.Unlock()
 			}()
 		}
@@ -548,14 +565,14 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 	}
 
 	// Sync a repo once per (worker, repoKey, baseSHA) under a per-worker mutex.
-	syncRepoOnSlot := func(s *workerSlot, pt *preparedFanoutTask) (string, error) {
+	syncRepoOnSlot := func(s *workerSlot, wSnap *types.WorkerInfo, pt *preparedFanoutTask) (string, error) {
 		cacheKey := pt.repo.info.RepoKey + "@" + pt.repo.info.HeadSHA
 		s.syncMu.Lock()
 		defer s.syncMu.Unlock()
 		if _, ok := s.synced[cacheKey]; ok {
 			return "cached", nil
 		}
-		syncUsed, err := c.SyncRepo(ctx, s.info, pt.repo.info, pt.syncMode)
+		syncUsed, err := c.SyncRepo(ctx, wSnap, pt.repo.info, pt.syncMode)
 		if err != nil {
 			return "", err
 		}
@@ -589,7 +606,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 
 	var wg sync.WaitGroup
 
-	runEntryOnSlot := func(entry *queueEntry, slot *workerSlot) {
+	runEntryOnSlot := func(entry *queueEntry, slot *workerSlot, wSnap *types.WorkerInfo) {
 		defer wg.Done()
 		pt := entry.task
 		attempt := entry.attempts
@@ -615,7 +632,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		failFinal := func(errMsg string, jobRec *types.JobRecord, syncUsed string) {
 			res := FanoutTaskResult{
 				TaskID:   pt.id,
-				Worker:   slot.info.Name,
+				Worker:   wSnap.Name,
 				RepoKey:  pt.repo.info.RepoKey,
 				RepoPath: pt.repo.info.RootDir,
 				SyncMode: syncUsed,
@@ -639,13 +656,13 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			}
 			resMu.Lock()
 			results[pt.index] = res
-			resultWorkers[pt.index] = slot.info
+			resultWorkers[pt.index] = wSnap
 			resMu.Unlock()
 			emit(FanoutProgressEvent{
 				Kind:    "failed",
 				TaskID:  pt.id,
 				JobID:   res.JobID,
-				Worker:  slot.info.Name,
+				Worker:  wSnap.Name,
 				Attempt: attempt,
 				Status:  res.Status,
 				Error:   res.Error,
@@ -666,7 +683,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			emit(FanoutProgressEvent{
 				Kind:    "retry",
 				TaskID:  pt.id,
-				Worker:  slot.info.Name,
+				Worker:  wSnap.Name,
 				Attempt: attempt,
 				Error:   fmt.Sprintf("%s failed (%v); retrying on another slot", stage, err),
 			})
@@ -679,13 +696,13 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		}
 
 		// Sync repo + start remote job.
-		syncUsed, err := syncRepoOnSlot(slot, pt)
+		syncUsed, err := syncRepoOnSlot(slot, wSnap, pt)
 		if err != nil {
 			if tryRequeue(err, "sync") {
 				return
 			}
 			releaseSlot(false)
-			failFinal(fmt.Sprintf("sync repo %s to %s: %v", pt.repo.info.RepoKey, slot.info.Name, err), nil, "")
+			failFinal(fmt.Sprintf("sync repo %s to %s: %v", pt.repo.info.RepoKey, wSnap.Name, err), nil, "")
 			queueMu.Lock()
 			inFlight--
 			queueMu.Unlock()
@@ -698,7 +715,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			dirtyPatch = pt.repo.dirtyPatch
 		}
 		autoCommit := pt.autoCommit
-		rec, err := c.CreateJob(ctx, slot.info, types.CreateJobRequest{
+		rec, err := c.CreateJob(ctx, wSnap, types.CreateJobRequest{
 			RepoKey:                    pt.repo.info.RepoKey,
 			BaseSHA:                    pt.repo.info.HeadSHA,
 			DirtyPatch:                 dirtyPatch,
@@ -736,7 +753,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			Kind:     "dispatched",
 			TaskID:   pt.id,
 			JobID:    rec.JobID,
-			Worker:   slot.info.Name,
+			Worker:   wSnap.Name,
 			SyncMode: syncUsed,
 			Attempt:  attempt,
 			Status:   rec.Status,
@@ -746,18 +763,18 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			res := FanoutTaskResult{
 				TaskID:      pt.id,
 				JobID:       rec.JobID,
-				Worker:      slot.info.Name,
+				Worker:      wSnap.Name,
 				RepoKey:     pt.repo.info.RepoKey,
 				RepoPath:    pt.repo.info.RootDir,
 				SyncMode:    syncUsed,
 				Branch:      pt.targetBranch,
 				Status:      rec.Status,
 				Attempts:    attempt,
-				WaitCommand: fmt.Sprintf("~/.gemini/config/plugins/agy-fleet/bin/agy-fleet wait %s --worker %s", rec.JobID, slot.info.Name),
+				WaitCommand: fmt.Sprintf("~/.gemini/config/plugins/agy-fleet/bin/agy-fleet wait %s --worker %s", rec.JobID, wSnap.Name),
 			}
 			resMu.Lock()
 			results[pt.index] = res
-			resultWorkers[pt.index] = slot.info
+			resultWorkers[pt.index] = wSnap
 			resMu.Unlock()
 			// Keep slot reserved for remaining tasks in this non-blocking dispatch batch.
 			queueMu.Lock()
@@ -767,7 +784,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			return
 		}
 
-		finalRec, waitErr := c.WaitForJob(ctx, slot.info, rec.JobID, nil)
+		finalRec, waitErr := c.WaitForJob(ctx, wSnap, rec.JobID, nil)
 		releaseSlot(false)
 
 		if waitErr != nil {
@@ -782,7 +799,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			res := FanoutTaskResult{
 				TaskID:      pt.id,
 				JobID:       finalRec.JobID,
-				Worker:      slot.info.Name,
+				Worker:      wSnap.Name,
 				RepoKey:     pt.repo.info.RepoKey,
 				RepoPath:    pt.repo.info.RootDir,
 				SyncMode:    syncUsed,
@@ -798,13 +815,13 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			}
 			resMu.Lock()
 			results[pt.index] = res
-			resultWorkers[pt.index] = slot.info
+			resultWorkers[pt.index] = wSnap
 			resMu.Unlock()
 			emit(FanoutProgressEvent{
 				Kind:     "done",
 				TaskID:   pt.id,
 				JobID:    finalRec.JobID,
-				Worker:   slot.info.Name,
+				Worker:   wSnap.Name,
 				Attempt:  attempt,
 				Status:   finalRec.Status,
 				Commits:  finalRec.CommitsAhead,
@@ -832,13 +849,13 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		dispatchedAny := false
 
 		for _, entry := range pending {
-			slot, hasEligible, reason := reserveSlot(entry.task, entry.excluded)
+			slot, wSnap, hasEligible, reason := reserveSlot(entry.task, entry.excluded)
 			if slot != nil {
 				entry.attempts++
 				inFlight++
 				dispatchedAny = true
 				wg.Add(1)
-				go runEntryOnSlot(entry, slot)
+				go runEntryOnSlot(entry, slot, wSnap)
 				continue
 			}
 			if !hasEligible {
@@ -962,16 +979,17 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 
 		// 5. Pairwise merge-tree conflict check across collected branches in the same repo.
 		if opts.CheckConflicts {
-			checkConflictsRan = true
 			repoRoots := make([]string, 0, len(collectedByRepo))
 			for r := range collectedByRepo {
 				repoRoots = append(repoRoots, r)
 			}
 			sort.Strings(repoRoots)
+			pairsChecked := 0
 			for _, repoRoot := range repoRoots {
 				branches := collectedByRepo[repoRoot]
 				for i := 0; i < len(branches); i++ {
 					for j := i + 1; j < len(branches); j++ {
+						pairsChecked++
 						pair, err := gitops.CheckMergeTreeConflict(ctx, repoRoot, branches[i], branches[j])
 						if err != nil {
 							conflicts = append(conflicts, gitops.MergeConflictPair{
@@ -985,10 +1003,23 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 					}
 				}
 			}
+			checkConflictsRan = pairsChecked > 0
 		}
 	}
 
 	return buildFanoutSummary(batchID, started, results, conflicts, checkConflictsRan), nil
+}
+
+func cloneWorkerInfo(w *types.WorkerInfo) *types.WorkerInfo {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	if w.Health != nil {
+		h := *w.Health
+		cp.Health = &h
+	}
+	return &cp
 }
 
 func buildFanoutSummary(batchID string, started time.Time, results []FanoutTaskResult, conflicts []gitops.MergeConflictPair, checkConflictsRan bool) *FanoutSummary {

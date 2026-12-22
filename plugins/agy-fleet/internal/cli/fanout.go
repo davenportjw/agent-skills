@@ -73,6 +73,7 @@ func runFanout(ctx context.Context, args []string) error {
 	collect := fs.Bool("collect", false, "Collect finished commits serially into local fleet/<batch>/<task> branches")
 	cleanup := fs.Bool("cleanup", false, "Delete remote job worktrees after collecting")
 	checkConflicts := fs.Bool("check-conflicts", true, "Check pairwise git merge-tree conflicts across collected branches")
+	failOnConflict := fs.Bool("fail-on-conflict", false, "Exit non-zero when pairwise merge-tree conflict check detects conflicts")
 	force := fs.Bool("force", false, "Allow overwriting existing non-fleet/* local branches on collect")
 	asJSON := fs.Bool("json", false, "Output JSON summary")
 	if helped, err := parseFlags(fs, args); helped || err != nil {
@@ -184,7 +185,11 @@ func runFanout(ctx context.Context, args []string) error {
 			case "done":
 				fmt.Fprintf(os.Stderr, "[fanout] done %s on %s (+%d commits, %.1fs)\n", ev.TaskID, ev.Worker, ev.Commits, ev.Duration)
 			case "failed":
-				fmt.Fprintf(os.Stderr, "[fanout] failed %s on %s: %s\n", ev.TaskID, ev.Worker, ev.Error)
+				if ev.Worker != "" {
+					fmt.Fprintf(os.Stderr, "[fanout] failed %s on %s: %s\n", ev.TaskID, ev.Worker, ev.Error)
+				} else {
+					fmt.Fprintf(os.Stderr, "[fanout] failed %s: %s\n", ev.TaskID, ev.Error)
+				}
 			case "collected":
 				fmt.Fprintf(os.Stderr, "[fanout] collected %s -> %s\n", ev.TaskID, ev.Branch)
 			}
@@ -232,6 +237,9 @@ func runFanout(ctx context.Context, args []string) error {
 
 	if summary.Failed > 0 {
 		return fmt.Errorf("fanout %s finished with %d/%d failed task(s)", summary.BatchID, summary.Failed, summary.Total)
+	}
+	if *failOnConflict && len(summary.Conflicts) > 0 {
+		return fmt.Errorf("fanout %s detected %d merge-tree conflict pair(s)", summary.BatchID, len(summary.Conflicts))
 	}
 	return nil
 }

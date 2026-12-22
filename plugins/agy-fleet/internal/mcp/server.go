@@ -545,7 +545,7 @@ func toolDefs() []toolDefinition {
 		},
 		{
 			Name:        "fleet_fanout",
-			Description: "Schedule multiple independent tasks across reachable Tailscale workers using a centralized slot-aware scheduler (preventing thundering-herd races), capability routing, failover retries, optional wait/serial branch collection, and pairwise git merge-tree conflict checking.",
+			Description: "Schedule multiple independent tasks across reachable Tailscale workers using a centralized slot-aware scheduler (preventing thundering-herd races), capability routing, failover retries, optional wait/serial branch collection, and pairwise git merge-tree conflict checking. Note: stdio MCP handles one call at a time, so use wait=false (default) on MCP or run CLI `agy-fleet fanout --wait --collect` via run_command for long-running batches.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"tasks"},
