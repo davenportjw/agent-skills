@@ -2527,7 +2527,7 @@ export function createSpeculativeServer(options = {}) {
           if (body.maxDiffLines !== undefined) {
             sendJson(res, 400, {
               ok: false,
-              error: 'Custom maxDiffLines is not permitted over HTTP. Update budget settings instead.',
+              error: 'Custom maxDiffLines is not permitted over HTTP. Diff caps are derived automatically from idea size.',
             });
             return;
           }
@@ -2542,6 +2542,13 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, 400, {
               ok: false,
               error: 'Invalid ignoreAstRisk flag. Expected boolean.',
+            });
+            return;
+          }
+          if (body.ignoreDiffCap !== undefined && typeof body.ignoreDiffCap !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid ignoreDiffCap flag. Expected boolean.',
             });
             return;
           }
@@ -2566,6 +2573,7 @@ export function createSpeculativeServer(options = {}) {
               guardActiveBuilder: true,
               force: body.force === true,
               ...(body.ignoreAstRisk === true ? { ignoreAstRiskCap: true } : {}),
+              ...(body.ignoreDiffCap === true ? { ignoreDiffCap: true } : {}),
             });
           } catch (err) {
             verificationThrew = true;

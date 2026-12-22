@@ -25,6 +25,7 @@ import {
 } from './ast-graph-bridge.mjs';
 import {
   IDEA_SIZE_RANK,
+  SIZE_TIER_MAX_DIFF_LINES,
   evaluateAutoMergeEligibility,
   evaluateBranchPrediction,
   formatUnconfiguredDecisionsError,
@@ -34,6 +35,7 @@ import {
   normalizeAutoshipConfig,
   normalizeIdeaSize,
   resolveDecisionsAuth,
+  resolveMaxDiffLinesForSize,
   resolveVertexAdcToken,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
@@ -1057,6 +1059,7 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
   const maxDiffLines = hasMaxDiffCap ? Math.round(Number(options.maxDiffLines)) : null;
 
   let reason = '';
+  let diffCapExceeded = false;
   if (inProgressGitOp) {
     reason = `Worktree has an in-progress git ${inProgressGitOp}`;
   } else if (headBranch === 'HEAD' || !headBranch) {
@@ -1087,12 +1090,13 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     reason = 'Committed diff contains unresolved git conflict markers';
   } else if (committedDiffLines === 0 && !hasChangedFileEntries && options.allowEmptyDiff !== true) {
     reason = 'Committed diff is empty (0 changed lines)';
-  } else if (maxDiffLines !== null && committedDiffLines > maxDiffLines) {
-    reason = `Committed diff size (${committedDiffLines} lines) exceeded maxDiffLines cap (${maxDiffLines})`;
   } else if (mergeCheck.mergeable === false) {
     const targetName = baseBranch || 'base';
     const sample = mergeCheck.conflictFiles.slice(0, 4).join(', ');
     reason = `Branch conflicts when merging into ${targetName}${sample ? ` (${sample})` : ''}`;
+  } else if (maxDiffLines !== null && committedDiffLines > maxDiffLines) {
+    diffCapExceeded = true;
+    reason = `Committed diff size (${committedDiffLines} lines) exceeded maxDiffLines cap (${maxDiffLines})`;
   }
 
   const clean = !reason;
@@ -1106,6 +1110,7 @@ export function inspectWorktreeMergeReadiness(worktreePath, options = {}) {
     baseBranch,
     baseTip,
     committedDiffLines,
+    diffCapExceeded,
     mergeable: mergeCheck.mergeable,
     conflictFiles: mergeCheck.conflictFiles,
     disallowedFiles,
@@ -1736,11 +1741,19 @@ function countChangedLines(worktreePath, baseCommit = '') {
   return trackedLines + untrackedLines;
 }
 
-function normalizeMaxDiffLines(value, fallback = 250) {
+function normalizeMaxDiffLines(value, fallback = SIZE_TIER_MAX_DIFF_LINES.S) {
   const n = Number(value);
   if (Number.isFinite(n) && n >= 1) return Math.round(n);
   const fb = Number(fallback);
-  return Number.isFinite(fb) && fb >= 1 ? Math.round(fb) : 250;
+  return Number.isFinite(fb) && fb >= 1 ? Math.round(fb) : SIZE_TIER_MAX_DIFF_LINES.S;
+}
+
+function resolveProposalMaxDiffLines(proposal, options = {}) {
+  const tierCap = resolveMaxDiffLinesForSize(proposal, SIZE_TIER_MAX_DIFF_LINES.S);
+  if (options.maxDiffLines !== undefined) {
+    return normalizeMaxDiffLines(options.maxDiffLines, tierCap);
+  }
+  return tierCap;
 }
 
 function flushWorktreeResult(repoRoot, worktreePath, branch, fields) {
@@ -1771,7 +1784,9 @@ function collectWorktreeChangedLineRanges(worktreePath, baseCommit = '', side = 
 }
 
 function prepareWorktreeVerification(worktreePath, options = {}) {
-  const baseMaxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, 250);
+  const ideaSize = normalizeIdeaSize(options.ideaSize) || '';
+  const defaultCap = ideaSize ? resolveMaxDiffLinesForSize(ideaSize) : SIZE_TIER_MAX_DIFF_LINES.S;
+  const baseMaxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, defaultCap);
   let maxDiffLines = baseMaxDiffLines;
   const rawCommands = Array.isArray(options.testCommands)
     ? options.testCommands
@@ -1874,21 +1889,22 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
   if (structuralRisk?.blocked) {
     return { earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, { reason: `${structuralRisk.reason}; flushed worktree.`, diffLines, maxDiffLines, structuralRisk }) };
   }
+  const ignoreDiffCap = options.ignoreDiffCap === true;
+  if (ignoreDiffCap) {
+    maxDiffLines = Math.max(maxDiffLines, baseMaxDiffLines, diffLines);
+  }
+  let diffCapHoldKind = '';
   if (diffLines > maxDiffLines) {
-    if (structuralRisk && diffLines <= baseMaxDiffLines && options.flushOnRiskCap !== true) {
-      return {
-        earlyResult: {
-          ok: false,
-          outcome: 'needs_attention',
-          holdKind: 'ast_risk_cap',
-          reason: `Diff size (${diffLines} lines) is within base cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk.riskLevel}); worktree preserved for review. Trim the diff or click Verify anyway.`,
-          diffLines,
-          maxDiffLines,
-          structuralRisk,
-          flushed: false,
-        },
-      };
-    }
+    diffCapHoldKind =
+      structuralRisk && diffLines <= baseMaxDiffLines
+        ? 'ast_risk_cap'
+        : 'diff_cap';
+  }
+  if (
+    diffCapHoldKind &&
+    (options.flushOnDiffCap === true ||
+      (diffCapHoldKind === 'ast_risk_cap' && options.flushOnRiskCap === true))
+  ) {
     const capDesc = structuralRisk
       ? `risk-weighted cap (${maxDiffLines}, base=${baseMaxDiffLines}, risk=${structuralRisk.riskLevel})`
       : `maxDiffLines cap (${maxDiffLines})`;
@@ -1925,7 +1941,11 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
       branch,
       baseBranch,
       baseCommit,
+      baseMaxDiffLines,
       maxDiffLines,
+      diffCapHoldKind,
+      ideaSize,
+      ignoreDiffCap,
       testCommands,
       testTimeoutMs,
       diffLines,
@@ -1937,7 +1957,22 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
 }
 
 function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
-  const { repoRoot, branch, baseBranch, baseCommit, maxDiffLines, testCommands, diffLines, preSnapshot, targetFiles, structuralRisk } = ctx;
+  const {
+    repoRoot,
+    branch,
+    baseBranch,
+    baseCommit,
+    baseMaxDiffLines,
+    maxDiffLines,
+    diffCapHoldKind,
+    ideaSize,
+    ignoreDiffCap,
+    testCommands,
+    diffLines,
+    preSnapshot,
+    targetFiles,
+    structuralRisk,
+  } = ctx;
   const { testExitCode, testOutput } = testMeta;
 
   if (testCommands.length > 0) {
@@ -2068,6 +2103,31 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
       };
     }
 
+    // If tests passed and there are no sensitive/disallowed files, hold oversized diffs for
+    // review before auto-committing so the developer can trim or click Verify anyway.
+    if (diffCapHoldKind) {
+      const sizeLabel = ideaSize ? `${ideaSize} ` : 'base ';
+      const testsRan = testCommands.length;
+      const reason =
+        diffCapHoldKind === 'ast_risk_cap'
+          ? `${testsRan > 0 ? 'Tests passed, and diff' : 'Diff'} size (${diffLines} lines) is within ${sizeLabel}cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk?.riskLevel || 'high'}); worktree preserved for review. Trim the diff or click Verify anyway.`
+          : `${testsRan > 0 ? 'Tests passed, but diff' : 'Diff'} size (${diffLines} lines) exceeded ${sizeLabel}cap (${maxDiffLines}); worktree preserved for review. Trim the diff or click Verify anyway.`;
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        holdKind: diffCapHoldKind,
+        reason,
+        diffLines,
+        maxDiffLines,
+        baseMaxDiffLines,
+        testExitCode,
+        testOutput,
+        testsRan,
+        flushed: false,
+        ...(structuralRisk ? { structuralRisk } : {}),
+      };
+    }
+
     // Stage only vetted paths (explicitly excluding .speculative-brief.md, ephemeral files,
     // sensitive files, and out-of-scope generated sidecars) instead of blind `git add -A`.
     const pathsToStage = [];
@@ -2140,7 +2200,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     branch,
     baseBranch,
     baseCommit,
-    maxDiffLines,
+    maxDiffLines: ignoreDiffCap ? null : maxDiffLines,
     allowEmptyDiff: options.allowEmptyDiff,
   });
   const mergeReadiness = { ...readiness, autoCommitted };
@@ -2167,6 +2227,40 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
         mergeReadiness,
       };
     }
+    if (
+      readiness.diffCapExceeded === true &&
+      readiness.disallowedFiles.length === 0 &&
+      readiness.sensitiveFiles.length === 0 &&
+      !readiness.hasConflictMarkers &&
+      !readiness.inProgressGitOp &&
+      readiness.mergeable !== false
+    ) {
+      const heldDiffLines = readiness.committedDiffLines || diffLines;
+      const heldKind =
+        diffCapHoldKind ||
+        (structuralRisk && heldDiffLines <= baseMaxDiffLines ? 'ast_risk_cap' : 'diff_cap');
+      const sizeLabel = ideaSize ? `${ideaSize} ` : 'base ';
+      const testsRan = testCommands.length;
+      const reason =
+        heldKind === 'ast_risk_cap'
+          ? `${testsRan > 0 ? 'Tests passed, and diff' : 'Diff'} size (${heldDiffLines} lines) is within ${sizeLabel}cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk?.riskLevel || 'high'}); worktree preserved for review. Trim the diff or click Verify anyway.`
+          : `${testsRan > 0 ? 'Tests passed, but diff' : 'Diff'} size (${heldDiffLines} lines) exceeded ${sizeLabel}cap (${maxDiffLines}); worktree preserved for review. Trim the diff or click Verify anyway.`;
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        holdKind: heldKind,
+        reason,
+        diffLines: heldDiffLines,
+        maxDiffLines,
+        baseMaxDiffLines,
+        testExitCode,
+        testOutput,
+        testsRan,
+        flushed: false,
+        mergeReadiness,
+        ...(structuralRisk ? { structuralRisk } : {}),
+      };
+    }
     return flushWorktreeResult(repoRoot, worktreePath, branch, {
       reason: `${readiness.reason}; flushed worktree.`,
       diffLines: readiness.committedDiffLines || diffLines,
@@ -2178,12 +2272,41 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     });
   }
 
+  if (diffCapHoldKind) {
+    const heldDiffLines = readiness.committedDiffLines || diffLines;
+    const sizeLabel = ideaSize ? `${ideaSize} ` : 'base ';
+    const testsRan = testCommands.length;
+    const reason =
+      diffCapHoldKind === 'ast_risk_cap'
+        ? `${testsRan > 0 ? 'Tests passed, and diff' : 'Diff'} size (${heldDiffLines} lines) is within ${sizeLabel}cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk?.riskLevel || 'high'}); worktree preserved for review. Trim the diff or click Verify anyway.`
+        : `${testsRan > 0 ? 'Tests passed, but diff' : 'Diff'} size (${heldDiffLines} lines) exceeded ${sizeLabel}cap (${maxDiffLines}); worktree preserved for review. Trim the diff or click Verify anyway.`;
+    return {
+      ok: false,
+      outcome: 'needs_attention',
+      holdKind: diffCapHoldKind,
+      reason,
+      diffLines: heldDiffLines,
+      maxDiffLines,
+      baseMaxDiffLines,
+      testExitCode,
+      testOutput,
+      testsRan,
+      flushed: false,
+      mergeReadiness,
+      ...(structuralRisk ? { structuralRisk } : {}),
+    };
+  }
+
   const targetLabel = readiness.baseBranch || 'base';
   const commitLabel = `${readiness.commitsAhead} commit${readiness.commitsAhead === 1 ? '' : 's'}`;
+  const diffSummary =
+    ignoreDiffCap && readiness.committedDiffLines > baseMaxDiffLines
+      ? `${readiness.committedDiffLines} lines (${ideaSize ? `${ideaSize} ` : ''}cap ${baseMaxDiffLines}, accepted)`
+      : `${readiness.committedDiffLines}/${maxDiffLines} lines`;
   const reason =
     testCommands.length > 0
-      ? `Tests passed (${testCommands.length} command${testCommands.length === 1 ? '' : 's'}), clean to merge into ${targetLabel} (${commitLabel}, ${readiness.committedDiffLines}/${maxDiffLines} lines).`
-      : `Clean to merge into ${targetLabel} (${commitLabel}, ${readiness.committedDiffLines}/${maxDiffLines} lines).`;
+      ? `Tests passed (${testCommands.length} command${testCommands.length === 1 ? '' : 's'}), clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`
+      : `Clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`;
 
   return {
     ok: true,
@@ -2338,8 +2461,8 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
 }
 
 export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
-  const maxDiff = Number(config.budget?.maxDiffLines ?? 250);
   const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const maxDiff = resolveMaxDiffLinesForSize(ideaSize);
   const sizeMeta = getIdeaSizeMeta(ideaSize);
   const isLarge = ideaSize === 'L' || ideaSize === 'XL';
   const filesLine = proposal.files?.length ? `Referenced files: ${proposal.files.join(', ')}\n` : '';
@@ -2366,8 +2489,8 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
     sizeMeta ? `Estimated idea size: ${sizeMeta.id} (${sizeMeta.label} — ${sizeMeta.scope})` : '',
     isLarge
-      ? `Scope note: this is a larger (${ideaSize}) initiative. Implement a clean, verifiable first milestone within <= ${maxDiff} lines (or ask the developer before expanding maxDiffLines).`
-      : `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
+      ? `Scope note: this is a larger (${ideaSize}) initiative. Implement a clean, verifiable milestone within <= ${maxDiff} lines (passing diffs above the cap are held for manual review rather than discarded).`
+      : `Diff cap (${ideaSize}): keep total changed lines <= ${maxDiff} (passing diffs above the cap are held for manual review; failing tests are flushed).`,
     proposal.branchContext ? `Branch context: ${proposal.branchContext}` : '',
     proposal.linkedSessionIds?.length
       ? `Related sessions: ${proposal.linkedSessionIds.join(', ')}`
@@ -2409,7 +2532,7 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     `- **Branch:** \`${worktreeInfo.branch}\`${worktreeInfo.baseBranch ? ` (based on \`${worktreeInfo.baseBranch}\`)` : ''}`,
     `- **Worktree:** \`${worktreeInfo.worktreePath}\``,
     sizeMeta ? `- **Estimated size:** \`${sizeMeta.id}\` (${sizeMeta.label}, ${sizeMeta.scope})` : '',
-    `- **Diff cap:** ${Number(config.budget?.maxDiffLines ?? 250)} lines`,
+    `- **Diff cap (${ideaSize}):** ${resolveMaxDiffLinesForSize(ideaSize)} lines`,
     proposal.challengeNote ? `- **Challenge:** ${proposal.challengeNote}` : '',
     verifyCmd ? `- **Verification:** \`${verifyCmd}\`` : '',
     proposal.astBlastRadius?.summary ? `- **AST blast radius:** ${proposal.astBlastRadius.summary}` : '',
@@ -2848,14 +2971,14 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
   const now = options.now instanceof Date ? options.now : new Date();
   const sanitized = {};
-  // Legacy `dailySpeculativeBuilds` is intentionally ignored (retired in favor of unified daily token limit).
+  // Legacy `dailySpeculativeBuilds` and `maxDiffLines` are intentionally ignored
+  // (daily build cap replaced by token limits; diff caps are derived per ideaSize tier).
   const numericFields = [
     ['dailyDecisionCalls', 0, 5000],
     ['dailyDecisionTokenCap', 0, 50_000_000],
     ['dailyIdeatorCalls', 0, 500],
     ['maxConcurrentBuilds', 1, 16],
     ['dailyTokenEstimateCap', 0, 50_000_000],
-    ['maxDiffLines', 10, 5000],
   ];
   const parseStrictNumeric = (raw) => {
     if (typeof raw === 'number') return raw;
@@ -5625,13 +5748,17 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           defaultsPath,
           guardActiveBuilder: false,
         });
-        // Preserve collected local worktree when AST risk-weighted cap triggers needs_attention
-        // (commits are already collected locally for review, unlike empty/unmergeable remote jobs).
-        const isPreservedRiskCapHold =
+        // Preserve collected local worktree when AST risk cap, size-tier diff cap, or sensitive
+        // file guard triggers needs_attention (commits are already collected locally for review).
+        const holdKind = verRes?.verification?.holdKind || verRes?.proposal?.build?.holdKind || '';
+        const isPreservedReviewHold =
           verRes?.outcome === 'needs_attention' &&
-          Boolean(verRes.verification?.structuralRisk) &&
-          verRes.verification?.flushed === false;
-        if (isPreservedRiskCapHold) {
+          verRes.verification?.flushed === false &&
+          (holdKind === 'ast_risk_cap' ||
+            holdKind === 'diff_cap' ||
+            holdKind === 'sensitive' ||
+            Boolean(verRes.verification?.structuralRisk));
+        if (isPreservedReviewHold) {
           changed = true;
           continue;
         }
@@ -6421,6 +6548,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
     const nowIso = (options.now || new Date()).toISOString();
     const updated = {
       ...proposal,
+      status: 'building',
       updatedAt: nowIso,
       build: {
         ...build,
@@ -6460,6 +6588,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
           : 'other');
     const updated = {
       ...proposal,
+      status: 'building',
       updatedAt: nowIso,
       build: {
         ...build,
@@ -6470,6 +6599,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         lastVerifyOutcome: 'needs_attention',
         lastVerifyAt: nowIso,
         diffLines: typeof verification.diffLines === 'number' ? verification.diffLines : null,
+        ...(verification.testExitCode !== undefined ? { testExitCode: verification.testExitCode } : {}),
+        ...(typeof verification.testsRan === 'number' ? { testsRan: verification.testsRan } : {}),
         verifyReason: verification.reason,
         mergeReadiness: verification.mergeReadiness || null,
         structuralRisk: verification.structuralRisk || null,
@@ -6801,9 +6932,11 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
           build.worktreePath,
           worktreeChangedFiles,
         );
-  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const maxDiffLines = resolveProposalMaxDiffLines(proposal, options);
   const verification = verifyAndGateWorktree(build.worktreePath, {
     maxDiffLines,
+    ideaSize,
     testCommands: plan.commands,
     uncoveredTestFiles: plan.uncoveredTestFiles,
     baseCommit: build.baseCommit,
@@ -6817,6 +6950,7 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     allowEmptyDiff: options.allowEmptyDiff,
     astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
     ignoreAstRiskCap: options.ignoreAstRiskCap === true,
+    ignoreDiffCap: options.ignoreDiffCap === true,
     env: options.env,
   });
 
@@ -6885,7 +7019,8 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     }
   }
 
-  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const maxDiffLines = resolveProposalMaxDiffLines(proposal, options);
   let activeBuild = build;
   let collectedRemoteNow = false;
   if (
@@ -7095,6 +7230,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
         );
   const verification = await verifyAndGateWorktreeAsync(activeBuild.worktreePath, {
     maxDiffLines,
+    ideaSize,
     testCommands: plan.commands,
     uncoveredTestFiles: plan.uncoveredTestFiles,
     baseCommit: activeBuild.baseCommit,
@@ -7108,6 +7244,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     allowEmptyDiff: options.allowEmptyDiff,
     astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
     ignoreAstRiskCap: options.ignoreAstRiskCap === true,
+    ignoreDiffCap: options.ignoreDiffCap === true,
     env: options.env,
   });
 
@@ -7516,7 +7653,7 @@ export function adoptProposal(proposalId, options = {}) {
       : '';
 
   const checkedHead = String(existing.build?.mergeReadiness?.headCommit || '').trim();
-  const baseCap = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+  const baseCap = resolveProposalMaxDiffLines(existing, options);
   const riskCap =
     existing.build?.structuralRisk?.effectiveMaxDiffLines !== undefined
       ? normalizeMaxDiffLines(existing.build.structuralRisk.effectiveMaxDiffLines, baseCap)
@@ -7526,7 +7663,7 @@ export function adoptProposal(proposalId, options = {}) {
       ? normalizeMaxDiffLines(existing.build.acceptedMaxDiffLines, baseCap)
       : null;
   const effectiveMaxDiffLines =
-    acceptedCap !== null ? Math.max(riskCap, Math.min(acceptedCap, Math.max(baseCap, riskCap))) : riskCap;
+    acceptedCap !== null ? Math.max(riskCap, acceptedCap) : riskCap;
   const demoteStaleChecks = (reason, readiness) => {
     const nowDemote = (options.now instanceof Date ? options.now : new Date()).toISOString();
     const demotedProposals = state.proposals.map((p) =>

@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   IDEA_SIZE_CATALOG,
+  SIZE_TIER_MAX_DIFF_LINES,
   inferIdeaSize,
   normalizeIdeaSize,
 } from './decisions-client.mjs';
@@ -927,7 +928,7 @@ function cleanIdeaTitle(raw) {
  */
 export function buildIdeatorPrompt(snapshot, options = {}) {
   const maxIdeas = Math.max(1, Math.min(6, Number(options.maxIdeas ?? 4)));
-  const maxDiffLines = Number(options.maxDiffLines ?? 250);
+  const maxDiffLines = Number(options.maxDiffLines ?? SIZE_TIER_MAX_DIFF_LINES.S);
   const existingTitles = Array.isArray(options.existingTitles) ? options.existingTitles.slice(0, 25) : [];
   const activeProposals = Array.isArray(options.activeProposals) ? options.activeProposals.slice(0, 25) : [];
   const droppedTitles = Array.isArray(options.droppedTitles) ? options.droppedTitles.slice(0, 15) : [];

@@ -33,10 +33,19 @@ test('AST risk gate fallback, risk-weighted caps, hub blocking, and rename/trunc
   clearAstBridgeCache(); const repo = seedRepoAndAst(false), astRepo = seedRepoAndAst(true);
   try {
     assert.equal(evaluateBuildStructuralRisk(repo, ['src/hub.ts']), null);
-    assert.equal(runGate(repo, 'no-ast', (w) => wf(w, 'src/a.ts', lines(30, 'export const v')), { maxDiffLines: 20 }).outcome, 'flushed_red');
+    const overNoAst = runGate(repo, 'no-ast', (w) => wf(w, 'src/a.ts', lines(30, 'export const v')), { maxDiffLines: 20 });
+    assert.equal(overNoAst.outcome, 'needs_attention');
+    assert.equal(overNoAst.holdKind, 'diff_cap');
+    assert.equal(overNoAst.flushed, false);
+    const overFailNoAst = runGate(repo, 'no-ast-fail', (w) => wf(w, 'src/a.ts', lines(30, 'export const v')), { maxDiffLines: 20, testCommand: 'node -e "process.exit(1)"' });
+    assert.equal(overFailNoAst.outcome, 'flushed_red');
+    assert.equal(overFailNoAst.flushed, true);
     const iso = await runGate(astRepo, 'iso-320', (w) => wf(w, 'src/new_feat.ts', lines(320, 'export const f')), { async: true });
     assert.equal(iso.ok, true, iso.reason); assert.equal(iso.maxDiffLines, 500);
-    assert.equal(runGate(astRepo, 'md-1x', (w) => wf(w, 'NOTES.md', lines(300, 'n'))).ok, false);
+    const mdHold = runGate(astRepo, 'md-1x', (w) => wf(w, 'NOTES.md', lines(300, 'n')));
+    assert.equal(mdHold.ok, false);
+    assert.equal(mdHold.outcome, 'needs_attention');
+    assert.equal(mdHold.holdKind, 'diff_cap');
     const wideWt = createSpeculativeWorktree(astRepo, 'wide-half');
     wf(wideWt.worktreePath, 'src/tested_hub.ts', 'export function testedFn() { return 1; }\n' + lines(150, 'export const e'));
     const wide = verifyAndGateWorktree(wideWt.worktreePath, { maxDiffLines: 250, testCommand: PASS, repoRoot: astRepo, branch: wideWt.branch, baseCommit: wideWt.baseCommit });
@@ -49,8 +58,12 @@ test('AST risk gate fallback, risk-weighted caps, hub blocking, and rename/trunc
     const wideOverride = verifyAndGateWorktree(wideWt.worktreePath, { maxDiffLines: 250, astRiskGate: false, testCommand: PASS, repoRoot: astRepo, branch: wideWt.branch, baseCommit: wideWt.baseCommit });
     assert.equal(wideOverride.ok, true, wideOverride.reason);
     const wideOverBase = runGate(astRepo, 'wide-over-base', (w) => wf(w, 'src/tested_hub.ts', 'export function testedFn() { return 1; }\n' + lines(260, 'export const e')));
-    assert.equal(wideOverBase.outcome, 'flushed_red');
-    assert.equal(wideOverBase.flushed, true);
+    assert.equal(wideOverBase.outcome, 'needs_attention');
+    assert.equal(wideOverBase.holdKind, 'diff_cap');
+    assert.equal(wideOverBase.flushed, false);
+    const wideOverBaseFail = runGate(astRepo, 'wide-over-base-fail', (w) => wf(w, 'src/tested_hub.ts', 'export function testedFn() { return 1; }\n' + lines(260, 'export const e')), { testCommand: 'node -e "process.exit(1)"' });
+    assert.equal(wideOverBaseFail.outcome, 'flushed_red');
+    assert.equal(wideOverBaseFail.flushed, true);
     const hub = runGate(astRepo, 'hub-block', (w) => wf(w, 'src/hub.ts', HUB.replace('x + 1', 'x + 2')));
     assert.equal(hub.outcome, 'flushed_red'); assert.match(hub.reason, /complexHub/);
     assert.equal(runGate(astRepo, 'hub-25', (w) => { for (let i = 0; i < 24; i += 1) wf(w, `src/a${String(i).padStart(2, '0')}.ts`, `export const a${i} = ${i};\n`); wf(w, 'src/hub.ts', HUB.replace('x + 1', 'x + 9')); }).outcome, 'flushed_red');

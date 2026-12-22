@@ -20,6 +20,7 @@ import {
   DEFAULT_DECISIONS_MODEL,
   IDEA_SIZE_CATALOG,
   IDEA_SIZE_RANK,
+  SIZE_TIER_MAX_DIFF_LINES,
   VALID_IDEA_SIZES,
   computeEmpiricalPrior,
   inferIdeaSize,
@@ -29,6 +30,7 @@ import {
   normalizeAutoshipConfig,
   normalizeIdeaSize,
   resolveDecisionsAuth,
+  resolveMaxDiffLinesForSize,
 } from './decisions-client.mjs';
 
 import {
@@ -53,11 +55,13 @@ export {
   DEFAULT_AUTOSHIP_CONFIG,
   IDEA_SIZE_CATALOG,
   IDEA_SIZE_RANK,
+  SIZE_TIER_MAX_DIFF_LINES,
   VALID_IDEA_SIZES,
   inferIdeaSize,
   normalizeAutoBuildMaxSize,
   normalizeAutoMergeMaxSize,
   normalizeAutoshipConfig,
+  resolveMaxDiffLinesForSize,
   normalizeIdeaSize,
 };
 
@@ -1333,7 +1337,7 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     decisionBudgetExhausted,
     tokensAdopted: Number(usage.tokensAdopted || 0),
     tokensWasted: Number(usage.tokensWasted || 0),
-    maxDiffLines: Number(cap.maxDiffLines ?? 250),
+    sizeTierMaxDiffLines: { ...SIZE_TIER_MAX_DIFF_LINES },
     scanCooldownMinutes,
     threadQuietMinutes,
     validityCheckMinutes,
@@ -4447,7 +4451,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     requireCleanPrimaryTree: autoship.requireCleanPrimaryTree,
     requireTestsPassed: autoship.requireTestsPassed,
     maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
-    maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
+    sizeTierMaxDiffLines: { ...SIZE_TIER_MAX_DIFF_LINES },
     maxConcurrentBuilds: budget.maxConcurrentBuilds,
     dailyTokenEstimateCap: budget.tokensCap,
     dailyDecisionTokenCap: budget.decisionTokensCap,

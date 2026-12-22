@@ -11,14 +11,14 @@
  *   executor [local|hybrid|fleet] [--os linux] [--tags a,b] [--no-fallback]
  *                                                  Show or configure local vs agy-fleet build executor
  *   budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]
- *          [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--no-drain]
+ *          [--decisions N] [--ideator N] [--interval M] [--no-drain]
  *                                                 Show or update daily token limit, overflow policy & concurrency
  *   build <id> [--force] [--no-queue]              Create isolated worktree or enqueue when busy
  *              [--no-dispatch]
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
- *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--no-drain]
+ *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]
  *                                                  Run diff-cap, test & merge-readiness checks (guards active builders/tasks) & drain queue
  *   merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]
  *                                                  Merge checked branch into target branch, remove worktree/spec branch, mark complete & drain queue (use --no-merge to record completion only)
@@ -123,6 +123,7 @@ export function parseArgs(argv = []) {
         'no-queue',
         'no-drain',
         'no-ast-risk',
+        'ignore-diff-cap',
         'rescore',
         'skip',
         'verify',
@@ -294,7 +295,7 @@ function printStatus(view, { groupByBranch = false } = {}) {
     `Speculative Dev (${view.mode}${view.executor?.mode && view.executor.mode !== 'local' ? ` · executor: ${view.executor.mode}` : ''})`,
     `Autoship: auto-build ${shipBuild === 'off' ? 'off' : `up to ${shipBuild}`} (P>=${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax<=${view.policy?.maxAutoReviewTax ?? 1.25}), auto-merge ${shipMerge === 'off' ? 'off' : `up to ${shipMerge} (P>=${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax<=${ship.autoMergeMaxReviewTax ?? 0.85}, <=${ship.autoMergeMaxDiffLines ?? 100}L)`}`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : view.decisionsAuthError || `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
-    `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, AGY tokens ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${agyBreakdown}), Decisions API ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls${b.decisionCallsRemaining <= 0 ? ' [call cap reached]' : ''}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, max diff ${b.maxDiffLines} lines`,
+    `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, AGY tokens ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${agyBreakdown}), Decisions API ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls${b.decisionCallsRemaining <= 0 ? ' [call cap reached]' : ''}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, diff caps XS≤150/S≤300/M≤700/L≤2500`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale${(view.counts.pendingFeedbackItems ?? 0) > 0 ? `, ${view.counts.pendingFeedbackItems} awaiting feedback` : ''}`,
   ];
   if (queuedCount > 0 && view.buildQueue?.waitingReason) {
@@ -556,7 +557,7 @@ function usageText() {
     '  executor [local|hybrid|fleet] [--os linux] [--pack name] [--tags a,b] [--no-fallback]',
     '                                                 Show or configure local vs agy-fleet build executor',
     '  budget [--tokens N] [--decision-tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
-    '         [--executor local|hybrid|fleet] [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M]',
+    '         [--executor local|hybrid|fleet] [--decisions N] [--ideator N] [--interval M] [--validity-interval M]',
     '         [--ttl H] [--stale-ttl H] [--discard-ttl H] [--rot-interval M] [--thread-quiet M] [--no-drain]',
     '                                                 Show or update AGY & Decisions token limits, overflow policy, concurrency, TTLs & timers',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
@@ -564,8 +565,8 @@ function usageText() {
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--no-drain]',
-    '                                                 Run diff-cap, test & merge-readiness checks (guards active builders/tasks; --force/--no-ast-risk override) & drain queue',
+    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]',
+    '                                                 Run diff-cap, test & merge-readiness checks (guards active builders/tasks; --force/--no-ast-risk/--ignore-diff-cap override) & drain queue',
     '  merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]',
     '                                                 Merge checked branch into target branch, clean up worktree & spec/* branch, mark complete & drain queue (--no-merge or --force records completion without merging)',
     '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
@@ -1227,7 +1228,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     else if (flags['agy-tokens'] !== undefined) patch.dailyTokenEstimateCap = flags['agy-tokens'];
     const rawOverflow = flags.overflow !== undefined ? flags.overflow : flags['on-limit'];
     if (rawOverflow !== undefined) patch.tokenLimitOverflow = rawOverflow;
-    if (flags['max-diff'] !== undefined) patch.maxDiffLines = flags['max-diff'];
+    // Legacy `--max-diff` on `budget` is ignored (diff caps are derived per ideaSize tier).
     if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
     if (flags['validity-interval'] !== undefined) patch.validityCheckMinutes = flags['validity-interval'];
     if (flags.ttl !== undefined) patch.proposalTtlHours = flags.ttl;
@@ -1244,7 +1245,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | AGY tokens: ${formatTokensApprox(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.agyTokensCap ?? b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Decisions API: ${formatTokensApprox(b.decisionTokensApproxTotal ?? b.decisionTokensUsed)}/${formatTokensApprox(b.decisionTokensCap ?? 200000)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Max diff: ${b.maxDiffLines} lines`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | AGY tokens: ${formatTokensApprox(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.agyTokensCap ?? b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Decisions API: ${formatTokensApprox(b.decisionTokensApproxTotal ?? b.decisionTokensUsed)}/${formatTokensApprox(b.decisionTokensCap ?? 200000)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Diff caps: XS≤150/S≤300/M≤700/L≤2500`,
         );
       }
       return 0;
@@ -1274,7 +1275,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount, droppedCount }, null, 2)
-            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, agyTokens=${latestBudget.tokensCap}, decisionTokens=${latestBudget.decisionTokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m, maxDiffLines=${latestBudget.maxDiffLines}${extraNote}`,
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, agyTokens=${latestBudget.tokensCap}, decisionTokens=${latestBudget.decisionTokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m${extraNote}`,
         );
       }
       return 0;
@@ -1832,6 +1833,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       guardActiveBuilder: true,
       force: Boolean(flags.force),
       ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
+      ...(flags['ignore-diff-cap'] ? { ignoreDiffCap: true } : {}),
       testCommand: flags['test-cmd'] !== undefined ? String(flags['test-cmd']) : undefined,
       maxDiffLines: flags['max-diff'] !== undefined ? Number(flags['max-diff']) : undefined,
     });

@@ -106,6 +106,7 @@ function seedBuildingProposal(statePath, repoDir, slug, overrides = {}) {
     repoPath: repoDir,
     repoName: path.basename(repoDir),
     files: overrides.files || ['src/app.js'],
+    ...(overrides.ideaSize ? { ideaSize: overrides.ideaSize } : {}),
     testHint: 'npm test',
     status: 'building',
     createdAt: nowIso,
@@ -435,7 +436,7 @@ test('CLI verify guards active builder, prints compact JSON on BUILDER_ACTIVE, h
     conversationId: convId,
     files: ['src/tested_hub.ts'],
   });
-  const bodyLines = Array.from({ length: 150 }, (_, i) => `export const e${i} = ${i};`).join('\n') + '\n';
+  const bodyLines = Array.from({ length: 160 }, (_, i) => `export const e${i} = ${i};`).join('\n') + '\n';
   fs.writeFileSync(
     path.join(wt.worktreePath, 'src', 'tested_hub.ts'),
     'export function testedFn() { return 1; }\n' + bodyLines,
@@ -501,7 +502,7 @@ test('CLI verify guards active builder, prints compact JSON on BUILDER_ACTIVE, h
     assert.equal(parsedErr.state, undefined, 'CLI JSON error must not dump full state');
     assert.equal(parsedErr.view, undefined, 'CLI JSON error must not dump full view');
 
-    // 2. --force bypasses active-task guard, hits AST risk-weighted cap (150 > 125, <= 250) -> needs_attention, worktree preserved
+    // 2. --force bypasses active-task guard, hits AST risk-weighted cap (160 > 150, <= 300) -> needs_attention, worktree preserved
     const riskHeld = await flushWorktreeForProposalAsync('spec_cliguard1', {
       statePath,
       userConfigPath,
@@ -513,8 +514,8 @@ test('CLI verify guards active builder, prints compact JSON on BUILDER_ACTIVE, h
     assert.equal(riskHeld.outcome, 'needs_attention');
     assert.equal(riskHeld.proposal.status, 'building');
     assert.equal(riskHeld.proposal.build.autoVerifyStatus, 'needs_attention');
-    assert.equal(riskHeld.proposal.build.diffLines, 150);
-    assert.equal(riskHeld.proposal.build.structuralRisk?.effectiveMaxDiffLines, 125);
+    assert.equal(riskHeld.proposal.build.diffLines, 160);
+    assert.equal(riskHeld.proposal.build.structuralRisk?.effectiveMaxDiffLines, 150);
     assert.equal(fs.existsSync(wt.worktreePath), true, 'worktree must be preserved on AST risk cap hold');
 
     // 3. Auto-poller also records needs_attention cleanly without flushing or looping
@@ -640,7 +641,7 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       const tempWt = makeTempDir('spec-fleet-collect-sim-');
       git(repoDir, ['worktree', 'add', '-b', tempBranch, tempWt, 'HEAD']);
       if (collectHubRisk) {
-        const bodyLines = Array.from({ length: 150 }, (_, i) => `export const f${i} = ${i};`).join('\n') + '\n';
+        const bodyLines = Array.from({ length: 160 }, (_, i) => `export const f${i} = ${i};`).join('\n') + '\n';
         fs.writeFileSync(
           path.join(tempWt, 'src', 'tested_hub.ts'),
           'export function testedFn() { return 1; }\n' + bodyLines,
@@ -715,8 +716,8 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
     assert.equal(riskProp.status, 'building', 'fleet risk-capped build must not be flushed_red');
     assert.equal(riskProp.build.autoVerifyStatus, 'needs_attention');
     assert.ok(riskProp.build.fleetCollectedAt);
-    assert.equal(riskProp.build.diffLines, 150);
-    assert.equal(riskProp.build.structuralRisk?.effectiveMaxDiffLines, 125);
+    assert.equal(riskProp.build.diffLines, 160);
+    assert.equal(riskProp.build.structuralRisk?.effectiveMaxDiffLines, 150);
     assert.match(riskProp.build.verifyReason, /worktree preserved for review/i);
     assert.equal(fs.existsSync(wtRisk.worktreePath), true, 'fleet risk-capped worktree must stay on disk');
 
@@ -743,9 +744,13 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
       const html = await (await fetch(`${baseUrl}/`)).text();
       assert.match(html, /function isRiskCapNeedsAttention\(proposal\)/);
+      assert.match(html, /function isDiffCapNeedsAttention\(proposal\)/);
+      assert.doesNotMatch(html, /id="cap-diff"/, 'Max diff lines input must be removed from Budget UI');
       assert.match(html, /'data-action':\s*'verify-ignore-ast-risk'/);
+      assert.match(html, /'data-action':\s*'verify-ignore-diff-cap'/);
       assert.match(html, /textContent:\s*'Verify anyway'/);
       assert.match(html, /\{\s*ignoreAstRisk:\s*true\s*\}/);
+      assert.match(html, /\{\s*ignoreDiffCap:\s*true\s*\}/);
       assert.match(html, /'aria-describedby':\s*noticeId/);
       assert.match(html, /builder_running:\s*'Waiting for builder conversation to finish'/);
       assert.match(html, /fleet_build_running:\s*'Waiting for remote fleet build to finish'/);
@@ -797,10 +802,13 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       'x-speculative-csrf': csrfMatch[1],
     };
 
-    // Extract the real isRiskCapNeedsAttention function from served HTML and execute it directly
+    // Extract the real isRiskCapNeedsAttention & isDiffCapNeedsAttention functions from served HTML
     const fnMatch = html.match(/function isRiskCapNeedsAttention\(proposal\)\s*\{[\s\S]*?\n    \}/);
     assert.ok(fnMatch, 'isRiskCapNeedsAttention must be present in served HTML');
     const isRiskCapNeedsAttention = vm.runInNewContext(`(${fnMatch[0]})`);
+    const diffFnMatch = html.match(/function isDiffCapNeedsAttention\(proposal\)\s*\{[\s\S]*?\n    \}/);
+    assert.ok(diffFnMatch, 'isDiffCapNeedsAttention must be present in served HTML');
+    const isDiffCapNeedsAttention = vm.runInNewContext(`(${diffFnMatch[0]})`);
 
     // Sequence 1: Sensitive hold (.env) -> delete .env & grow hub diff to 150 lines -> Verify
     const { wt: wt1 } = seedBuildingProposal(statePath, repoDir, 'sens-then-risk', {
@@ -820,10 +828,10 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     assert.equal(isRiskCapNeedsAttention(rSens.proposal), false, 'must NOT show Verify anyway on sensitive hold');
 
     fs.rmSync(path.join(wt1.worktreePath, '.env'), { force: true });
-    const body150 = Array.from({ length: 150 }, (_, i) => `export const t${i} = ${i};`).join('\n') + '\n';
+    const body160 = Array.from({ length: 160 }, (_, i) => `export const t${i} = ${i};`).join('\n') + '\n';
     fs.writeFileSync(
       path.join(wt1.worktreePath, 'src', 'tested_hub.ts'),
-      'export function testedFn() { return 1; }\n' + body150,
+      'export function testedFn() { return 1; }\n' + body160,
     );
     const rRiskAfterSens = await (
       await fetch(`${baseUrl}/api/proposals/spec_trans001/verify`, {
@@ -887,7 +895,7 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     });
     fs.writeFileSync(
       path.join(wt3.worktreePath, 'src', 'tested_hub.ts'),
-      'export function testedFn() { return 1; }\n' + body150,
+      'export function testedFn() { return 1; }\n' + body160,
     );
     const rHold3 = await (
       await fetch(`${baseUrl}/api/proposals/spec_trans003/verify`, {
@@ -908,7 +916,7 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     ).json();
     assert.equal(rAccept3.ok, true);
     assert.equal(rAccept3.outcome, 'ready_branch');
-    assert.equal(rAccept3.proposal.build.acceptedMaxDiffLines, 250);
+    assert.equal(rAccept3.proposal.build.acceptedMaxDiffLines, 300);
 
     // 4a. Unchanged risk-cap-accepted branch merges cleanly into main via POST /adopt!
     const rMergeRes = await fetch(`${baseUrl}/api/proposals/spec_trans003/adopt`, {
@@ -921,7 +929,7 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     assert.equal(rMergeBody.ok, true);
     assert.equal(rMergeBody.merged, true);
     assert.equal(fs.existsSync(wt3.worktreePath), false, 'merged worktree should be cleaned up');
-    assert.match(fs.readFileSync(path.join(repoDir, 'src', 'tested_hub.ts'), 'utf8'), /export const t149 = 149;/);
+    assert.match(fs.readFileSync(path.join(repoDir, 'src', 'tested_hub.ts'), 'utf8'), /export const t159 = 159;/);
 
     // 4b. Verify CHECKS_STALE demotion sets holdKind='stale_checks' and hides Verify anyway
     git(repoDir, ['reset', '--hard', 'HEAD~1']);
@@ -931,7 +939,7 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     });
     fs.writeFileSync(
       path.join(wt4.worktreePath, 'src', 'tested_hub.ts'),
-      'export function testedFn() { return 1; }\n' + body150,
+      'export function testedFn() { return 1; }\n' + body160,
     );
     const rAccept4 = await (
       await fetch(`${baseUrl}/api/proposals/spec_trans004/verify`, {
@@ -960,6 +968,132 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       false,
       'must NOT show Verify anyway on a CHECKS_STALE demotion',
     );
+    assert.equal(
+      isDiffCapNeedsAttention(rStaleBody.proposal),
+      false,
+      'must NOT show diff-cap Verify anyway on a CHECKS_STALE demotion',
+    );
+
+    // Sequence 5: Size-tier derived diff cap + non-destructive diff_cap hold -> ignoreDiffCap: true -> Merge!
+    // XS cap is 150 (with 2x isolated-leaf boost = 300 on new code file; 1x = 150 on markdown docs).
+    const { wt: wt5 } = seedBuildingProposal(statePath, repoDir, 'size-tier-diff-hold', {
+      id: 'spec_trans005',
+      ideaSize: 'XS',
+      files: ['NOTES.md'],
+    });
+    const doc180 = Array.from({ length: 180 }, (_, i) => `Line ${i}`).join('\n') + '\n';
+    fs.writeFileSync(path.join(wt5.worktreePath, 'NOTES.md'), doc180);
+
+    // Invalid ignoreDiffCap flag -> 400
+    const badIgnoreDiff = await fetch(`${baseUrl}/api/proposals/spec_trans005/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ignoreDiffCap: 'yes' }),
+    });
+    assert.equal(badIgnoreDiff.status, 400);
+
+    const rDiffHold = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans005/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rDiffHold.ok, false);
+    assert.equal(rDiffHold.outcome, 'needs_attention');
+    assert.equal(rDiffHold.proposal.build.holdKind, 'diff_cap');
+    assert.equal(fs.existsSync(wt5.worktreePath), true, 'diff_cap hold must preserve worktree');
+    assert.equal(isDiffCapNeedsAttention(rDiffHold.proposal), true);
+    assert.equal(isRiskCapNeedsAttention(rDiffHold.proposal), false);
+
+    // Accept via ignoreDiffCap: true -> ready_branch -> merge into main cleanly
+    const rDiffAccept = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans005/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreDiffCap: true }),
+      })
+    ).json();
+    assert.equal(rDiffAccept.ok, true, rDiffAccept.verification?.reason || rDiffAccept.error);
+    assert.equal(rDiffAccept.outcome, 'ready_branch');
+    assert.ok(rDiffAccept.proposal.build.acceptedMaxDiffLines >= 180);
+    assert.match(rDiffAccept.verification?.reason || '', /180 lines \(XS cap 150, accepted\)/);
+
+    // Re-verifying an accepted ready_branch without ignoreDiffCap demotes cleanly back to building/needs_attention
+    const rDiffRehold = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans005/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rDiffRehold.ok, false);
+    assert.equal(rDiffRehold.outcome, 'needs_attention');
+    assert.equal(rDiffRehold.proposal.status, 'building');
+    assert.equal(rDiffRehold.proposal.build.holdKind, 'diff_cap');
+    assert.equal(rDiffRehold.proposal.build.acceptedMaxDiffLines, null);
+    assert.equal(isDiffCapNeedsAttention(rDiffRehold.proposal), true);
+
+    // Re-accept with ignoreDiffCap: true and merge into main cleanly
+    const rDiffReaccept = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans005/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreDiffCap: true }),
+      })
+    ).json();
+    assert.equal(rDiffReaccept.ok, true, rDiffReaccept.verification?.reason || rDiffReaccept.error);
+    assert.equal(rDiffReaccept.outcome, 'ready_branch');
+
+    const rDiffMerge = await fetch(`${baseUrl}/api/proposals/spec_trans005/adopt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(rDiffMerge.status, 200);
+    const rDiffMergeBody = await rDiffMerge.json();
+    assert.equal(rDiffMergeBody.ok, true);
+    assert.equal(rDiffMergeBody.merged, true);
+    assert.equal(fs.existsSync(wt5.worktreePath), false);
+
+    // Sequence 6: L proposal automatically gets 2500-line cap so a 600-line doc passes without holding!
+    const { wt: wt6 } = seedBuildingProposal(statePath, repoDir, 'large-size-tier-cap', {
+      id: 'spec_trans006',
+      ideaSize: 'L',
+      files: ['DESIGN_L.md'],
+    });
+    const doc600 = Array.from({ length: 600 }, (_, i) => `Large feature spec line ${i}`).join('\n') + '\n';
+    fs.writeFileSync(path.join(wt6.worktreePath, 'DESIGN_L.md'), doc600);
+    const rLargeOk = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans006/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rLargeOk.ok, true, rLargeOk.verification?.reason || rLargeOk.error);
+    assert.equal(rLargeOk.outcome, 'ready_branch');
+    assert.equal(rLargeOk.proposal.build.acceptedMaxDiffLines, 2500);
+
+    // Sequence 7: ignoreDiffCap: true must NEVER bypass untested blocked-hub protection
+    const { wt: wt7 } = seedBuildingProposal(statePath, repoDir, 'ignore-diff-blocked-hub', {
+      id: 'spec_trans007',
+      files: ['src/untested_hub.ts'],
+    });
+    fs.writeFileSync(
+      path.join(wt7.worktreePath, 'src', 'untested_hub.ts'),
+      'export function untestedHub(x) {\n  return x + 123;\n}\n',
+    );
+    const rBlockedByDiffIgnore = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans007/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreDiffCap: true }),
+      })
+    ).json();
+    assert.equal(rBlockedByDiffIgnore.ok, false);
+    assert.equal(rBlockedByDiffIgnore.outcome, 'flushed_red');
+    assert.match(rBlockedByDiffIgnore.verification?.reason || '', /untestedHub/);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
