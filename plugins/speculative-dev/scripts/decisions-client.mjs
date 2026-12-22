@@ -37,16 +37,22 @@ const adcTokenCache = new Map();
 
 export const IDEA_SIZE_CATALOG = [
   {
+    id: 'XS',
+    label: 'Tiny win',
+    scope: '<50 lines · 1 file',
+    detail: 'One-line guard, typo/edge-case fix, or focused unit test; ideal first autoship tier.',
+  },
+  {
     id: 'S',
     label: 'Quick win',
-    scope: '<150 lines · 1–2 files',
+    scope: '~50–150 lines · 1–2 files',
     detail: 'Isolated guard, targeted test, or crisp ergonomics fix; eligible for Auto-build.',
   },
   {
     id: 'M',
     label: 'Focused slice',
     scope: '~150–400 lines · multi-file',
-    detail: 'Scoped feature slice, workflow upgrade, or module refactor; auto-builds only when tax & diff cap permit.',
+    detail: 'Scoped feature slice, workflow upgrade, or module refactor; auto-builds only when size ceiling, tax & diff cap permit.',
   },
   {
     id: 'L',
@@ -64,17 +70,108 @@ export const IDEA_SIZE_CATALOG = [
 
 export const VALID_IDEA_SIZES = new Set(IDEA_SIZE_CATALOG.map((s) => s.id));
 const IDEA_SIZE_BY_ID = new Map(IDEA_SIZE_CATALOG.map((s) => [s.id, s]));
+export const IDEA_SIZE_RANK = Object.freeze({ XS: 1, S: 2, M: 3, L: 4, XL: 5 });
+export const AUTO_BUILD_SIZE_LEVELS = Object.freeze(['off', 'XS', 'S', 'M']);
+export const AUTO_MERGE_SIZE_LEVELS = Object.freeze(['off', 'XS', 'S']);
+export const DEFAULT_AUTOSHIP_CONFIG = Object.freeze({
+  autoBuildMaxSize: 'S',
+  autoMergeMaxSize: 'off',
+  autoMergeMinConfidence: 0.85,
+  autoMergeMaxReviewTax: 0.85,
+  autoMergeMaxDiffLines: 100,
+  requireCleanPrimaryTree: true,
+  requireTestsPassed: true,
+});
 
 export function normalizeIdeaSize(raw, fallback = '') {
   const s = String(raw || '')
     .trim()
     .toUpperCase();
   if (VALID_IDEA_SIZES.has(s)) return s;
-  if (s === 'SMALL' || s === 'XS' || s === 'TINY') return 'S';
+  if (s === 'TINY' || s === 'EXTRA_SMALL' || s === 'EXTRA-SMALL' || s === 'XSMALL') return 'XS';
+  if (s === 'SMALL') return 'S';
   if (s === 'MEDIUM' || s === 'MED') return 'M';
   if (s === 'LARGE' || s === 'BIG') return 'L';
   if (s === 'EXTRA_LARGE' || s === 'EXTRA-LARGE' || s === 'EPIC' || s === 'XXL') return 'XL';
   return VALID_IDEA_SIZES.has(fallback) ? fallback : '';
+}
+
+export function normalizeAutoBuildMaxSize(raw, fallback = DEFAULT_AUTOSHIP_CONFIG.autoBuildMaxSize) {
+  const s = String(raw ?? '')
+    .trim()
+    .toUpperCase();
+  if (!s) return AUTO_BUILD_SIZE_LEVELS.includes(fallback) ? fallback : 'S';
+  if (s === 'OFF' || s === 'NONE' || s === '0' || s === 'PROPOSE') return 'off';
+  const norm = normalizeIdeaSize(s);
+  if (norm === 'XS' || norm === 'S' || norm === 'M') return norm;
+  return AUTO_BUILD_SIZE_LEVELS.includes(fallback) ? fallback : 'S';
+}
+
+export function normalizeAutoMergeMaxSize(raw, fallback = DEFAULT_AUTOSHIP_CONFIG.autoMergeMaxSize) {
+  const s = String(raw ?? '')
+    .trim()
+    .toUpperCase();
+  if (!s) return AUTO_MERGE_SIZE_LEVELS.includes(fallback) ? fallback : 'off';
+  if (s === 'OFF' || s === 'NONE' || s === '0') return 'off';
+  const norm = normalizeIdeaSize(s);
+  if (norm === 'XS' || norm === 'S') return norm;
+  return AUTO_MERGE_SIZE_LEVELS.includes(fallback) ? fallback : 'off';
+}
+
+export function normalizeAutoshipConfig(raw = {}, defaults = DEFAULT_AUTOSHIP_CONFIG) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const base = defaults && typeof defaults === 'object' ? defaults : DEFAULT_AUTOSHIP_CONFIG;
+  const fallbackBuild = normalizeAutoBuildMaxSize(base.autoBuildMaxSize, 'S');
+  const fallbackMerge = normalizeAutoMergeMaxSize(base.autoMergeMaxSize, 'off');
+  const autoBuildMaxSize = normalizeAutoBuildMaxSize(src.autoBuildMaxSize, fallbackBuild);
+  let autoMergeMaxSize = normalizeAutoMergeMaxSize(src.autoMergeMaxSize, fallbackMerge);
+  if (autoBuildMaxSize === 'off') {
+    autoMergeMaxSize = 'off';
+  } else if (
+    autoMergeMaxSize !== 'off' &&
+    (IDEA_SIZE_RANK[autoMergeMaxSize] || 0) > (IDEA_SIZE_RANK[autoBuildMaxSize] || 0)
+  ) {
+    autoMergeMaxSize = autoBuildMaxSize === 'XS' ? 'XS' : 'S';
+  }
+  const minConfRaw = Number(src.autoMergeMinConfidence ?? base.autoMergeMinConfidence ?? 0.85);
+  const autoMergeMinConfidence = Number.isFinite(minConfRaw)
+    ? Math.max(0.5, Math.min(0.99, Math.round(minConfRaw * 100) / 100))
+    : 0.85;
+  const maxTaxRaw = Number(src.autoMergeMaxReviewTax ?? base.autoMergeMaxReviewTax ?? 0.85);
+  const autoMergeMaxReviewTax = Number.isFinite(maxTaxRaw)
+    ? Math.max(0, Math.min(3, Math.round(maxTaxRaw * 100) / 100))
+    : 0.85;
+  const maxDiffRaw = Number(src.autoMergeMaxDiffLines ?? base.autoMergeMaxDiffLines ?? 100);
+  const autoMergeMaxDiffLines = Number.isFinite(maxDiffRaw)
+    ? Math.max(10, Math.min(1000, Math.round(maxDiffRaw)))
+    : 100;
+  const requireCleanPrimaryTree =
+    src.requireCleanPrimaryTree !== undefined
+      ? Boolean(src.requireCleanPrimaryTree)
+      : base.requireCleanPrimaryTree !== false;
+  const requireTestsPassed =
+    src.requireTestsPassed !== undefined
+      ? Boolean(src.requireTestsPassed)
+      : base.requireTestsPassed !== false;
+  return {
+    autoBuildMaxSize,
+    autoMergeMaxSize,
+    autoMergeMinConfidence,
+    autoMergeMaxReviewTax,
+    autoMergeMaxDiffLines,
+    requireCleanPrimaryTree,
+    requireTestsPassed,
+  };
+}
+
+export function sizeExceedsCeiling(size, ceiling, { unknownAllowed = false } = {}) {
+  if (ceiling === 'off') return true;
+  const ceilingRank = IDEA_SIZE_RANK[ceiling] || 0;
+  if (!ceilingRank) return true;
+  const norm = normalizeIdeaSize(size);
+  const sizeRank = IDEA_SIZE_RANK[norm] || 0;
+  if (!sizeRank) return !unknownAllowed;
+  return sizeRank > ceilingRank;
 }
 
 export function getIdeaSizeMeta(size) {
@@ -87,14 +184,15 @@ export function inferIdeaSize(item = {}) {
   if (explicit) return explicit;
   const angle = String(item?.angle || '').trim();
   if (angle === 'bold_feature' || angle === 'adversarial_challenge') return 'L';
+  const filesCount = Array.isArray(item?.files) ? item.files.length : 0;
   const tax = Number(item?.decision?.reviewTax);
   if (Number.isFinite(tax)) {
     if (tax >= 2.4) return 'XL';
     if (tax >= 1.75) return 'L';
     if (tax >= 1.15) return 'M';
+    if (tax <= 0.5 && filesCount <= 1) return 'XS';
     return 'S';
   }
-  const filesCount = Array.isArray(item?.files) ? item.files.length : 0;
   if (filesCount >= 5) return 'L';
   if (filesCount >= 3 || angle === 'cross_session_pattern' || angle === 'creative_leverage') return 'M';
   return 'S';
@@ -109,7 +207,7 @@ export const REVIEW_TAX_RUBRIC = [
 
 export const EXECUTION_LANE_CRITERIA = {
   auto_build:
-    'Small (S), self-contained next step (under 250 lines) with clear intent and an automated test or verification gate.',
+    'Tiny (XS) or small (S), self-contained next step (under 250 lines) with clear intent and an automated test or verification gate.',
   propose_only:
     'Valuable M/L/XL net-new feature, orthogonal product bet, adversarial blind-spot challenge, or multi-file design tradeoff worth surfacing for human review before writing code.',
   skip:
@@ -1132,7 +1230,7 @@ function buildFeedbackBlock(historySummary = {}) {
     historySummary.sizePreferences && typeof historySummary.sizePreferences === 'object'
       ? Object.entries(historySummary.sizePreferences)
           .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
-          .slice(0, 4)
+          .slice(0, 5)
       : [];
   const prefs = historySummary.preferences || {};
   const tasteRules = Array.isArray(historySummary.tasteRules)
@@ -1696,16 +1794,32 @@ export function evaluateBranchPrediction(decision, context = {}) {
     };
   }
 
-  const ideaSize = normalizeIdeaSize(context.ideaSize);
+  const ideaSize = normalizeIdeaSize(context.ideaSize) || inferIdeaSize({ decision });
+  const autoshipCfg = normalizeAutoshipConfig(context.autoshipConfig || {});
+  const autoBuildMaxSize =
+    mode === 'auto-budget' ? autoshipCfg.autoBuildMaxSize : 'off';
   const isLargeIdea = ideaSize === 'L' || ideaSize === 'XL';
+  const exceedsAutoBuildSize =
+    isLargeIdea || sizeExceedsCeiling(ideaSize, autoshipCfg.autoBuildMaxSize, { unknownAllowed: true });
   const autoEligible =
-    !isLargeIdea &&
+    !exceedsAutoBuildSize &&
     decision.lane === 'auto_build' &&
     effectivePAdopt >= minAuto &&
     decision.reviewTax <= maxAutoTax &&
     expectedValue > 0.25;
 
   if (mode === 'auto-budget') {
+    if (autoshipCfg.autoBuildMaxSize === 'off') {
+      return {
+        action: 'propose',
+        effectivePAdopt,
+        expectedValue,
+        throttled: false,
+        prior,
+        autoBuildMaxSize: 'off',
+        reason: 'Held: auto-build size ceiling is Off.',
+      };
+    }
     if (context.userRating === 'down') {
       return {
         action: 'propose',
@@ -1713,6 +1827,7 @@ export function evaluateBranchPrediction(decision, context = {}) {
         expectedValue,
         throttled: false,
         prior,
+        autoBuildMaxSize,
         reason: 'Held: downvoted by developer; auto-build skipped.',
       };
     }
@@ -1723,6 +1838,7 @@ export function evaluateBranchPrediction(decision, context = {}) {
         expectedValue,
         throttled: true,
         prior,
+        autoBuildMaxSize,
         reason: `Auto-build throttled: hit rate ${Math.round((prior.observedHitRate || 0) * 100)}% < ${Math.round(minHitRate * 100)}% floor.`,
       };
     }
@@ -1740,6 +1856,7 @@ export function evaluateBranchPrediction(decision, context = {}) {
         expectedValue,
         throttled: false,
         prior,
+        autoBuildMaxSize,
         reason:
           context.activeThreadHold.reason ||
           'Held: related conversation thread is currently active or settling.',
@@ -1754,7 +1871,8 @@ export function evaluateBranchPrediction(decision, context = {}) {
         expectedValue,
         throttled: false,
         prior,
-        reason: `Calibrated P(adopt)=${effectivePAdopt}, lane=auto_build, review_tax=${decision.reviewTax.toFixed(2)}, EV=+${expectedValue}.`,
+        autoBuildMaxSize,
+        reason: `Calibrated P(adopt)=${effectivePAdopt}, size=${ideaSize} (<= ${autoBuildMaxSize}), lane=auto_build, review_tax=${decision.reviewTax.toFixed(2)}, EV=+${expectedValue}.`,
       };
     }
     if (autoEligible && tokensRemaining <= 0) {
@@ -1766,6 +1884,7 @@ export function evaluateBranchPrediction(decision, context = {}) {
         expectedValue,
         throttled: false,
         prior,
+        autoBuildMaxSize,
         reason:
           tokenLimitOverflow === 'queue_next_day'
             ? 'Qualified for auto-build, but daily token limit is reached; queued for next day.'
@@ -1780,11 +1899,145 @@ export function evaluateBranchPrediction(decision, context = {}) {
     expectedValue,
     throttled,
     prior,
+    autoBuildMaxSize,
     reason: isLargeIdea
       ? `Size ${ideaSize} idea held for human review before building (P=${effectivePAdopt}, tax=${decision.reviewTax.toFixed(2)}).`
-      : mode === 'propose' && autoEligible
-        ? `Ready for auto-build (P=${effectivePAdopt}), held in propose-only mode.`
-        : `Queued for human input (lane=${decision.lane}, P=${effectivePAdopt}, tax=${decision.reviewTax.toFixed(2)}).`,
+      : exceedsAutoBuildSize
+        ? `Size ${ideaSize} exceeds auto-build ceiling (${autoshipCfg.autoBuildMaxSize}); held for human review (P=${effectivePAdopt}, tax=${decision.reviewTax.toFixed(2)}).`
+        : mode === 'propose' && autoEligible
+          ? `Ready for auto-build (size=${ideaSize}, P=${effectivePAdopt}), held in propose-only mode.`
+          : `Queued for human input (lane=${decision.lane}, P=${effectivePAdopt}, tax=${decision.reviewTax.toFixed(2)}).`,
+  };
+}
+
+/**
+ * Stage-2 autoship policy gate: determines whether a verified `ready_branch`
+ * qualifies for automatic merge into its base branch.
+ * Always fails closed when mode !== 'auto-budget', autoMergeMaxSize === 'off',
+ * or any safety invariant (size ceiling, confidence, review tax, diff lines,
+ * tests passed, AST risk, merge readiness, tournament variant, or rating) fails.
+ */
+export function evaluateAutoMergeEligibility(proposal = {}, verification = {}, context = {}) {
+  const mode = context.mode === 'auto-budget' ? 'auto-budget' : 'propose';
+  const autoship = normalizeAutoshipConfig(context.autoshipConfig || {});
+  const calCfg = context.calibrationConfig || {};
+
+  if (mode !== 'auto-budget') {
+    return { eligible: false, enabled: false, reason: 'Auto-merge paused in propose-only mode.' };
+  }
+  if (autoship.autoMergeMaxSize === 'off' || autoship.autoBuildMaxSize === 'off') {
+    return { eligible: false, enabled: false, reason: 'Auto-merge is Off.' };
+  }
+  if (proposal.tournament) {
+    return { eligible: false, enabled: true, reason: 'Held: tournament comparison variants require human selection.' };
+  }
+  if (proposal.rating === 'down') {
+    return { eligible: false, enabled: true, reason: 'Held: proposal was downvoted by developer.' };
+  }
+
+  const prior = computeEmpiricalPrior(context.stats || {}, calCfg);
+  const minResolved = Number(calCfg.minResolvedForThrottle ?? 5);
+  const minHitRate = Number(calCfg.minHitRateForAuto ?? 0.35);
+  const throttled =
+    prior.resolved >= minResolved &&
+    prior.observedHitRate !== null &&
+    prior.observedHitRate < minHitRate;
+  if (throttled) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: hit rate ${Math.round((prior.observedHitRate || 0) * 100)}% < ${Math.round(minHitRate * 100)}% floor.`,
+    };
+  }
+
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  if (sizeExceedsCeiling(ideaSize, autoship.autoMergeMaxSize, { unknownAllowed: false })) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: size ${ideaSize || 'unknown'} exceeds auto-merge ceiling (${autoship.autoMergeMaxSize}).`,
+    };
+  }
+
+  const decision = proposal.decision || null;
+  if (!decision) {
+    return { eligible: false, enabled: true, reason: 'Held: unscored proposal cannot auto-merge.' };
+  }
+  if (decision.lane !== 'auto_build') {
+    return { eligible: false, enabled: true, reason: `Held: Decisions lane is ${decision.lane} (requires auto_build).` };
+  }
+
+  const evidenceMass = Number(prior.effectiveEvidence ?? prior.resolved ?? 0);
+  const priorWeight = Math.min(0.35, evidenceMass / (evidenceMass + 12));
+  const computedPAdopt = round3((1 - priorWeight) * Number(decision.pAdopt ?? 0) + priorWeight * prior.posteriorMean);
+  const effectivePAdopt = Number.isFinite(Number(proposal.gate?.effectivePAdopt))
+    ? Number(proposal.gate.effectivePAdopt)
+    : computedPAdopt;
+  if (effectivePAdopt < autoship.autoMergeMinConfidence) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: P(adopt) ${Math.round(effectivePAdopt * 100)}% < ${Math.round(autoship.autoMergeMinConfidence * 100)}% auto-merge floor.`,
+    };
+  }
+
+  const reviewTax = Number(decision.reviewTax);
+  if (!Number.isFinite(reviewTax) || reviewTax > autoship.autoMergeMaxReviewTax) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: review tax ${Number.isFinite(reviewTax) ? reviewTax.toFixed(2) : '?'} > ${autoship.autoMergeMaxReviewTax.toFixed(2)} auto-merge ceiling.`,
+    };
+  }
+
+  const diffLines = Number(verification?.diffLines ?? 0);
+  if (!Number.isFinite(diffLines) || diffLines <= 0) {
+    return { eligible: false, enabled: true, reason: 'Held: no committed diff lines to auto-merge.' };
+  }
+  if (diffLines > autoship.autoMergeMaxDiffLines) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: diff ${diffLines} lines > ${autoship.autoMergeMaxDiffLines}-line auto-merge cap.`,
+    };
+  }
+
+  if (autoship.requireTestsPassed) {
+    const testsRan = Number(verification?.testsRan ?? 0);
+    if (testsRan <= 0 || verification?.testExitCode !== 0) {
+      return {
+        eligible: false,
+        enabled: true,
+        reason: 'Held: auto-merge requires at least one passing automated test command.',
+      };
+    }
+  }
+
+  const riskLevel = String(verification?.structuralRisk?.level || '').toLowerCase();
+  if (riskLevel === 'high' || riskLevel === 'critical' || verification?.structuralRisk?.blocked === true) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: structural AST risk (${riskLevel || 'elevated'}) requires human review.`,
+    };
+  }
+
+  if (!verification?.mergeReadiness?.clean || verification?.mergeReadiness?.mergeable !== true) {
+    return {
+      eligible: false,
+      enabled: true,
+      reason: `Held: branch not clean to merge (${verification?.mergeReadiness?.reason || 'unverified'}).`,
+    };
+  }
+
+  return {
+    eligible: true,
+    enabled: true,
+    ideaSize,
+    effectivePAdopt,
+    reviewTax,
+    diffLines,
+    reason: `Qualified for auto-merge (size=${ideaSize} <= ${autoship.autoMergeMaxSize}, P=${Math.round(effectivePAdopt * 100)}%, tax=${reviewTax.toFixed(2)}, ${diffLines}L).`,
   };
 }
 

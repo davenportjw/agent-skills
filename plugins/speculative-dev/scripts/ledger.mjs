@@ -13,12 +13,19 @@ import { fileURLToPath } from 'node:url';
 import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import {
+  AUTO_BUILD_SIZE_LEVELS,
+  AUTO_MERGE_SIZE_LEVELS,
+  DEFAULT_AUTOSHIP_CONFIG,
   DEFAULT_DECISIONS_MODEL,
   IDEA_SIZE_CATALOG,
+  IDEA_SIZE_RANK,
   VALID_IDEA_SIZES,
   computeEmpiricalPrior,
   inferIdeaSize,
   isAdcReauthError,
+  normalizeAutoBuildMaxSize,
+  normalizeAutoMergeMaxSize,
+  normalizeAutoshipConfig,
   normalizeIdeaSize,
   resolveDecisionsAuth,
 } from './decisions-client.mjs';
@@ -34,7 +41,19 @@ import {
   sanitizeSessionLabel,
 } from './harvester.mjs';
 
-export { IDEA_SIZE_CATALOG, VALID_IDEA_SIZES, inferIdeaSize, normalizeIdeaSize };
+export {
+  AUTO_BUILD_SIZE_LEVELS,
+  AUTO_MERGE_SIZE_LEVELS,
+  DEFAULT_AUTOSHIP_CONFIG,
+  IDEA_SIZE_CATALOG,
+  IDEA_SIZE_RANK,
+  VALID_IDEA_SIZES,
+  inferIdeaSize,
+  normalizeAutoBuildMaxSize,
+  normalizeAutoMergeMaxSize,
+  normalizeAutoshipConfig,
+  normalizeIdeaSize,
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -780,6 +799,10 @@ export function loadConfig(options = {}) {
     mode: user.mode === 'auto-budget' ? 'auto-budget' : defaults.mode || 'propose',
     port: Number(process.env.SPECULATIVE_DEV_PORT || user.port || defaults.port || 4778),
     decisions: { ...(defaults.decisions || {}), ...(user.decisions || {}) },
+    autoship: normalizeAutoshipConfig(
+      { ...(defaults.autoship || {}), ...(user.autoship || {}) },
+      defaults.autoship || DEFAULT_AUTOSHIP_CONFIG,
+    ),
     ideator: { ...(defaults.ideator || {}), ...(user.ideator || {}) },
     budget: { ...(defaults.budget || {}), ...(user.budget || {}) },
     calibration: { ...(defaults.calibration || {}), ...(user.calibration || {}) },
@@ -798,6 +821,7 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     ...current,
     ...patch,
     decisions: { ...(current.decisions || {}), ...(patch.decisions || {}) },
+    autoship: { ...(current.autoship || {}), ...(patch.autoship || {}) },
     ideator: { ...(current.ideator || {}), ...(patch.ideator || {}) },
     budget: { ...(current.budget || {}), ...(patch.budget || {}) },
     calibration: { ...(current.calibration || {}), ...(patch.calibration || {}) },
@@ -984,6 +1008,7 @@ export function emptyState(now = new Date()) {
     },
     stats: {
       adopted: 0,
+      autoMerged: 0,
       steered: 0,
       discarded: 0,
       flushedRed: 0,
@@ -3957,6 +3982,9 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
   const dailyUsage = { ...state.dailyUsage };
   if (outcome === 'adopted') {
     stats.adopted += 1;
+    if (detail.autoMerged) {
+      stats.autoMerged = Number(stats.autoMerged || 0) + 1;
+    }
     dailyUsage.tokensAdopted += tokenEstimate;
   } else if (outcome === 'steered') {
     stats.steered += 1;
@@ -4350,11 +4378,27 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     const ts = Date.parse(s.lastActivityAt || s.observedAt || '');
     return Number.isFinite(ts) && nowMsForView - ts <= activeThreadStaleMs && nowMsForView - ts >= -60_000;
   }).length;
+  const autoship = normalizeAutoshipConfig(config.autoship || {});
+  const effectiveAutoBuildMaxSize =
+    state.mode === 'auto-budget' ? autoship.autoBuildMaxSize : 'off';
+  const effectiveAutoMergeMaxSize =
+    state.mode === 'auto-budget' && autoship.autoBuildMaxSize !== 'off'
+      ? autoship.autoMergeMaxSize
+      : 'off';
   const policy = {
     minProposeConfidence: Number(config.decisions?.minProposeConfidence ?? 0.45),
     minAutoConfidence: Number(config.decisions?.minAutoConfidence ?? 0.78),
     maxAutoReviewTax: Number(config.decisions?.maxAutoReviewTax ?? 1.25),
     minHitRateForAuto: Number(config.calibration?.minHitRateForAuto ?? 0.35),
+    autoBuildMaxSize: autoship.autoBuildMaxSize,
+    autoMergeMaxSize: autoship.autoMergeMaxSize,
+    effectiveAutoBuildMaxSize,
+    effectiveAutoMergeMaxSize,
+    autoMergeMinConfidence: autoship.autoMergeMinConfidence,
+    autoMergeMaxReviewTax: autoship.autoMergeMaxReviewTax,
+    autoMergeMaxDiffLines: autoship.autoMergeMaxDiffLines,
+    requireCleanPrimaryTree: autoship.requireCleanPrimaryTree,
+    requireTestsPassed: autoship.requireTestsPassed,
     maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
     maxDiffLines: Number(config.budget?.maxDiffLines ?? 250),
     maxConcurrentBuilds: budget.maxConcurrentBuilds,
@@ -4547,6 +4591,13 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     ...(auth.warnings?.length ? { decisionsAuthWarnings: auth.warnings } : {}),
     budget,
     policy,
+    autoship: {
+      ...autoship,
+      effectiveAutoBuildMaxSize,
+      effectiveAutoMergeMaxSize,
+      autoBuildLevels: AUTO_BUILD_SIZE_LEVELS,
+      autoMergeLevels: AUTO_MERGE_SIZE_LEVELS,
+    },
     preferences,
     preferenceCatalog: {
       impactFocus: IMPACT_FOCUS_OPTIONS,

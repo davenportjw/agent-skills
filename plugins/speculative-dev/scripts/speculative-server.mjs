@@ -86,6 +86,7 @@ import {
   unqueueSpeculativeBuild,
   unregisterBacklogRepo,
   updateBacklogItem,
+  updateSpeculativeAutoship,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
 } from './runner.mjs';
@@ -1603,7 +1604,25 @@ export function createSpeculativeServer(options = {}) {
         }
         const result = setSpeculativeMode(body.mode, runnerOpts);
         const view = broadcast(result.view);
-        sendJson(res, 200, { ok: true, mode: result.mode, view });
+        sendJson(res, 200, { ok: true, mode: result.mode, autoship: result.autoship, view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/autoship') {
+        const body = await readJsonBody(req);
+        try {
+          const result = updateSpeculativeAutoship(body, runnerOpts);
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            mode: result.mode,
+            autoship: result.autoship,
+            decisions: result.decisions,
+            view,
+          });
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err?.message || 'Invalid autoship payload' });
+        }
         return;
       }
 
@@ -2371,7 +2390,11 @@ export function createSpeculativeServer(options = {}) {
           }
           let drainedCount = 0;
           let latestView = result.view;
-          if (result.outcome === 'ready_branch' || result.outcome === 'flushed_red') {
+          if (
+            result.outcome === 'ready_branch' ||
+            result.outcome === 'flushed_red' ||
+            result.outcome === 'auto_merged'
+          ) {
             const drain = await drainBuildQueue({
               ...runnerOpts,
               dispatchConversation: options.dispatchConversation,
@@ -2383,6 +2406,14 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 200, {
             ok: result.ok,
             outcome: result.outcome,
+            ...(result.autoMerged
+              ? {
+                  autoMerged: true,
+                  mergeCommit: result.mergeCommit || '',
+                  targetBranch: result.targetBranch || '',
+                }
+              : {}),
+            ...(result.autoMergeReason ? { autoMergeReason: result.autoMergeReason } : {}),
             verification: result.verification,
             mergeReadiness:
               result.verification?.mergeReadiness || result.proposal?.build?.mergeReadiness || null,

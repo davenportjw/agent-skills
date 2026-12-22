@@ -24,11 +24,14 @@ import {
   verifyTargetedTestCommandForRepo,
 } from './ast-graph-bridge.mjs';
 import {
+  IDEA_SIZE_RANK,
+  evaluateAutoMergeEligibility,
   evaluateBranchPrediction,
   formatUnconfiguredDecisionsError,
   getIdeaSizeMeta,
   inferIdeaSize,
   isAdcReauthError,
+  normalizeAutoshipConfig,
   normalizeIdeaSize,
   resolveDecisionsAuth,
   resolveVertexAdcToken,
@@ -2166,6 +2169,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     maxDiffLines,
     testExitCode,
     testOutput,
+    testsRan: testCommands.length,
     flushed: false,
     mergeReadiness,
     ...(structuralRisk ? { structuralRisk } : {}),
@@ -2589,7 +2593,12 @@ export function setSpeculativeMode(mode, options = {}) {
     throw new Error(`Invalid mode "${mode}". Expected "propose" or "auto-budget".`);
   }
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
-  saveUserConfig({ mode }, userConfigPath);
+  const prevConfig = loadConfig({ userConfigPath, defaultsPath });
+  const patch = { mode };
+  if (mode === 'auto-budget' && prevConfig.autoship?.autoBuildMaxSize === 'off') {
+    patch.autoship = { autoBuildMaxSize: 'S' };
+  }
+  saveUserConfig(patch, userConfigPath);
   const config = loadConfig({ userConfigPath, defaultsPath });
   const state = readState(statePath, options.now || new Date());
   state.mode = mode;
@@ -2597,9 +2606,201 @@ export function setSpeculativeMode(mode, options = {}) {
   return {
     ok: true,
     mode,
+    autoship: config.autoship,
     state: saved,
     config,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
+  };
+}
+
+/**
+ * Updates two-stage autoship settings (Auto-build max size Off/XS/S/M,
+ * opt-in Auto-merge max size Off/XS/S, and confidence/review-tax/diff gates),
+ * keeps operating mode synchronized, and re-evaluates active proposal gates.
+ */
+export function updateSpeculativeAutoship(patch = {}, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const prevConfig = loadConfig({ userConfigPath, defaultsPath });
+  const prevState = readState(statePath, now);
+  const prevAutoship = normalizeAutoshipConfig(prevConfig.autoship || {});
+  const parseStrictNumeric = (raw) => {
+    if (typeof raw === 'number') return raw;
+    if (typeof raw === 'string' && raw.trim() !== '') return Number(raw);
+    return NaN;
+  };
+  const parseSizeInput = (raw, allowed, label) => {
+    const cleaned = String(raw ?? '')
+      .trim()
+      .toUpperCase();
+    const mapped =
+      cleaned === 'OFF' || cleaned === 'NONE' || cleaned === '0' || cleaned === 'PROPOSE'
+        ? 'off'
+        : cleaned === 'TINY' || cleaned === 'EXTRA_SMALL' || cleaned === 'EXTRA-SMALL' || cleaned === 'XSMALL'
+          ? 'XS'
+          : cleaned === 'SMALL'
+            ? 'S'
+            : cleaned === 'MEDIUM' || cleaned === 'MED'
+              ? 'M'
+              : cleaned;
+    if (!allowed.includes(mapped)) {
+      throw new Error(`Invalid ${label} "${raw}" (expected ${allowed.join(', ')})`);
+    }
+    return mapped;
+  };
+
+  const hasAutoBuild = patch.autoBuildMaxSize !== undefined && patch.autoBuildMaxSize !== null && patch.autoBuildMaxSize !== '';
+  const hasAutoMerge = patch.autoMergeMaxSize !== undefined && patch.autoMergeMaxSize !== null && patch.autoMergeMaxSize !== '';
+  const requestedBuild = hasAutoBuild
+    ? parseSizeInput(patch.autoBuildMaxSize, ['off', 'XS', 'S', 'M'], 'autoBuildMaxSize')
+    : null;
+  const requestedMerge = hasAutoMerge
+    ? parseSizeInput(patch.autoMergeMaxSize, ['off', 'XS', 'S'], 'autoMergeMaxSize')
+    : null;
+
+  let nextMode = prevState.mode === 'auto-budget' || prevConfig.mode === 'auto-budget' ? 'auto-budget' : 'propose';
+  let nextAutoBuild = prevAutoship.autoBuildMaxSize;
+  let nextAutoMerge = prevAutoship.autoMergeMaxSize;
+
+  if (requestedBuild !== null) {
+    nextAutoBuild = requestedBuild;
+    if (requestedBuild === 'off') {
+      nextMode = 'propose';
+      nextAutoMerge = 'off';
+    } else {
+      nextMode = 'auto-budget';
+      if (
+        nextAutoMerge !== 'off' &&
+        (IDEA_SIZE_RANK[nextAutoMerge] || 0) > (IDEA_SIZE_RANK[nextAutoBuild] || 0)
+      ) {
+        nextAutoMerge = nextAutoBuild === 'XS' ? 'XS' : 'S';
+      }
+    }
+  }
+
+  if (requestedMerge !== null) {
+    nextAutoMerge = requestedMerge;
+    if (requestedMerge !== 'off') {
+      nextMode = 'auto-budget';
+      if (
+        nextAutoBuild === 'off' ||
+        (IDEA_SIZE_RANK[nextAutoBuild] || 0) < (IDEA_SIZE_RANK[requestedMerge] || 0)
+      ) {
+        nextAutoBuild = requestedMerge;
+      }
+    }
+  }
+
+  const autoshipPatch = {
+    autoBuildMaxSize: nextAutoBuild,
+    autoMergeMaxSize: nextAutoMerge,
+  };
+  const decisionsPatch = {};
+
+  if (patch.minAutoConfidence !== undefined) {
+    const v = parseStrictNumeric(patch.minAutoConfidence);
+    if (!Number.isFinite(v) || v < 0.45 || v > 0.99) {
+      throw new Error(`Invalid minAutoConfidence: ${patch.minAutoConfidence} (expected 0.45..0.99)`);
+    }
+    decisionsPatch.minAutoConfidence = Math.round(v * 100) / 100;
+  }
+  if (patch.maxAutoReviewTax !== undefined) {
+    const v = parseStrictNumeric(patch.maxAutoReviewTax);
+    if (!Number.isFinite(v) || v < 0 || v > 3) {
+      throw new Error(`Invalid maxAutoReviewTax: ${patch.maxAutoReviewTax} (expected 0..3)`);
+    }
+    decisionsPatch.maxAutoReviewTax = Math.round(v * 100) / 100;
+  }
+  if (patch.autoMergeMinConfidence !== undefined) {
+    const v = parseStrictNumeric(patch.autoMergeMinConfidence);
+    if (!Number.isFinite(v) || v < 0.5 || v > 0.99) {
+      throw new Error(
+        `Invalid autoMergeMinConfidence: ${patch.autoMergeMinConfidence} (expected 0.5..0.99)`,
+      );
+    }
+    autoshipPatch.autoMergeMinConfidence = Math.round(v * 100) / 100;
+  }
+  if (patch.autoMergeMaxReviewTax !== undefined) {
+    const v = parseStrictNumeric(patch.autoMergeMaxReviewTax);
+    if (!Number.isFinite(v) || v < 0 || v > 3) {
+      throw new Error(
+        `Invalid autoMergeMaxReviewTax: ${patch.autoMergeMaxReviewTax} (expected 0..3)`,
+      );
+    }
+    autoshipPatch.autoMergeMaxReviewTax = Math.round(v * 100) / 100;
+  }
+  if (patch.autoMergeMaxDiffLines !== undefined) {
+    const v = parseStrictNumeric(patch.autoMergeMaxDiffLines);
+    if (!Number.isFinite(v) || v < 10 || v > 1000) {
+      throw new Error(
+        `Invalid autoMergeMaxDiffLines: ${patch.autoMergeMaxDiffLines} (expected 10..1000)`,
+      );
+    }
+    autoshipPatch.autoMergeMaxDiffLines = Math.round(v);
+  }
+  if (patch.requireCleanPrimaryTree !== undefined) {
+    if (typeof patch.requireCleanPrimaryTree !== 'boolean') {
+      throw new Error(
+        `Invalid requireCleanPrimaryTree: ${patch.requireCleanPrimaryTree} (expected boolean)`,
+      );
+    }
+    autoshipPatch.requireCleanPrimaryTree = patch.requireCleanPrimaryTree;
+  }
+  if (patch.requireTestsPassed !== undefined) {
+    if (typeof patch.requireTestsPassed !== 'boolean') {
+      throw new Error(
+        `Invalid requireTestsPassed: ${patch.requireTestsPassed} (expected boolean)`,
+      );
+    }
+    autoshipPatch.requireTestsPassed = patch.requireTestsPassed;
+  }
+
+  saveUserConfig(
+    {
+      mode: nextMode,
+      autoship: autoshipPatch,
+      ...(Object.keys(decisionsPatch).length > 0 ? { decisions: decisionsPatch } : {}),
+    },
+    userConfigPath,
+  );
+  const config = loadConfig({ userConfigPath, defaultsPath });
+  const loadedState = readState(statePath, now);
+  const budgetSnap = getBudgetSnapshot(loadedState, config, { now });
+  const nextProposals = (Array.isArray(loadedState.proposals) ? loadedState.proposals : []).map((p) => {
+    if (!p || p.status !== 'proposed' || !p.decision) return p;
+    const prevHold = p.gate?.heldByActiveThread
+      ? {
+          blocked: true,
+          matched: true,
+          threadContinued: Boolean(p.gate.threadContinued),
+          matchType: p.gate.heldMatchType || 'session',
+          threadIds: Array.isArray(p.gate.heldThreadIds) ? p.gate.heldThreadIds : [],
+          reason: p.gate.reason,
+        }
+      : undefined;
+    const gate = evaluateBranchPrediction(p.decision, {
+      mode: nextMode,
+      decisionsConfig: config.decisions,
+      autoshipConfig: config.autoship,
+      calibrationConfig: config.calibration,
+      stats: loadedState.stats,
+      userRating: p.rating || null,
+      ideaSize: normalizeIdeaSize(p.ideaSize) || '',
+      budgetRemaining: { tokens: budgetSnap.tokensRemaining },
+      tokenLimitOverflow: budgetSnap.tokenLimitOverflow,
+      activeThreadHold: prevHold,
+    });
+    return { ...p, gate };
+  });
+  const saved = writeState({ ...loadedState, mode: nextMode, proposals: nextProposals }, statePath);
+  return {
+    ok: true,
+    mode: nextMode,
+    autoship: config.autoship,
+    decisions: config.decisions,
+    state: saved,
+    config,
+    view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
   };
 }
 
@@ -5396,7 +5597,12 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         activeVerifications?.delete(prop.id);
       }
 
-      if (verRes && (verRes.outcome === 'ready_branch' || verRes.outcome === 'flushed_red')) {
+      if (
+        verRes &&
+        (verRes.outcome === 'ready_branch' ||
+          verRes.outcome === 'flushed_red' ||
+          verRes.outcome === 'auto_merged')
+      ) {
         changed = true;
         verified.push({
           id: prop.id,
@@ -5538,7 +5744,11 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         activeVerifications?.delete(prop.id);
       }
 
-      if (verRes.outcome === 'ready_branch' || verRes.outcome === 'flushed_red') {
+      if (
+        verRes.outcome === 'ready_branch' ||
+        verRes.outcome === 'flushed_red' ||
+        verRes.outcome === 'auto_merged'
+      ) {
         changed = true;
         verified.push({
           id: prop.id,
@@ -5698,6 +5908,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
             ? evaluateBranchPrediction(liveProp.decision, {
                 mode: 'auto-budget',
                 decisionsConfig: latest.config.decisions,
+                autoshipConfig: latest.config.autoship,
                 calibrationConfig: latest.config.calibration,
                 stats: latest.state.stats,
                 userRating: liveProp.rating || null,
@@ -5887,6 +6098,224 @@ export async function pollActiveBuildsAndDrain(options = {}) {
   };
 }
 
+function tryAutoMergeVerifiedBranch(
+  state,
+  config,
+  statePath,
+  proposalId,
+  idx,
+  proposal,
+  build,
+  verification,
+  options,
+) {
+  const elig = evaluateAutoMergeEligibility(proposal, verification, {
+    mode: state.mode,
+    autoshipConfig: config.autoship,
+    calibrationConfig: config.calibration,
+    stats: state.stats,
+  });
+  if (!elig.enabled) {
+    return null;
+  }
+  if (!elig.eligible) {
+    return { merged: false, status: 'held', reason: elig.reason };
+  }
+
+  const ignoreRepos = config.preferences?.ignoreRepos || [];
+  if (isRepoIgnored(proposal, ignoreRepos)) {
+    return { merged: false, status: 'held', reason: 'Held: repository is in ignored repos list.' };
+  }
+
+  const repoRoot = build.repoRoot || proposal.repoPath || '';
+  const branch = String(build.branch || '').trim();
+  const targetBranch = String(
+    verification?.mergeReadiness?.baseBranch || build.baseBranch || '',
+  )
+    .trim()
+    .replace(/^refs\/heads\//, '');
+  if (!repoRoot || !fs.existsSync(repoRoot) || !branch || !targetBranch) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: 'Held: missing repository path or target branch metadata for auto-merge.',
+    };
+  }
+
+  const inProgress = detectInProgressGitOp(repoRoot);
+  if (inProgress) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: `Held: primary checkout has an in-progress git ${inProgress}.`,
+    };
+  }
+
+  const headRefRes = runGitSpawn(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const currentBranch = headRefRes.status === 0 ? String(headRefRes.stdout || '').trim() : '';
+  if (!currentBranch) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: 'Held: primary checkout is in detached HEAD state.',
+    };
+  }
+  if (currentBranch !== targetBranch) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: `Held: primary checkout is on "${currentBranch}", not "${targetBranch}".`,
+    };
+  }
+
+  const autoship = normalizeAutoshipConfig(config.autoship || {});
+  const primarySnap = snapshotWorktreeDirtyState(repoRoot);
+  if (!primarySnap.ok) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: 'Held: could not inspect primary checkout working tree state.',
+    };
+  }
+  if (autoship.requireCleanPrimaryTree && primarySnap.allEntries.length > 0) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: `Held: primary checkout has ${primarySnap.allEntries.length} uncommitted change${primarySnap.allEntries.length === 1 ? '' : 's'}.`,
+    };
+  }
+  if (primarySnap.allEntries.length > 0 && build.baseCommit && verification?.mergeReadiness?.headCommit) {
+    const primaryDirty = new Set(
+      primarySnap.allEntries.map((e) => normalizeRelRepoPath(e.path)).filter(Boolean),
+    );
+    const branchDiff = runGitSpawn(repoRoot, [
+      'diff',
+      '--name-only',
+      '-z',
+      `${build.baseCommit}..${verification.mergeReadiness.headCommit}`,
+    ]);
+    if (branchDiff.status === 0 && branchDiff.stdout) {
+      const overlapping = String(branchDiff.stdout)
+        .split('\0')
+        .map((p) => normalizeRelRepoPath(p))
+        .filter((p) => p && primaryDirty.has(p));
+      if (overlapping.length > 0) {
+        return {
+          merged: false,
+          status: 'held',
+          reason: `Held: primary checkout has uncommitted edits overlapping ${overlapping.slice(0, 3).join(', ')}.`,
+        };
+      }
+    }
+  }
+
+  // Re-verify dry-run mergeability against the live target branch right before merging.
+  const dryRun = checkDryRunMergeability(repoRoot, targetBranch, branch);
+  if (!dryRun.mergeable) {
+    return {
+      merged: false,
+      status: 'held',
+      reason: `Held: live merge check reported conflicts with ${targetBranch}.`,
+    };
+  }
+
+  const mergeArgs = ['-c', 'commit.gpgsign=false'];
+  if (!hasGitConfigValue(repoRoot, 'user.name')) {
+    mergeArgs.push('-c', 'user.name=Speculative Dev');
+  }
+  if (!hasGitConfigValue(repoRoot, 'user.email')) {
+    mergeArgs.push('-c', 'user.email=speculative-dev@local');
+  }
+  const cleanTitle = String(proposal.title || branch)
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  mergeArgs.push('merge', '--no-ff', '--no-edit', '-m', `speculative(auto-merge): ${cleanTitle}`, branch);
+  const mergeRes = runGitSpawn(repoRoot, mergeArgs, { timeout: 20000 });
+  if (mergeRes.status !== 0) {
+    runGitSpawn(repoRoot, ['merge', '--abort']);
+    const errSnippet = `${mergeRes.stderr || ''}\n${mergeRes.stdout || ''}`.trim().slice(0, 180);
+    return {
+      merged: false,
+      status: 'failed',
+      reason: `Auto-merge aborted${errSnippet ? `: ${errSnippet}` : '.'}`,
+    };
+  }
+
+  const headRes = runGitSpawn(repoRoot, ['rev-parse', 'HEAD']);
+  const mergeCommit = headRes.status === 0 ? String(headRes.stdout || '').trim() : '';
+
+  if (build.worktreePath && isSpeculativeWorktreePath(build.worktreePath)) {
+    try {
+      removeSpeculativeWorktree(repoRoot, build.worktreePath, branch);
+    } catch {
+      // best-effort worktree cleanup
+    }
+  }
+  if (branch && branchExists(repoRoot, branch)) {
+    runGitSpawn(repoRoot, ['branch', '-d', branch]);
+  }
+
+  const nowDate = options.now instanceof Date ? options.now : new Date();
+  const nowIso = nowDate.toISOString();
+  const lMs = Date.parse(build.launchedAt || '');
+  const latencyMs = Number.isFinite(lMs) ? Math.max(0, Date.parse(nowIso) - lMs) : null;
+  const enrichedBuild = {
+    ...build,
+    verifiedAt: nowIso,
+    diffLines: verification.diffLines,
+    testExitCode: verification.testExitCode,
+    ...(latencyMs !== null ? { latencyMs } : {}),
+    verifyReason: verification.reason,
+    autoVerifyDeferredReason: '',
+    autoMerged: true,
+    autoMergedAt: nowIso,
+    autoMergedInto: targetBranch,
+    autoMergedCommit: mergeCommit,
+    autoMergeStatus: 'merged',
+    autoMergeReason: elig.reason,
+    ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
+    ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
+  };
+
+  const preResolveProposals = [...state.proposals];
+  preResolveProposals[idx] = { ...proposal, build: enrichedBuild };
+  const resolved = resolveProposalOutcome(
+    { ...state, proposals: preResolveProposals },
+    proposalId,
+    'adopted',
+    {
+      reason: `Auto-merged into ${targetBranch} (${verification.diffLines}L, size ${elig.ideaSize}, P=${Math.round(elig.effectivePAdopt * 100)}%)`,
+      tokensUsed: options.tokensUsed,
+      autoMerged: true,
+      now: nowDate,
+    },
+  );
+  let nextState = resolved.state;
+  if (resolved.proposal?.backlogItemId && resolved.proposal?.repoPath) {
+    const upd = updateBacklogItemInState(nextState, resolved.proposal.repoPath, resolved.proposal.backlogItemId, {
+      status: 'done',
+    });
+    if (upd.code === 'OK') nextState = upd.state;
+  }
+  const saved = writeState(nextState, statePath);
+  const updated = saved.proposals.find((p) => p.id === proposalId) || resolved.proposal;
+  return {
+    merged: true,
+    result: {
+      ok: true,
+      outcome: 'auto_merged',
+      autoMerged: true,
+      mergeCommit,
+      targetBranch,
+      verification,
+      proposal: updated,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now: nowDate }),
+    },
+  };
+}
+
 function finalizeProposalVerification(state, config, statePath, proposalId, idx, proposal, build, verification, options) {
   if (verification.outcome === 'empty_diff') {
     return {
@@ -5925,6 +6354,23 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
   }
 
   if (verification.ok) {
+    let autoMergeAttempt = null;
+    if (options.allowAutoMerge !== false) {
+      autoMergeAttempt = tryAutoMergeVerifiedBranch(
+        state,
+        config,
+        statePath,
+        proposalId,
+        idx,
+        proposal,
+        build,
+        verification,
+        options,
+      );
+      if (autoMergeAttempt?.merged && autoMergeAttempt.result) {
+        return autoMergeAttempt.result;
+      }
+    }
     const nowIso = (options.now || new Date()).toISOString();
     const lMs = Date.parse(build.launchedAt || ''), latencyMs = Number.isFinite(lMs) ? Math.max(0, Date.parse(nowIso) - lMs) : null;
     const updated = {
@@ -5939,6 +6385,12 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         ...(latencyMs !== null ? { latencyMs } : {}),
         verifyReason: verification.reason,
         autoVerifyDeferredReason: '',
+        ...(autoMergeAttempt
+          ? {
+              autoMergeStatus: autoMergeAttempt.status,
+              autoMergeReason: autoMergeAttempt.reason,
+            }
+          : {}),
         ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
         ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
       },
@@ -5949,6 +6401,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
     return {
       ok: true,
       outcome: 'ready_branch',
+      autoMerged: false,
+      ...(autoMergeAttempt ? { autoMergeReason: autoMergeAttempt.reason } : {}),
       verification,
       proposal: updated,
       state: saved,
@@ -7496,6 +7950,7 @@ export async function runSpeculativeScan(options = {}) {
     const gate = evaluateBranchPrediction(decision, {
       mode,
       decisionsConfig: config.decisions,
+      autoshipConfig: config.autoship,
       calibrationConfig: config.calibration,
       stats: state.stats,
       userRating: existing?.rating || null,

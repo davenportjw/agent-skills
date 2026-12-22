@@ -684,6 +684,11 @@
       padding: 1px 6px;
     }
 
+    .pill.size-xs {
+      background: var(--ui-ok-bg);
+      color: var(--ui-ok);
+    }
+
     .pill.size-s {
       background: var(--ui-subtle);
       color: var(--ui-muted);
@@ -2886,6 +2891,235 @@
     .tournament-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
     .tournament-table th, .tournament-table td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--ui-divider); }
     .tournament-winner { background: var(--ui-ok-bg); font-weight: 600; }
+
+    .autoship-bar {
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      margin-bottom: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 16px;
+    }
+
+    .autoship-control {
+      flex: 1 1 165px;
+      min-width: 145px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .autoship-control-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-fg);
+    }
+
+    .autoship-control-head label {
+      cursor: pointer;
+    }
+
+    .autoship-val-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--ui-subtle);
+      color: var(--ui-muted);
+    }
+
+    .autoship-val-pill[data-active="build"] {
+      background: var(--ui-accent-soft, rgba(26, 115, 232, 0.12));
+      color: var(--ui-accent, #1a73e8);
+    }
+
+    .autoship-val-pill[data-active="merge"] {
+      background: var(--ui-ok-bg);
+      color: var(--ui-ok);
+    }
+
+    input[type="range"].autoship-slider {
+      --slider-track-size: 0.375rem;
+      --slider-thumb-size: 1.05rem;
+      --slider-track-radius: 999px;
+      --slider-thumb-radius: 50%;
+      --slider-track-color: color-mix(in srgb, var(--ui-fg) 22%, var(--ui-surface));
+      --slider-fill-color: var(--ui-accent, #1a73e8);
+      --slider-thumb-color: var(--slider-fill-color);
+      --slider-direction: to right;
+      --attr-min: 0;
+      --attr-max: 3;
+      --control-value: 0;
+      --slider-progress: calc(
+        progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%
+      );
+      appearance: none;
+      inline-size: 100%;
+      block-size: 1.75rem;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+
+    input[type="range"].autoship-slider:dir(rtl) {
+      --slider-direction: to left;
+    }
+
+    @supports not (opacity: progress(1, 0, 100)) {
+      input[type="range"].autoship-slider {
+        --slider-progress: calc(
+          (var(--control-value) - var(--attr-min)) /
+          (var(--attr-max) - var(--attr-min)) * 100%
+        );
+      }
+    }
+
+    input[type="range"].autoship-slider.is-merge {
+      --slider-fill-color: var(--ui-ok, #188038);
+      --attr-max: 2;
+    }
+
+    input[type="range"].autoship-slider:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    input[type="range"].autoship-slider:focus-visible {
+      outline: 2px solid var(--slider-fill-color);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    input[type="range"].autoship-slider::-webkit-slider-runnable-track {
+      block-size: var(--slider-track-size);
+      border: 0;
+      border-radius: var(--slider-track-radius);
+      background: linear-gradient(
+        var(--slider-direction),
+        var(--slider-fill-color) var(--slider-progress),
+        var(--slider-track-color) var(--slider-progress)
+      );
+    }
+
+    input[type="range"].autoship-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      inline-size: var(--slider-thumb-size);
+      block-size: var(--slider-thumb-size);
+      margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+      border: 2px solid var(--ui-surface);
+      border-radius: var(--slider-thumb-radius);
+      background: var(--slider-thumb-color);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+
+    input[type="range"].autoship-slider::-moz-range-track {
+      block-size: var(--slider-track-size);
+      border: 0;
+      border-radius: var(--slider-track-radius);
+      background: var(--slider-track-color);
+    }
+
+    input[type="range"].autoship-slider::-moz-range-progress {
+      block-size: var(--slider-track-size);
+      border-radius: var(--slider-track-radius);
+      background: var(--slider-fill-color);
+    }
+
+    input[type="range"].autoship-slider::-moz-range-thumb {
+      inline-size: var(--slider-thumb-size);
+      block-size: var(--slider-thumb-size);
+      border: 2px solid var(--ui-surface);
+      border-radius: var(--slider-thumb-radius);
+      background: var(--slider-thumb-color);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+
+    .autoship-ticks {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: -3px;
+      font-size: 10.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: var(--ui-muted);
+      user-select: none;
+    }
+
+    .autoship-tick {
+      cursor: pointer;
+      padding: 0 2px;
+      border-radius: 4px;
+      transition: color 0.12s ease;
+    }
+
+    .autoship-tick:hover {
+      color: var(--ui-fg);
+    }
+
+    .autoship-tick[data-current="true"] {
+      color: var(--ui-fg);
+      font-weight: 700;
+    }
+
+    .autoship-bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+
+    .autoship-sliders-row {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px 18px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--ui-border);
+      margin-bottom: 2px;
+    }
+
+    .autoship-check-row {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      font-size: 12px;
+      color: var(--ui-fg);
+      padding-top: 2px;
+    }
+
+    .autoship-check-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+
+    .autoship-check-row input[type="checkbox"] {
+      accent-color: var(--ui-accent, #1a73e8);
+      inline-size: 14px;
+      block-size: 14px;
+      margin: 0;
+    }
+
+    .autoship-policy-summary {
+      font-size: 12px;
+      color: var(--ui-muted);
+      margin: 0 0 10px;
+      line-height: 1.45;
+    }
   </style>
 </head>
 <body>
@@ -2926,6 +3160,37 @@
           <span id="budget-inline">0/2 running · 0 builds · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">AGY ~0/~400k</span> · <span id="decision-tokens-inline" class="tokens-inline">Decisions ~0/~200k (0/200 calls)</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
         </span>
       </div>
+
+      <section id="autoship-bar" class="autoship-bar" aria-label="Autoship settings">
+        <div class="autoship-control">
+          <div class="autoship-control-head">
+            <label for="inbox-autobuild-slider">Auto-build</label>
+            <span id="inbox-autobuild-val" class="autoship-val-pill">Off</span>
+          </div>
+          <input id="inbox-autobuild-slider" class="autoship-slider" type="range" min="0" max="3" step="1" value="0" aria-valuetext="Off (Propose only)">
+          <div class="autoship-ticks" aria-hidden="true">
+            <span class="autoship-tick" data-slider-target="inbox-autobuild-slider" data-step="0" data-current="true">Off</span>
+            <span class="autoship-tick" data-slider-target="inbox-autobuild-slider" data-step="1">XS</span>
+            <span class="autoship-tick" data-slider-target="inbox-autobuild-slider" data-step="2">S</span>
+            <span class="autoship-tick" data-slider-target="inbox-autobuild-slider" data-step="3">M</span>
+          </div>
+        </div>
+        <div class="autoship-control">
+          <div class="autoship-control-head">
+            <label for="inbox-automerge-slider">Auto-merge</label>
+            <span id="inbox-automerge-val" class="autoship-val-pill">Off</span>
+          </div>
+          <input id="inbox-automerge-slider" class="autoship-slider is-merge" type="range" min="0" max="2" step="1" value="0" aria-valuetext="Off (manual Adopt)">
+          <div class="autoship-ticks" aria-hidden="true">
+            <span class="autoship-tick" data-slider-target="inbox-automerge-slider" data-step="0" data-current="true">Off</span>
+            <span class="autoship-tick" data-slider-target="inbox-automerge-slider" data-step="1">XS</span>
+            <span class="autoship-tick" data-slider-target="inbox-automerge-slider" data-step="2">S</span>
+          </div>
+        </div>
+        <div class="autoship-bar-actions">
+          <button id="btn-open-autoship-gates" class="ghost-btn compact-btn" type="button" title="Configure confidence, review tax, and diff gates">Gates</button>
+        </div>
+      </section>
 
       <section id="setup-card" class="card setup-card" aria-labelledby="setup-card-title" hidden>
         <div class="card-head">
@@ -2972,19 +3237,20 @@
       </section>
 
       <details id="score-guide-panel" class="panel score-guide-panel" data-detail-key="score-guide">
-        <summary>Score, size &amp; rating guide · S/M/L/XL scope, P(adopt), Review tax (0–3), and feedback</summary>
+        <summary>Score, size &amp; rating guide · XS/S/M/L/XL scope, P(adopt), Review tax (0–3), and feedback</summary>
         <div class="detail-body">
           <div class="score-guide-grid">
             <div class="score-guide-block">
               <span class="score-guide-title">Idea size (rough scope)</span>
-              <span>Estimated scope so quick wins and big bets stay easy to tell apart:</span>
+              <span>Estimated scope so tiny wins and big bets stay easy to tell apart:</span>
               <ul class="score-guide-list">
-                <li><span class="score-scale-tag">S</span><span><strong>Quick win</strong> (&lt;150 lines): isolated fix, guard, or focused test</span></li>
+                <li><span class="score-scale-tag">XS</span><span><strong>Tiny win</strong> (&lt;50 lines · 1 file): one-line guard, edge-case fix, or focused test</span></li>
+                <li><span class="score-scale-tag">S</span><span><strong>Quick win</strong> (~50–150 lines): isolated fix, guard, or crisp upgrade</span></li>
                 <li><span class="score-scale-tag">M</span><span><strong>Focused slice</strong> (~150–400 lines): multi-file workflow or module upgrade</span></li>
                 <li><span class="score-scale-tag">L</span><span><strong>Feature / subsystem</strong> (~400–1k+ lines): new capability or architectural rethink</span></li>
                 <li><span class="score-scale-tag">XL</span><span><strong>Big bet / epic</strong> (multi-branch): orthogonal feature or paradigm shift</span></li>
               </ul>
-              <span class="score-guide-note"><strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built).</span>
+              <span class="score-guide-note"><strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built). Use the <strong>Auto-build</strong> and <strong>Auto-merge</strong> sliders to graduate trust starting with <strong>XS</strong> or <strong>S</strong>.</span>
             </div>
             <div class="score-guide-block">
               <span class="score-guide-title">P(adopt) &amp; lane</span>
@@ -3027,6 +3293,7 @@
           <div class="proposals-toolbar-actions">
             <div id="size-filter-bar" class="size-filter-bar" role="group" aria-label="Filter proposals by idea size">
               <button type="button" class="size-filter-btn" data-size-filter="ALL" aria-pressed="true">All</button>
+              <button type="button" class="size-filter-btn" data-size-filter="XS" aria-pressed="false" aria-label="Filter XS Tiny win">XS</button>
               <button type="button" class="size-filter-btn" data-size-filter="S" aria-pressed="false" aria-label="Filter S Quick win">S</button>
               <button type="button" class="size-filter-btn" data-size-filter="M" aria-pressed="false" aria-label="Filter M Focused slice">M</button>
               <button type="button" class="size-filter-btn" data-size-filter="L" aria-pressed="false" aria-label="Filter L Feature or subsystem">L</button>
@@ -3200,6 +3467,78 @@
         </div>
       </details>
 
+      <details id="autoship-panel" class="panel" data-detail-key="autoship-settings" open>
+        <summary id="autoship-panel-summary">Autoship &amp; gates</summary>
+        <div class="detail-body">
+          <p id="autoship-policy-summary" class="autoship-policy-summary">
+            Two-stage autonomy: Auto-build runs verified branches in isolated worktrees; opt-in Auto-merge lands clean green branches directly into the active target branch.
+          </p>
+          <form id="autoship-form" class="budget-form">
+            <div class="autoship-sliders-row">
+              <div class="autoship-control">
+                <div class="autoship-control-head">
+                  <label for="settings-autobuild-slider">Auto-build ceiling</label>
+                  <span id="settings-autobuild-val" class="autoship-val-pill">Off</span>
+                </div>
+                <input id="settings-autobuild-slider" name="autoBuildMaxSize" class="autoship-slider" type="range" min="0" max="3" step="1" value="0" aria-valuetext="Off (Propose only)">
+                <div class="autoship-ticks" aria-hidden="true">
+                  <span class="autoship-tick" data-slider-target="settings-autobuild-slider" data-step="0" data-current="true">Off</span>
+                  <span class="autoship-tick" data-slider-target="settings-autobuild-slider" data-step="1">XS</span>
+                  <span class="autoship-tick" data-slider-target="settings-autobuild-slider" data-step="2">S</span>
+                  <span class="autoship-tick" data-slider-target="settings-autobuild-slider" data-step="3">M</span>
+                </div>
+              </div>
+              <div class="autoship-control">
+                <div class="autoship-control-head">
+                  <label for="settings-automerge-slider">Auto-merge ceiling</label>
+                  <span id="settings-automerge-val" class="autoship-val-pill">Off</span>
+                </div>
+                <input id="settings-automerge-slider" name="autoMergeMaxSize" class="autoship-slider is-merge" type="range" min="0" max="2" step="1" value="0" aria-valuetext="Off (manual Adopt)">
+                <div class="autoship-ticks" aria-hidden="true">
+                  <span class="autoship-tick" data-slider-target="settings-automerge-slider" data-step="0" data-current="true">Off</span>
+                  <span class="autoship-tick" data-slider-target="settings-automerge-slider" data-step="1">XS</span>
+                  <span class="autoship-tick" data-slider-target="settings-automerge-slider" data-step="2">S</span>
+                </div>
+              </div>
+            </div>
+            <label class="field" for="gate-min-auto-conf">
+              Auto-build min P(adopt) %
+              <input id="gate-min-auto-conf" name="minAutoConfidencePct" type="number" min="45" max="99" step="1" required title="Minimum calibrated P(adopt) percentage required to auto-build">
+            </label>
+            <label class="field" for="gate-max-auto-tax">
+              Auto-build max review tax
+              <input id="gate-max-auto-tax" name="maxAutoReviewTax" type="number" min="0" max="3" step="0.05" required title="Maximum 0-3 review tax score eligible for auto-build">
+            </label>
+            <label class="field" for="gate-merge-conf">
+              Auto-merge min P(adopt) %
+              <input id="gate-merge-conf" name="autoMergeMinConfidencePct" type="number" min="50" max="99" step="1" required title="Minimum calibrated P(adopt) percentage required to auto-merge a green branch">
+            </label>
+            <label class="field" for="gate-merge-tax">
+              Auto-merge max review tax
+              <input id="gate-merge-tax" name="autoMergeMaxReviewTax" type="number" min="0" max="3" step="0.05" required title="Maximum 0-3 review tax score eligible for auto-merge">
+            </label>
+            <label class="field" for="gate-merge-diff">
+              Auto-merge max diff lines
+              <input id="gate-merge-diff" name="autoMergeMaxDiffLines" type="number" min="10" max="1000" step="5" required title="Maximum committed diff lines eligible for auto-merge">
+            </label>
+            <div class="autoship-check-row">
+              <label for="gate-merge-clean-tree">
+                <input id="gate-merge-clean-tree" name="requireCleanPrimaryTree" type="checkbox" checked>
+                Require clean primary checkout
+              </label>
+              <label for="gate-merge-tests">
+                <input id="gate-merge-tests" name="requireTestsPassed" type="checkbox" checked>
+                Require passing automated tests
+              </label>
+            </div>
+            <div class="budget-actions-row">
+              <button id="btn-save-autoship" type="submit">Save gates</button>
+              <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready branch for 1-click Adopt.</span>
+            </div>
+          </form>
+        </div>
+      </details>
+
       <details id="budget-panel" class="panel" data-detail-key="budget-settings" open>
         <summary>Budget &amp; calibration</summary>
         <div class="detail-body">
@@ -3331,7 +3670,7 @@
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">2. Fan-Out</span>
             <span class="hiw-flow-label">Idea Synthesis</span>
-            <span class="hiw-flow-sub">Bold, adversarial &amp; sized S–XL</span>
+            <span class="hiw-flow-sub">Bold, adversarial &amp; sized XS–XL</span>
           </div>
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">3. Judge &amp; Reduce</span>
@@ -3390,7 +3729,7 @@
             </div>
             <div class="hiw-subcard">
               <span class="hiw-subcard-title">Adversarial &amp; feature synthesis (5 lenses)</span>
-              <span>Spans up to <span id="hiw-max-sessions">8</span> recent chats and 5 active repos to pitch <strong>bold features</strong> (L/XL), <strong>adversarial challenges</strong> exposing blind spots, <strong>creative leverage</strong> upgrades, <strong>cross-session patterns</strong>, and selective <strong>branch momentum</strong> slices—each rated <strong>S / M / L / XL</strong>.</span>
+              <span>Spans up to <span id="hiw-max-sessions">8</span> recent chats and 5 active repos to pitch <strong>bold features</strong> (L/XL), <strong>adversarial challenges</strong> exposing blind spots, <strong>creative leverage</strong> upgrades, <strong>cross-session patterns</strong>, and selective <strong>branch momentum</strong> slices—each rated <strong>XS / S / M / L / XL</strong>.</span>
             </div>
           </div>
           <ul class="hiw-bullets">
@@ -3462,7 +3801,8 @@
               <p class="hiw-tier-desc">Ideas waiting for review in the active inbox (everything stops here in <strong>Propose only</strong> mode).</p>
               <ul class="hiw-tier-rules">
                 <li><strong>Propose floor:</strong> calibrated P(adopt) &ge; <span id="hiw-min-propose">45%</span> and lane not skip.</li>
-                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily AGY token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
+                <li><strong>Auto-build promotion (Auto-budget mode):</strong> size &le; <span id="hiw-autobuild-max-size">S</span>, P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily AGY token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
+                <li><strong>Opt-in Auto-merge:</strong> currently <span id="hiw-automerge-max-size">Off</span> (when enabled for XS/S, merges verified green branches directly into the active target branch when diff, tests, AST risk, and clean-tree gates all pass).</li>
               </ul>
             </div>
             <div class="hiw-tier-row">
@@ -3571,6 +3911,28 @@
     const hiwMinAuto = document.getElementById('hiw-min-auto');
     const hiwMaxTax = document.getElementById('hiw-max-tax');
     const hiwMinHit = document.getElementById('hiw-min-hit');
+    const hiwAutoBuildMaxSize = document.getElementById('hiw-autobuild-max-size');
+    const hiwAutoMergeMaxSize = document.getElementById('hiw-automerge-max-size');
+    const inboxAutoBuildSlider = document.getElementById('inbox-autobuild-slider');
+    const inboxAutoBuildVal = document.getElementById('inbox-autobuild-val');
+    const inboxAutoMergeSlider = document.getElementById('inbox-automerge-slider');
+    const inboxAutoMergeVal = document.getElementById('inbox-automerge-val');
+    const btnOpenAutoshipGates = document.getElementById('btn-open-autoship-gates');
+    const autoshipPanel = document.getElementById('autoship-panel');
+    const autoshipPanelSummary = document.getElementById('autoship-panel-summary');
+    const autoshipPolicySummary = document.getElementById('autoship-policy-summary');
+    const autoshipForm = document.getElementById('autoship-form');
+    const settingsAutoBuildSlider = document.getElementById('settings-autobuild-slider');
+    const settingsAutoBuildVal = document.getElementById('settings-autobuild-val');
+    const settingsAutoMergeSlider = document.getElementById('settings-automerge-slider');
+    const settingsAutoMergeVal = document.getElementById('settings-automerge-val');
+    const gateMinAutoConf = document.getElementById('gate-min-auto-conf');
+    const gateMaxAutoTax = document.getElementById('gate-max-auto-tax');
+    const gateMergeConf = document.getElementById('gate-merge-conf');
+    const gateMergeTax = document.getElementById('gate-merge-tax');
+    const gateMergeDiff = document.getElementById('gate-merge-diff');
+    const gateMergeCleanTree = document.getElementById('gate-merge-clean-tree');
+    const gateMergeTests = document.getElementById('gate-merge-tests');
     const syncDot = document.getElementById('sync-dot');
     const syncLabel = document.getElementById('sync-label');
     const modeSummary = document.getElementById('mode-summary');
@@ -3673,6 +4035,7 @@
     let pendingDiscardId = '';
     let feedbackTimer = null;
     let budgetDirty = false;
+    let autoshipDirty = false;
     let prefsDirty = false;
     let loadedUiHash = (document.documentElement.dataset.uiHash || '').trim();
     let loadedServerBootId = (document.documentElement.dataset.serverBoot || '').trim();
@@ -3711,14 +4074,14 @@
     let activeSizeFilter = 'ALL';
     try {
       const savedSize = window.sessionStorage?.getItem('speculative_size_filter');
-      if (savedSize && ['ALL', 'S', 'M', 'L', 'XL'].includes(savedSize)) {
+      if (savedSize && ['ALL', 'XS', 'S', 'M', 'L', 'XL'].includes(savedSize)) {
         activeSizeFilter = savedSize;
       }
     } catch {
       // ignore sandboxed sessionStorage restrictions
     }
     function setActiveSizeFilter(next) {
-      activeSizeFilter = ['ALL', 'S', 'M', 'L', 'XL'].includes(next) ? next : 'ALL';
+      activeSizeFilter = ['ALL', 'XS', 'S', 'M', 'L', 'XL'].includes(next) ? next : 'ALL';
       try {
         window.sessionStorage?.setItem('speculative_size_filter', activeSizeFilter);
       } catch {
@@ -3780,25 +4143,73 @@
     };
 
     const IDEA_SIZE_META = {
-      S: { id: 'S', label: 'Quick win', scope: '<150 lines · 1–2 files', cls: 'pill size-pill size-s' },
+      XS: { id: 'XS', label: 'Tiny win', scope: '<50 lines · 1 file', cls: 'pill size-pill size-xs' },
+      S: { id: 'S', label: 'Quick win', scope: '~50–150 lines · 1–2 files', cls: 'pill size-pill size-s' },
       M: { id: 'M', label: 'Focused slice', scope: '~150–400 lines · multi-file', cls: 'pill size-pill size-m' },
       L: { id: 'L', label: 'Feature / subsystem', scope: '~400–1k+ lines · new capability', cls: 'pill size-pill size-l' },
       XL: { id: 'XL', label: 'Big bet / epic', scope: 'Multi-branch · architectural or orthogonal shift', cls: 'pill size-pill size-xl' },
     };
+
+    const AUTO_BUILD_STEPS = ['off', 'XS', 'S', 'M'];
+    const AUTO_MERGE_STEPS = ['off', 'XS', 'S'];
+
+    function formatAutoBuildLabel(level) {
+      return level === 'off' ? 'Off' : `Up to ${level}`;
+    }
+
+    function formatAutoBuildAriaText(level) {
+      return level === 'off' ? 'Off (Propose only)' : `Auto-build up to size ${level}`;
+    }
+
+    function formatAutoMergeLabel(level) {
+      return level === 'off' ? 'Off' : `Up to ${level}`;
+    }
+
+    function formatAutoMergeAriaText(level) {
+      return level === 'off' ? 'Off (manual Adopt)' : `Auto-merge green branches up to size ${level}`;
+    }
+
+    function syncAutoshipSliderVisual(slider, pill, steps, kind) {
+      if (!slider) return;
+      const idx = Math.max(0, Math.min(steps.length - 1, Math.round(Number(slider.value) || 0)));
+      const level = steps[idx] || 'off';
+      slider.style.setProperty('--attr-min', slider.min || '0');
+      slider.style.setProperty('--attr-max', slider.max || String(steps.length - 1));
+      slider.style.setProperty('--control-value', String(idx));
+      slider.setAttribute(
+        'aria-valuetext',
+        kind === 'merge' ? formatAutoMergeAriaText(level) : formatAutoBuildAriaText(level),
+      );
+      if (pill) {
+        pill.textContent = kind === 'merge' ? formatAutoMergeLabel(level) : formatAutoBuildLabel(level);
+        if (level === 'off') {
+          delete pill.dataset.active;
+        } else {
+          pill.dataset.active = kind;
+        }
+      }
+      const ticksWrap = slider.nextElementSibling;
+      if (ticksWrap && ticksWrap.classList.contains('autoship-ticks')) {
+        for (const tick of ticksWrap.querySelectorAll('.autoship-tick')) {
+          tick.dataset.current = String(Number(tick.dataset.step) === idx);
+        }
+      }
+    }
 
     function resolveIdeaSize(proposal) {
       const raw = String(proposal?.ideaSize || '').trim().toUpperCase();
       if (IDEA_SIZE_META[raw]) return raw;
       const angle = String(proposal?.angle || '').trim();
       if (angle === 'bold_feature' || angle === 'adversarial_challenge') return 'L';
+      const filesCount = Array.isArray(proposal?.files) ? proposal.files.length : 0;
       const tax = Number(proposal?.decision?.reviewTax);
       if (Number.isFinite(tax)) {
         if (tax >= 2.4) return 'XL';
         if (tax >= 1.75) return 'L';
         if (tax >= 1.15) return 'M';
+        if (tax <= 0.5 && filesCount <= 1) return 'XS';
         return 'S';
       }
-      const filesCount = Array.isArray(proposal?.files) ? proposal.files.length : 0;
       if (filesCount >= 5) return 'L';
       if (filesCount >= 3 || angle === 'cross_session_pattern' || angle === 'creative_leverage') return 'M';
       return 'S';
@@ -3806,7 +4217,7 @@
 
     function updateSizeFilterButtons(activeList = []) {
       if (!sizeFilterBar) return;
-      const counts = { ALL: activeList.length, S: 0, M: 0, L: 0, XL: 0 };
+      const counts = { ALL: activeList.length, XS: 0, S: 0, M: 0, L: 0, XL: 0 };
       for (const p of activeList) {
         const sz = resolveIdeaSize(p);
         if (counts[sz] !== undefined) counts[sz] += 1;
@@ -4099,7 +4510,7 @@
     }
 
     function hasUnsavedFormEdits() {
-      if (budgetDirty || prefsDirty) return true;
+      if (budgetDirty || autoshipDirty || prefsDirty) return true;
       const activeEl = document.activeElement;
       if (memoryAddForm && !memoryAddForm.hidden) {
         if (
@@ -4899,6 +5310,9 @@
         }
         if (proposal.build.autoVerifyStatus === 'needs_attention') {
           lines.push(`Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`);
+        }
+        if (proposal.build.autoMergeReason) {
+          lines.push(`Auto-merge: ${proposal.build.autoMergeReason}`);
         }
         wrap.append(el('pre', { className: 'evidence-box', textContent: lines.join('\n') }));
       }
@@ -6557,8 +6971,79 @@
         modeSwitch.setAttribute('aria-checked', String(isAuto));
       }
 
+      const ship = view.autoship || {};
+      const effBuild =
+        ship.effectiveAutoBuildMaxSize ||
+        (isAuto ? ship.autoBuildMaxSize || 'S' : 'off');
+      const effMerge =
+        ship.effectiveAutoMergeMaxSize ||
+        (isAuto && effBuild !== 'off' ? ship.autoMergeMaxSize || 'off' : 'off');
+      const buildIdx = Math.max(0, AUTO_BUILD_STEPS.indexOf(effBuild));
+      const mergeIdx = Math.max(0, AUTO_MERGE_STEPS.indexOf(effMerge));
+
+      if (inboxAutoBuildSlider && document.activeElement !== inboxAutoBuildSlider) {
+        inboxAutoBuildSlider.value = String(buildIdx);
+        syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+      }
+      if (inboxAutoMergeSlider && document.activeElement !== inboxAutoMergeSlider) {
+        inboxAutoMergeSlider.value = String(mergeIdx);
+        syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+      }
+      if (!autoshipDirty) {
+        if (settingsAutoBuildSlider) {
+          settingsAutoBuildSlider.value = String(buildIdx);
+          syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+        }
+        if (settingsAutoMergeSlider) {
+          settingsAutoMergeSlider.value = String(mergeIdx);
+          syncAutoshipSliderVisual(settingsAutoMergeSlider, settingsAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+        }
+        if (gateMinAutoConf) {
+          gateMinAutoConf.value = String(Math.round(Number(view.policy?.minAutoConfidence ?? 0.78) * 100));
+        }
+        if (gateMaxAutoTax) {
+          gateMaxAutoTax.value = String(view.policy?.maxAutoReviewTax ?? 1.25);
+        }
+        if (gateMergeConf) {
+          gateMergeConf.value = String(Math.round(Number(ship.autoMergeMinConfidence ?? 0.85) * 100));
+        }
+        if (gateMergeTax) {
+          gateMergeTax.value = String(ship.autoMergeMaxReviewTax ?? 0.85);
+        }
+        if (gateMergeDiff) {
+          gateMergeDiff.value = String(ship.autoMergeMaxDiffLines ?? 100);
+        }
+        if (gateMergeCleanTree) {
+          gateMergeCleanTree.checked = ship.requireCleanPrimaryTree !== false;
+        }
+        if (gateMergeTests) {
+          gateMergeTests.checked = ship.requireTestsPassed !== false;
+        }
+      }
+      if (autoshipPanelSummary) {
+        const mergeTag = effMerge === 'off' ? 'Auto-merge off' : `Auto-merge ${effMerge}`;
+        autoshipPanelSummary.textContent =
+          effBuild === 'off'
+            ? 'Autoship & gates · Propose only'
+            : `Autoship & gates · Auto-build ${effBuild} · ${mergeTag}`;
+      }
+      if (autoshipPolicySummary) {
+        if (effBuild === 'off') {
+          autoshipPolicySummary.textContent =
+            'Paused in Propose-only mode. Slide Auto-build to XS or S to build verified spec/* branches automatically.';
+        } else if (effMerge === 'off') {
+          autoshipPolicySummary.textContent =
+            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees. Verified branches wait for 1-click Adopt.`;
+        } else {
+          autoshipPolicySummary.textContent =
+            `Auto-building up to ${effBuild}; auto-merging green branches up to ${effMerge} (P >= ${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax <= ${ship.autoMergeMaxReviewTax ?? 0.85}, <= ${ship.autoMergeMaxDiffLines ?? 100}L${ship.requireCleanPrimaryTree !== false ? ', clean primary tree' : ''}${ship.requireTestsPassed !== false ? ', passing tests' : ''}).`;
+        }
+      }
+
       modeSummary.textContent = isAuto
-        ? 'Auto-budget: builds high-confidence branches in isolated worktrees'
+        ? effMerge !== 'off'
+          ? `Autoship: Auto-build up to ${effBuild} · Auto-merge up to ${effMerge}`
+          : `Auto-budget: builds up to size ${effBuild} in isolated worktrees`
         : 'Propose only: scores ideas before touching any branch';
 
       const b = view.budget || {};
@@ -6865,7 +7350,13 @@
       calibrationGrid.replaceChildren(
         el('div', { className: 'kv-item' }, [
           el('span', { className: 'kv-label', textContent: 'Adopted' }),
-          el('span', { className: 'kv-val', textContent: String(stats.adopted ?? 0) }),
+          el('span', {
+            className: 'kv-val',
+            textContent:
+              Number(stats.autoMerged || 0) > 0
+                ? `${stats.adopted ?? 0} (${stats.autoMerged} auto)`
+                : String(stats.adopted ?? 0),
+          }),
         ]),
         el('div', { className: 'kv-item' }, [
           el('span', { className: 'kv-label', textContent: 'Discarded / Flushed' }),
@@ -6980,7 +7471,11 @@
           const actionsChildren = [
             el('span', {
               className: 'resolved-outcome',
-              textContent: restoreBlockId ? 'auto-discarded' : r.status.replace('_', ' '),
+              textContent: restoreBlockId
+                ? 'auto-discarded'
+                : r.build?.autoMerged
+                  ? 'auto-merged'
+                  : r.status.replace('_', ' '),
             }),
           ];
           if (restoreBlockId) {
@@ -7105,6 +7600,14 @@
       if (hiwMinAuto) hiwMinAuto.textContent = formatPct(policy.minAutoConfidence ?? 0.78);
       if (hiwMaxTax) hiwMaxTax.textContent = String(policy.maxAutoReviewTax ?? 1.25);
       if (hiwMinHit) hiwMinHit.textContent = formatPct(policy.minHitRateForAuto ?? 0.35);
+      const hiwShip = view.autoship || {};
+      const hiwBuildLvl =
+        hiwShip.effectiveAutoBuildMaxSize || (isAuto ? hiwShip.autoBuildMaxSize || 'S' : 'off');
+      const hiwMergeLvl = hiwShip.effectiveAutoMergeMaxSize || 'off';
+      if (hiwAutoBuildMaxSize) hiwAutoBuildMaxSize.textContent = hiwBuildLvl === 'off' ? 'Off' : hiwBuildLvl;
+      if (hiwAutoMergeMaxSize) {
+        hiwAutoMergeMaxSize.textContent = hiwMergeLvl === 'off' ? 'Off' : `Up to ${hiwMergeLvl}`;
+      }
     }
 
     async function runRateAction(proposalId, nextRating, buttons = []) {
@@ -7164,7 +7667,11 @@
             res.drainedCount > 0
               ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
               : '';
-          if (res.ok) {
+          if (res.ok && res.autoMerged) {
+            showFeedback(
+              `Verified green and auto-merged into ${res.targetBranch || 'base'} (${res.verification?.diffLines ?? 0} lines)${drainSuffix}`,
+            );
+          } else if (res.ok) {
             showFeedback(`Verified green (${res.verification?.diffLines ?? 0} lines)${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
             showFeedback(
@@ -7348,6 +7855,151 @@
       } finally {
         modeSwitch.disabled = false;
       }
+    });
+
+    async function commitInboxAutoshipPatch(patch, controls = []) {
+      for (const elCtrl of controls) if (elCtrl) elCtrl.disabled = true;
+      try {
+        const res = await postJson('/api/autoship', patch);
+        if (res.view) renderView(res.view);
+        const s = res.view?.autoship || res.autoship || {};
+        const effB = s.effectiveAutoBuildMaxSize || (res.mode === 'auto-budget' ? s.autoBuildMaxSize || 'S' : 'off');
+        const effM = s.effectiveAutoMergeMaxSize || 'off';
+        if (effB === 'off') {
+          showFeedback('Autoship paused (Propose only)');
+        } else {
+          showFeedback(
+            `Autoship: Auto-build up to ${effB} · Auto-merge ${effM === 'off' ? 'off' : `up to ${effM}`}`,
+          );
+        }
+      } catch (err) {
+        if (currentView) renderView(currentView);
+        showFeedback(err.message || 'Failed to update autoship setting', true);
+      } finally {
+        for (const elCtrl of controls) if (elCtrl) elCtrl.disabled = false;
+      }
+    }
+
+    if (inboxAutoBuildSlider) {
+      syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+      inboxAutoBuildSlider.addEventListener('input', () => {
+        syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+      });
+      inboxAutoBuildSlider.addEventListener('change', () => {
+        const idx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(inboxAutoBuildSlider.value) || 0)));
+        const nextLevel = AUTO_BUILD_STEPS[idx] || 'off';
+        commitInboxAutoshipPatch(
+          { autoBuildMaxSize: nextLevel },
+          [inboxAutoBuildSlider, inboxAutoMergeSlider, modeSwitch],
+        );
+      });
+    }
+
+    if (inboxAutoMergeSlider) {
+      syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+      inboxAutoMergeSlider.addEventListener('input', () => {
+        syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+      });
+      inboxAutoMergeSlider.addEventListener('change', () => {
+        const idx = Math.max(0, Math.min(AUTO_MERGE_STEPS.length - 1, Math.round(Number(inboxAutoMergeSlider.value) || 0)));
+        const nextLevel = AUTO_MERGE_STEPS[idx] || 'off';
+        commitInboxAutoshipPatch(
+          { autoMergeMaxSize: nextLevel },
+          [inboxAutoBuildSlider, inboxAutoMergeSlider, modeSwitch],
+        );
+      });
+    }
+
+    if (btnOpenAutoshipGates) {
+      btnOpenAutoshipGates.addEventListener('click', () => {
+        setActivePane('settings');
+        if (autoshipPanel) {
+          autoshipPanel.open = true;
+          openDetailsKeys.add('autoship-settings');
+          persistOpenDetailsKeys();
+          autoshipPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
+
+    if (settingsAutoBuildSlider) {
+      syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+      settingsAutoBuildSlider.addEventListener('input', () => {
+        autoshipDirty = true;
+        syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+        const bIdx = Math.round(Number(settingsAutoBuildSlider.value) || 0);
+        const mIdx = Math.round(Number(settingsAutoMergeSlider?.value) || 0);
+        if (settingsAutoMergeSlider && mIdx > Math.min(bIdx, 2)) {
+          settingsAutoMergeSlider.value = String(Math.min(bIdx, 2));
+          syncAutoshipSliderVisual(settingsAutoMergeSlider, settingsAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+        }
+      });
+    }
+
+    if (settingsAutoMergeSlider) {
+      syncAutoshipSliderVisual(settingsAutoMergeSlider, settingsAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+      settingsAutoMergeSlider.addEventListener('input', () => {
+        autoshipDirty = true;
+        syncAutoshipSliderVisual(settingsAutoMergeSlider, settingsAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+        const mIdx = Math.round(Number(settingsAutoMergeSlider.value) || 0);
+        const bIdx = Math.round(Number(settingsAutoBuildSlider?.value) || 0);
+        if (settingsAutoBuildSlider && mIdx > 0 && bIdx < mIdx) {
+          settingsAutoBuildSlider.value = String(mIdx);
+          syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+        }
+      });
+    }
+
+    if (autoshipForm) {
+      autoshipForm.addEventListener('input', () => {
+        autoshipDirty = true;
+      });
+      autoshipForm.addEventListener('change', () => {
+        autoshipDirty = true;
+      });
+      autoshipForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const btn = document.getElementById('btn-save-autoship');
+        if (btn) btn.disabled = true;
+        try {
+          const bIdx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(settingsAutoBuildSlider?.value) || 0)));
+          const mIdx = Math.max(0, Math.min(AUTO_MERGE_STEPS.length - 1, Math.round(Number(settingsAutoMergeSlider?.value) || 0)));
+          const res = await postJson('/api/autoship', {
+            autoBuildMaxSize: AUTO_BUILD_STEPS[bIdx] || 'off',
+            autoMergeMaxSize: AUTO_MERGE_STEPS[mIdx] || 'off',
+            minAutoConfidence: Math.round(Number(gateMinAutoConf?.value || 78)) / 100,
+            maxAutoReviewTax: Number(gateMaxAutoTax?.value ?? 1.25),
+            autoMergeMinConfidence: Math.round(Number(gateMergeConf?.value || 85)) / 100,
+            autoMergeMaxReviewTax: Number(gateMergeTax?.value ?? 0.85),
+            autoMergeMaxDiffLines: Number(gateMergeDiff?.value ?? 100),
+            requireCleanPrimaryTree: Boolean(gateMergeCleanTree?.checked),
+            requireTestsPassed: Boolean(gateMergeTests?.checked),
+          });
+          autoshipDirty = false;
+          if (res.view) renderView(res.view);
+          flushPendingUiReload();
+          if (!uiReloadTriggered) {
+            showFeedback('Autoship gates saved');
+          }
+        } catch (err) {
+          showFeedback(err.message || 'Failed to save autoship gates', true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    document.addEventListener('click', (ev) => {
+      const tick = ev.target.closest?.('.autoship-tick[data-slider-target]');
+      if (!tick) return;
+      const targetId = tick.getAttribute('data-slider-target');
+      const step = tick.getAttribute('data-step');
+      const slider = targetId ? document.getElementById(targetId) : null;
+      if (!slider || slider.disabled || step === null) return;
+      if (slider.value === String(step)) return;
+      slider.value = String(step);
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      slider.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
     const copyTimers = new WeakMap();

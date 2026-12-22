@@ -970,12 +970,20 @@ test('ideaSize and challengeNote flow into Decisions prompt and L/XL ideas never
   assert.equal(allowedS.action, 'auto_build');
 
   // Roadmap priority (unblocksCount) must not inflate implementation size to L
-  const smallUnblocker = {
+  const tinyUnblocker = {
     sourceKind: 'backlog',
     angle: 'roadmap_unblocked',
     unblocksCount: 3,
     files: ['scripts/config.mjs'],
     decision: { reviewTax: 0.3 },
+  };
+  assert.equal(inferIdeaSize(tinyUnblocker), 'XS');
+  const smallUnblocker = {
+    sourceKind: 'backlog',
+    angle: 'roadmap_unblocked',
+    unblocksCount: 3,
+    files: ['scripts/config.mjs', 'scripts/helper.mjs'],
+    decision: { reviewTax: 0.8 },
   };
   assert.equal(inferIdeaSize(smallUnblocker), 'S');
   const heavyUnblocker = {
