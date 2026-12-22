@@ -1317,8 +1317,10 @@ export async function executeCliCommand(
       for (let i = 0; i < rawArgs.length; i += 1) {
         if (rawArgs[i] === '--target' && i + 1 < rawArgs.length) {
           const val = rawArgs[i + 1]!.trim();
-          if (val) targetPaths.push(val);
-          i += 1;
+          if (val && !val.startsWith('--')) {
+            targetPaths.push(val);
+            i += 1;
+          }
         }
       }
       const exportSnapshots = rawArgs.includes('--export') && !rawArgs.includes('--no-export');

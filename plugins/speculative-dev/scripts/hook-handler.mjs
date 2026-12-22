@@ -31,6 +31,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  findGitRootFast,
+  isSafeConversationId,
+  preferCompactTranscriptPath,
+  readNonDefaultGitBranchFast,
+} from './fast-utils.mjs';
 
 let ledgerModPromise = null;
 function loadLedger() {
@@ -40,80 +46,6 @@ function loadLedger() {
 let decisionsModPromise = null;
 function loadDecisionsClient() {
   return (decisionsModPromise ??= import('./decisions-client.mjs'));
-}
-
-function isSafeConversationIdFast(raw) {
-  const s = String(raw || '').trim();
-  if (!s || s.length > 160) return false;
-  if (s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0') || /\s/.test(s)) {
-    return false;
-  }
-  return true;
-}
-
-function preferCompactTranscriptPathFast(transcriptPath) {
-  if (!transcriptPath) return '';
-  if (path.basename(transcriptPath) === 'transcript_full.jsonl') {
-    const compact = path.join(path.dirname(transcriptPath), 'transcript.jsonl');
-    if (fs.existsSync(compact)) return compact;
-  }
-  return transcriptPath;
-}
-
-const gitRootCache = new Map();
-function findGitRootFast(targetPath) {
-  if (!targetPath) return null;
-  let cur = targetPath;
-  try {
-    if (fs.existsSync(cur) && fs.statSync(cur).isFile()) {
-      cur = path.dirname(cur);
-    }
-  } catch {
-    cur = path.dirname(cur);
-  }
-  const key = cur;
-  if (gitRootCache.has(key)) return gitRootCache.get(key);
-  let probe = cur;
-  for (let i = 0; i < 8; i += 1) {
-    if (!probe || probe === path.dirname(probe)) break;
-    if (fs.existsSync(path.join(probe, '.git'))) {
-      gitRootCache.set(key, probe);
-      return probe;
-    }
-    probe = path.dirname(probe);
-  }
-  gitRootCache.set(key, null);
-  return null;
-}
-
-const DEFAULT_GIT_BRANCHES = new Set(['main', 'master', 'head']);
-function readNonDefaultGitBranchFast(targetPath) {
-  if (!targetPath || typeof targetPath !== 'string') return '';
-  try {
-    const gitRoot = findGitRootFast(targetPath);
-    if (!gitRoot) return '';
-    const dotGit = path.join(gitRoot, '.git');
-    if (!fs.existsSync(dotGit)) return '';
-    let headPath = '';
-    const stat = fs.statSync(dotGit);
-    if (stat.isDirectory()) {
-      headPath = path.join(dotGit, 'HEAD');
-    } else if (stat.isFile()) {
-      const content = fs.readFileSync(dotGit, 'utf8');
-      const m = content.match(/^gitdir:\s*(.+)$/m);
-      if (!m) return '';
-      headPath = path.join(path.resolve(gitRoot, m[1].trim()), 'HEAD');
-    }
-    if (!headPath || !fs.existsSync(headPath)) return '';
-    const headRaw = fs.readFileSync(headPath, 'utf8').trim();
-    const refMatch = headRaw.match(/^ref:\s*refs\/heads\/(.+)$/);
-    if (!refMatch) return '';
-    const branch = refMatch[1].trim();
-    if (!branch || DEFAULT_GIT_BRANCHES.has(branch.toLowerCase())) return '';
-    return branch;
-  } catch {
-    return '';
-  }
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -165,7 +97,7 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
     (typeof payload.session_id === 'string' ? payload.session_id.trim() : '') ||
     (typeof payload.threadId === 'string' ? payload.threadId.trim() : '') ||
     (artifactDirectoryPath ? path.basename(artifactDirectoryPath) : '');
-  const hadInvalidConversationId = Boolean(rawConversationId && !isSafeConversationIdFast(rawConversationId));
+  const hadInvalidConversationId = Boolean(rawConversationId && !isSafeConversationId(rawConversationId));
   const conversationId = hadInvalidConversationId ? '' : rawConversationId;
 
   const rawWorkspaceRoot =
@@ -183,7 +115,7 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
         : '';
 
   if (transcriptPath) {
-    transcriptPath = preferCompactTranscriptPathFast(transcriptPath);
+    transcriptPath = preferCompactTranscriptPath(transcriptPath);
   }
   if (!transcriptPath && artifactDirectoryPath) {
     const candidate = path.join(artifactDirectoryPath, '.system_generated', 'logs', 'transcript.jsonl');
@@ -897,7 +829,7 @@ function readStdinAll() {
       return;
     }
     let data = '';
-    const timer = setTimeout(() => resolve(data), 400);
+    const timer = setTimeout(() => resolve(data), 1500);
     timer.unref?.();
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => {

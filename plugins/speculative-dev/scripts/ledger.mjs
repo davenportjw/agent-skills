@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
+import { isSafeConversationId } from './fast-utils.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import {
   DEFAULT_DECISIONS_MODEL,
@@ -1316,14 +1317,7 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   };
 }
 
-export function isSafeConversationId(raw) {
-  const s = String(raw || '').trim();
-  if (!s || s.length > 160) return false;
-  if (s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0') || /\s/.test(s)) {
-    return false;
-  }
-  return true;
-}
+export { isSafeConversationId };
 
 export function sessionIdsMatch(a, b) {
   const sa = String(a || '').trim();

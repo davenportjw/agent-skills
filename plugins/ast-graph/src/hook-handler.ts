@@ -1,11 +1,15 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import type { AstGraphDatabase } from './db.js';
 import type { AstGraphIndexer } from './indexer.js';
+import {
+  canonicalizeWorkspaceRoot,
+  findEnclosingRepoRoot,
+  isUnindexableSystemDir,
+} from './workspace-fast.js';
 
 const HOOK_SQLITE_BUSY_TIMEOUT_MS = 500;
 
@@ -22,38 +26,6 @@ function loadDb(): Promise<typeof import('./db.js')> {
 let syncLockModPromise: Promise<typeof import('./sync-lock.js')> | null = null;
 function loadSyncLock(): Promise<typeof import('./sync-lock.js')> {
   return (syncLockModPromise ??= import('./sync-lock.js'));
-}
-
-function canonicalizePathFast(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-function findEnclosingRepoRootFast(targetPath: string): string | null {
-  let current = canonicalizePathFast(targetPath);
-  try {
-    if (fs.statSync(current).isFile()) current = path.dirname(current);
-  } catch {
-    current = path.dirname(current);
-  }
-  const home = os.homedir() ? canonicalizePathFast(os.homedir()) : '';
-  const tmp = os.tmpdir() ? canonicalizePathFast(os.tmpdir()) : '';
-  let dir = current;
-  while (true) {
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    if (dir !== home && dir !== tmp) {
-      if (fs.existsSync(path.join(dir, '.git')) || fs.existsSync(path.join(dir, '.ast-graph', 'manifest.json'))) {
-        return canonicalizePathFast(dir);
-      }
-    }
-    dir = parent;
-  }
-  return null;
 }
 
 export type HookHarnessFormat = 'antigravity' | 'claude-code' | 'unknown';
@@ -417,7 +389,6 @@ function resolveCliEntrypoint(): string | null {
 
 /** Start a detached sync unless another process already owns the repo's sync lock. */
 async function spawnBackgroundBuild(wsRoot: string, dbPath: string, targetPaths?: string[]): Promise<boolean> {
-  const { isUnindexableSystemDir } = await loadAssessor();
   if (isUnindexableSystemDir(wsRoot)) return false;
   const { activeLockOwner, syncLockPath } = await loadSyncLock();
   if (activeLockOwner(syncLockPath(dbPath))) return true; // someone is already building/syncing it
@@ -508,12 +479,12 @@ export function listLinkedWorktrees(wsRoot: string, limit = 6): string[] {
       timeout: 1500,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const self = canonicalizePathFast(wsRoot);
+    const self = canonicalizeWorkspaceRoot(wsRoot);
     return out
       .split('\n')
       .filter((line) => line.startsWith('worktree '))
       .map((line) => line.slice('worktree '.length).trim())
-      .filter((p) => p && fs.existsSync(p) && canonicalizePathFast(p) !== self)
+      .filter((p) => p && fs.existsSync(p) && canonicalizeWorkspaceRoot(p) !== self)
       .slice(0, limit);
   } catch {
     return [];
@@ -581,7 +552,7 @@ export function buildDelegationBriefOverwrite(
   if (!cli) return undefined;
 
   const rawRoot = parsed.workspacePaths[0] ?? fallbackRoot;
-  const wsRoot = findEnclosingRepoRootFast(rawRoot) ?? canonicalizePathFast(rawRoot);
+  const wsRoot = findEnclosingRepoRoot(rawRoot) ?? canonicalizeWorkspaceRoot(rawRoot);
   const workspaceArg = isIsolated ? '<your-worktree-cwd>' : wsRoot;
   const cliLine = `Code navigation: use \`node ${cli} outline|symbol|refs|search|blast|tests <targets...> --workspace ${workspaceArg}\` instead of grep/sed/cat.`;
 
@@ -600,7 +571,7 @@ export async function handleHookInvocation(
 ): Promise<HookResult> {
   const startTime = performance.now();
   const parsed = parseHookInput(eventTypeArg, rawStdinJson);
-  const fallbackRoot = canonicalizePathFast(options?.workspaceRoot ?? process.cwd());
+  const fallbackRoot = canonicalizeWorkspaceRoot(options?.workspaceRoot ?? process.cwd());
   const lowerEvent = parsed.eventType.toLowerCase();
   const coldBuild = options?.coldBuild ?? 'inline';
   const syncMode = options?.syncMode ?? 'inline';
@@ -654,12 +625,6 @@ export async function handleHookInvocation(
   }
 
   if (lowerEvent === 'session-start' || lowerEvent === 'sessionstart') {
-    const {
-      assessWorkspace,
-      canonicalizeWorkspaceRoot,
-      findEnclosingRepoRoot,
-      isUnindexableSystemDir,
-    } = await loadAssessor();
     const rawRoots =
       options?.workspaceRoot
         ? [options.workspaceRoot]
@@ -698,6 +663,7 @@ export async function handleHookInvocation(
       if (!daemonHandled) {
         if (syncMode === 'background') {
           if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+            const { assessWorkspace } = await loadAssessor();
             assessWorkspace(wsRoot);
           }
           await spawnBackgroundBuild(wsRoot, dbPath);
@@ -709,12 +675,6 @@ export async function handleHookInvocation(
   } else {
     // post-tool-use / PostToolUse
     if (parsed.filePath) {
-      const {
-        assessWorkspace,
-        canonicalizeWorkspaceRoot,
-        findEnclosingRepoRoot,
-        isUnindexableSystemDir,
-      } = await loadAssessor();
       const absTarget = path.isAbsolute(parsed.filePath)
         ? parsed.filePath
         : path.resolve(
@@ -744,6 +704,7 @@ export async function handleHookInvocation(
           filesUpdated = 1;
         } else if (syncMode === 'background') {
           if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+            const { assessWorkspace } = await loadAssessor();
             assessWorkspace(wsRoot);
           }
           await spawnBackgroundBuild(wsRoot, dbPath, [absTarget]);
@@ -770,9 +731,6 @@ export async function handleHookInvocation(
         if (actions.length > 0) {
           const {
             assessWorkspace,
-            canonicalizeWorkspaceRoot,
-            findEnclosingRepoRoot,
-            isUnindexableSystemDir,
             pruneGlobalRegistry,
             unregisterWorkspaceFromGlobalRegistry,
           } = await loadAssessor();
@@ -814,12 +772,6 @@ export async function handleHookInvocation(
         }
       }
     } else {
-      const {
-        assessWorkspace,
-        canonicalizeWorkspaceRoot,
-        findEnclosingRepoRoot,
-        isUnindexableSystemDir,
-      } = await loadAssessor();
       const wsRoot = options?.workspaceRoot
         ? canonicalizeWorkspaceRoot(options.workspaceRoot)
         : findEnclosingRepoRoot(parsed.workspacePaths[0] ?? fallbackRoot) ?? fallbackRoot;
@@ -829,6 +781,7 @@ export async function handleHookInvocation(
           options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
         if (syncMode === 'background') {
           if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+            const { assessWorkspace } = await loadAssessor();
             assessWorkspace(wsRoot);
           }
           await spawnBackgroundBuild(wsRoot, dbPath);

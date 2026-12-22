@@ -925,4 +925,25 @@ test("pre-read chunked span inspector accurately tracks byte-capped ranges on la
   );
   const invTx3 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 3, transcriptPath: txFile });
   assert.match(invTx3.injectSteps?.[0]?.systemMessage?.systemMessage || "", /GUARDRAIL: CONTEXT 400K/);
+
+  // Regression guard: reading past EOF on a short file (<46KB) must clamp coveredRanges at real totalLines
+  // so externally appended lines do NOT trigger false DUPLICATE READ warnings.
+  const growingFile = path.join(perfDir, "growing.log");
+  fs.writeFileSync(
+    growingFile,
+    Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n") + "\n",
+    "utf8"
+  );
+  const growCid = "eof-growth-cid";
+  handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 1, EndLine: 200 } } });
+  // Externally append 100 new lines (outside edit_file/write_file)
+  fs.appendFileSync(
+    growingFile,
+    Array.from({ length: 100 }, (_, i) => `appended ${i + 21}`).join("\n") + "\n",
+    "utf8"
+  );
+  handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 21, EndLine: 70 } } });
+  handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 71, EndLine: 120 } } });
+  const growInv = handlePreInvocation({ conversationId: growCid, invocationNum: 1 });
+  assert.equal(growInv.injectSteps, undefined, "Reading newly appended lines past prior EOF must not warn DUPLICATE READ");
 });

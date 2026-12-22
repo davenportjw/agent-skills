@@ -756,13 +756,24 @@ function inspectFileSpan(filePath, startLine, endLine, { needTotalLines = false 
     if (!st.isFile() || st.size >= 4 * 1024 * 1024) return null;
     if (st.size === 0) return { totalLines: 0, loadedEnd: endLine };
     const hasRange = Number.isFinite(startLine) && Number.isFinite(endLine);
-    // Fast path: when the whole file fits under READ_TOOL_MAX_BYTES and totalLines is not needed,
-    // no byte truncation can occur — skip reading the file from disk completely.
-    if (!needTotalLines && hasRange && st.size <= READ_TOOL_MAX_BYTES) {
-      return { totalLines: 0, loadedEnd: endLine };
+    const startLn = hasRange ? Math.max(1, startLine) : 1;
+    // Fast path: when the whole file fits under READ_TOOL_MAX_BYTES, no byte truncation can occur.
+    // Count newlines directly on the raw Buffer (no UTF-8 decode or .split()) so loadedEnd still
+    // clamps accurately at EOF and never marks unwritten future lines past EOF as already read.
+    if (hasRange && st.size <= READ_TOOL_MAX_BYTES) {
+      const rawBuf = fs.readFileSync(filePath);
+      let nlCount = 0;
+      let pos = 0;
+      while (pos < rawBuf.length) {
+        const idx = rawBuf.indexOf(0x0a, pos);
+        if (idx === -1) break;
+        nlCount += 1;
+        pos = idx + 1;
+      }
+      const totalLines = rawBuf[rawBuf.length - 1] === 0x0a ? nlCount : nlCount + 1;
+      return { totalLines, loadedEnd: Math.max(startLn, Math.min(totalLines, endLine)) };
     }
 
-    const startLn = hasRange ? Math.max(1, startLine) : 1;
     const targetEnd = hasRange ? endLine : 0;
     const buf = Buffer.allocUnsafe(Math.min(INSPECT_CHUNK_BYTES, st.size));
     const fd = fs.openSync(filePath, "r");
