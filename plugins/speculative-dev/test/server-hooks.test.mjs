@@ -300,7 +300,7 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     });
     assert.equal(badMode.status, 400);
 
-    // POST /api/budget (including dailyTokenEstimateCap, tokenLimitOverflow, dailyIdeatorCalls, scanCooldownMinutes; legacy dailySpeculativeBuilds ignored)
+    // POST /api/budget (including dailyTokenEstimateCap, tokenLimitOverflow, dailyIdeatorCalls, scanCooldownMinutes; legacy dailySpeculativeBuilds & maxDiffLines ignored)
     const budRes = await fetch(`${baseUrl}/api/budget`, {
       method: 'POST',
       headers: authHeaders,
@@ -320,7 +320,8 @@ test('HTTP server routes, SSE live broadcasts, CLI commands, and UI HTML contrac
     assert.equal(budRes.budget.tokenLimitOverflow, 'queue_next_day');
     assert.equal(budRes.budget.ideatorCallsCap, 18);
     assert.equal(budRes.budget.scanCooldownMinutes, 20);
-    assert.equal(budRes.budget.maxDiffLines, 180);
+    assert.deepEqual(budRes.budget.sizeTierMaxDiffLines, { XS: 150, S: 300, M: 700, L: 2500, XL: 2500 });
+    assert.deepEqual(budRes.view.policy.sizeTierMaxDiffLines, { XS: 150, S: 300, M: 700, L: 2500, XL: 2500 });
     assert.equal(budRes.view.policy.scanCooldownMinutes, 20);
     assert.equal(budRes.view.policy.dailyTokenEstimateCap, 650000);
     assert.equal(budRes.view.policy.tokenLimitOverflow, 'queue_next_day');

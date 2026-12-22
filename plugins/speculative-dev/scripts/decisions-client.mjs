@@ -71,6 +71,13 @@ export const IDEA_SIZE_CATALOG = [
 export const VALID_IDEA_SIZES = new Set(IDEA_SIZE_CATALOG.map((s) => s.id));
 const IDEA_SIZE_BY_ID = new Map(IDEA_SIZE_CATALOG.map((s) => [s.id, s]));
 export const IDEA_SIZE_RANK = Object.freeze({ XS: 1, S: 2, M: 3, L: 4, XL: 5 });
+export const SIZE_TIER_MAX_DIFF_LINES = Object.freeze({
+  XS: 150,
+  S: 300,
+  M: 700,
+  L: 2500,
+  XL: 2500,
+});
 export const AUTO_BUILD_SIZE_LEVELS = Object.freeze(['off', 'XS', 'S', 'M']);
 export const AUTO_MERGE_SIZE_LEVELS = Object.freeze(['off', 'XS', 'S']);
 export const DEFAULT_AUTOSHIP_CONFIG = Object.freeze({
@@ -198,6 +205,16 @@ export function inferIdeaSize(item = {}) {
   return 'S';
 }
 
+export function resolveMaxDiffLinesForSize(sizeOrProposal, fallback = SIZE_TIER_MAX_DIFF_LINES.S) {
+  const norm =
+    typeof sizeOrProposal === 'string'
+      ? normalizeIdeaSize(sizeOrProposal)
+      : sizeOrProposal && typeof sizeOrProposal === 'object'
+        ? normalizeIdeaSize(sizeOrProposal.ideaSize) || inferIdeaSize(sizeOrProposal)
+        : '';
+  return SIZE_TIER_MAX_DIFF_LINES[norm] ?? fallback;
+}
+
 export const REVIEW_TAX_RUBRIC = [
   'Trivial triage under 1 minute: isolated fix or test with deterministic pass/fail proof.',
   'Light review of 2 to 5 minutes: focused single-module diff under 120 lines.',
@@ -207,7 +224,7 @@ export const REVIEW_TAX_RUBRIC = [
 
 export const EXECUTION_LANE_CRITERIA = {
   auto_build:
-    'Tiny (XS) or small (S), self-contained next step (under 250 lines) with clear intent and an automated test or verification gate.',
+    'Tiny (XS, <=150 lines) or small (S, <=300 lines), self-contained next step with clear intent and an automated test or verification gate.',
   propose_only:
     'Valuable M/L/XL net-new feature, orthogonal product bet, adversarial blind-spot challenge, or multi-file design tradeoff worth surfacing for human review before writing code.',
   skip:

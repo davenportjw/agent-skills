@@ -106,7 +106,7 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs autosh
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs autoship S --merge XS --merge-confidence 0.85 --merge-tax 0.85 --merge-max-diff 100
 
 # Tune concurrency, daily token limit, overflow policy (drop | queue_next_day), ambient scan timer, validity check cadence, rot/TTL windows & thread quiet window (set --ideator 0 or ideator.enabled=false in config to disable creative synthesis; --validity-interval 0 or --rot-interval 0 disables automatic checks)
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --tokens 400000 --decision-tokens 200000 --overflow drop --decisions 200 --ideator 24 --interval 15 --validity-interval 10 --ttl 48 --stale-ttl 24 --discard-ttl 72 --rot-interval 5 --thread-quiet 5 --max-diff 250
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs budget --concurrent 2 --tokens 400000 --decision-tokens 200000 --overflow drop --decisions 200 --ideator 24 --interval 15 --validity-interval 10 --ttl 48 --stale-ttl 24 --discard-ttl 72 --rot-interval 5 --thread-quiet 5
 
 # Periodic quick validity scan, zero-LLM proposal rot sweep & grouped auto-discarded feedback blocks
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs rot-sweep

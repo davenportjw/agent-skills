@@ -3566,7 +3566,7 @@
                 <li><span class="score-scale-tag">L</span><span><strong>Feature / subsystem</strong> (~400–1k+ lines): new capability or architectural rethink</span></li>
                 <li><span class="score-scale-tag">XL</span><span><strong>Big bet / epic</strong> (multi-branch): orthogonal feature or paradigm shift</span></li>
               </ul>
-              <span class="score-guide-note"><strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built). Use the <strong>Auto-build</strong> and <strong>Auto-merge</strong> sliders to graduate trust starting with <strong>XS</strong> or <strong>S</strong>.</span>
+              <span class="score-guide-note">Build diff caps scale by size (<strong>XS</strong> &le; 150, <strong>S</strong> &le; 300, <strong>M</strong> &le; 700, <strong>L/XL</strong> &le; 2500 lines); passing diffs over the cap are held for review. <strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built). Use the <strong>Auto-build</strong> and <strong>Auto-merge</strong> sliders to graduate trust starting with <strong>XS</strong> or <strong>S</strong>.</span>
             </div>
             <div class="score-guide-block">
               <span class="score-guide-title">Keep likelihood &amp; lane</span>
@@ -3930,10 +3930,6 @@
               Rot sweep (min)
               <input id="cap-rot-interval" name="rotSweepMinutes" type="number" min="0" max="180" required title="Zero-LLM staleness cleanup &amp; ready-branch merge check cadence in minutes (0 = manual only)">
             </label>
-            <label class="field" for="cap-diff">
-              Max diff lines
-              <input id="cap-diff" name="maxDiffLines" type="number" min="10" max="5000" required>
-            </label>
             <fieldset class="overflow-fieldset">
               <legend>When AGY token limit is hit</legend>
               <div class="overflow-options">
@@ -3947,6 +3943,7 @@
                 </div>
               </div>
               <p id="overflow-policy-help" class="overflow-help">In-flight builds always finish. Manual clicks can still queue for tomorrow. Decisions API scoring uses its own separate cap.</p>
+              <p id="size-tier-caps-help" class="overflow-help">Build diff caps scale automatically by idea size (XS &le; 150, S &le; 300, M &le; 700, L/XL &le; 2500 lines); passing diffs over the cap are held for review instead of discarded.</p>
             </fieldset>
             <div class="budget-actions-row">
               <button id="btn-save-budget" type="submit">Save budget</button>
@@ -4101,14 +4098,14 @@
                 <span class="pill ready">Ready to merge</span>
                 <span id="hiw-count-ready" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Built in an isolated git worktree (<code>spec/&lt;slug&gt;</code>) and passed all checks (diff &le; <span id="hiw-max-diff">250</span> lines and repo tests green). Click <strong>Merge</strong> to merge into the target branch, clean up the temporary branch, and mark the card complete.</p>
+              <p class="hiw-tier-desc">Built in an isolated git worktree (<code>spec/&lt;slug&gt;</code>) and passed all checks (diff within its size-tier cap &mdash; <span id="hiw-size-caps">XS &le; 150, S &le; 300, M &le; 700, L/XL &le; 2500 lines</span> &mdash; and repo tests green). Click <strong>Merge</strong> to merge into the target branch, clean up the temporary branch, and mark the card complete.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
                 <span class="pill building">Building / Branch ready</span>
                 <span id="hiw-count-building" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Isolated worktree branched from the proposal's validated active branch without touching your primary checkout. Click <strong>Run checks</strong> anytime (or wait for auto-check when the builder finishes); failing tests or oversized diffs are cleaned up automatically.</p>
+              <p class="hiw-tier-desc">Isolated worktree branched from the proposal's validated active branch without touching your primary checkout. Click <strong>Run checks</strong> anytime (or wait for auto-check when the builder finishes); failing tests are cleaned up automatically, while passing diffs that exceed their size-tier or AST risk cap are preserved for review.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
@@ -4229,7 +4226,7 @@
     const hiwValidityMin = document.getElementById('hiw-validity-min');
     const hiwPollSec = document.getElementById('hiw-poll-sec');
     const hiwMaxSessions = document.getElementById('hiw-max-sessions');
-    const hiwMaxDiff = document.getElementById('hiw-max-diff');
+    const hiwSizeCaps = document.getElementById('hiw-size-caps');
     const hiwMinPropose = document.getElementById('hiw-min-propose');
     const hiwMinProposeDrop = document.getElementById('hiw-min-propose-drop');
     const hiwMinAuto = document.getElementById('hiw-min-auto');
@@ -5165,6 +5162,14 @@
         diff > eff &&
         diff <= base
       );
+    }
+
+    function isDiffCapNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'diff_cap';
     }
 
     function hasAnyVerifyingProposal(view = currentView) {
@@ -6283,6 +6288,7 @@
         actionButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
         const riskCapHeld = isRiskCapNeedsAttention(proposal);
+        const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
         const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
         if (verifyingNow) {
           const btnVerify = el(
@@ -6316,6 +6322,18 @@
             });
             btnVerifyAnyway.addEventListener('click', () =>
               runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreAstRisk: true }),
+            );
+            actionButtons.push(btnVerifyAnyway);
+          } else if (diffCapHeld) {
+            const btnVerifyAnyway = el('button', {
+              type: 'button',
+              'data-action': 'verify-ignore-diff-cap',
+              'aria-describedby': noticeId,
+              title: 'Accept diff size over the size-tier cap and verify branch',
+              textContent: 'Verify anyway',
+            });
+            btnVerifyAnyway.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreDiffCap: true }),
             );
             actionButtons.push(btnVerifyAnyway);
           }
@@ -8561,7 +8579,6 @@
         document.getElementById('cap-stale-ttl').value = b.staleTtlHours ?? view.policy?.staleTtlHours ?? 24;
         document.getElementById('cap-discard-ttl').value = b.discardBlockTtlHours ?? view.policy?.discardBlockTtlHours ?? 72;
         document.getElementById('cap-rot-interval').value = b.rotSweepMinutes ?? view.policy?.rotSweepMinutes ?? 5;
-        document.getElementById('cap-diff').value = b.maxDiffLines ?? 250;
         const overflowVal = b.tokenLimitOverflow === 'queue_next_day' ? 'queue_next_day' : 'drop';
         const radioDrop = document.getElementById('overflow-drop');
         const radioQueue = document.getElementById('overflow-queue-next-day');
@@ -8765,7 +8782,10 @@
       }
       if (hiwPollSec) hiwPollSec.textContent = String(policy.ambientPollIntervalSec ?? 20);
       if (hiwMaxSessions) hiwMaxSessions.textContent = String(policy.maxSessionsContext ?? 8);
-      if (hiwMaxDiff) hiwMaxDiff.textContent = String(policy.maxDiffLines ?? b.maxDiffLines ?? 250);
+      if (hiwSizeCaps) {
+        const caps = policy.sizeTierMaxDiffLines || b.sizeTierMaxDiffLines || { XS: 150, S: 300, M: 700, L: 2500, XL: 2500 };
+        hiwSizeCaps.textContent = `XS ≤ ${caps.XS ?? 150}, S ≤ ${caps.S ?? 300}, M ≤ ${caps.M ?? 700}, L/XL ≤ ${caps.L ?? 2500} lines`;
+      }
       const minPropPct = formatPct(policy.minProposeConfidence ?? 0.45);
       if (hiwMinPropose) hiwMinPropose.textContent = minPropPct;
       if (hiwMinProposeDrop) hiwMinProposeDrop.textContent = minPropPct;
@@ -9870,7 +9890,6 @@
           staleTtlHours: Number(document.getElementById('cap-stale-ttl').value),
           discardBlockTtlHours: Number(document.getElementById('cap-discard-ttl').value),
           rotSweepMinutes: Number(document.getElementById('cap-rot-interval').value),
-          maxDiffLines: Number(document.getElementById('cap-diff').value),
         });
         budgetDirty = false;
         if (res.view) renderView(res.view);
