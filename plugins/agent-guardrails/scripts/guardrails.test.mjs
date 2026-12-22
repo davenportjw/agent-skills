@@ -195,6 +195,21 @@ test("auto-quarantines un-redirected flutter/godot commands (including after cd 
   );
   assert.equal(disabledChained.decision, "allow");
 
+  // Disabling log-quarantine alone must NOT disable chained-ast
+  const logQuarantineOffOnly = handlePreCommand(
+    {
+      toolCall: {
+        args: {
+          CommandLine:
+            "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline a.gd --workspace /repo && " +
+            "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline b.gd --workspace /repo",
+        },
+      },
+    },
+    { config: { ...loadConfig(), disableChecks: ["log-quarantine"] } }
+  );
+  assert.equal(logQuarantineOffOnly.decision, "deny");
+
   const batchedOutline = handlePreCommand({
     toolCall: {
       args: {

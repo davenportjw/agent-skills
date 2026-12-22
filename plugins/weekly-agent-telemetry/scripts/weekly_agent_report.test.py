@@ -806,13 +806,15 @@ class WeeklyAgentReportTests(unittest.TestCase):
                         "output_tokens": 200,
                         "tool_calls": [
                             {"name": "read_file", "args": {"Path": "/tmp/proj-a/src/never_reread.ts", "StartLine": 1, "EndLine": 50}},
-                            # Backgrounded cross-review that crashes (no completion message) must NOT count
+                            # Backgrounded cross-review with task-7 must NOT falsely match completion for task-70, and VERIFICATION_BLOCKED must NOT count
+                            {"name": "run_command", "args": {"CommandLine": "node cross-review.mjs run --repo /tmp/proj --author-family gemini"}},
                             {"name": "run_command", "args": {"CommandLine": "node cross-review.mjs run --repo /tmp/proj --author-family gemini"}},
                         ],
                     },
                     {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
-                    {"type": "TOOL_RESPONSE", "content": "Tool is running as a background task with task id: conv/task-fail", "exit_code": 0},
-                    {"type": "SYSTEM_MESSAGE", "content": "Task id \"conv/task-fail\" finished with result:\nCommand exited with code 1."},
+                    {"type": "TOOL_RESPONSE", "content": "Tool is running as a background task with task id: conv/task-7", "exit_code": 0},
+                    {"type": "TOOL_RESPONSE", "content": "VERDICT: VERIFICATION_BLOCKED\nreview_id: rev-blocked", "exit_code": 1},
+                    {"type": "SYSTEM_MESSAGE", "content": "Task id \"conv/task-70\" finished with result:\n=== CROSS-FAMILY REVIEW COMPLETE ===\nVerdict: APPROVED"},
                 ],
             )
         # 1 session with 2 rereads of repo-b/src/index.ts AND a completed async cross-review

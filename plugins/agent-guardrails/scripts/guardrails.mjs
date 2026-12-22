@@ -642,7 +642,7 @@ export function handlePreCommand(payload, opts = {}) {
   }
 
   // 3b. Prevent chained duplicate batchable ast-graph CLI calls in one shell command (causes run_command truncation)
-  if (!isDisabled(cfg, "chained-ast") && !isDisabled(cfg, "log-quarantine") && !hasUnquotedOutputPipeOrRedirect(cmd)) {
+  if (!isDisabled(cfg, "chained-ast") && !hasUnquotedOutputPipeOrRedirect(cmd)) {
     const seqStages = splitSequentialStages(cmd);
     const batchableCounts = new Map();
     for (const st of seqStages) {

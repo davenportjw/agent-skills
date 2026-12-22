@@ -277,6 +277,7 @@ NAV_SUBCMDS = {"outline", "symbol", "search", "refs", "blast", "tests", "lineage
 NON_CODE_EXTS = (".css", ".scss", ".html", ".md", ".txt", ".json", ".yml", ".yaml", ".toml", ".svg", ".xml", ".csv", ".env", ".log")
 CODE_EXT_RE = re.compile(r"\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|cs|rb|ex|exs|php|c|cpp|cc|h|hpp|swift|zig|sql|tf|hcl|proto|graphql|dart|vue|svelte|templ|gd|gdshader|gdshaderinc)\b", re.I)
 CROSS_REVIEW_CMD_RE = re.compile(r"\bcross-review\.mjs\b\s+run\b")
+CROSS_REVIEW_VERDICT_RE = re.compile(r"\b(?:VERDICT|Verdict):\s*(?:APPROVED|REWORK_REQUESTED)\b")
 
 
 GENERIC_PARENT_DIRS = frozenset({"src", "scripts", "lib", "app", "tests", "test", "dist", "last"})
@@ -638,21 +639,20 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                     m_tid = re.search(r"task id:\s*(\S+)", rc, re.I)
                     if m_tid:
                         tid = m_tid.group(1).rstrip(".,;:")
+                        tid_re = re.compile(rf"(?<![A-Za-z0-9_/-]){re.escape(tid)}(?![A-Za-z0-9_/-])")
                         for later in lines[i + 1:]:
                             if later.get("type") == "SYSTEM_MESSAGE":
                                 lc = str(later.get("content") or "")
-                                if tid in lc and (
-                                    "=== CROSS-FAMILY REVIEW COMPLETE ===" in lc
-                                    or "VERDICT:" in lc
-                                    or "Verdict:" in lc
+                                if tid_re.search(lc) and "VERIFICATION_BLOCKED" not in lc and (
+                                    CROSS_REVIEW_VERDICT_RE.search(lc)
+                                    or "=== CROSS-FAMILY REVIEW COMPLETE ===" in lc
                                 ):
                                     r["cross_review_runs"] += 1
                                     break
-                    elif (
-                        not failed
-                        or "VERDICT:" in rc
-                        or "review_id" in rc
+                    elif "VERIFICATION_BLOCKED" not in rc and (
+                        CROSS_REVIEW_VERDICT_RE.search(rc)
                         or "=== CROSS-FAMILY REVIEW COMPLETE ===" in rc
+                        or (not failed and "review_id" in rc)
                     ):
                         r["cross_review_runs"] += 1
                 if is_rtk_or_log_piped(cmd):
