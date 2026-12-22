@@ -434,13 +434,16 @@ test('POST /api/autoship, CLI autoship command, and UI HTML expose two-stage sli
     assert.ok(csrfMatch, 'CSRF token present');
     const csrf = csrfMatch[1];
 
-    // UI markers for both Inbox sliders, XS filter button, and Settings gate controls
+    // UI markers for both Inbox sliders, XS filter button, Settings gate controls, and valid CSS vars
     assert.match(html, /id="inbox-autobuild-slider"/);
     assert.match(html, /id="inbox-automerge-slider"/);
     assert.match(html, /id="settings-autobuild-slider"/);
     assert.match(html, /id="settings-automerge-slider"/);
     assert.match(html, /id="autoship-form"/);
+    assert.match(html, /id="autoship-save-status"/);
     assert.match(html, /data-size-filter="XS"/);
+    assert.equal(html.includes('--ui-surface'), false, 'must not reference undefined --ui-surface CSS var');
+    assert.match(html, /--slider-track-color:\s*color-mix\([^;]+var\(--ui-card\)/);
 
     // Raise Auto-merge to S via HTTP -> automatically raises Auto-build to S too
     const postRes = await fetch(`${baseUrl}/api/autoship`, {
@@ -485,7 +488,25 @@ test('POST /api/autoship, CLI autoship command, and UI HTML expose two-stage sli
     assert.equal(backOn.mode, 'auto-budget');
     assert.equal(backOn.autoship.autoBuildMaxSize, 'S');
 
-    // Invalid size rejected with 400
+    // Saving only gate thresholds in propose mode preserves mode and stored ceilings
+    const modeOff = setSpeculativeMode('propose', { statePath, userConfigPath });
+    assert.equal(modeOff.mode, 'propose');
+    const threshOnlyRes = await fetch(`${baseUrl}/api/autoship`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': csrf,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ autoMergeMaxDiffLines: 80 }),
+    });
+    assert.equal(threshOnlyRes.status, 200);
+    const threshOnlyJson = await threshOnlyRes.json();
+    assert.equal(threshOnlyJson.mode, 'propose');
+    assert.equal(threshOnlyJson.autoship.autoBuildMaxSize, 'S');
+    assert.equal(threshOnlyJson.autoship.autoMergeMaxDiffLines, 80);
+
+    // Invalid size and contradictory simultaneous ceilings rejected with 400
     const badRes = await fetch(`${baseUrl}/api/autoship`, {
       method: 'POST',
       headers: {
@@ -496,6 +517,28 @@ test('POST /api/autoship, CLI autoship command, and UI HTML expose two-stage sli
       body: JSON.stringify({ autoMergeMaxSize: 'XL' }),
     });
     assert.equal(badRes.status, 400);
+
+    const contraOffRes = await fetch(`${baseUrl}/api/autoship`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': csrf,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ autoBuildMaxSize: 'off', autoMergeMaxSize: 'XS' }),
+    });
+    assert.equal(contraOffRes.status, 400);
+
+    const contraSizeRes = await fetch(`${baseUrl}/api/autoship`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': csrf,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ autoBuildMaxSize: 'XS', autoMergeMaxSize: 'S' }),
+    });
+    assert.equal(contraSizeRes.status, 400);
   } finally {
     srv.close();
   }

@@ -2893,7 +2893,7 @@
     .tournament-winner { background: var(--ui-ok-bg); font-weight: 600; }
 
     .autoship-bar {
-      background: var(--ui-surface);
+      background: var(--ui-card);
       border: 1px solid var(--ui-border);
       border-radius: 10px;
       padding: 9px 12px;
@@ -2901,7 +2901,7 @@
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 10px 16px;
+      gap: 10px 24px;
     }
 
     .autoship-control {
@@ -2951,7 +2951,7 @@
       --slider-thumb-size: 1.05rem;
       --slider-track-radius: 999px;
       --slider-thumb-radius: 50%;
-      --slider-track-color: color-mix(in srgb, var(--ui-fg) 22%, var(--ui-surface));
+      --slider-track-color: color-mix(in srgb, var(--ui-fg) 24%, var(--ui-card));
       --slider-fill-color: var(--ui-accent, #1a73e8);
       --slider-thumb-color: var(--slider-fill-color);
       --slider-direction: to right;
@@ -3018,7 +3018,7 @@
       inline-size: var(--slider-thumb-size);
       block-size: var(--slider-thumb-size);
       margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
-      border: 2px solid var(--ui-surface);
+      border: 2px solid var(--ui-card);
       border-radius: var(--slider-thumb-radius);
       background: var(--slider-thumb-color);
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
@@ -3040,7 +3040,7 @@
     input[type="range"].autoship-slider::-moz-range-thumb {
       inline-size: var(--slider-thumb-size);
       block-size: var(--slider-thumb-size);
-      border: 2px solid var(--ui-surface);
+      border: 2px solid var(--ui-card);
       border-radius: var(--slider-thumb-radius);
       background: var(--slider-thumb-color);
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
@@ -3084,7 +3084,7 @@
       grid-column: 1 / -1;
       display: flex;
       flex-wrap: wrap;
-      gap: 12px 18px;
+      gap: 12px 28px;
       padding-bottom: 6px;
       border-bottom: 1px solid var(--ui-border);
       margin-bottom: 2px;
@@ -3188,7 +3188,7 @@
           </div>
         </div>
         <div class="autoship-bar-actions">
-          <button id="btn-open-autoship-gates" class="ghost-btn compact-btn" type="button" title="Configure confidence, review tax, and diff gates">Gates</button>
+          <button id="btn-open-autoship-gates" class="compact-btn" type="button" title="Configure confidence, review tax, and diff gates">Gates</button>
         </div>
       </section>
 
@@ -3533,6 +3533,7 @@
             </div>
             <div class="budget-actions-row">
               <button id="btn-save-autoship" type="submit">Save gates</button>
+              <span id="autoship-save-status" class="token-meter-breakdown" role="status" aria-live="polite"></span>
               <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready branch for 1-click Adopt.</span>
             </div>
           </form>
@@ -3922,6 +3923,8 @@
     const autoshipPanelSummary = document.getElementById('autoship-panel-summary');
     const autoshipPolicySummary = document.getElementById('autoship-policy-summary');
     const autoshipForm = document.getElementById('autoship-form');
+    const autoshipBar = document.getElementById('autoship-bar');
+    const autoshipSaveStatus = document.getElementById('autoship-save-status');
     const settingsAutoBuildSlider = document.getElementById('settings-autobuild-slider');
     const settingsAutoBuildVal = document.getElementById('settings-autobuild-val');
     const settingsAutoMergeSlider = document.getElementById('settings-automerge-slider');
@@ -4036,6 +4039,10 @@
     let feedbackTimer = null;
     let budgetDirty = false;
     let autoshipDirty = false;
+    let settingsSlidersTouched = false;
+    let inboxAutoshipCommitTimer = null;
+    let inboxAutoshipSeq = 0;
+    let inboxAutoshipInFlight = 0;
     let prefsDirty = false;
     let loadedUiHash = (document.documentElement.dataset.uiHash || '').trim();
     let loadedServerBootId = (document.documentElement.dataset.serverBoot || '').trim();
@@ -6981,15 +6988,16 @@
       const buildIdx = Math.max(0, AUTO_BUILD_STEPS.indexOf(effBuild));
       const mergeIdx = Math.max(0, AUTO_MERGE_STEPS.indexOf(effMerge));
 
-      if (inboxAutoBuildSlider && document.activeElement !== inboxAutoBuildSlider) {
+      if (inboxAutoBuildSlider && inboxAutoshipInFlight === 0 && !inboxAutoshipCommitTimer) {
         inboxAutoBuildSlider.value = String(buildIdx);
         syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
       }
-      if (inboxAutoMergeSlider && document.activeElement !== inboxAutoMergeSlider) {
+      if (inboxAutoMergeSlider && inboxAutoshipInFlight === 0 && !inboxAutoshipCommitTimer) {
         inboxAutoMergeSlider.value = String(mergeIdx);
         syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
       }
       if (!autoshipDirty) {
+        settingsSlidersTouched = false;
         if (settingsAutoBuildSlider) {
           settingsAutoBuildSlider.value = String(buildIdx);
           syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
@@ -7857,41 +7865,74 @@
       }
     });
 
-    async function commitInboxAutoshipPatch(patch, controls = []) {
-      for (const elCtrl of controls) if (elCtrl) elCtrl.disabled = true;
+    async function commitInboxAutoshipPatch(patch, { bumpedBuild = false } = {}) {
+      const seq = ++inboxAutoshipSeq;
+      inboxAutoshipInFlight += 1;
+      if (autoshipBar) autoshipBar.setAttribute('aria-busy', 'true');
       try {
         const res = await postJson('/api/autoship', patch);
+        if (seq !== inboxAutoshipSeq) return;
+        inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
+        if (inboxAutoshipInFlight === 0 && autoshipBar) {
+          autoshipBar.removeAttribute('aria-busy');
+        }
         if (res.view) renderView(res.view);
         const s = res.view?.autoship || res.autoship || {};
         const effB = s.effectiveAutoBuildMaxSize || (res.mode === 'auto-budget' ? s.autoBuildMaxSize || 'S' : 'off');
         const effM = s.effectiveAutoMergeMaxSize || 'off';
         if (effB === 'off') {
-          showFeedback('Autoship paused (Propose only)');
+          showFeedback('Saved · Paused in Propose-only mode');
+        } else if (bumpedBuild && effM !== 'off') {
+          showFeedback(`Saved · Raised Auto-build to ${effB} and Auto-merge to ${effM}`);
         } else {
           showFeedback(
-            `Autoship: Auto-build up to ${effB} · Auto-merge ${effM === 'off' ? 'off' : `up to ${effM}`}`,
+            `Saved · Build ${effB} · Merge ${effM === 'off' ? 'off' : effM}`,
           );
         }
+        return;
       } catch (err) {
-        if (currentView) renderView(currentView);
-        showFeedback(err.message || 'Failed to update autoship setting', true);
+        if (seq === inboxAutoshipSeq) {
+          inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
+          if (inboxAutoshipInFlight === 0 && autoshipBar) {
+            autoshipBar.removeAttribute('aria-busy');
+          }
+          if (currentView) renderView(currentView);
+          showFeedback(err.message || 'Failed to update autoship setting', true);
+        }
+        return;
       } finally {
-        for (const elCtrl of controls) if (elCtrl) elCtrl.disabled = false;
+        if (seq !== inboxAutoshipSeq) {
+          inboxAutoshipInFlight = Math.max(0, inboxAutoshipInFlight - 1);
+          if (inboxAutoshipInFlight === 0 && autoshipBar) {
+            autoshipBar.removeAttribute('aria-busy');
+          }
+        }
       }
+    }
+
+    function scheduleInboxAutoshipCommit(patch, opts = {}) {
+      if (inboxAutoshipCommitTimer) clearTimeout(inboxAutoshipCommitTimer);
+      inboxAutoshipCommitTimer = setTimeout(() => {
+        inboxAutoshipCommitTimer = null;
+        commitInboxAutoshipPatch(patch, opts);
+      }, 90);
     }
 
     if (inboxAutoBuildSlider) {
       syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
       inboxAutoBuildSlider.addEventListener('input', () => {
         syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+        const bIdx = Math.round(Number(inboxAutoBuildSlider.value) || 0);
+        const mIdx = Math.round(Number(inboxAutoMergeSlider?.value) || 0);
+        if (inboxAutoMergeSlider && mIdx > Math.min(bIdx, 2)) {
+          inboxAutoMergeSlider.value = String(Math.min(bIdx, 2));
+          syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+        }
       });
       inboxAutoBuildSlider.addEventListener('change', () => {
         const idx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(inboxAutoBuildSlider.value) || 0)));
         const nextLevel = AUTO_BUILD_STEPS[idx] || 'off';
-        commitInboxAutoshipPatch(
-          { autoBuildMaxSize: nextLevel },
-          [inboxAutoBuildSlider, inboxAutoMergeSlider, modeSwitch],
-        );
+        scheduleInboxAutoshipCommit({ autoBuildMaxSize: nextLevel });
       });
     }
 
@@ -7899,13 +7940,24 @@
       syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
       inboxAutoMergeSlider.addEventListener('input', () => {
         syncAutoshipSliderVisual(inboxAutoMergeSlider, inboxAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
+        const mIdx = Math.round(Number(inboxAutoMergeSlider.value) || 0);
+        const bIdx = Math.round(Number(inboxAutoBuildSlider?.value) || 0);
+        if (inboxAutoBuildSlider && mIdx > 0 && bIdx < mIdx) {
+          inboxAutoBuildSlider.value = String(mIdx);
+          syncAutoshipSliderVisual(inboxAutoBuildSlider, inboxAutoBuildVal, AUTO_BUILD_STEPS, 'build');
+        }
       });
       inboxAutoMergeSlider.addEventListener('change', () => {
         const idx = Math.max(0, Math.min(AUTO_MERGE_STEPS.length - 1, Math.round(Number(inboxAutoMergeSlider.value) || 0)));
         const nextLevel = AUTO_MERGE_STEPS[idx] || 'off';
-        commitInboxAutoshipPatch(
+        const prevShip = currentView?.autoship || {};
+        const prevEffB =
+          prevShip.effectiveAutoBuildMaxSize ||
+          (currentView?.mode === 'auto-budget' ? prevShip.autoBuildMaxSize || 'S' : 'off');
+        const prevBIdx = Math.max(0, AUTO_BUILD_STEPS.indexOf(prevEffB));
+        scheduleInboxAutoshipCommit(
           { autoMergeMaxSize: nextLevel },
-          [inboxAutoBuildSlider, inboxAutoMergeSlider, modeSwitch],
+          { bumpedBuild: idx > 0 && prevBIdx < idx },
         );
       });
     }
@@ -7922,10 +7974,16 @@
       });
     }
 
+    function markAutoshipDirty() {
+      autoshipDirty = true;
+      if (autoshipSaveStatus) autoshipSaveStatus.textContent = 'Unsaved changes';
+    }
+
     if (settingsAutoBuildSlider) {
       syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
       settingsAutoBuildSlider.addEventListener('input', () => {
-        autoshipDirty = true;
+        settingsSlidersTouched = true;
+        markAutoshipDirty();
         syncAutoshipSliderVisual(settingsAutoBuildSlider, settingsAutoBuildVal, AUTO_BUILD_STEPS, 'build');
         const bIdx = Math.round(Number(settingsAutoBuildSlider.value) || 0);
         const mIdx = Math.round(Number(settingsAutoMergeSlider?.value) || 0);
@@ -7939,7 +7997,8 @@
     if (settingsAutoMergeSlider) {
       syncAutoshipSliderVisual(settingsAutoMergeSlider, settingsAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
       settingsAutoMergeSlider.addEventListener('input', () => {
-        autoshipDirty = true;
+        settingsSlidersTouched = true;
+        markAutoshipDirty();
         syncAutoshipSliderVisual(settingsAutoMergeSlider, settingsAutoMergeVal, AUTO_MERGE_STEPS, 'merge');
         const mIdx = Math.round(Number(settingsAutoMergeSlider.value) || 0);
         const bIdx = Math.round(Number(settingsAutoBuildSlider?.value) || 0);
@@ -7952,21 +8011,18 @@
 
     if (autoshipForm) {
       autoshipForm.addEventListener('input', () => {
-        autoshipDirty = true;
+        markAutoshipDirty();
       });
       autoshipForm.addEventListener('change', () => {
-        autoshipDirty = true;
+        markAutoshipDirty();
       });
       autoshipForm.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const btn = document.getElementById('btn-save-autoship');
         if (btn) btn.disabled = true;
+        if (autoshipSaveStatus) autoshipSaveStatus.textContent = 'Saving...';
         try {
-          const bIdx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(settingsAutoBuildSlider?.value) || 0)));
-          const mIdx = Math.max(0, Math.min(AUTO_MERGE_STEPS.length - 1, Math.round(Number(settingsAutoMergeSlider?.value) || 0)));
-          const res = await postJson('/api/autoship', {
-            autoBuildMaxSize: AUTO_BUILD_STEPS[bIdx] || 'off',
-            autoMergeMaxSize: AUTO_MERGE_STEPS[mIdx] || 'off',
+          const payload = {
             minAutoConfidence: Math.round(Number(gateMinAutoConf?.value || 78)) / 100,
             maxAutoReviewTax: Number(gateMaxAutoTax?.value ?? 1.25),
             autoMergeMinConfidence: Math.round(Number(gateMergeConf?.value || 85)) / 100,
@@ -7974,14 +8030,24 @@
             autoMergeMaxDiffLines: Number(gateMergeDiff?.value ?? 100),
             requireCleanPrimaryTree: Boolean(gateMergeCleanTree?.checked),
             requireTestsPassed: Boolean(gateMergeTests?.checked),
-          });
+          };
+          if (settingsSlidersTouched) {
+            const bIdx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(settingsAutoBuildSlider?.value) || 0)));
+            const mIdx = Math.max(0, Math.min(AUTO_MERGE_STEPS.length - 1, Math.round(Number(settingsAutoMergeSlider?.value) || 0)));
+            payload.autoBuildMaxSize = AUTO_BUILD_STEPS[bIdx] || 'off';
+            payload.autoMergeMaxSize = AUTO_MERGE_STEPS[mIdx] || 'off';
+          }
+          const res = await postJson('/api/autoship', payload);
           autoshipDirty = false;
+          settingsSlidersTouched = false;
           if (res.view) renderView(res.view);
           flushPendingUiReload();
+          if (autoshipSaveStatus) autoshipSaveStatus.textContent = 'Saved';
           if (!uiReloadTriggered) {
             showFeedback('Autoship gates saved');
           }
         } catch (err) {
+          if (autoshipSaveStatus) autoshipSaveStatus.textContent = err.message || 'Save failed';
           showFeedback(err.message || 'Failed to save autoship gates', true);
         } finally {
           if (btn) btn.disabled = false;

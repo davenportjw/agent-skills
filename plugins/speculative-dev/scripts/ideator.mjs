@@ -1952,9 +1952,9 @@ export const BACKLOG_EXTRACT_SCHEMA = {
           },
           ideaSize: {
             type: 'string',
-            enum: ['S', 'M', 'L', 'XL'],
+            enum: ['XS', 'S', 'M', 'L', 'XL'],
             description:
-              'Rough scope rating: S (<150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature), XL (multi-branch epic/architectural shift).',
+              'Rough scope rating: XS (<50 lines, 1 file tiny win), S (~50-150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature), XL (multi-branch epic/architectural shift).',
           },
           status: {
             type: 'string',

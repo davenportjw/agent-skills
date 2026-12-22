@@ -2658,6 +2658,19 @@ export function updateSpeculativeAutoship(patch = {}, options = {}) {
     ? parseSizeInput(patch.autoMergeMaxSize, ['off', 'XS', 'S'], 'autoMergeMaxSize')
     : null;
 
+  if (requestedBuild !== null && requestedMerge !== null && requestedMerge !== 'off') {
+    if (requestedBuild === 'off') {
+      throw new Error(
+        `Contradictory autoship settings: autoMergeMaxSize ("${requestedMerge}") cannot be enabled when autoBuildMaxSize is "off".`,
+      );
+    }
+    if ((IDEA_SIZE_RANK[requestedMerge] || 0) > (IDEA_SIZE_RANK[requestedBuild] || 0)) {
+      throw new Error(
+        `Contradictory autoship settings: autoMergeMaxSize ("${requestedMerge}") cannot exceed autoBuildMaxSize ("${requestedBuild}").`,
+      );
+    }
+  }
+
   let nextMode = prevState.mode === 'auto-budget' || prevConfig.mode === 'auto-budget' ? 'auto-budget' : 'propose';
   let nextAutoBuild = prevAutoship.autoBuildMaxSize;
   let nextAutoMerge = prevAutoship.autoMergeMaxSize;
