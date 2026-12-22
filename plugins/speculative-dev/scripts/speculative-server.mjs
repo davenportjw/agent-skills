@@ -1508,10 +1508,19 @@ export function createSpeculativeServer(options = {}) {
               const hasAuthErrorProposals = (curState.proposals || []).some(
                 (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision,
               );
+              const hasAdcAuthErrorProposals = (curState.proposals || []).some(
+                (p) =>
+                  p &&
+                  p.status === 'proposed' &&
+                  p.decisionStatus === 'auth_error' &&
+                  !p.decision &&
+                  isAdcReauthError(p.decisionError || ''),
+              );
               const hadBogusZeroTokenCalls =
+                curState.dailyUsage?.authErrorCallsReconciled !== true &&
                 Number(curState.dailyUsage?.decisionCalls || 0) > 0 &&
                 Number(curState.dailyUsage?.decisionTokensUsed || 0) === 0 &&
-                (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAuthErrorProposals);
+                (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAdcAuthErrorProposals);
               if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
                 const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
                 const nextProposals = hasAuthErrorProposals
@@ -1530,7 +1539,11 @@ export function createSpeculativeServer(options = {}) {
                     proposals: nextProposals,
                     ...(refunded > 0
                       ? {
-                          dailyUsage: { ...curState.dailyUsage, decisionCalls: 0 },
+                          dailyUsage: {
+                            ...curState.dailyUsage,
+                            decisionCalls: 0,
+                            authErrorCallsReconciled: true,
+                          },
                           stats: {
                             ...curState.stats,
                             decisionCallsTotal: Math.max(

@@ -3200,6 +3200,7 @@ test('Vertex ADC auth_error (invalid_rapt) never charges dailyDecisionCalls, sho
     // 5. Legacy pre-fix state reconciliation: 200 decisionCalls with 0 decisionTokensUsed + auth_error
     //    auto-reconciles to 0 calls, clears bogus call-cap message, resets budget_exhausted, and sets decisionsNeedsReauth.
     const legacyState = readState(cfg.statePath);
+    delete legacyState.dailyUsage.authErrorCallsReconciled;
     legacyState.dailyUsage.decisionCalls = 200;
     legacyState.dailyUsage.decisionTokensUsed = 0;
     legacyState.stats.decisionCallsTotal = 200;
@@ -3232,12 +3233,58 @@ test('Vertex ADC auth_error (invalid_rapt) never charges dailyDecisionCalls, sho
     fs.writeFileSync(cfg.statePath, JSON.stringify(legacyState));
     const reconciled = readState(cfg.statePath);
     assert.equal(reconciled.dailyUsage.decisionCalls, 0);
+    assert.equal(reconciled.dailyUsage.authErrorCallsReconciled, true);
     assert.equal(reconciled.stats.decisionCallsTotal, 0);
     assert.match(reconciled.lastScanError, /invalid_rapt/);
     assert.equal(reconciled.proposals.find((p) => p.id === 'spec_legacy_cap')?.decisionStatus, 'unscored');
     const recView = buildViewPayload(reconciled, loadConfig({ userConfigPath: cfg.userConfigPath }), {});
     assert.equal(recView.decisionsNeedsReauth, true);
     assert.equal(recView.decisionsReauthKind, 'expired_session');
+
+    // 6. One-time reconciliation MUST NEVER refund subsequent api_error (500) calls across rescans,
+    //    even while leftover auth_error proposals still exist and decisionTokensUsed === 0.
+    adcHealthy = true;
+    let errFetchCalls = 0;
+    const error500Fetch = async () => {
+      errFetchCalls += 1;
+      return {
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({ error: { message: 'Internal error' } }),
+      };
+    };
+    const errCandA = makeCandidate({ title: 'API 500 cand A', repoPath: repo, repoName: path.basename(repo) });
+    const errCandB = makeCandidate({ title: 'API 500 cand B', repoPath: repo, repoName: path.basename(repo) });
+    const errCandC = makeCandidate({ title: 'API 500 cand C', repoPath: repo, repoName: path.basename(repo) });
+    const errCandD = makeCandidate({ title: 'API 500 cand D', repoPath: repo, repoName: path.basename(repo) });
+    const errCandE = makeCandidate({ title: 'API 500 cand E', repoPath: repo, repoName: path.basename(repo) });
+
+    // Round 1: reconciles legacy 200 -> 0 once, then charges 2 real HTTP 500 api_error calls -> persists 2 + reconciled flag
+    const rErr1 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [errCandA, errCandB],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: error500Fetch,
+    });
+    assert.equal(errFetchCalls, 2);
+    assert.equal(rErr1.state.dailyUsage.decisionCalls, 2);
+    assert.equal(rErr1.state.dailyUsage.authErrorCallsReconciled, true);
+
+    // Re-reading state must preserve those 2 charged calls (never refund again)
+    assert.equal(readState(cfg.statePath).dailyUsage.decisionCalls, 2);
+
+    // Round 2: charges 2 more -> reaches cap (4/4), third candidate blocked fail-closed!
+    const rErr2 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [errCandC, errCandD, errCandE],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: error500Fetch,
+    });
+    assert.equal(errFetchCalls, 4, 'Daily decisionCalls cap must still fail closed after one-time reconciliation');
+    assert.equal(rErr2.state.dailyUsage.decisionCalls, 4);
+    assert.equal(rErr2.state.proposals.find((p) => p.fingerprint === errCandE.fingerprint)?.decisionStatus, 'budget_exhausted');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });

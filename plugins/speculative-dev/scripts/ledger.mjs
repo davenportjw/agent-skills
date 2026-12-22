@@ -1035,15 +1035,36 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     mergedStats.lifetimeAgyTokensUsed = Math.max(agyToday, Math.max(0, rawLife - decisionToday));
   }
   const rawProposals = Array.isArray(parsed.proposals) ? parsed.proposals : [];
-  const authErrorProposal = rawProposals.find((p) => p && p.decisionStatus === 'auth_error');
-  const hasAuthErrorEvidence = Boolean(authErrorProposal) || isAdcReauthError(parsed.lastScanError || '');
+  const adcReauthProposal = rawProposals.find(
+    (p) => p && p.decisionStatus === 'auth_error' && isAdcReauthError(p.decisionError || ''),
+  );
+  const hasAdcReauthEvidence = Boolean(adcReauthProposal) || isAdcReauthError(parsed.lastScanError || '');
+  const hasBogusCapEvidence =
+    /Daily Gemini Decisions API call cap reached/i.test(String(parsed.lastScanError || '')) ||
+    rawProposals.some(
+      (p) =>
+        p &&
+        p.status === 'proposed' &&
+        p.decisionStatus === 'budget_exhausted' &&
+        !p.decision &&
+        /Daily Gemini Decisions API call cap reached/i.test(String(p.decisionError || '')),
+    ) ||
+    isAdcReauthError(parsed.lastScanError || '');
   const rawDecisionCalls = Math.max(0, Number(usage.decisionCalls || 0));
   const rawDecisionTokens = Math.max(0, Number(usage.decisionTokensUsed || 0));
   let reconciledBogusDecisionCalls = 0;
-  if (!rolledOver && rawDecisionCalls > 0 && rawDecisionTokens === 0 && hasAuthErrorEvidence) {
-    // Reconcile pre-fix runs where auth_error retries burned dailyDecisionCalls with 0 tokens billed.
+  if (
+    !rolledOver &&
+    usage.authErrorCallsReconciled !== true &&
+    rawDecisionCalls > 0 &&
+    rawDecisionTokens === 0 &&
+    hasAdcReauthEvidence &&
+    hasBogusCapEvidence
+  ) {
+    // One-time migration for pre-fix runs where Vertex ADC auth_error retries burned dailyDecisionCalls with 0 tokens billed.
     reconciledBogusDecisionCalls = rawDecisionCalls;
     usage.decisionCalls = 0;
+    usage.authErrorCallsReconciled = true;
     mergedStats.decisionCallsTotal = Math.max(
       0,
       Number(mergedStats.decisionCallsTotal || 0) - reconciledBogusDecisionCalls,
@@ -1073,7 +1094,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     reconciledBogusDecisionCalls > 0 &&
     /Daily Gemini Decisions API call cap reached/i.test(lastScanError)
   ) {
-    lastScanError = authErrorProposal?.decisionError || '';
+    lastScanError = adcReauthProposal?.decisionError || '';
   }
   const ratings = Array.isArray(parsed.ratings) ? parsed.ratings.slice(-100) : [];
   const history = Array.isArray(parsed.history) ? parsed.history.slice(-100) : [];

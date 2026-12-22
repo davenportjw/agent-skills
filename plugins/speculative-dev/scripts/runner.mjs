@@ -7117,6 +7117,9 @@ export async function runSpeculativeScan(options = {}) {
     dailyUsage: {
       ...latest.state.dailyUsage,
       decisionCalls: Number(latest.state.dailyUsage.decisionCalls || 0) + deltaDecisionCalls,
+      ...(deltaDecisionCalls > 0 || latest.state.dailyUsage.authErrorCallsReconciled === true
+        ? { authErrorCallsReconciled: true }
+        : {}),
       ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
       ideatorTokensUsed: Number(latest.state.dailyUsage.ideatorTokensUsed || 0) + deltaIdeatorTokens,
       decisionTokensUsed: Number(latest.state.dailyUsage.decisionTokensUsed || 0) + deltaDecisionTokens,
