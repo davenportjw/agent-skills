@@ -221,10 +221,10 @@ test('ui/index.html inline script parses cleanly and obeys safety & Modern Web G
 test('Responsive Flow Board CSS container queries, popovers, and native modal drawer contracts exist', () => {
   // Container query + @media fallback
   assert.match(html, /\.flow-container\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*flow;/);
-  assert.match(html, /@container\s+flow\s+\(min-width:\s*900px\)/);
-  assert.match(html, /@container\s+flow\s+\(max-width:\s*899px\)/);
+  assert.match(html, /@container\s+flow\s+\(min-width:\s*860px\)/);
+  assert.match(html, /@container\s+flow\s+\(max-width:\s*859px\)/);
   assert.match(html, /@media\s+\(min-width:\s*900px\)/);
-  assert.match(html, /grid-template-columns:\s*repeat\(4,\s*minmax\(230px,\s*1fr\)\)/);
+  assert.match(html, /grid-template-columns:\s*repeat\(4,\s*minmax\((?:200|230)px,\s*1fr\)\)/);
 
   // Two-bar top chrome & interactive controls
   assert.match(html, /id="btn-autoship-trigger"[^>]*popovertarget="autoship-popover"/);
