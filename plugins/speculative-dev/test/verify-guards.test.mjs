@@ -617,7 +617,7 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
     id: 'spec_fleetlive1',
     executor: 'fleet',
     files: ['src/app.js'],
-    build: { fleetJobId: 'job-live-1', fleetWorker: 'nuc-gm1-debian', builderRunState: 'FLEET_RUNNING' },
+    build: { fleetJobId: 'job-live-1', fleetWorker: 'worker-node-1', builderRunState: 'FLEET_RUNNING' },
   });
 
   let remoteStatus = 'syncing';
@@ -628,7 +628,7 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       return {
         stdout: JSON.stringify({
           job_id: args[1],
-          worker_name: 'nuc-gm1-debian',
+          worker_name: 'worker-node-1',
           status: remoteStatus,
         }),
         stderr: '',
@@ -702,7 +702,7 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       id: 'spec_fleetrisk1',
       executor: 'fleet',
       files: ['src/tested_hub.ts'],
-      build: { fleetJobId: 'job-risk-1', fleetWorker: 'nuc-gm1-debian', builderRunState: 'FLEET_RUNNING' },
+      build: { fleetJobId: 'job-risk-1', fleetWorker: 'worker-node-1', builderRunState: 'FLEET_RUNNING' },
     });
 
     const poll1 = await pollActiveBuildsAndDrain({

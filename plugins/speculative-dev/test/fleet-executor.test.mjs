@@ -107,11 +107,11 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   // Directory-only Godot path without file extension must stay local.
   const godotDirProp = classifyProposalForFleet(
     {
-      repoPath: '/tmp/turflight',
+      repoPath: '/tmp/my-app',
       files: ['apps/bay-godot/scripts/', 'apps/ml-forge/src/views/evalDeployView.ts'],
       testHint: 'npm test',
     },
-    '/tmp/turflight',
+    '/tmp/my-app',
     cfg,
   );
   assert.equal(godotDirProp.eligible, false);
@@ -120,10 +120,10 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   // Root Godot project manifest (project.godot) must stay local.
   const godotProjectProp = classifyProposalForFleet(
     {
-      repoPath: '/tmp/turflight',
+      repoPath: '/tmp/my-app',
       files: ['project.godot'],
     },
-    '/tmp/turflight',
+    '/tmp/my-app',
     cfg,
   );
   assert.equal(godotProjectProp.eligible, false);
@@ -132,11 +132,11 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   // Non-Godot directory files whose filename happens to contain "godot" stay fleet-eligible.
   const godotBridgeProp = classifyProposalForFleet(
     {
-      repoPath: '/tmp/turflight',
+      repoPath: '/tmp/my-app',
       files: ['src/godotBridge.ts', 'tools/export_godot_assets.py'],
       testHint: 'npm test',
     },
-    '/tmp/turflight',
+    '/tmp/my-app',
     cfg,
   );
   assert.equal(godotBridgeProp.eligible, true);
@@ -145,10 +145,10 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   // Directory-only Rust crate path must infer rust toolchain, and fleetPack appends pack:<name>.
   const rustDirProp = classifyProposalForFleet(
     {
-      repoPath: '/tmp/turflight',
+      repoPath: '/tmp/my-app',
       files: ['crates/sim-core/src/', 'apps/dev-studio/src/index.ts'],
     },
-    '/tmp/turflight',
+    '/tmp/my-app',
     normalizeExecutorConfig({ mode: 'hybrid', fleetOS: 'linux', fleetPack: 'dev-standard' }),
   );
   assert.equal(rustDirProp.eligible, true);
@@ -173,7 +173,7 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
       },
     },
     {
-      name: 'nuc-gm1-debian',
+      name: 'worker-node-1',
       trusted: true,
       reachable: true,
       health: {
@@ -188,7 +188,7 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
       },
     },
     {
-      name: 'jason-mini-pc-debian',
+      name: 'worker-node-2',
       trusted: true,
       reachable: true,
       health: {
@@ -204,18 +204,18 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
     },
   ];
 
-  // Node task must select nuc-gm1-debian (jason-mini-pc-debian lacks node).
+  // Node task must select worker-node-1 (worker-node-2 lacks node).
   // Also omit active_jobs (Go omitempty when 0) to verify routing reason never prints NaN.
   delete workers[1].health.active_jobs;
   const nodePick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['node'] });
-  assert.equal(nodePick.worker?.name, 'nuc-gm1-debian');
+  assert.equal(nodePick.worker?.name, 'worker-node-1');
   assert.match(nodePick.reason, /2\/2 free slots/);
   assert.ok(!nodePick.reason.includes('NaN'));
 
-  // If nuc is busy (1/2) and task only needs python, pick jason-mini-pc-debian (2/2 free).
+  // If worker-node-1 is busy (1/2) and task only needs python, pick worker-node-2 (2/2 free).
   workers[1].health.active_jobs = 1;
   const pyPick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['python'] });
-  assert.equal(pyPick.worker?.name, 'jason-mini-pc-debian');
+  assert.equal(pyPick.worker?.name, 'worker-node-2');
 
   // No matching worker for rust.
   const rustPick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['rust'] });
@@ -230,7 +230,7 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
     workers,
     { requiredOS: 'linux', requiredTags: ['pack:systems', 'rust'] },
   );
-  assert.equal(packPick.worker?.name, 'nuc-gm1-debian');
+  assert.equal(packPick.worker?.name, 'worker-node-1');
 
   // Isolated cached-repo affinity: two otherwise identical workers (equal CPUs, slots, toolchains)
   // must break ties toward whichever worker already caches the repo mirror.
@@ -262,18 +262,18 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
         max_concurrent_jobs: 2,
         active_jobs: 0,
         toolchains: ['node'],
-        cached_repos: ['the-davenport/turflight'],
+        cached_repos: ['acme/my-app'],
       },
     },
   ];
   assert.equal(
-    selectFleetWorkerForProposal(twinWorkers, { requiredOS: 'linux', requiredTags: ['node'] }, 'the-davenport/turflight').worker?.name,
+    selectFleetWorkerForProposal(twinWorkers, { requiredOS: 'linux', requiredTags: ['node'] }, 'acme/my-app').worker?.name,
     'worker-b',
   );
-  twinWorkers[0].health.cached_repos = ['the-davenport/turflight'];
+  twinWorkers[0].health.cached_repos = ['acme/my-app'];
   twinWorkers[1].health.cached_repos = [];
   assert.equal(
-    selectFleetWorkerForProposal(twinWorkers, { requiredOS: 'linux', requiredTags: ['node'] }, 'the-davenport/turflight').worker?.name,
+    selectFleetWorkerForProposal(twinWorkers, { requiredOS: 'linux', requiredTags: ['node'] }, 'acme/my-app').worker?.name,
     'worker-a',
   );
 
@@ -317,7 +317,7 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
       return {
         stdout: JSON.stringify([
           {
-            name: 'nuc-gm1-debian',
+            name: 'worker-node-1',
             trusted: true,
             reachable: true,
             health: {
@@ -337,7 +337,7 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
     if (sub === 'dispatch') {
       return {
         stdout: JSON.stringify({
-          worker: 'nuc-gm1-debian',
+          worker: 'worker-node-1',
           sync_mode: 'bundle',
           job: {
             job_id: 'job-fleet-123',
@@ -352,7 +352,7 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
       return {
         stdout: JSON.stringify({
           job_id: 'job-fleet-123',
-          worker_name: 'nuc-gm1-debian',
+          worker_name: 'worker-node-1',
           status: remoteStatus,
           conversation_id: 'remote-conv-99',
           commits_ahead: remoteStatus === 'done' ? 1 : 0,
@@ -405,7 +405,7 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
     now: new Date('2026-12-22T12:01:00Z'),
   };
 
-  // 1. Launch speculative build -> should dispatch to nuc-gm1-debian via agy-fleet!
+  // 1. Launch speculative build -> should dispatch to worker-node-1 via agy-fleet!
   const launched = await launchSpeculativeBuild('spec_fleet_1', {
     ...commonOpts,
     dispatchConversation: false,
@@ -413,7 +413,7 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
   assert.equal(launched.ok, true);
   assert.equal(launched.executor, 'fleet');
   assert.equal(launched.fleetJobId, 'job-fleet-123');
-  assert.equal(launched.fleetWorker, 'nuc-gm1-debian');
+  assert.equal(launched.fleetWorker, 'worker-node-1');
   assert.equal(launched.dispatchStatus, 'dispatched');
 
   // 2. Poll while running -> should monotonically sync uncached tokens (1200 + 450 = 1650, NOT cache_read_tokens!).
@@ -548,7 +548,7 @@ test('failed remote fleet job flushes red and releases build slot; discarding ru
       return {
         stdout: JSON.stringify([
           {
-            name: 'nuc-gm1-debian',
+            name: 'worker-node-1',
             trusted: true,
             reachable: true,
             health: { os: 'linux', arch: 'amd64', cpus: 8, agy_available: true, max_concurrent_jobs: 2, active_jobs: 0, toolchains: ['node'] },
@@ -560,7 +560,7 @@ test('failed remote fleet job flushes red and releases build slot; discarding ru
     if (args[0] === 'dispatch') {
       return {
         stdout: JSON.stringify({
-          worker: 'nuc-gm1-debian',
+          worker: 'worker-node-1',
           sync_mode: 'bundle',
           job: { job_id: 'job-fail-9', branch: 'fleet/job-fail-9', status: 'running' },
         }),
@@ -667,7 +667,7 @@ test('fleet collect retries transient errors, flushes red when retries exhaust, 
       return {
         stdout: JSON.stringify([
           {
-            name: 'nuc-gm1-debian',
+            name: 'worker-node-1',
             trusted: true,
             reachable: true,
             health: { os: 'linux', arch: 'amd64', cpus: 8, agy_available: true, max_concurrent_jobs: 2, toolchains: ['node'] },
@@ -679,7 +679,7 @@ test('fleet collect retries transient errors, flushes red when retries exhaust, 
     if (args[0] === 'dispatch') {
       return {
         stdout: JSON.stringify({
-          worker: 'nuc-gm1-debian',
+          worker: 'worker-node-1',
           sync_mode: 'bundle',
           job: { job_id: 'job-col-1', branch: 'fleet/job-col-1', status: 'running' },
         }),
@@ -792,7 +792,7 @@ test('manual flushWorktreeForProposalAsync handles remote fleet builds (running,
       return {
         stdout: JSON.stringify([
           {
-            name: 'nuc-gm1-debian',
+            name: 'worker-node-1',
             trusted: true,
             reachable: true,
             health: {
@@ -814,7 +814,7 @@ test('manual flushWorktreeForProposalAsync handles remote fleet builds (running,
       const jobId = `job-manual-${jobCounter}`;
       return {
         stdout: JSON.stringify({
-          worker: 'nuc-gm1-debian',
+          worker: 'worker-node-1',
           sync_mode: 'bundle',
           job: {
             job_id: jobId,
@@ -832,7 +832,7 @@ test('manual flushWorktreeForProposalAsync handles remote fleet builds (running,
       return {
         stdout: JSON.stringify({
           job_id: args[1],
-          worker_name: 'nuc-gm1-debian',
+          worker_name: 'worker-node-1',
           status: remoteStatus,
           error: remoteStatus === 'failed' ? 'remote build crashed' : '',
         }),
@@ -910,7 +910,7 @@ test('manual flushWorktreeForProposalAsync handles remote fleet builds (running,
     const vRunning = await flushWorktreeForProposalAsync('spec_fleet_manual_1', { ...opts, testCommand: '' });
     assert.equal(vRunning.ok, false);
     assert.equal(vRunning.outcome, 'empty_diff');
-    assert.match(vRunning.verification.reason, /job-manual-1.*nuc-gm1-debian.*still running/i);
+    assert.match(vRunning.verification.reason, /job-manual-1.*worker-node-1.*still running/i);
     assert.equal(fs.existsSync(launch1.worktreePath), true);
 
     // 1b. Transient remote status check error -> needs_attention (preserves worktree for retry)

@@ -116,7 +116,7 @@ Keep toolchains, bundle limits, env vars, and pre-seeded repo mirrors identical 
 ~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack init my-fleet --from dev-standard --max-bundle-mb 4096
 
 # Apply a pack across every online worker (syncs binary, installs pinned user-space tools into ~/.agy-fleet/pack-bin, restarts daemon, optionally pre-seeds large repos)
-~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack apply dev-standard --all --seed-repo ~/Github/turflight
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack apply dev-standard --all --seed-repo /abs/path/to/repo
 
 # Verify digest consistency / detect drift across workers
 ~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack status dev-standard

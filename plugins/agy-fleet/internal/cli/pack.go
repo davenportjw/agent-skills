@@ -440,7 +440,7 @@ func runPackApply(ctx context.Context, args []string) error {
 	if helped, err := parseFlags(fs, flagArgs); helped || err != nil {
 		return err
 	}
-	// Accept positional worker targets after flags too (e.g. `pack apply dev-standard --seed-repo ... nuc-gm1-debian`).
+	// Accept positional worker targets after flags too (e.g. `pack apply dev-standard --seed-repo ... worker-node-1`).
 	targetWorkers = append(targetWorkers, fs.Args()...)
 
 	if !*applyAll && len(targetWorkers) == 0 {
