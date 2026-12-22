@@ -4708,3 +4708,67 @@ test('POST /api/proposals/:id/verify broadcasts live verifyingProposalIds, recon
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/notify hook heartbeats preserve 60s Keychain cache and support compact responses, while CLI notify still invalidates Keychain cache', async () => {
+  clearKeychainCache();
+  const paths = makeTempPaths();
+  let keychainCalls = 0;
+  let storedSecret = 'AIzaSyInitialSecret001';
+  const fakeExec = (_cmd, args) => {
+    if (args[0] === 'find-generic-password') {
+      keychainCalls += 1;
+      return `${storedSecret}\n`;
+    }
+    return '';
+  };
+
+  // Verify hook-handler.mjs keeps heavy modules lazy (no top-level static imports)
+  const hookSrc = fs.readFileSync(HOOK_SCRIPT, 'utf8');
+  assert.doesNotMatch(hookSrc, /^\s*import\s+.*from\s+['"]\.\/decisions-client\.mjs['"]/m);
+  assert.doesNotMatch(hookSrc, /^\s*import\s+.*from\s+['"]\.\/harvester\.mjs['"]/m);
+  assert.doesNotMatch(hookSrc, /^\s*import\s+.*from\s+['"]\.\/ledger\.mjs['"]/m);
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    env: {},
+    platform: 'darwin',
+    execFileSyncImpl: fakeExec,
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // Prime keychain cache via /api/state (1 call)
+    const st1 = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(st1.decisionsConfigured, true);
+    assert.equal(keychainCalls, 1);
+
+    // Hook heartbeats (pre-invocation / stop with compact: true) MUST NOT clear Keychain cache or serialize full view
+    for (const ev of ['pre-invocation', 'stop']) {
+      const res = await fetch(`${baseUrl}/api/notify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: ev, compact: true, conversationId: 'conv-fast-1' }),
+      }).then((r) => r.json());
+      assert.equal(res.ok, true);
+      assert.equal('view' in res, false, `${ev} compact notify should omit full view payload`);
+    }
+    assert.equal(keychainCalls, 1, 'Hook heartbeats must not defeat the 60s Keychain cache');
+
+    // CLI /api/notify (empty body without hook event) MUST still invalidate Keychain cache immediately
+    storedSecret = 'AIzaSyRotatedSecret002';
+    const cliNotify = await fetch(`${baseUrl}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(cliNotify.ok, true);
+    assert.ok(cliNotify.view, 'Non-compact CLI notify preserves full view');
+    assert.equal(keychainCalls, 2, 'CLI /api/notify must refresh Keychain cache');
+  } finally {
+    clearKeychainCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});

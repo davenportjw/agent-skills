@@ -885,6 +885,7 @@ function getPositionalArgs(args) {
                 arg === '--workspace' ||
                 arg === '--brain-dir' ||
                 arg === '--stale-hours' ||
+                arg === '--target' ||
                 arg === '--out') &&
                 i + 1 < args.length) {
                 i++;
@@ -1093,10 +1094,34 @@ export async function executeCliCommand(rawArgs, options) {
             if (command === 'sync') {
                 const indexer = await getIndexer();
                 const force = rawArgs.includes('--force') || rawArgs.includes('--full');
-                const syncResult = indexer.syncWorkspace({
-                    full: force,
-                    exportSnapshots: rawArgs.includes('--export') && !rawArgs.includes('--no-export'),
-                });
+                const targetPaths = [];
+                for (let i = 0; i < rawArgs.length; i += 1) {
+                    if (rawArgs[i] === '--target' && i + 1 < rawArgs.length) {
+                        const val = rawArgs[i + 1].trim();
+                        if (val && !val.startsWith('--')) {
+                            targetPaths.push(val);
+                            i += 1;
+                        }
+                    }
+                }
+                const exportSnapshots = rawArgs.includes('--export') && !rawArgs.includes('--no-export');
+                let syncResult;
+                if (targetPaths.length > 0 && !force) {
+                    if (db.getCounts().files === 0) {
+                        indexer.syncWorkspace({ full: true, exportSnapshots });
+                    }
+                    syncResult = indexer.syncWorkspace({
+                        full: false,
+                        targetPaths,
+                        exportSnapshots,
+                    });
+                }
+                else {
+                    syncResult = indexer.syncWorkspace({
+                        full: force,
+                        exportSnapshots,
+                    });
+                }
                 const counts = db.getCounts();
                 const data = { sync: syncResult, counts };
                 return { exitCode: 0, output: JSON.stringify(data, null, 2), data };

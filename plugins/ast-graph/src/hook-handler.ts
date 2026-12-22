@@ -1,20 +1,32 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import type { AstGraphDatabase } from './db.js';
+import type { AstGraphIndexer } from './indexer.js';
 import {
-  assessWorkspace,
   canonicalizeWorkspaceRoot,
   findEnclosingRepoRoot,
   isUnindexableSystemDir,
-  pruneGlobalRegistry,
-  unregisterWorkspaceFromGlobalRegistry,
-} from './assessor.js';
-import { AstGraphDatabase } from './db.js';
-import type { AstGraphIndexer } from './indexer.js';
-import { activeLockOwner, syncLockPath } from './sync-lock.js';
+} from './workspace-fast.js';
+
+const HOOK_SQLITE_BUSY_TIMEOUT_MS = 500;
+
+let assessorModPromise: Promise<typeof import('./assessor.js')> | null = null;
+function loadAssessor(): Promise<typeof import('./assessor.js')> {
+  return (assessorModPromise ??= import('./assessor.js'));
+}
+
+let dbModPromise: Promise<typeof import('./db.js')> | null = null;
+function loadDb(): Promise<typeof import('./db.js')> {
+  return (dbModPromise ??= import('./db.js'));
+}
+
+let syncLockModPromise: Promise<typeof import('./sync-lock.js')> | null = null;
+function loadSyncLock(): Promise<typeof import('./sync-lock.js')> {
+  return (syncLockModPromise ??= import('./sync-lock.js'));
+}
 
 export type HookHarnessFormat = 'antigravity' | 'claude-code' | 'unknown';
 
@@ -40,6 +52,13 @@ export interface HookInvocationOptions {
    * so harness hook timeouts (10-20s) never kill a long first build of a large repo.
    */
   coldBuild?: 'inline' | 'background';
+  /**
+   * How to run incremental hook syncs (`SessionStart` / `PostToolUse` edits). `inline` (library
+   * default, used by tests) syncs synchronously before returning; `background` (used by the live
+   * CLI hook entrypoint) spawns a detached `cli.js sync` and returns immediately so hooks never
+   * stall loading TypeScript or waiting on SQLite WAL locks.
+   */
+  syncMode?: 'inline' | 'background';
   /**
    * Whether SessionStart injects a short hint naming the exact CLI command, repo root and linked
    * worktrees so agents (and the subagents/swarm workers they brief) query the graph instead of
@@ -326,6 +345,7 @@ async function tryPingDaemonSync(
   port: number,
   timeoutMs = 75,
 ): Promise<boolean> {
+  const { default: http } = await import('node:http');
   return new Promise<boolean>((resolve) => {
     const payload = JSON.stringify(body);
     const req = http.request(
@@ -367,18 +387,21 @@ function resolveCliEntrypoint(): string | null {
   return null;
 }
 
-/** Start a detached cold build unless another process already owns the repo's sync lock. */
-function spawnBackgroundBuild(wsRoot: string, dbPath: string): boolean {
+/** Start a detached sync unless another process already owns the repo's sync lock. */
+async function spawnBackgroundBuild(wsRoot: string, dbPath: string, targetPaths?: string[]): Promise<boolean> {
   if (isUnindexableSystemDir(wsRoot)) return false;
-  if (activeLockOwner(syncLockPath(dbPath))) return true; // someone is already building it
+  const { activeLockOwner, syncLockPath } = await loadSyncLock();
+  if (activeLockOwner(syncLockPath(dbPath))) return true; // someone is already building/syncing it
   const cli = resolveCliEntrypoint();
   if (!cli) return false;
+  const args = ['--no-warnings', cli, 'sync', '--no-export', '--workspace', wsRoot, '--db', dbPath];
+  if (targetPaths && targetPaths.length > 0 && fs.existsSync(dbPath)) {
+    for (const t of targetPaths) {
+      args.push('--target', t);
+    }
+  }
   try {
-    const child = spawn(
-      process.execPath,
-      ['--no-warnings', cli, 'sync', '--no-export', '--workspace', wsRoot, '--db', dbPath],
-      { cwd: wsRoot, detached: true, stdio: 'ignore' },
-    );
+    const child = spawn(process.execPath, args, { cwd: wsRoot, detached: true, stdio: 'ignore' });
     child.unref();
     return true;
   } catch {
@@ -396,17 +419,28 @@ async function runHookSync(
   dbPath: string,
   coldBuild: 'inline' | 'background',
   work: (indexer: AstGraphIndexer, db: AstGraphDatabase) => number,
+  options?: { skipAssessIfPresent?: boolean },
 ): Promise<number> {
-  assessWorkspace(wsRoot);
-  const db = new AstGraphDatabase(dbPath);
+  const { activeLockOwner, syncLockPath } = await loadSyncLock();
+  const lockOwner = activeLockOwner(syncLockPath(dbPath));
+  if (lockOwner && lockOwner.pid !== process.pid) {
+    return 0;
+  }
+  const manifestPath = path.join(wsRoot, '.ast-graph', 'manifest.json');
+  if (!options?.skipAssessIfPresent || !fs.existsSync(manifestPath)) {
+    const { assessWorkspace } = await loadAssessor();
+    assessWorkspace(wsRoot);
+  }
+  const { AstGraphDatabase } = await loadDb();
+  const db = new AstGraphDatabase(dbPath, undefined, { busyTimeoutMs: HOOK_SQLITE_BUSY_TIMEOUT_MS });
   try {
-    const { AstGraphIndexer } = await import('./indexer.js');
-    const indexer = new AstGraphIndexer(wsRoot, db);
     if (coldBuild === 'background' && db.getCounts().files === 0) {
       db.close();
-      spawnBackgroundBuild(wsRoot, dbPath);
+      await spawnBackgroundBuild(wsRoot, dbPath);
       return 0;
     }
+    const { AstGraphIndexer } = await import('./indexer.js');
+    const indexer = new AstGraphIndexer(wsRoot, db);
     return work(indexer, db);
   } catch (err) {
     const msg = String((err as Error)?.message ?? err);
@@ -540,6 +574,7 @@ export async function handleHookInvocation(
   const fallbackRoot = canonicalizeWorkspaceRoot(options?.workspaceRoot ?? process.cwd());
   const lowerEvent = parsed.eventType.toLowerCase();
   const coldBuild = options?.coldBuild ?? 'inline';
+  const syncMode = options?.syncMode ?? 'inline';
 
   let filesUpdated = 0;
   const resolvedWorkspaces: string[] = [];
@@ -558,6 +593,7 @@ export async function handleHookInvocation(
               // files remain protected by Git's dirty-worktree check without `.ast-graph/` blocking removal.
               if (fs.existsSync(astDir) && fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
                 fs.rmSync(astDir, { recursive: true, force: true });
+                const { unregisterWorkspaceFromGlobalRegistry } = await loadAssessor();
                 unregisterWorkspaceFromGlobalRegistry(wtPath);
                 resolvedWorkspaces.push(wtPath);
               }
@@ -625,7 +661,15 @@ export async function handleHookInvocation(
           : false;
 
       if (!daemonHandled) {
-        filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => indexer.lazySyncIfDirty().filesUpdated);
+        if (syncMode === 'background') {
+          if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+            const { assessWorkspace } = await loadAssessor();
+            assessWorkspace(wsRoot);
+          }
+          await spawnBackgroundBuild(wsRoot, dbPath);
+        } else {
+          filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => indexer.lazySyncIfDirty().filesUpdated);
+        }
       }
     }
   } else {
@@ -658,51 +702,72 @@ export async function handleHookInvocation(
 
         if (daemonHandled) {
           filesUpdated = 1;
+        } else if (syncMode === 'background') {
+          if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+            const { assessWorkspace } = await loadAssessor();
+            assessWorkspace(wsRoot);
+          }
+          await spawnBackgroundBuild(wsRoot, dbPath, [absTarget]);
         } else {
-          filesUpdated = await runHookSync(wsRoot, dbPath, coldBuild, (indexer, db) => {
-            if (db.getCounts().files === 0) {
-              indexer.syncWorkspace({ full: true });
-            }
-            const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
-            return delta.filesUpdated + delta.filesDeleted;
-          });
+          filesUpdated = await runHookSync(
+            wsRoot,
+            dbPath,
+            coldBuild,
+            (indexer, db) => {
+              if (db.getCounts().files === 0) {
+                indexer.syncWorkspace({ full: true });
+              }
+              const delta = indexer.syncWorkspace({ full: false, targetPaths: [absTarget] });
+              return delta.filesUpdated + delta.filesDeleted;
+            },
+            { skipAssessIfPresent: true },
+          );
         }
       }
     } else if (parsed.commandLine !== undefined) {
       if (!parsed.commandFailed) {
         const baseCwd = parsed.workspacePaths[0] ?? fallbackRoot;
         const actions = extractGitLifecycleActions(parsed.commandLine, baseCwd);
-        for (const action of actions) {
-          if (action.kind === 'worktree-remove' || action.kind === 'worktree-prune') {
-            if (action.kind === 'worktree-remove') {
-              for (const wtPath of action.targetPaths) {
-                unregisterWorkspaceFromGlobalRegistry(wtPath);
+        if (actions.length > 0) {
+          const {
+            assessWorkspace,
+            pruneGlobalRegistry,
+            unregisterWorkspaceFromGlobalRegistry,
+          } = await loadAssessor();
+          for (const action of actions) {
+            if (action.kind === 'worktree-remove' || action.kind === 'worktree-prune') {
+              if (action.kind === 'worktree-remove') {
+                for (const wtPath of action.targetPaths) {
+                  unregisterWorkspaceFromGlobalRegistry(wtPath);
+                }
               }
+              pruneGlobalRegistry();
+              continue;
             }
-            pruneGlobalRegistry();
-            continue;
-          }
-          const rawTargetRoot =
-            action.kind === 'head-mutation' ? action.repoPath : action.targetPath;
-          if (!fs.existsSync(rawTargetRoot)) continue;
-          const wsRoot =
-            findEnclosingRepoRoot(rawTargetRoot) ?? canonicalizeWorkspaceRoot(rawTargetRoot);
-          if (!options?.dbPath && isUnindexableSystemDir(wsRoot)) {
-            continue;
-          }
-          if (!resolvedWorkspaces.includes(wsRoot)) {
-            resolvedWorkspaces.push(wsRoot);
-          }
-          const dbPath =
-            options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
-          if (coldBuild === 'background') {
-            assessWorkspace(wsRoot);
-            spawnBackgroundBuild(wsRoot, dbPath);
-          } else {
-            filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
-              const delta = indexer.lazySyncIfDirty();
-              return delta.filesUpdated + delta.filesDeleted;
-            });
+            const rawTargetRoot =
+              action.kind === 'head-mutation' ? action.repoPath : action.targetPath;
+            if (!fs.existsSync(rawTargetRoot)) continue;
+            const wsRoot =
+              findEnclosingRepoRoot(rawTargetRoot) ?? canonicalizeWorkspaceRoot(rawTargetRoot);
+            if (!options?.dbPath && isUnindexableSystemDir(wsRoot)) {
+              continue;
+            }
+            if (!resolvedWorkspaces.includes(wsRoot)) {
+              resolvedWorkspaces.push(wsRoot);
+            }
+            const dbPath =
+              options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
+            if (coldBuild === 'background' || syncMode === 'background') {
+              if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+                assessWorkspace(wsRoot);
+              }
+              await spawnBackgroundBuild(wsRoot, dbPath);
+            } else {
+              filesUpdated += await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
+                const delta = indexer.lazySyncIfDirty();
+                return delta.filesUpdated + delta.filesDeleted;
+              });
+            }
           }
         }
       }
@@ -714,10 +779,18 @@ export async function handleHookInvocation(
         resolvedWorkspaces.push(wsRoot);
         const dbPath =
           options?.dbPath ?? path.join(wsRoot, '.ast-graph', 'ast.db');
-        filesUpdated = await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
-          const delta = indexer.lazySyncIfDirty();
-          return delta.filesUpdated + delta.filesDeleted;
-        });
+        if (syncMode === 'background') {
+          if (!fs.existsSync(path.join(wsRoot, '.ast-graph', 'manifest.json'))) {
+            const { assessWorkspace } = await loadAssessor();
+            assessWorkspace(wsRoot);
+          }
+          await spawnBackgroundBuild(wsRoot, dbPath);
+        } else {
+          filesUpdated = await runHookSync(wsRoot, dbPath, coldBuild, (indexer) => {
+            const delta = indexer.lazySyncIfDirty();
+            return delta.filesUpdated + delta.filesDeleted;
+          });
+        }
       }
     }
   }
@@ -803,7 +876,7 @@ const isMain = (() => {
 if (isMain) {
   const eventArg = process.argv[2] ?? 'post-tool-use';
   readStdin()
-    .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background' }))
+    .then((rawStdin) => handleHookInvocation(eventArg, rawStdin, { coldBuild: 'background', syncMode: 'background' }))
     .then((result) => {
       process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
     })

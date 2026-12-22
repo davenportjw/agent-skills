@@ -108,4 +108,68 @@ describe('hook cold builds and lock contention', () => {
     });
     expect(JSON.parse(out.trim())).toEqual({ decision: 'allow' });
   });
+
+  it('hook-handler keeps db/assessor/sync-lock/http lazy-loaded and honors custom busyTimeoutMs', () => {
+    const distHook = path.resolve(__dirname, '..', 'dist', 'hook-handler.js');
+    const src = fs.readFileSync(distHook, 'utf8');
+    expect(src).not.toMatch(/^\s*import\s+.*from\s+['"]\.\/db\.js['"]/m);
+    expect(src).not.toMatch(/^\s*import\s+.*from\s+['"]\.\/assessor\.js['"]/m);
+    expect(src).not.toMatch(/^\s*import\s+.*from\s+['"]\.\/sync-lock\.js['"]/m);
+    expect(src).not.toMatch(/^\s*import\s+.*from\s+['"]node:http['"]/m);
+
+    const repo = makeTempRepo('busy-timeout');
+    const dbPath = path.join(repo, '.ast-graph', 'ast.db');
+    const db = new AstGraphDatabase(dbPath, undefined, { busyTimeoutMs: 250 });
+    try {
+      const row = db.db.prepare('PRAGMA busy_timeout').get() as { timeout: number };
+      expect(row.timeout).toBe(250);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.skipIf(!fs.existsSync(distCli))(
+    'syncMode=background returns immediately on a warm edit and updates the edited file via detached --target sync',
+    async () => {
+      const repo = makeTempRepo('hook-warm-bg');
+      const dbPath = path.join(repo, '.ast-graph', 'ast.db');
+      const fileA = path.join(repo, 'src', 'a.ts');
+
+      // Seed warm index synchronously first
+      await handleHookInvocation(
+        'PostToolUse',
+        JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: fileA } }),
+        { coldBuild: 'inline', syncMode: 'inline' },
+      );
+      expect(fileCount(dbPath)).toBeGreaterThan(0);
+
+      // Modify src/a.ts to add a new exported function beta()
+      fs.writeFileSync(
+        fileA,
+        'export function alpha(): number { return 1; }\nexport function beta(): number { return 2; }\n',
+      );
+
+      const res = await handleHookInvocation(
+        'PostToolUse',
+        JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: fileA } }),
+        { coldBuild: 'background', syncMode: 'background' },
+      );
+      expect(res.filesUpdated).toBe(0);
+      expect(res.workspaceRoots).toEqual([repo]);
+
+      const deadline = Date.now() + 15_000;
+      let foundBeta = false;
+      while (!foundBeta && Date.now() < deadline) {
+        const db = new AstGraphDatabase(dbPath);
+        try {
+          foundBeta = db.searchSymbols('beta').length > 0;
+        } finally {
+          db.close();
+        }
+        if (!foundBeta) await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(foundBeta).toBe(true);
+    },
+    20_000,
+  );
 });

@@ -73,16 +73,22 @@ export class AstGraphDatabase {
   public readonly dbPath: string;
   public readonly db: DatabaseSync;
   public isClosed = false;
+  private readonly busyTimeoutMs: number;
 
-  constructor(dbPath: string, expectedWorkspaceRoot?: string) {
+  constructor(dbPath: string, expectedWorkspaceRoot?: string, options?: { busyTimeoutMs?: number }) {
     this.dbPath = dbPath === ':memory:' ? ':memory:' : path.resolve(dbPath);
+    const rawTimeout = options?.busyTimeoutMs;
+    this.busyTimeoutMs =
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout >= 0
+        ? Math.floor(rawTimeout)
+        : SQLITE_BUSY_TIMEOUT_MS;
     if (this.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(this.dbPath, {
       open: true,
       enableForeignKeyConstraints: true,
-      timeout: SQLITE_BUSY_TIMEOUT_MS,
+      timeout: this.busyTimeoutMs,
     });
     try {
       this.initializeSchema();
@@ -548,7 +554,7 @@ export class AstGraphDatabase {
   private initializeSchema(): void {
     this.db.exec(`
       PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};
+      PRAGMA busy_timeout = ${this.busyTimeoutMs};
     `);
     this.migrateSchema();
     if (this.isSchemaAlreadyInitialized()) {
@@ -562,7 +568,7 @@ export class AstGraphDatabase {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};
+      PRAGMA busy_timeout = ${this.busyTimeoutMs};
       PRAGMA synchronous = NORMAL;
       PRAGMA journal_size_limit = 67108864;
 

@@ -28,34 +28,25 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resolveDecisionsAuth } from './decisions-client.mjs';
 import {
   findGitRootFast,
+  isSafeConversationId,
   preferCompactTranscriptPath,
   readNonDefaultGitBranchFast,
-} from './harvester.mjs';
-import {
-  DEFAULT_STATE_PATH,
-  DEFAULT_USER_CONFIG_PATH,
-  getBudgetSnapshot,
-  holdAutoQueuedBuildsForThread,
-  isRepoIgnored,
-  isSafeConversationId,
-  loadConfig,
-  normalizeBacklogConfig,
-  normalizeBacklogState,
-  normalizePreferences,
-  readJsonSafe,
-  readState,
-  recordSessionObservation,
-  releaseSpawnInflight,
-  tryClaimSpawnInflight,
-  writeState,
-} from './ledger.mjs';
+} from './fast-utils.mjs';
+
+let ledgerModPromise = null;
+function loadLedger() {
+  return (ledgerModPromise ??= import('./ledger.mjs'));
+}
+
+let decisionsModPromise = null;
+function loadDecisionsClient() {
+  return (decisionsModPromise ??= import('./decisions-client.mjs'));
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -210,7 +201,8 @@ export function isHeadlessHook(info = {}, env = process.env) {
   );
 }
 
-function notifySidecarBestEffort(port, timeoutMs = 600, payload = {}) {
+async function notifySidecarBestEffort(port, timeoutMs = 250, payload = {}) {
+  const { default: http } = await import('node:http');
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result = { notified: false, scanScheduled: false }) => {
@@ -288,14 +280,14 @@ function resolveInflightDebounceMs(options = {}) {
   return typeof options.spawnFn === 'function' ? 0 : DEFAULT_SPAWN_INFLIGHT_DEBOUNCE_MS;
 }
 
-function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
+async function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}, ledger) {
   const trigger = options.trigger || 'stop';
   if (trigger === 'active') {
     if (config.harvester?.autoScanWhileActive === false) return false;
   } else {
     if (!config.harvester?.autoScanOnStop) return false;
   }
-  const budget = getBudgetSnapshot(state, config, { now: new Date(nowMs) });
+  const budget = ledger.getBudgetSnapshot(state, config, { now: new Date(nowMs) });
   if (budget.decisionBudgetExhausted) {
     return false;
   }
@@ -332,7 +324,7 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   // across workspaces and unconfigured/timed-out Keychains never fork `security`
   // repeatedly or launch simultaneous cross-repo CLI scans.
   if (
-    !tryClaimSpawnInflight(
+    !ledger.tryClaimSpawnInflight(
       options.statePath,
       GLOBAL_SCAN_INFLIGHT_KEY,
       nowMs,
@@ -341,24 +333,25 @@ function shouldSpawnBackgroundScan(state, config, env, nowMs, options = {}) {
   ) {
     return false;
   }
+  const { resolveDecisionsAuth } = await loadDecisionsClient();
   const auth = resolveDecisionsAuth(config.decisions, env, options);
   if (!auth.configured) return false;
   return true;
 }
 
-function hasPendingValidityAuditItems(state, config) {
-  const prefs = normalizePreferences(config?.preferences || {});
+function hasPendingValidityAuditItems(state, config, ledger) {
+  const prefs = ledger.normalizePreferences(config?.preferences || {});
   if (
     (Array.isArray(state?.proposals) ? state.proposals : []).some(
-      (p) => p && p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+      (p) => p && p.status === 'proposed' && !ledger.isRepoIgnored(p, prefs.ignoreRepos),
     )
   ) {
     return true;
   }
-  const backlogCfg = normalizeBacklogConfig(config?.backlog || {});
-  const backlogState = normalizeBacklogState(state?.backlog);
+  const backlogCfg = ledger.normalizeBacklogConfig(config?.backlog || {});
+  const backlogState = ledger.normalizeBacklogState(state?.backlog);
   for (const reg of backlogCfg.registeredRepos) {
-    if (isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) continue;
+    if (ledger.isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) continue;
     const stored = backlogState.repos[reg.path];
     if (!stored || !Array.isArray(stored.items)) continue;
     if (stored.items.some((it) => it && (it.status === 'todo' || it.status === 'in_progress'))) {
@@ -368,13 +361,13 @@ function hasPendingValidityAuditItems(state, config) {
   return false;
 }
 
-function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options = {}) {
+function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options = {}, ledger) {
   if (config.harvester?.validityCheckEnabled === false) return false;
   const rawMin = Number(config.harvester?.validityCheckMinutes ?? 10);
   const intervalMin = Number.isFinite(rawMin) ? Math.max(0, Math.min(180, Math.round(rawMin))) : 10;
   if (intervalMin <= 0) return false;
-  if (!hasPendingValidityAuditItems(state, config)) return false;
-  const budget = getBudgetSnapshot(state, config, { now: new Date(nowMs) });
+  if (!hasPendingValidityAuditItems(state, config, ledger)) return false;
+  const budget = ledger.getBudgetSnapshot(state, config, { now: new Date(nowMs) });
   if (budget.agyTokensRemaining <= 0 || budget.ideatorCallsRemaining <= 0) {
     return false;
   }
@@ -382,7 +375,7 @@ function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options 
   if (Number.isFinite(lastValidityMs) && lastValidityMs > 0 && nowMs - lastValidityMs < intervalMin * 60_000) {
     return false;
   }
-  if (!tryClaimSpawnInflight(options.statePath, 'validity', nowMs, options.inflightDebounceMs)) {
+  if (!ledger.tryClaimSpawnInflight(options.statePath, 'validity', nowMs, options.inflightDebounceMs)) {
     return false;
   }
   return true;
@@ -390,25 +383,39 @@ function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options 
 
 export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}) {
   const env = options.env || process.env;
-  const statePath = options.statePath || DEFAULT_STATE_PATH;
-  const userConfigPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
-  const defaultsPath = options.defaultsPath;
-  const now = options.now || new Date();
   const info = parseHookStdin(rawStdin, eventArg);
   const headless = isHeadlessHook(info, env);
   const ev = info.event || String(eventArg || '').toLowerCase().trim();
+  const isStopEvent = ev === 'stop' || ev === 'subagent-stop' || ev === 'subagentstop';
 
-  const config = loadConfig({ userConfigPath, defaultsPath });
-  const userRaw = readJsonSafe(userConfigPath);
-  const state = readState(statePath, now);
+  // Fast-exit headless and subagent hooks BEFORE loading ledger.mjs or parsing state.json.
+  if (headless || info.isSubagent) {
+    return {
+      stdout: isStopEvent ? { decision: 'allow' } : {},
+      spawnedScan: false,
+    };
+  }
+
+  const isKnownEvent =
+    ev === 'session-start' || ev === 'sessionstart' || ACTIVE_HOOK_EVENTS.has(ev) || isStopEvent;
+  if (!isKnownEvent) {
+    return { stdout: {}, spawnedScan: false };
+  }
+
+  const ledger = await loadLedger();
+  const statePath = options.statePath || ledger.DEFAULT_STATE_PATH;
+  const userConfigPath = options.userConfigPath || ledger.DEFAULT_USER_CONFIG_PATH;
+  const defaultsPath = options.defaultsPath;
+  const now = options.now || new Date();
+
+  const config = ledger.loadConfig({ userConfigPath, defaultsPath });
+  const userRaw = ledger.readJsonSafe(userConfigPath);
+  const state = ledger.readState(statePath, now);
   if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
     state.mode = userRaw.mode;
   }
 
   if (ev === 'session-start' || ev === 'sessionstart') {
-    if (headless || info.isSubagent) {
-      return { stdout: {}, spawnedScan: false };
-    }
     const readyBranches = state.proposals.filter((p) => p.status === 'ready_branch').length;
     const queued = state.proposals.filter((p) => p.status === 'queued').length;
     const proposed = state.proposals.filter((p) => p.status === 'proposed').length;
@@ -432,6 +439,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
 
     let showOnboardingNotice = false;
     if (!state.onboardingNotifiedAt) {
+      const { resolveDecisionsAuth } = await loadDecisionsClient();
       const auth = resolveDecisionsAuth(
         config.decisions || {},
         env,
@@ -439,8 +447,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       );
       if (!auth.configured) {
         showOnboardingNotice = true;
-        const latestState = readState(statePath, now);
-        writeState({ ...latestState, onboardingNotifiedAt: now.toISOString() }, statePath);
+        const latestState = ledger.readState(statePath, now);
+        ledger.writeState({ ...latestState, onboardingNotifiedAt: now.toISOString() }, statePath);
       }
     }
 
@@ -498,10 +506,6 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
   }
 
   if (ACTIVE_HOOK_EVENTS.has(ev)) {
-    if (headless || info.isSubagent) {
-      return { stdout: {}, spawnedScan: false };
-    }
-
     const hasRealWorkspaceOrTranscript = Boolean(
       info.transcriptPath || (info.workspaceRoot && findGitRootFast(info.workspaceRoot)),
     );
@@ -529,7 +533,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         now.getTime() - prevActivityMs < 5000;
 
       const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
-      const observed = recordSessionObservation(
+      const observed = ledger.recordSessionObservation(
         state,
         {
           conversationId: convId,
@@ -541,7 +545,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         },
         now,
       );
-      const holdRes = holdAutoQueuedBuildsForThread(
+      const holdRes = ledger.holdAutoQueuedBuildsForThread(
         observed,
         convId,
         `Held: thread ${convId.slice(0, 8)} continued after this idea was generated; requires manual approval.`,
@@ -551,7 +555,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       heldQueuedIds = holdRes.heldIds;
 
       if (!isRedundantActive || heldQueuedIds.length > 0) {
-        writeState(nextState, statePath);
+        ledger.writeState(nextState, statePath);
       }
     }
 
@@ -566,8 +570,9 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
-      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
+      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 250), {
         event: 'pre-invocation',
+        compact: true,
         conversationId: info.conversationId,
         workspaceRoot: info.workspaceRoot,
         transcriptPath: info.transcriptPath,
@@ -587,13 +592,20 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
       options.allowSpawn !== false &&
-      shouldSpawnBackgroundScan(nextState, config, env, nowMs, {
-        trigger: 'active',
-        readKeychainImpl: options.readKeychainImpl,
-        workspaceRoot: info.workspaceRoot,
-        statePath,
-        inflightDebounceMs,
-      })
+      (await shouldSpawnBackgroundScan(
+        nextState,
+        config,
+        env,
+        nowMs,
+        {
+          trigger: 'active',
+          readKeychainImpl: options.readKeychainImpl,
+          workspaceRoot: info.workspaceRoot,
+          statePath,
+          inflightDebounceMs,
+        },
+        ledger,
+      ))
     ) {
       const spawnFn = options.spawnFn || spawn;
       const args = [CLI_SCRIPT, 'scan', '--quiet'];
@@ -611,18 +623,25 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         spawnedScan = true;
       } catch {
         spawnedScan = false;
-        releaseSpawnInflight(statePath, scanInflightKey, nowMs, inflightDebounceMs);
+        ledger.releaseSpawnInflight(statePath, scanInflightKey, nowMs, inflightDebounceMs);
       }
     }
     if (
       !daemonOwnsAmbient &&
       !notifyRes.validityScheduled &&
       options.allowSpawn !== false &&
-      shouldSpawnBackgroundValidityCheck(nextState, config, env, nowMs, {
-        readKeychainImpl: options.readKeychainImpl,
-        statePath,
-        inflightDebounceMs,
-      })
+      shouldSpawnBackgroundValidityCheck(
+        nextState,
+        config,
+        env,
+        nowMs,
+        {
+          readKeychainImpl: options.readKeychainImpl,
+          statePath,
+          inflightDebounceMs,
+        },
+        ledger,
+      )
     ) {
       const spawnFn = options.spawnFn || spawn;
       const args = [CLI_SCRIPT, 'validity-check', '--quiet'];
@@ -639,7 +658,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         spawnedValidityCheck = true;
       } catch {
         spawnedValidityCheck = false;
-        releaseSpawnInflight(statePath, 'validity', nowMs, inflightDebounceMs);
+        ledger.releaseSpawnInflight(statePath, 'validity', nowMs, inflightDebounceMs);
       }
     }
 
@@ -653,11 +672,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     };
   }
 
-  if (ev === 'stop' || ev === 'subagent-stop' || ev === 'subagentstop') {
-    if (headless || info.isSubagent) {
-      return { stdout: { decision: 'allow' }, spawnedScan: false };
-    }
-
+  if (isStopEvent) {
     const stillActive =
       info.fullyIdle === false && !ABNORMAL_STOP_REASONS.has(info.terminationReason);
     let nextState = state;
@@ -667,7 +682,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     if (!info.hadInvalidConversationId && (info.conversationId || hasRealStopContext)) {
       const convId = info.conversationId || `session_${now.getTime()}`;
       const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
-      nextState = recordSessionObservation(
+      nextState = ledger.recordSessionObservation(
         state,
         {
           conversationId: convId,
@@ -680,14 +695,14 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         now,
       );
       if (stillActive) {
-        nextState = holdAutoQueuedBuildsForThread(
+        nextState = ledger.holdAutoQueuedBuildsForThread(
           nextState,
           convId,
           `Held: conversation thread ${convId.slice(0, 8)} is still active.`,
           now,
         ).state;
       }
-      writeState(nextState, statePath);
+      ledger.writeState(nextState, statePath);
     }
 
     let notifyRes = {
@@ -701,8 +716,9 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
-      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 600), {
+      notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 250), {
         event: 'stop',
+        compact: true,
         conversationId: info.conversationId,
         workspaceRoot: info.workspaceRoot,
         transcriptPath: info.transcriptPath,
@@ -725,12 +741,19 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
       options.allowSpawn !== false &&
-      shouldSpawnBackgroundScan(nextState, config, env, nowMs, {
-        readKeychainImpl: options.readKeychainImpl,
-        workspaceRoot: info.workspaceRoot,
-        statePath,
-        inflightDebounceMs,
-      })
+      (await shouldSpawnBackgroundScan(
+        nextState,
+        config,
+        env,
+        nowMs,
+        {
+          readKeychainImpl: options.readKeychainImpl,
+          workspaceRoot: info.workspaceRoot,
+          statePath,
+          inflightDebounceMs,
+        },
+        ledger,
+      ))
     ) {
       const spawnFn = options.spawnFn || spawn;
       const args = [CLI_SCRIPT, 'scan', '--quiet'];
@@ -748,18 +771,25 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         spawnedScan = true;
       } catch {
         spawnedScan = false;
-        releaseSpawnInflight(statePath, scanInflightKey, nowMs, inflightDebounceMs);
+        ledger.releaseSpawnInflight(statePath, scanInflightKey, nowMs, inflightDebounceMs);
       }
     }
     if (
       !daemonOwnsAmbient &&
       !notifyRes.validityScheduled &&
       options.allowSpawn !== false &&
-      shouldSpawnBackgroundValidityCheck(nextState, config, env, nowMs, {
-        readKeychainImpl: options.readKeychainImpl,
-        statePath,
-        inflightDebounceMs,
-      })
+      shouldSpawnBackgroundValidityCheck(
+        nextState,
+        config,
+        env,
+        nowMs,
+        {
+          readKeychainImpl: options.readKeychainImpl,
+          statePath,
+          inflightDebounceMs,
+        },
+        ledger,
+      )
     ) {
       const spawnFn = options.spawnFn || spawn;
       const args = [CLI_SCRIPT, 'validity-check', '--quiet'];
@@ -776,7 +806,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         spawnedValidityCheck = true;
       } catch {
         spawnedValidityCheck = false;
-        releaseSpawnInflight(statePath, 'validity', nowMs, inflightDebounceMs);
+        ledger.releaseSpawnInflight(statePath, 'validity', nowMs, inflightDebounceMs);
       }
     }
 

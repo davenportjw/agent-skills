@@ -163,6 +163,9 @@ function loadState(conversationId) {
       lastCheckpointKey: typeof parsed.lastCheckpointKey === "string" ? parsed.lastCheckpointKey : "",
       lastTruncWarnInv: Number.isFinite(parsed.lastTruncWarnInv) ? parsed.lastTruncWarnInv : -10,
       lastPollWarnInv: Number.isFinite(parsed.lastPollWarnInv) ? parsed.lastPollWarnInv : -10,
+      lastTranscriptPath: typeof parsed.lastTranscriptPath === "string" ? parsed.lastTranscriptPath : "",
+      lastTranscriptSize: Number.isFinite(parsed.lastTranscriptSize) ? parsed.lastTranscriptSize : -1,
+      lastTranscriptMtimeMs: Number.isFinite(parsed.lastTranscriptMtimeMs) ? parsed.lastTranscriptMtimeMs : -1,
     };
   } catch {
     return {
@@ -174,6 +177,9 @@ function loadState(conversationId) {
       lastCheckpointKey: "",
       lastTruncWarnInv: -10,
       lastPollWarnInv: -10,
+      lastTranscriptPath: "",
+      lastTranscriptSize: -1,
+      lastTranscriptMtimeMs: -1,
     };
   }
 }
@@ -547,7 +553,13 @@ function isSetupStage(tokens) {
  */
 export function handlePreCommand(payload, opts = {}) {
   const cfg = opts.config || loadConfig();
-  const rgInstalled = opts.rgInstalled !== undefined ? opts.rgInstalled : hasExecutableOnPath("rg");
+  let rgInstalledCache = opts.rgInstalled;
+  const isRgInstalled = () => {
+    if (rgInstalledCache === undefined) {
+      rgInstalledCache = hasExecutableOnPath("rg");
+    }
+    return rgInstalledCache;
+  };
 
   const args = payload?.toolCall?.args || {};
   const cmd = String(args.CommandLine || "").trim();
@@ -576,7 +588,7 @@ export function handlePreCommand(payload, opts = {}) {
     }
 
     // 1. Hard-block missing ripgrep (rg) when rg is not installed on this machine
-    if (exe === "rg" && !rgInstalled && !isDisabled(cfg, "missing-rg")) {
+    if (exe === "rg" && !isRgInstalled() && !isDisabled(cfg, "missing-rg")) {
       return {
         decision: "deny",
         reason:
@@ -736,28 +748,105 @@ export function handlePreCommand(payload, opts = {}) {
 }
 
 const READ_TOOL_MAX_BYTES = 46080;
+const INSPECT_CHUNK_BYTES = 64 * 1024;
 
-function inspectFileSpan(filePath, startLine, endLine) {
+function inspectFileSpan(filePath, startLine, endLine, { needTotalLines = false } = {}) {
   try {
-    if (!fs.existsSync(filePath)) return null;
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size >= 4 * 1024 * 1024) return null;
-    const content = fs.readFileSync(filePath, "utf8");
-    const lines = content.length === 0 ? [] : content.replace(/\r?\n$/, "").split(/\r?\n/);
-    const totalLines = lines.length;
-    if (totalLines === 0 || !Number.isFinite(startLine) || !Number.isFinite(endLine)) {
+    if (st.size === 0) return { totalLines: 0, loadedEnd: 0 };
+    const hasRange = Number.isFinite(startLine) && Number.isFinite(endLine);
+    const startLn = hasRange ? Math.max(1, startLine) : 1;
+    // Fast path: when the whole file fits under READ_TOOL_MAX_BYTES, no byte truncation can occur.
+    // Count newlines directly on the raw Buffer (no UTF-8 decode or .split()) so loadedEnd still
+    // clamps accurately at EOF and never marks unwritten future lines past EOF as already read.
+    if (hasRange && st.size <= READ_TOOL_MAX_BYTES) {
+      const rawBuf = fs.readFileSync(filePath);
+      let nlCount = 0;
+      let pos = 0;
+      while (pos < rawBuf.length) {
+        const idx = rawBuf.indexOf(0x0a, pos);
+        if (idx === -1) break;
+        nlCount += 1;
+        pos = idx + 1;
+      }
+      const totalLines = rawBuf[rawBuf.length - 1] === 0x0a ? nlCount : nlCount + 1;
+      return { totalLines, loadedEnd: Math.max(startLn, Math.min(totalLines, endLine)) };
+    }
+
+    const targetEnd = hasRange ? endLine : 0;
+    const buf = Buffer.allocUnsafe(Math.min(INSPECT_CHUNK_BYTES, st.size));
+    const fd = fs.openSync(filePath, "r");
+    let lineNum = 1;
+    let curLineBytes = 0;
+    let prevByteWasCR = false;
+    let loadedBytes = 0;
+    let loadedEnd = startLn - 1;
+    let byteLimitHit = false;
+    let totalLines = 0;
+    let lastByte = -1;
+
+    try {
+      let offset = 0;
+      while (offset < st.size) {
+        const toRead = Math.min(buf.length, st.size - offset);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+        lastByte = buf[bytesRead - 1];
+
+        let pos = 0;
+        while (pos < bytesRead) {
+          const nlIdx = buf.indexOf(0x0a, pos);
+          if (nlIdx === -1 || nlIdx >= bytesRead) {
+            const segLen = bytesRead - pos;
+            curLineBytes += segLen;
+            prevByteWasCR = buf[bytesRead - 1] === 0x0d;
+            break;
+          }
+          const segLen = nlIdx - pos;
+          let lineContentBytes = curLineBytes + segLen;
+          if ((segLen > 0 && buf[nlIdx - 1] === 0x0d) || (segLen === 0 && prevByteWasCR)) {
+            lineContentBytes -= 1;
+          }
+          totalLines = lineNum;
+          if (hasRange && !byteLimitHit && lineNum >= startLn && lineNum <= targetEnd) {
+            const nextBytes = loadedBytes + lineContentBytes + 1;
+            if (nextBytes > READ_TOOL_MAX_BYTES) {
+              byteLimitHit = true;
+            } else {
+              loadedBytes = nextBytes;
+              loadedEnd = lineNum;
+            }
+          }
+          lineNum += 1;
+          curLineBytes = 0;
+          prevByteWasCR = false;
+          pos = nlIdx + 1;
+
+          if (!needTotalLines && hasRange && (byteLimitHit || lineNum > targetEnd)) {
+            return { totalLines: 0, loadedEnd: Math.max(startLn, loadedEnd) };
+          }
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    // Handle final line when the file does not end with '\n'
+    if (lastByte !== 0x0a) {
+      totalLines = lineNum;
+      if (hasRange && !byteLimitHit && lineNum >= startLn && lineNum <= targetEnd) {
+        if (loadedBytes + curLineBytes + 1 <= READ_TOOL_MAX_BYTES) {
+          loadedEnd = lineNum;
+        }
+      }
+    }
+
+    if (totalLines === 0 || !hasRange) {
       return { totalLines, loadedEnd: endLine };
     }
-    const clampedEnd = Math.min(totalLines, endLine);
-    let bytes = 0;
-    let loadedEnd = startLine - 1;
-    for (let ln = Math.max(1, startLine); ln <= clampedEnd; ln++) {
-      const lineBytes = Buffer.byteLength(lines[ln - 1] || "", "utf8") + 1;
-      if (bytes + lineBytes > READ_TOOL_MAX_BYTES) break;
-      bytes += lineBytes;
-      loadedEnd = ln;
-    }
-    return { totalLines, loadedEnd: Math.max(startLine, loadedEnd) };
+    return { totalLines, loadedEnd: Math.max(startLn, loadedEnd) };
   } catch {
     return null;
   }
@@ -824,7 +913,7 @@ export function handlePreRead(payload, opts = {}) {
     ) {
       const targetEnd = Math.max(e, s + 699);
       let expandedEnd = targetEnd;
-      const spanInfo = inspectFileSpan(key, s, targetEnd);
+      const spanInfo = inspectFileSpan(key, s, targetEnd, { needTotalLines: true });
       if (spanInfo && spanInfo.totalLines > 0) {
         expandedEnd = Math.min(spanInfo.totalLines, targetEnd);
       }
@@ -885,8 +974,11 @@ export function handlePreRead(payload, opts = {}) {
     }
   }
   if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
-    const info = inspectFileSpan(key, s, e);
-    entry.coveredRanges.push({ s, e: info ? Math.min(e, info.loadedEnd) : e });
+    const info = inspectFileSpan(key, s, e, { needTotalLines: false });
+    const coveredEnd = info ? Math.min(e, info.loadedEnd) : e;
+    if (coveredEnd >= s) {
+      entry.coveredRanges.push({ s, e: coveredEnd });
+    }
   }
   if (isSmallSlice) {
     entry.smallSlices.push({ s, e, span: e - s + 1 });
@@ -1165,10 +1257,17 @@ export function handlePostEdit(payload) {
   return {};
 }
 
-function readTranscriptTail(transcriptPath) {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) return [];
-  const stat = fs.statSync(transcriptPath);
-  if (stat.size === 0) return [];
+function readTranscriptTail(transcriptPath, statOverride = null) {
+  if (!transcriptPath) return [];
+  let stat = statOverride;
+  if (!stat) {
+    try {
+      stat = fs.statSync(transcriptPath);
+    } catch {
+      return [];
+    }
+  }
+  if (!stat || stat.size === 0) return [];
 
   const readLen = Math.min(stat.size, TRANSCRIPT_TAIL_BYTES);
   const offset = stat.size - readLen;
@@ -1220,7 +1319,27 @@ export function handlePreInvocation(payload, opts = {}) {
   const notices = [];
   let dirty = false;
 
-  const records = readTranscriptTail(payload?.transcriptPath);
+  const txPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath : "";
+  let txStat = null;
+  if (txPath) {
+    try {
+      txStat = fs.statSync(txPath);
+    } catch {
+      txStat = null;
+    }
+  }
+  const transcriptUnchanged =
+    Boolean(txStat) &&
+    state.lastTranscriptPath === txPath &&
+    state.lastTranscriptSize === txStat.size &&
+    state.lastTranscriptMtimeMs === txStat.mtimeMs;
+  const records = txStat && !transcriptUnchanged ? readTranscriptTail(txPath, txStat) : [];
+  if (txStat && !transcriptUnchanged) {
+    state.lastTranscriptPath = txPath;
+    state.lastTranscriptSize = txStat.size;
+    state.lastTranscriptMtimeMs = txStat.mtimeMs;
+    dirty = true;
+  }
 
   // Locate the most recent compaction boundary (CHECKPOINT) in the transcript tail.
   // CHECKPOINT records carry the *pre-compaction* token counts used to generate the summary,

@@ -883,3 +883,78 @@ test("pre-swarm normalizes known display models (with or without parens), distin
   );
   assert.deepEqual(cliOut.overwrite, { model: "gemini-4-hydrogen-medium" });
 });
+
+test("pre-read chunked span inspector accurately tracks byte-capped ranges on large CRLF/LF files and pre-invocation caches unchanged transcripts", () => {
+  const perfDir = fs.mkdtempSync(path.join(tmpRoot, "perf-read-"));
+  // Build a ~75KB CRLF file (~1500 lines x 50 bytes) that exceeds READ_TOOL_MAX_BYTES (46080)
+  const bigFile = path.join(perfDir, "large_scene.ts");
+  const lines = Array.from({ length: 1500 }, (_, i) => `export const line_${String(i + 1).padStart(4, "0")} = "${"x".repeat(25)}";`);
+  fs.writeFileSync(bigFile, lines.join("\r\n") + "\r\n", "utf8");
+
+  const cid = "perf-span-cid";
+  // Requesting lines 1..1500 hits the 46080-byte cap well before line 1500
+  const r1 = handlePreRead({
+    conversationId: cid,
+    toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 1500 } },
+  });
+  assert.equal(r1.decision, "allow");
+
+  // Re-reading lines 1..50 (inside the capped range) counts as duplicate; reading lines 1200..1250 (past byte cap) does not
+  handlePreRead({ conversationId: cid, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 50 } } });
+  handlePreRead({ conversationId: cid, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 50 } } });
+  const inv1 = handlePreInvocation({ conversationId: cid, invocationNum: 1 });
+  assert.match(inv1.injectSteps?.[0]?.systemMessage?.systemMessage || "", /DUPLICATE READ/);
+
+  // Unchanged transcript stats skip redundant re-parsing while new appends are still picked up
+  const txFile = path.join(perfDir, "transcript.jsonl");
+  fs.writeFileSync(
+    txFile,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 10000, cache_read_tokens: 20000 }) + "\n",
+    "utf8"
+  );
+  const invTx1 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 1, transcriptPath: txFile });
+  assert.deepEqual(invTx1, {});
+  // Second call with identical file mtime/size hits cache
+  const invTx2 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 2, transcriptPath: txFile });
+  assert.deepEqual(invTx2, {});
+  // Appending a high-context line invalidates cache (size changes) and triggers advisory
+  fs.appendFileSync(
+    txFile,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 100000, cache_read_tokens: 300000 }) + "\n",
+    "utf8"
+  );
+  const invTx3 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 3, transcriptPath: txFile });
+  assert.match(invTx3.injectSteps?.[0]?.systemMessage?.systemMessage || "", /GUARDRAIL: CONTEXT 400K/);
+
+  // Regression guard: reading past EOF on a short file (<46KB) must clamp coveredRanges at real totalLines
+  // so externally appended lines do NOT trigger false DUPLICATE READ warnings.
+  const growingFile = path.join(perfDir, "growing.log");
+  fs.writeFileSync(
+    growingFile,
+    Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n") + "\n",
+    "utf8"
+  );
+  const growCid = "eof-growth-cid";
+  handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 1, EndLine: 200 } } });
+  // Externally append 100 new lines (outside edit_file/write_file)
+  fs.appendFileSync(
+    growingFile,
+    Array.from({ length: 100 }, (_, i) => `appended ${i + 21}`).join("\n") + "\n",
+    "utf8"
+  );
+  handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 21, EndLine: 70 } } });
+  handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 71, EndLine: 120 } } });
+  const growInv = handlePreInvocation({ conversationId: growCid, invocationNum: 1 });
+  assert.equal(growInv.injectSteps, undefined, "Reading newly appended lines past prior EOF must not warn DUPLICATE READ");
+
+  // Empty file (0 bytes) must not record any covered lines so later growth never triggers DUPLICATE READ
+  const emptyFile = path.join(perfDir, "empty.log");
+  fs.writeFileSync(emptyFile, "", "utf8");
+  const emptyCid = "empty-growth-cid";
+  handlePreRead({ conversationId: emptyCid, toolCall: { args: { Path: emptyFile, StartLine: 1, EndLine: 50 } } });
+  fs.writeFileSync(emptyFile, "line 1\nline 2\nline 3\n", "utf8");
+  handlePreRead({ conversationId: emptyCid, toolCall: { args: { Path: emptyFile, StartLine: 1, EndLine: 3 } } });
+  handlePreRead({ conversationId: emptyCid, toolCall: { args: { Path: emptyFile, StartLine: 1, EndLine: 3 } } });
+  const emptyInv = handlePreInvocation({ conversationId: emptyCid, invocationNum: 1 });
+  assert.equal(emptyInv.injectSteps, undefined, "Reading lines appended to a previously empty file must not warn DUPLICATE READ");
+});

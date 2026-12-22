@@ -1443,7 +1443,16 @@ export function createSpeculativeServer(options = {}) {
         // Read-only disk refresh + optional ambient scan trigger called by local CLI/hooks; mutating routes require CSRF token.
         if (pathname === '/api/notify') {
           const body = await readJsonBody(req).catch(() => ({}));
-          clearKeychainCache();
+          const isHookHeartbeat =
+            body &&
+            (body.event === 'pre-invocation' || body.event === 'stop') &&
+            body.refreshAuth !== true;
+          // Hook heartbeats fire on every LLM turn/stop and must preserve the 60s Keychain cache so
+          // the sidecar does not fork `/usr/bin/security` on every turn; CLI auth commands omit `event`
+          // or pass `refreshAuth: true` and still clear the cache immediately.
+          if (!isHookHeartbeat) {
+            clearKeychainCache();
+          }
           let scanScheduled = false;
           let validityScheduled = false;
           if (body && body.triggerScan === true && ambientEnabled) {
@@ -1464,6 +1473,24 @@ export function createSpeculativeServer(options = {}) {
               reason: typeof body.event === 'string' && body.event ? body.event : 'notify',
               workspaceRoot: typeof body.workspaceRoot === 'string' ? body.workspaceRoot : '',
             });
+          }
+          if (body && body.compact === true) {
+            if (sseClients.size > 0) {
+              setImmediate(() => {
+                try {
+                  if (sseClients.size > 0) broadcast(getFreshView());
+                } catch {
+                  // non-fatal background SSE refresh
+                }
+              });
+            }
+            sendJson(res, 200, {
+              ok: true,
+              scanScheduled,
+              validityScheduled,
+              ambientListening: ambientState.listening,
+            });
+            return;
           }
           const view = broadcast(getFreshView());
           sendJson(res, 200, {
