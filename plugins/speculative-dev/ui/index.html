@@ -3937,10 +3937,10 @@
     }
 
     /* Media query fallback for browsers without @container */
-    @media (min-width: 900px) {
+    @media (min-width: 1080px) {
       .flow-board[data-layout="auto"] {
         display: grid;
-        grid-template-columns: repeat(4, minmax(200px, 1fr));
+        grid-template-columns: repeat(4, minmax(235px, 1fr));
         gap: 12px;
         align-items: start;
       }
@@ -3967,8 +3967,11 @@
       }
     }
 
-    /* Authoritative CSS Container Query for sidecar (<860px) vs wide board (>=860px) */
-    @container flow (max-width: 859px) {
+    /* Authoritative CSS Container Queries:
+       <720px: 1-col priority stack (sidecar)
+       720px-1039px: 2-col responsive board (tablet / medium pane)
+       >=1040px: 4-col full Kanban Flow Board */
+    @container flow (max-width: 719px) {
       .flow-board[data-layout="auto"] {
         display: flex;
         flex-direction: column;
@@ -3998,10 +4001,40 @@
       }
     }
 
-    @container flow (min-width: 860px) {
+    @container flow (min-width: 720px) and (max-width: 1039px) {
       .flow-board[data-layout="auto"] {
         display: grid;
-        grid-template-columns: repeat(4, minmax(200px, 1fr));
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column {
+        background: color-mix(in srgb, var(--ui-subtle) 45%, var(--ui-bg));
+        border: 1px solid var(--ui-divider);
+        border-radius: 10px;
+        padding: 8px;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
+        display: flex;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 1; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 2; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 3; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 4; }
+
+      .flow-board[data-layout="auto"] .flow-col-head {
+        background: transparent;
+        padding: 2px 2px 6px;
+      }
+    }
+
+    @container flow (min-width: 1040px) {
+      .flow-board[data-layout="auto"] {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(235px, 1fr));
         gap: 12px;
         align-items: start;
       }
@@ -4215,9 +4248,12 @@
 
     .card-secondary-actions {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 2px;
       margin-inline-start: auto;
+      min-width: 0;
+      max-width: 100%;
     }
 
     .card-footer button,
@@ -4238,22 +4274,29 @@
       background: var(--ui-accent);
     }
 
-    button.card-icon-btn {
+    button.card-icon-btn,
+    a.card-icon-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       padding: 3px 6px;
       min-inline-size: 26px;
       min-block-size: 26px;
-      border-color: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
       background: transparent;
       color: var(--ui-muted);
       font-size: 11.5px;
+      font-weight: 500;
+      text-decoration: none;
+      line-height: 1.2;
     }
 
-    button.card-icon-btn:hover:not(:disabled) {
+    button.card-icon-btn:hover:not(:disabled),
+    a.card-icon-btn:hover {
       background: var(--ui-subtle);
       color: var(--ui-fg);
+      text-decoration: none;
     }
 
     button.card-icon-btn[aria-pressed="true"] {
@@ -4292,8 +4335,9 @@
 
     .queued-row {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 7px;
+      gap: 4px 7px;
       padding: 7px 9px;
       border-radius: 8px;
       border: 1px solid var(--ui-border);
@@ -4316,8 +4360,8 @@
     }
 
     .queued-title {
-      flex: 1 1 120px;
-      min-width: 0;
+      flex: 1 1 140px;
+      min-width: 110px;
       font-size: 12.5px;
       font-weight: 500;
       color: var(--ui-fg);

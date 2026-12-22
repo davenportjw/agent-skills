@@ -140,6 +140,7 @@ const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_r
 const STATE_MUTATION_LOCKS = new Map();
 const QUEUE_DRAIN_LOCKS = new Map();
 const ACTIVE_VALIDITY_CHECKS = new Map();
+const ACTIVE_RESUME_PROPOSALS = new Set();
 
 async function withKeyedMutex(lockMap, key, fn) {
   const normalizedKey = path.resolve(String(key || DEFAULT_STATE_PATH));
@@ -5986,6 +5987,16 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
   const now = options.now instanceof Date ? options.now : new Date();
   const nowIso = now.toISOString();
+  const resumeLockKey = `${path.resolve(statePath)}::${proposalId}`;
+  if (ACTIVE_RESUME_PROPOSALS.has(resumeLockKey)) {
+    return {
+      ok: false,
+      code: 'RESUME_IN_PROGRESS',
+      error: `Resume is already in progress for proposal "${proposalId}".`,
+    };
+  }
+  ACTIVE_RESUME_PROPOSALS.add(resumeLockKey);
+  try {
   const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
   const idx = state.proposals.findIndex((p) => p.id === proposalId);
   if (idx === -1) {
@@ -6146,6 +6157,40 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       prevConvIds.push(curBuild.conversationId);
     }
 
+    const dispatchFailed = !dispatch.dispatched && Boolean(String(dispatch.error || '').trim());
+    if (dispatchFailed) {
+      const updatedProposal = {
+        ...curProp,
+        updatedAt: nowIso,
+        build: {
+          ...curBuild,
+          briefPath,
+          handoffCommand,
+          dispatchError: dispatch.error,
+        },
+      };
+      const nextProposals = [...fresh.state.proposals];
+      nextProposals[curIdx] = updatedProposal;
+      const saved = writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+      const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
+      return {
+        ok: false,
+        code: 'DISPATCH_FAILED',
+        resumed: false,
+        dispatched: false,
+        dispatchStatus: dispatch.status,
+        dispatchError: dispatch.error,
+        error: dispatch.error,
+        conversationId: updatedProposal.build.conversationId || '',
+        worktreePath: worktreeInfo.worktreePath,
+        branch: worktreeInfo.branch,
+        handoffCommand,
+        proposal: updatedProposal,
+        state: saved,
+        view: buildViewPayload(saved, refreshedConfig, options.env, { ...authOpts(options), now }),
+      };
+    }
+
     const updatedProposal = {
       ...curProp,
       updatedAt: nowIso,
@@ -6192,6 +6237,9 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       view: buildViewPayload(saved, refreshedConfig, options.env, { ...authOpts(options), now }),
     };
   });
+  } finally {
+    ACTIVE_RESUME_PROPOSALS.delete(resumeLockKey);
+  }
 }
 
 function hasUncommittedChangesWithNoCommits(worktreePath, baseCommit = '') {

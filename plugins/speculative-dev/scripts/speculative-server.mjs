@@ -374,6 +374,7 @@ export function createSpeculativeServer(options = {}) {
   }
   const sseClients = new Set();
   const activeVerifications = new Set();
+  const activeResumes = new Set();
   const authOpts = {};
   if (typeof options.readKeychainImpl === 'function') {
     authOpts.readKeychainImpl = options.readKeychainImpl;
@@ -2531,22 +2532,41 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
-          const result = await resumeSpeculativeBuild(proposalId, {
-            ...runnerOpts,
-            force: body.force === true,
-            dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
-          });
+          if (activeResumes.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'RESUME_IN_PROGRESS',
+              error: `Resume is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          activeResumes.add(proposalId);
+          let result;
+          try {
+            result = await resumeSpeculativeBuild(proposalId, {
+              ...runnerOpts,
+              force: body.force === true,
+              dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
+            });
+          } finally {
+            activeResumes.delete(proposalId);
+          }
           if (!result.ok) {
             const status =
               result.code === 'NOT_FOUND'
                 ? 404
-                : result.code === 'ALREADY_RESOLVED' ||
-                    result.code === 'NOT_BUILDING' ||
-                    result.code === 'BUILDER_ACTIVE' ||
-                    result.code === 'NO_WORKTREE'
-                  ? 409
-                  : 400;
-            sendJson(res, status, { ...result, view: getFreshView() });
+                : result.code === 'DISPATCH_FAILED'
+                  ? 503
+                  : result.code === 'ALREADY_RESOLVED' ||
+                      result.code === 'NOT_BUILDING' ||
+                      result.code === 'BUILDER_ACTIVE' ||
+                      result.code === 'RESUME_IN_PROGRESS' ||
+                      result.code === 'NO_WORKTREE'
+                    ? 409
+                    : 400;
+            const nextView = result.view ? broadcast(result.view) : getFreshView();
+            sendJson(res, status, { ...result, view: nextView });
             return;
           }
           const view = broadcast(result.view);

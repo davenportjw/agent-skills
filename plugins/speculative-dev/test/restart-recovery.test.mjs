@@ -775,3 +775,134 @@ test('Requirement 5 & 6: POST /api/proposals/:id/resume happy path, 409 BUILDER_
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('Requirement 5b: concurrent resume returns 409 RESUME_IN_PROGRESS and failed LS dispatch preserves interrupted state (503 DISPATCH_FAILED)', async () => {
+  const repoDir = seedRepo();
+  const tmpDir = makeTempDir('spec-resume-race-');
+  const statePath = path.join(tmpDir, 'state.json');
+  const userConfigPath = path.join(tmpDir, 'config.json');
+
+  const initialState = emptyState();
+  initialState.daemon = { lastBootId: 'boot-race-1' };
+  const { wt } = seedBuildingProposal(initialState, repoDir, 'resume-race-wt', {
+    id: 'spec_race_1',
+    title: 'Race-tested interrupted build',
+    conversationId: 'conv-race-prev',
+    build: {
+      recoveryState: 'interrupted_on_restart',
+      holdKind: 'restart_interrupted',
+      autoVerifyStatus: 'needs_attention',
+      verifyReason: 'Builder paused when Antigravity restarted.',
+      builderRunState: 'RUN_STATE_IDLE',
+    },
+  });
+  fs.writeFileSync(path.join(wt.worktreePath, 'partial.js'), 'export const partial = 1;\n', 'utf8');
+  writeState(initialState, statePath);
+  fs.writeFileSync(userConfigPath, JSON.stringify({ mode: 'propose' }), 'utf8');
+
+  let releaseCreate = null;
+  let createCalls = 0;
+  let failDispatch = false;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.includes('GetConversation')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_IDLE' } } }),
+      };
+    }
+    if (u.includes('CreateConversation')) {
+      createCalls += 1;
+      if (failDispatch) {
+        throw new Error('ECONNREFUSED');
+      }
+      await new Promise((resolve) => {
+        releaseCreate = resolve;
+      });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ conversationId: 'conv-race-new' }),
+      };
+    }
+    return { ok: false, status: 404, text: async () => '{}' };
+  };
+
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath,
+    ambient: false,
+    reconcileOnStartup: false,
+    serverBootId: 'boot-race-1',
+    env: {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49998',
+      ANTIGRAVITY_CSRF_TOKEN: 'race-csrf',
+      SPECULATIVE_DEV_DISABLE_DISPATCH: '',
+    },
+    fetchImpl,
+  });
+
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Origin: baseUrl,
+    'X-Speculative-CSRF': srv.csrfToken,
+  };
+
+  try {
+    // 1. Dead LS dispatch fails closed with 503 DISPATCH_FAILED and preserves interrupted_on_restart
+    failDispatch = true;
+    const deadRes = await fetch(`${baseUrl}/api/proposals/spec_race_1/resume`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(deadRes.status, 503);
+    const deadBody = await deadRes.json();
+    assert.equal(deadBody.ok, false);
+    assert.equal(deadBody.code, 'DISPATCH_FAILED');
+    assert.equal(deadBody.proposal.build.recoveryState, 'interrupted_on_restart');
+    assert.equal(deadBody.proposal.build.holdKind, 'restart_interrupted');
+    assert.equal(Number(deadBody.proposal.build.resumeCount || 0), 0);
+
+    // 2. Concurrent resume requests: second request gets 409 RESUME_IN_PROGRESS, only 1 dispatch occurs
+    failDispatch = false;
+    createCalls = 0;
+    const req1Promise = fetch(`${baseUrl}/api/proposals/spec_race_1/resume`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    // Wait until req1 enters CreateConversation
+    for (let i = 0; i < 40 && !releaseCreate; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(releaseCreate, 'Expected first resume request to reach CreateConversation');
+
+    const req2Res = await fetch(`${baseUrl}/api/proposals/spec_race_1/resume`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(req2Res.status, 409);
+    const req2Body = await req2Res.json();
+    assert.equal(req2Body.code, 'RESUME_IN_PROGRESS');
+
+    releaseCreate();
+    const req1Res = await req1Promise;
+    assert.equal(req1Res.status, 200);
+    const req1Body = await req1Res.json();
+    assert.equal(req1Body.ok, true);
+    assert.equal(req1Body.dispatched, true);
+    assert.equal(req1Body.proposal.build.resumeCount, 1);
+    assert.equal(createCalls, 1);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
