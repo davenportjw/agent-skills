@@ -2426,7 +2426,7 @@ export function createSpeculativeServer(options = {}) {
               ...runnerOpts,
               guardActiveBuilder: true,
               force: body.force === true,
-              ...(body.ignoreAstRisk === true ? { astRiskGate: false } : {}),
+              ...(body.ignoreAstRisk === true ? { ignoreAstRiskCap: true } : {}),
             });
           } catch (err) {
             verificationThrew = true;

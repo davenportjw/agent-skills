@@ -1861,7 +1861,12 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
     const astRoot = getAstGraphStatus(worktreePath).available ? worktreePath : (repoRoot && getAstGraphStatus(repoRoot).available ? repoRoot : '');
     if (astRoot) {
       structuralRisk = evaluateBuildStructuralRisk(astRoot, changedFiles, { baseMaxDiffLines, worktreePath, changedLineRanges: collectWorktreeChangedLineRanges(worktreePath, baseCommit, astRoot === worktreePath ? 'new' : 'old'), noCache: true });
-      if (structuralRisk) maxDiffLines = structuralRisk.effectiveMaxDiffLines;
+      if (structuralRisk) {
+        maxDiffLines =
+          options.ignoreAstRiskCap === true
+            ? Math.max(baseMaxDiffLines, structuralRisk.effectiveMaxDiffLines)
+            : structuralRisk.effectiveMaxDiffLines;
+      }
     }
   }
   if (structuralRisk?.blocked) {
@@ -1873,7 +1878,8 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
         earlyResult: {
           ok: false,
           outcome: 'needs_attention',
-          reason: `Diff size (${diffLines} lines) is within base cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk.riskLevel}); worktree preserved for review (trim diff, or re-verify with --no-ast-risk / higher --max-diff).`,
+          holdKind: 'ast_risk_cap',
+          reason: `Diff size (${diffLines} lines) is within base cap (${baseMaxDiffLines}) but exceeded AST risk-weighted cap (${maxDiffLines}, risk=${structuralRisk.riskLevel}); worktree preserved for review. Trim the diff or click Verify anyway.`,
           diffLines,
           maxDiffLines,
           structuralRisk,
@@ -2032,6 +2038,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
       return {
         ok: false,
         outcome: 'needs_attention',
+        holdKind: 'sensitive',
         reason,
         diffLines,
         maxDiffLines,
@@ -2148,6 +2155,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
       return {
         ok: false,
         outcome: 'needs_attention',
+        holdKind: 'sensitive',
         reason: `${readiness.reason}; worktree preserved for review.`,
         diffLines: readiness.committedDiffLines || diffLines,
         maxDiffLines,
@@ -5841,16 +5849,30 @@ export async function pollActiveBuildsAndDrain(options = {}) {
               autoVerifyEmptyUpdateTime: convStatus.updateTime || now.toISOString(),
               ...(verRes.outcome === 'needs_attention'
                 ? {
-                    ...(typeof verRes.verification?.diffLines === 'number'
-                      ? { diffLines: verRes.verification.diffLines }
-                      : {}),
+                    holdKind:
+                      verRes.verification?.holdKind ||
+                      (Array.isArray(verRes.verification?.mergeReadiness?.sensitiveFiles) &&
+                      verRes.verification.mergeReadiness.sensitiveFiles.length > 0
+                        ? 'sensitive'
+                        : verRes.verification?.structuralRisk &&
+                            !verRes.verification.structuralRisk.blocked &&
+                            verRes.verification?.flushed === false
+                          ? 'ast_risk_cap'
+                          : 'other'),
+                    diffLines:
+                      typeof verRes.verification?.diffLines === 'number'
+                        ? verRes.verification.diffLines
+                        : null,
                     verifyReason: verRes.verification?.reason || '',
                     mergeReadiness: verRes.verification?.mergeReadiness || null,
-                    ...(verRes.verification?.structuralRisk
-                      ? { structuralRisk: verRes.verification.structuralRisk }
-                      : {}),
+                    structuralRisk: verRes.verification?.structuralRisk || null,
                   }
-                : {}),
+                : {
+                    holdKind: '',
+                    diffLines: 0,
+                    mergeReadiness: null,
+                    structuralRisk: null,
+                  }),
             },
           };
           writeState({ ...fresh.state, proposals: nextProposals }, statePath);
@@ -6400,6 +6422,12 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       updatedAt: nowIso,
       build: {
         ...build,
+        autoVerifyStatus: '',
+        autoVerifyDeferredReason: '',
+        holdKind: '',
+        diffLines: 0,
+        mergeReadiness: null,
+        structuralRisk: null,
         lastVerifyOutcome: 'empty_diff',
         lastVerifyAt: nowIso,
         verifyReason: verification.reason || '',
@@ -6419,6 +6447,14 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
   }
   if (verification.outcome === 'needs_attention') {
     const nowIso = (options.now || new Date()).toISOString();
+    const resolvedHoldKind =
+      verification.holdKind ||
+      (Array.isArray(verification.mergeReadiness?.sensitiveFiles) &&
+      verification.mergeReadiness.sensitiveFiles.length > 0
+        ? 'sensitive'
+        : verification.structuralRisk && !verification.structuralRisk.blocked && verification.flushed === false
+          ? 'ast_risk_cap'
+          : 'other');
     const updated = {
       ...proposal,
       updatedAt: nowIso,
@@ -6426,12 +6462,13 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         ...build,
         autoVerifyStatus: 'needs_attention',
         autoVerifyDeferredReason: '',
+        holdKind: resolvedHoldKind,
         lastVerifyOutcome: 'needs_attention',
         lastVerifyAt: nowIso,
-        ...(typeof verification.diffLines === 'number' ? { diffLines: verification.diffLines } : {}),
+        diffLines: typeof verification.diffLines === 'number' ? verification.diffLines : null,
         verifyReason: verification.reason,
-        ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
-        ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
+        mergeReadiness: verification.mergeReadiness || null,
+        structuralRisk: verification.structuralRisk || null,
       },
     };
     const nextProposals = [...state.proposals];
@@ -6477,6 +6514,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         diffLines: verification.diffLines,
         testExitCode: verification.testExitCode,
         ...(latencyMs !== null ? { latencyMs } : {}),
+        autoVerifyStatus: '',
+        holdKind: '',
         lastVerifyOutcome: 'ready_branch',
         lastVerifyAt: nowIso,
         verifyReason: verification.reason,
@@ -6487,8 +6526,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
               autoMergeReason: autoMergeAttempt.reason,
             }
           : {}),
-        ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
-        ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
+        mergeReadiness: verification.mergeReadiness || null,
+        structuralRisk: verification.structuralRisk || null,
       },
     };
     const nextProposals = [...state.proposals];
@@ -6769,6 +6808,7 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     testTimeoutMs: options.testTimeoutMs,
     allowEmptyDiff: options.allowEmptyDiff,
     astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
+    ignoreAstRiskCap: options.ignoreAstRiskCap === true,
     env: options.env,
   });
 
@@ -7059,6 +7099,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     testTimeoutMs: options.testTimeoutMs,
     allowEmptyDiff: options.allowEmptyDiff,
     astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
+    ignoreAstRiskCap: options.ignoreAstRiskCap === true,
     env: options.env,
   });
 

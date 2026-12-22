@@ -4901,6 +4901,10 @@
       if (!proposal || proposal.status !== 'building') return false;
       const b = proposal.build;
       if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      if (typeof b.holdKind === 'string' && b.holdKind) {
+        return b.holdKind === 'ast_risk_cap';
+      }
       if (Array.isArray(b.mergeReadiness?.sensitiveFiles) && b.mergeReadiness.sensitiveFiles.length > 0) {
         return false;
       }
