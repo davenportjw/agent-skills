@@ -21,6 +21,13 @@ export interface HookInvocationOptions {
      */
     coldBuild?: 'inline' | 'background';
     /**
+     * How to run incremental hook syncs (`SessionStart` / `PostToolUse` edits). `inline` (library
+     * default, used by tests) syncs synchronously before returning; `background` (used by the live
+     * CLI hook entrypoint) spawns a detached `cli.js sync` and returns immediately so hooks never
+     * stall loading TypeScript or waiting on SQLite WAL locks.
+     */
+    syncMode?: 'inline' | 'background';
+    /**
      * Whether SessionStart injects a short hint naming the exact CLI command, repo root and linked
      * worktrees so agents (and the subagents/swarm workers they brief) query the graph instead of
      * grepping. Defaults to true; disable with `AST_GRAPH_SESSION_HINT=0`.

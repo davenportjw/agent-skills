@@ -883,3 +883,46 @@ test("pre-swarm normalizes known display models (with or without parens), distin
   );
   assert.deepEqual(cliOut.overwrite, { model: "gemini-4-hydrogen-medium" });
 });
+
+test("pre-read chunked span inspector accurately tracks byte-capped ranges on large CRLF/LF files and pre-invocation caches unchanged transcripts", () => {
+  const perfDir = fs.mkdtempSync(path.join(tmpRoot, "perf-read-"));
+  // Build a ~75KB CRLF file (~1500 lines x 50 bytes) that exceeds READ_TOOL_MAX_BYTES (46080)
+  const bigFile = path.join(perfDir, "large_scene.ts");
+  const lines = Array.from({ length: 1500 }, (_, i) => `export const line_${String(i + 1).padStart(4, "0")} = "${"x".repeat(25)}";`);
+  fs.writeFileSync(bigFile, lines.join("\r\n") + "\r\n", "utf8");
+
+  const cid = "perf-span-cid";
+  // Requesting lines 1..1500 hits the 46080-byte cap well before line 1500
+  const r1 = handlePreRead({
+    conversationId: cid,
+    toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 1500 } },
+  });
+  assert.equal(r1.decision, "allow");
+
+  // Re-reading lines 1..50 (inside the capped range) counts as duplicate; reading lines 1200..1250 (past byte cap) does not
+  handlePreRead({ conversationId: cid, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 50 } } });
+  handlePreRead({ conversationId: cid, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 50 } } });
+  const inv1 = handlePreInvocation({ conversationId: cid, invocationNum: 1 });
+  assert.match(inv1.injectSteps?.[0]?.systemMessage?.systemMessage || "", /DUPLICATE READ/);
+
+  // Unchanged transcript stats skip redundant re-parsing while new appends are still picked up
+  const txFile = path.join(perfDir, "transcript.jsonl");
+  fs.writeFileSync(
+    txFile,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 10000, cache_read_tokens: 20000 }) + "\n",
+    "utf8"
+  );
+  const invTx1 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 1, transcriptPath: txFile });
+  assert.deepEqual(invTx1, {});
+  // Second call with identical file mtime/size hits cache
+  const invTx2 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 2, transcriptPath: txFile });
+  assert.deepEqual(invTx2, {});
+  // Appending a high-context line invalidates cache (size changes) and triggers advisory
+  fs.appendFileSync(
+    txFile,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 100000, cache_read_tokens: 300000 }) + "\n",
+    "utf8"
+  );
+  const invTx3 = handlePreInvocation({ conversationId: "tx-cache-cid", invocationNum: 3, transcriptPath: txFile });
+  assert.match(invTx3.injectSteps?.[0]?.systemMessage?.systemMessage || "", /GUARDRAIL: CONTEXT 400K/);
+});

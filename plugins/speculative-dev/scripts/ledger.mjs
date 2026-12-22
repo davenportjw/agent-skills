@@ -764,10 +764,11 @@ export function readJsonSafe(filePath) {
   }
 }
 
-export function writeJsonAtomic(filePath, data) {
+export function writeJsonAtomic(filePath, data, { compact = false } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  const serialized = compact ? JSON.stringify(data) : `${JSON.stringify(data, null, 2)}\n`;
+  fs.writeFileSync(tmp, serialized, 'utf8');
   fs.renameSync(tmp, filePath);
   return data;
 }
@@ -1161,7 +1162,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
 export function writeState(state, statePath = DEFAULT_STATE_PATH) {
   const next = { ...state, updatedAt: new Date().toISOString() };
   try {
-    writeJsonAtomic(statePath, next);
+    writeJsonAtomic(statePath, next, { compact: true });
   } catch {
     // Non-fatal in read-only sandboxes
   }

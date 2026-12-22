@@ -19,7 +19,10 @@ export declare class AstGraphDatabase {
     readonly dbPath: string;
     readonly db: DatabaseSync;
     isClosed: boolean;
-    constructor(dbPath: string, expectedWorkspaceRoot?: string);
+    private readonly busyTimeoutMs;
+    constructor(dbPath: string, expectedWorkspaceRoot?: string, options?: {
+        busyTimeoutMs?: number;
+    });
     private queryAliasCache;
     /** Concept aliases from the bound repo's ast-graph.config.json (re-read when the file changes). */
     getQueryAliases(): Record<string, string[]>;
