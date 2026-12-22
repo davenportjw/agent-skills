@@ -56,8 +56,10 @@ type WorkerConfig struct {
 	MaxConcurrentJobs int      `json:"max_concurrent_jobs,omitempty"`
 	AgyBin            string   `json:"agy_bin,omitempty"`
 	AllowSetupScripts bool     `json:"allow_setup_scripts,omitempty"`
-	WorktreeTTLHours  int      `json:"worktree_ttl_hours,omitempty"`
-	MaxBundleMB       int64    `json:"max_bundle_mb,omitempty"`
+	WorktreeTTLHours  int               `json:"worktree_ttl_hours,omitempty"`
+	MaxBundleMB       int64             `json:"max_bundle_mb,omitempty"`
+	Pack              *types.PackState  `json:"pack,omitempty"`
+	PackEnv           map[string]string `json:"pack_env,omitempty"`
 }
 
 func BaseDir() (string, error) {
@@ -85,6 +87,14 @@ func WorkerConfigPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "worker.json"), nil
+}
+
+func PacksDir() (string, error) {
+	dir, err := BaseDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "packs"), nil
 }
 
 func LoadCoordinatorConfig() (*CoordinatorConfig, error) {

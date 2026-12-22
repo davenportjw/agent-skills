@@ -21,9 +21,17 @@ export const DEFAULT_LOCAL_ONLY_EXTENSIONS = [
   '.storyboard',
 ];
 
+export const DEFAULT_LOCAL_ONLY_SEGMENTS = [
+  'godot',
+  'bay-godot',
+  'xcodeproj',
+  'xcworkspace',
+];
+
 export const DEFAULT_EXECUTOR_CONFIG = {
   mode: 'local',
   fleetBin: '~/.gemini/config/plugins/agy-fleet/bin/agy-fleet',
+  fleetPack: '',
   fleetTags: [],
   fleetOS: 'linux',
   syncMode: 'auto',
@@ -31,6 +39,7 @@ export const DEFAULT_EXECUTOR_CONFIG = {
   dangerouslySkipPermissions: true,
   localOnlyRepoPatterns: [],
   localOnlyPathExtensions: DEFAULT_LOCAL_ONLY_EXTENSIONS,
+  localOnlyPathSegments: DEFAULT_LOCAL_ONLY_SEGMENTS,
   fallbackToLocal: true,
   model: '',
 };
@@ -81,10 +90,15 @@ export function normalizeExecutorConfig(raw = {}) {
           e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`,
         )
       : [...DEFAULT_LOCAL_ONLY_EXTENSIONS];
+  const segs =
+    src.localOnlyPathSegments !== undefined
+      ? normalizeStringList(src.localOnlyPathSegments).map((s) => s.toLowerCase())
+      : [...DEFAULT_LOCAL_ONLY_SEGMENTS];
 
   return {
     mode,
     fleetBin: String(src.fleetBin || DEFAULT_EXECUTOR_CONFIG.fleetBin).trim(),
+    fleetPack: String(src.fleetPack || '').trim().toLowerCase(),
     fleetTags: normalizeStringList(src.fleetTags),
     fleetOS: String(src.fleetOS ?? DEFAULT_EXECUTOR_CONFIG.fleetOS).trim().toLowerCase(),
     syncMode,
@@ -92,6 +106,7 @@ export function normalizeExecutorConfig(raw = {}) {
     dangerouslySkipPermissions: src.dangerouslySkipPermissions !== false,
     localOnlyRepoPatterns: normalizeStringList(src.localOnlyRepoPatterns),
     localOnlyPathExtensions: exts,
+    localOnlyPathSegments: segs,
     fallbackToLocal: src.fallbackToLocal !== false,
     model: String(src.model || '').trim(),
   };
@@ -149,8 +164,10 @@ export function classifyProposalForFleet(proposal = {}, repoRoot = '', executorC
 
   const files = Array.isArray(proposal.files) ? proposal.files.map((f) => String(f || '').trim()).filter(Boolean) : [];
   const localExtSet = new Set(cfg.localOnlyPathExtensions);
+  const localSegList = cfg.localOnlyPathSegments || [];
   for (const f of files) {
-    const ext = path.extname(f).toLowerCase();
+    const normPath = f.replace(/\\/g, '/');
+    const ext = path.extname(normPath).toLowerCase();
     if (ext && localExtSet.has(ext)) {
       return {
         eligible: false,
@@ -158,6 +175,18 @@ export function classifyProposalForFleet(proposal = {}, repoRoot = '', executorC
         requiredTags: [],
         requiredOS: '',
       };
+    }
+    const segments = normPath.toLowerCase().split('/').filter(Boolean);
+    for (const seg of segments) {
+      const matchedSeg = localSegList.find((ls) => seg === ls || seg.includes(ls));
+      if (matchedSeg) {
+        return {
+          eligible: false,
+          reason: `Target path "${f}" requires local graphics/macOS tooling (segment "${matchedSeg}").`,
+          requiredTags: [],
+          requiredOS: '',
+        };
+      }
     }
   }
 
@@ -173,11 +202,19 @@ export function classifyProposalForFleet(proposal = {}, repoRoot = '', executorC
 
   const inferredToolchains = new Set();
   for (const f of files) {
-    const ext = path.extname(f).toLowerCase();
-    if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'].includes(ext)) inferredToolchains.add('node');
-    else if (ext === '.py') inferredToolchains.add('python');
-    else if (ext === '.go') inferredToolchains.add('go');
-    else if (ext === '.rs') inferredToolchains.add('rust');
+    const normPath = f.replace(/\\/g, '/');
+    const ext = path.extname(normPath).toLowerCase();
+    const lowerBase = path.basename(normPath).toLowerCase();
+    const segments = normPath.toLowerCase().split('/').filter(Boolean);
+    if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'].includes(ext) || lowerBase === 'package.json' || lowerBase === 'tsconfig.json') {
+      inferredToolchains.add('node');
+    } else if (ext === '.py' || lowerBase === 'pyproject.toml' || lowerBase === 'requirements.txt') {
+      inferredToolchains.add('python');
+    } else if (ext === '.go' || lowerBase === 'go.mod' || lowerBase === 'go.sum') {
+      inferredToolchains.add('go');
+    } else if (ext === '.rs' || lowerBase === 'cargo.toml' || lowerBase === 'cargo.lock' || segments.includes('crates')) {
+      inferredToolchains.add('rust');
+    }
   }
 
   if (/\b(npm|npx|node|vitest|jest|pnpm|yarn|tsx)\b/i.test(testHintText)) inferredToolchains.add('node');
@@ -185,7 +222,8 @@ export function classifyProposalForFleet(proposal = {}, repoRoot = '', executorC
   if (/\bgo\s+(test|build)\b/i.test(testHintText)) inferredToolchains.add('go');
   if (/\bcargo\s+(test|build|check)\b/i.test(testHintText)) inferredToolchains.add('rust');
 
-  const requiredTags = normalizeStringList([...cfg.fleetTags, ...Array.from(inferredToolchains)]);
+  const packTag = cfg.fleetPack ? [`pack:${cfg.fleetPack}`] : [];
+  const requiredTags = normalizeStringList([...cfg.fleetTags, ...packTag, ...Array.from(inferredToolchains)]);
   return {
     eligible: true,
     reason:
@@ -271,12 +309,15 @@ export function selectFleetWorkerForProposal(workers = [], classification = {}, 
         ...(Array.isArray(h.tags) ? h.tags : []),
         ...(Array.isArray(h.toolchains) ? h.toolchains : []),
         ...(Array.isArray(w.peer_tags) ? w.peer_tags : []),
+        h.pack?.name ? `pack:${h.pack.name}` : '',
         h.gpu || h.metal ? 'gpu' : '',
         h.metal ? 'metal' : '',
       ]
         .map((v) => String(v || '').trim().toLowerCase())
         .filter(Boolean),
     );
+    if (have.has('cargo')) have.add('rust');
+    if (have.has('rust')) have.add('cargo');
     if (reqTags.some((t) => !have.has(t))) continue;
 
     eligibleCount += 1;
@@ -386,7 +427,8 @@ export async function dispatchFleetBuild(proposal, prompt, worktreeInfo, config 
     };
   }
 
-  const selection = selectFleetWorkerForProposal(probe.workers, classification);
+  const repoKeyHint = resolveRepoKeyHint(worktreeInfo?.repoRoot || proposal.repoPath);
+  const selection = selectFleetWorkerForProposal(probe.workers, classification, repoKeyHint);
   if (!selection.worker) {
     return {
       attempted: true,
@@ -593,6 +635,32 @@ export async function collectFleetBuildIntoWorktree(build = {}, executorConfig =
       error: err?.stderr?.trim() || err?.message || 'Failed to collect fleet build.',
     };
   }
+}
+
+export function resolveRepoKeyHint(repoRoot = '') {
+  const dir = String(repoRoot || '').trim();
+  if (!dir) return '';
+  try {
+    const res = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: dir, encoding: 'utf8', timeout: 2000 });
+    if (res.status === 0 && res.stdout) {
+      let s = String(res.stdout).trim().replace(/\.git$/i, '').replace(/\/+$/, '');
+      if (s.startsWith('git@') && s.includes(':')) {
+        s = s.slice(s.indexOf(':') + 1);
+      } else if (s.includes('://')) {
+        const rest = s.slice(s.indexOf('://') + 3);
+        const slash = rest.indexOf('/');
+        if (slash > 0) s = rest.slice(slash + 1);
+      }
+      const parts = s.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+      if (parts.length >= 2) {
+        return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+      }
+    }
+  } catch {
+    // non-fatal best-effort repo key hint
+  }
+  const base = path.basename(dir);
+  return base ? `local/${base}` : '';
 }
 
 export async function cleanupFleetBuild(build = {}, executorConfig = {}, options = {}) {

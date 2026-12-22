@@ -2694,6 +2694,15 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
   if (rawFleetTags !== undefined) {
     executorPatch.fleetTags = normalizeStringList(rawFleetTags);
   }
+  const rawFleetPack =
+    patch.fleetPack !== undefined
+      ? patch.fleetPack
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.fleetPack
+        : undefined;
+  if (typeof rawFleetPack === 'string') {
+    executorPatch.fleetPack = rawFleetPack.trim().toLowerCase();
+  }
   const rawFallback =
     patch.fleetFallbackToLocal !== undefined
       ? patch.fleetFallbackToLocal

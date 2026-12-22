@@ -104,6 +104,26 @@ To cross-compile the zero-dependency Go binary and install it as a persistent `l
 
 Add `--serve` to bind `127.0.0.1` and expose HTTPS automatically via `tailscale serve --bg 7420`, and `--allow-setup-scripts` if you want jobs on that worker to run `.agents/environment.json` install hooks.
 
-## 6. Remote Control Escape Hatch
+## 6. Declarative Environment Packs (`agy-fleet pack`)
+
+Keep toolchains, bundle limits, env vars, and pre-seeded repo mirrors identical across devices (like a lightweight container image without Docker or `sudo`):
+
+```bash
+# List built-in packs (web-node, dev-standard, systems) and custom packs in ~/.agy-fleet/packs/
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack list
+
+# Create an editable custom pack based on dev-standard
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack init my-fleet --from dev-standard --max-bundle-mb 4096
+
+# Apply a pack across every online worker (syncs binary, installs pinned user-space tools into ~/.agy-fleet/pack-bin, restarts daemon, optionally pre-seeds large repos)
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack apply dev-standard --all --seed-repo ~/Github/turflight
+
+# Verify digest consistency / detect drift across workers
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet pack status dev-standard
+```
+
+Workers advertise `pack.name`, `pack.digest`, `max_bundle_mb`, and pack-installed `toolchains` in `/health`; target specific packs with `--pack dev-standard` (or `--tags pack:dev-standard`) on `dispatch` and `fanout`.
+
+## 7. Remote Control Escape Hatch
 
 Because workers invoke `agy -p` against the worker's shared CLI server, each job's `conversation_id` stays recorded on that host—if a long job needs manual inspection, open `https://antigravity.google.com` and select the worker in Remote Control.

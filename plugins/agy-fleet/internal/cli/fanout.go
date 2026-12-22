@@ -30,6 +30,7 @@ func (f *stringSliceFlag) Set(val string) error {
 type fanoutManifest struct {
 	BatchID        string             `json:"batch_id,omitempty"`
 	RepoPath       string             `json:"repo_path,omitempty"`
+	Pack           string             `json:"pack,omitempty"`
 	Tags           []string           `json:"tags,omitempty"`
 	OS             string             `json:"os,omitempty"`
 	GPU            bool               `json:"gpu,omitempty"`
@@ -53,6 +54,7 @@ func runFanout(ctx context.Context, args []string) error {
 	fs.Var(&inlineTasks, "task", "Inline task prompt (repeatable; prefix with 'id::prompt' to name a task)")
 	batchID := fs.String("batch", "", "Optional batch identifier (default: auto-generated)")
 	repoDir := fs.String("repo", ".", "Default local git repository path")
+	reqPack := fs.String("pack", "", "Default required applied environment pack name")
 	tagsCSV := fs.String("tags", "", "Default required capability tags (comma-separated)")
 	reqOS := fs.String("os", "", "Default required worker OS (linux|darwin)")
 	reqGPU := fs.Bool("gpu", false, "Default requirement for GPU or Metal acceleration")
@@ -140,6 +142,10 @@ func runFanout(ctx context.Context, args []string) error {
 	if effRepo == "." && manifest.RepoPath != "" {
 		effRepo = manifest.RepoPath
 	}
+	effPack := *reqPack
+	if effPack == "" {
+		effPack = manifest.Pack
+	}
 	effTags := splitCSV(*tagsCSV)
 	if len(effTags) == 0 && len(manifest.Tags) > 0 {
 		effTags = manifest.Tags
@@ -200,6 +206,7 @@ func runFanout(ctx context.Context, args []string) error {
 	summary, err := cl.Fanout(ctx, tasks, client.FanoutOptions{
 		BatchID:               effBatch,
 		DefaultRepoPath:       effRepo,
+		DefaultPack:           effPack,
 		DefaultTags:           effTags,
 		DefaultOS:             effOS,
 		DefaultGPU:            effGPU,

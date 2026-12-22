@@ -15,6 +15,9 @@ func TestCLIHelpAndInputValidation(t *testing.T) {
 		{"--help"},
 		{"dispatch", "--help"},
 		{"fanout", "--help"},
+		{"pack", "--help"},
+		{"pack", "list"},
+		{"pack", "show", "dev-standard"},
 		{"continue", "--help"},
 		{"wait", "--help"},
 		{"collect", "--help"},
@@ -23,6 +26,14 @@ func TestCLIHelpAndInputValidation(t *testing.T) {
 		if err := cli.Run(args); err != nil {
 			t.Errorf("cli.Run(%v) returned error: %v", args, err)
 		}
+	}
+
+	// Pack init must save a valid pack manifest into AGY_FLEET_DIR/packs.
+	if err := cli.Run([]string{"pack", "init", "my-custom", "--from", "web-node", "--max-bundle-mb", "4096"}); err != nil {
+		t.Fatalf("pack init failed: %v", err)
+	}
+	if err := cli.Run([]string{"pack", "show", "my-custom", "--json"}); err != nil {
+		t.Fatalf("pack show saved pack failed: %v", err)
 	}
 
 	// Fanout with no tasks must fail with clear usage guidance.

@@ -180,6 +180,7 @@ func ServiceStatus() string {
 
 func buildServicePath(home string) string {
 	defaults := []string{
+		filepath.Join(home, ".agy-fleet", "pack-bin"),
 		filepath.Join(home, ".local", "bin"),
 		filepath.Join(home, ".agy-fleet", "bin"),
 		"/opt/homebrew/bin",

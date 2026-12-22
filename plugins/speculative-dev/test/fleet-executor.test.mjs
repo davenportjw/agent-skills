@@ -101,6 +101,31 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   );
   assert.equal(repoPatternProp.eligible, false);
   assert.match(repoPatternProp.reason, /localOnlyRepoPatterns/);
+
+  // Directory-only Godot path without file extension must stay local.
+  const godotDirProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['apps/bay-godot/scripts/', 'apps/ml-forge/src/views/evalDeployView.ts'],
+      testHint: 'npm test',
+    },
+    '/tmp/turflight',
+    cfg,
+  );
+  assert.equal(godotDirProp.eligible, false);
+  assert.match(godotDirProp.reason, /bay-godot/);
+
+  // Directory-only Rust crate path must infer rust toolchain, and fleetPack appends pack:<name>.
+  const rustDirProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['crates/sim-core/src/', 'apps/dev-studio/src/index.ts'],
+    },
+    '/tmp/turflight',
+    normalizeExecutorConfig({ mode: 'hybrid', fleetOS: 'linux', fleetPack: 'dev-standard' }),
+  );
+  assert.equal(rustDirProp.eligible, true);
+  assert.deepEqual(rustDirProp.requiredTags, ['pack:dev-standard', 'rust', 'node']);
 });
 
 test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU preservation', () => {
@@ -169,6 +194,18 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
   const rustPick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['rust'] });
   assert.equal(rustPick.worker, null);
   assert.match(rustPick.reason, /No healthy trusted/);
+
+  // Worker advertising pack + cargo matches pack:<name> and rust alias, and cached_repos boosts affinity.
+  workers[1].health.active_jobs = 0;
+  workers[1].health.pack = { name: 'systems', digest: 'sha256:111122223333' };
+  workers[1].health.toolchains.push('cargo');
+  workers[1].health.cached_repos = ['the-davenport/turflight'];
+  const packPick = selectFleetWorkerForProposal(
+    workers,
+    { requiredOS: 'linux', requiredTags: ['pack:systems', 'rust'] },
+    'the-davenport/turflight',
+  );
+  assert.equal(packPick.worker?.name, 'nuc-gm1-debian');
 });
 
 test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, collects into worktree, and auto-verifies', async () => {

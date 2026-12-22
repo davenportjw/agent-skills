@@ -69,7 +69,8 @@ Add `--serve` to bind `127.0.0.1` and expose TLS via `tailscale serve --bg 7420`
 
 ## Architecture
 
-- `cmd/agy-fleet/main.go` — Unified CLI entrypoint (`worker`, `mcp`, `workers`, `dispatch`, `fanout`, `continue`, `wait`, `status`, `jobs`, `logs`, `cancel`, `collect`, `cleanup`, `push`, `bootstrap`, `config`).
+- `cmd/agy-fleet/main.go` — Unified CLI entrypoint (`worker`, `mcp`, `workers`, `dispatch`, `fanout`, `pack`, `continue`, `wait`, `status`, `jobs`, `logs`, `cancel`, `collect`, `cleanup`, `push`, `bootstrap`, `config`).
+- `internal/pack/` — Declarative container-image-like environment packs (`list|show|init|status|apply`, SHA-256 digest drift tracking, zero-`sudo` user-space toolchains in `~/.agy-fleet/pack-bin`, and SSH repo mirror pre-seeding).
 - `internal/worker/` — HTTP + SSE daemon, auth middleware, per-repo locks, concurrency semaphore, detached process-group `agy -p --output-format stream-json` runner, worktree TTL GC, and `launchd`/`systemd` service installer.
 - `internal/gitops/` — Bare repo mirror sync, incremental delta git bundles, worktree lifecycle, auto-commit finalization, local branch collection, and `git merge-tree` conflict checking.
 - `internal/tailscale/` — `tailscale status --json` peer discovery and Tailscale IP/MagicDNS URL resolution.

@@ -21,6 +21,7 @@ import (
 
 	"agy-fleet/internal/config"
 	"agy-fleet/internal/gitops"
+	"agy-fleet/internal/pack"
 	"agy-fleet/internal/types"
 )
 
@@ -678,6 +679,7 @@ func (m *Manager) executeTurn(jr *jobRuntime, ctx context.Context, cancel contex
 		m.emitSynthetic(jr, "fleet_setup", "running", setupCmd)
 		cmd := exec.CommandContext(ctx, "sh", "-c", setupCmd)
 		cmd.Dir = wtDir
+		cmd.Env = pack.BuildPackChildEnv(os.Environ(), m.cfg.DataDir, m.cfg.PackEnv)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -721,6 +723,7 @@ func (m *Manager) executeTurn(jr *jobRuntime, ctx context.Context, cancel contex
 	agyPath := resolveAgyBinary(m.cfg.AgyBin)
 	cmd := exec.CommandContext(ctx, agyPath, args...)
 	cmd.Dir = wtDir
+	cmd.Env = pack.BuildPackChildEnv(os.Environ(), m.cfg.DataDir, m.cfg.PackEnv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdoutPipe, err := cmd.StdoutPipe()

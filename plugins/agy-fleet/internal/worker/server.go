@@ -21,6 +21,7 @@ import (
 
 	"agy-fleet/internal/config"
 	"agy-fleet/internal/gitops"
+	"agy-fleet/internal/pack"
 	"agy-fleet/internal/types"
 )
 
@@ -167,6 +168,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Metal:             metal,
 		Tags:              s.cfg.Tags,
 		Toolchains:        toolchains,
+		Pack:              s.cfg.Pack,
+		MaxBundleMB:       s.cfg.MaxBundleMB,
 		AgyVersion:        agyVer,
 		AgyAvailable:      agyOK,
 		OriginGitAuth:     gitAuth,
@@ -214,19 +217,30 @@ func (s *Server) cachedProbe(ctx context.Context) (string, bool, bool, string, b
 	// Detect GPU (NVIDIA or Apple Silicon), Metal support, and available toolchains.
 	s.probe.gpu = detectGPU(cctx)
 	s.probe.metal = (runtime.GOOS == "darwin" && runtime.GOARCH == "arm64") || strings.Contains(strings.ToLower(s.probe.gpu), "metal")
-	s.probe.toolchains = detectToolchains(cctx)
+	s.probe.toolchains = detectToolchains(cctx, s.cfg.DataDir)
 	s.probe.memMB = detectMemoryMB(cctx)
 	s.probe.checkedAt = time.Now()
 	return s.probe.agyVersion, s.probe.agyAvailable, s.probe.originGitAuth, s.probe.gpu, s.probe.metal, s.probe.toolchains, s.probe.memMB
 }
 
-func detectToolchains(ctx context.Context) []string {
+func detectToolchains(ctx context.Context, dataDir string) []string {
 	hasCLT := runtime.GOOS != "darwin" || exec.CommandContext(ctx, "xcode-select", "-p").Run() == nil
+	packBin := ""
+	if dataDir != "" {
+		packBin = pack.PackBinDir(dataDir)
+	}
 	var found []string
 	for _, tc := range []struct{ bin, tag string }{
-		{"go", "go"}, {"node", "node"}, {"python3", "python"}, {"cargo", "cargo"},
-		{"docker", "docker"}, {"godot", "godot"}, {"playwright", "playwright"}, {"ffmpeg", "ffmpeg"},
+		{"go", "go"}, {"node", "node"}, {"python3", "python"}, {"uv", "uv"},
+		{"cargo", "cargo"}, {"rustc", "rust"}, {"docker", "docker"},
+		{"godot", "godot"}, {"playwright", "playwright"}, {"ffmpeg", "ffmpeg"},
 	} {
+		if packBin != "" {
+			if st, err := os.Stat(packBin + string(os.PathSeparator) + tc.bin); err == nil && !st.IsDir() {
+				found = append(found, tc.tag)
+				continue
+			}
+		}
 		if p, err := exec.LookPath(tc.bin); err == nil {
 			if runtime.GOOS == "darwin" && strings.HasPrefix(p, "/usr/bin/") && !hasCLT {
 				continue
