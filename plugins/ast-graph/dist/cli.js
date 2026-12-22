@@ -464,9 +464,9 @@ function formatCompactBody(command, data, queryArg = '', maxBytes = INLINE_BYTE_
             lines.push(`Exact Location: ${sym.filePath}#L${sym.startLine}-L${sym.endLine}`);
             lines.push(`Signature: ${oneLine(String(sym.signature ?? sym.name), 120)}`);
             const symSpan = Number(sym.endLine) - Number(sym.startLine);
-            if (symSpan > 250) {
-                const cappedEnd = Number(sym.startLine) + 200;
-                lines.push(`Recommended Action: view_file on ${sym.filePath} with StartLine=${sym.startLine}, EndLine=${cappedEnd} (${sym.name} spans ${symSpan + 1} lines; use ast_outline with filter on ${sym.filePath} to jump to inner handlers)`);
+            if (symSpan > 800) {
+                const cappedEnd = Number(sym.startLine) + 799;
+                lines.push(`Recommended Action: view_file on ${sym.filePath} with StartLine=${sym.startLine}, EndLine=${cappedEnd} (${sym.name} spans ${symSpan + 1} lines; read up to 800 contiguous lines or use ast_outline with filter on ${sym.filePath} to jump to inner handlers)`);
             }
             else {
                 lines.push(`Recommended Action: view_file on ${sym.filePath} with StartLine=${sym.startLine}, EndLine=${sym.endLine}`);
@@ -491,8 +491,12 @@ function formatCompactBody(command, data, queryArg = '', maxBytes = INLINE_BYTE_
                 : `${repoPrefix}[AST FILE OUTLINE] "${filePath}" (FILE NOT INDEXED — 0 symbols)`,
         ];
         // The file path is printed once in the header; detail lines carry only spans.
+        // Compact signatures when a monolith has >25 symbols so more spans fit inline without spilling to outline.txt.
+        const sigLimit = symbols.length > 25 ? 44 : 80;
         for (const s of symbols) {
-            lines.push(`  L${s.startLine}-L${s.endLine} [${s.kind}${s.exported ? ' exp' : ''}] ${s.name} :: ${oneLine(String(s.signature ?? s.name), 80)}`);
+            const sig = oneLine(String(s.signature ?? s.name), sigLimit);
+            const sigPart = sig && sig !== String(s.name) ? ` :: ${sig}` : '';
+            lines.push(`  L${s.startLine}-L${s.endLine} [${s.kind}${s.exported ? ' exp' : ''}] ${s.name}${sigPart}`);
         }
         if (!resolvedFilePath) {
             if (candidateFiles.length > 0) {
@@ -536,14 +540,14 @@ function formatCompactBody(command, data, queryArg = '', maxBytes = INLINE_BYTE_
                 lines.push(`First Matched Symbol: ${first.name} (${first.kind}) at ${filePath}#L${first.startLine}-L${first.endLine}`);
             }
             const firstSpan = Number(first.endLine) - Number(first.startLine);
-            if (firstSpan > 250) {
+            if (firstSpan > 800) {
                 const boundedChild = symbols.find((s) => s !== first && Number(s.endLine) - Number(s.startLine) <= 250);
                 if (boundedChild) {
-                    lines.push(`Recommended Action: view_file on ${filePath} with StartLine=${boundedChild.startLine}, EndLine=${boundedChild.endLine} (${first.name} spans ${firstSpan + 1} lines; read bounded inner spans or narrow with filter)`);
+                    lines.push(`Recommended Action: view_file on ${filePath} with StartLine=${boundedChild.startLine}, EndLine=${boundedChild.endLine} (${first.name} spans ${firstSpan + 1} lines; read bounded inner spans or up to 800 contiguous lines)`);
                 }
                 else {
-                    const cappedEnd = Number(first.startLine) + 200;
-                    lines.push(`Recommended Action: view_file on ${filePath} with StartLine=${first.startLine}, EndLine=${cappedEnd} (${first.name} spans ${firstSpan + 1} lines; narrow with filter)`);
+                    const cappedEnd = Number(first.startLine) + 799;
+                    lines.push(`Recommended Action: view_file on ${filePath} with StartLine=${first.startLine}, EndLine=${cappedEnd} (${first.name} spans ${firstSpan + 1} lines; read up to 800 contiguous lines or narrow with filter)`);
                 }
             }
             else {
