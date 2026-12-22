@@ -33,6 +33,7 @@ import {
   resolveVertexAdcToken,
 } from './decisions-client.mjs';
 import { findGitRootFast, hasUserTurnFast, scanBrainActivity } from './harvester.mjs';
+import { resolveAgyModelSlug } from './ideator.mjs';
 import {
   DEFAULT_STATE_PATH,
   DEFAULT_USER_CONFIG_PATH,
@@ -98,6 +99,128 @@ const MAX_SSE_CLIENTS = 6;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const SUBDOMAIN_LOCALHOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/;
 const PORT_DIGITS_RE = /^[1-9]\d{0,4}$/;
+const QUOTA_SNAPSHOT_MAX_AGE_MS = 30 * 60_000;
+const QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS = 60_000;
+const QUOTA_EFFORT_SUFFIX_RE = /\s+(?:xhigh|high|medium|low|max|none|minimal|extra)$/;
+
+function normalizeQuotaModelKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, '')
+    .replace(/[()_.\-/:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Fail-open check against the optional quota-governor cache (`state.json`).
+ * Matches exact resolved effort tiers first; falls back to base-model matching
+ * only when no group lists the exact tier. Rejects future timestamps past clock skew,
+ * stale snapshots (>30m), symlinks, and non-numeric/out-of-range fractions.
+ */
+export function isQuotaGovernorConstrained(
+  modelRef,
+  { env = process.env, nowMs = Date.now(), statePath = '' } = {},
+) {
+  try {
+    const resolvedPath =
+      String(statePath || env?.AGY_QUOTA_STATE_PATH || '').trim() ||
+      path.join(env?.HOME || os.homedir(), '.cache', 'agy-quota-governor', 'state.json');
+    const st = fs.lstatSync(resolvedPath);
+    if (!st.isFile()) return false;
+    const snap = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+    if (!snap || !Array.isArray(snap.groups)) return false;
+    const fetchedMs = Date.parse(snap.fetchedAt || '');
+    const ageMs = nowMs - fetchedMs;
+    if (
+      !Number.isFinite(fetchedMs) ||
+      ageMs < -QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS ||
+      ageMs > QUOTA_SNAPSHOT_MAX_AGE_MS
+    ) {
+      return false;
+    }
+
+    const reqKey = normalizeQuotaModelKey(modelRef);
+    const reqEffort = reqKey.match(QUOTA_EFFORT_SUFFIX_RE)?.[0]?.trim() || '';
+    const exactKeys = new Set();
+    const baseKeys = new Set();
+    const addRef = (ref, allowExact = true) => {
+      const k = normalizeQuotaModelKey(ref);
+      if (!k) return;
+      const b = k.replace(QUOTA_EFFORT_SUFFIX_RE, '').trim();
+      if (b) baseKeys.add(b);
+      if (allowExact) {
+        const eff = k.match(QUOTA_EFFORT_SUFFIX_RE)?.[0]?.trim() || '';
+        // If caller requested a specific effort, never put a bare/different-effort alias in exactKeys.
+        if (eff === reqEffort) {
+          exactKeys.add(k);
+        }
+      }
+    };
+    addRef(modelRef, true);
+    if (Array.isArray(snap.models)) {
+      for (const m of snap.models) {
+        const sk = normalizeQuotaModelKey(m?.slug);
+        const dk = normalizeQuotaModelKey(m?.display);
+        const sb = sk.replace(QUOTA_EFFORT_SUFFIX_RE, '').trim();
+        const db = dk.replace(QUOTA_EFFORT_SUFFIX_RE, '').trim();
+        if (exactKeys.has(sk) || exactKeys.has(dk)) {
+          addRef(m?.slug, true);
+          addRef(m?.display, true);
+        } else if ((sb && baseKeys.has(sb)) || (db && baseKeys.has(db))) {
+          addRef(m?.slug, false);
+          addRef(m?.display, false);
+        }
+      }
+    }
+
+    const exactGroups = [];
+    const baseGroups = [];
+    for (const g of snap.groups) {
+      const models = Array.isArray(g?.models) ? g.models : [];
+      let isExact = false;
+      let isBase = false;
+      for (const gm of models) {
+        const gk = normalizeQuotaModelKey(gm);
+        if (!gk) continue;
+        if (exactKeys.has(gk)) {
+          isExact = true;
+          break;
+        }
+        const gb = gk.replace(QUOTA_EFFORT_SUFFIX_RE, '').trim();
+        if (gb && baseKeys.has(gb)) {
+          isBase = true;
+        }
+      }
+      if (isExact) exactGroups.push(g);
+      else if (isBase) baseGroups.push(g);
+    }
+
+    const matchedGroups = exactGroups.length > 0 ? exactGroups : baseGroups;
+    for (const g of matchedGroups) {
+      for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+        const rawRem = b?.remainingFraction;
+        if (typeof rawRem !== 'number' || !Number.isFinite(rawRem) || rawRem < 0 || rawRem > 1) {
+          continue;
+        }
+        const resetMs = b?.resetTime ? Date.parse(b.resetTime) : NaN;
+        if (Number.isFinite(resetMs) && nowMs >= resetMs) continue; // expired bucket
+        const winSec = b?.windowSec;
+        if (Number.isFinite(resetMs) && typeof winSec === 'number' && Number.isFinite(winSec) && winSec > 0) {
+          const timeLeft = Math.min(1, Math.max(0, resetMs - nowMs) / (winSec * 1000));
+          const pace = rawRem / Math.max(timeLeft, 0.05);
+          if (rawRem < 0.05 || (rawRem < 0.35 && pace < 0.80)) return true;
+        } else if (rawRem < 0.30) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 const SIDECAR_ORIGIN_PROTOCOLS = new Set(['sidecar:', 'vscode-webview:', 'antigravity:']);
 
 function readJsonBody(req) {
@@ -809,6 +932,12 @@ export function createSpeculativeServer(options = {}) {
     if (!force) {
       const budget = getBudgetSnapshot(state, config);
       if (budget.ideatorCallsRemaining <= 0 || budget.agyTokensRemaining <= 0) return false;
+      if (
+        config.harvester?.respectQuotaGovernor !== false &&
+        isQuotaGovernorConstrained(resolveAgyModelSlug(config.ideator?.model, 'low'), { env })
+      ) {
+        return false;
+      }
     }
 
     const nowMs = Date.now();
@@ -915,6 +1044,16 @@ export function createSpeculativeServer(options = {}) {
     const state = readState(statePath);
     const budget = getBudgetSnapshot(state, config);
     if (budget.decisionBudgetExhausted) return false;
+    if (
+      !force &&
+      config.harvester?.respectQuotaGovernor !== false &&
+      isQuotaGovernorConstrained(
+        resolveAgyModelSlug(config.ideator?.model, config.ideator?.thinkingLevel || 'medium'),
+        { env },
+      )
+    ) {
+      return false;
+    }
 
     const nowMs = Date.now();
     const cooldownMs = Math.max(0, Number(config.harvester?.scanCooldownMinutes ?? 15) * 60_000);

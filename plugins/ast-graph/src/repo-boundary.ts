@@ -15,6 +15,12 @@ export const EXCLUDED_DIR_NAMES = new Set<string>([
   'dist-release',
   'artifacts',
   '.cross-reviews',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.turbo',
+  'storybook-static',
+  'coverage',
 ]);
 
 const PACKAGED_BUNDLE_SUFFIXES = ['.app', '.xcarchive', '.framework'] as const;

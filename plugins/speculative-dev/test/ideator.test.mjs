@@ -484,7 +484,14 @@ test('buildIdeatorRequest embeds Developer Taste & Ratings, scrubs rating notes,
   const req = buildIdeatorRequest(snap, {
     activeProposals: [
       { id: 'spec_up1', title: 'Add ETag 304 test', repoName: 'repo-alpha', status: 'proposed', rating: 'up' },
-      { id: 'spec_dn1', title: 'Reformat comment blocks', repoName: 'repo-alpha', status: 'proposed', rating: 'down' },
+      {
+        id: 'spec_dn1',
+        title: 'Reformat comment blocks',
+        repoName: 'repo-alpha',
+        status: 'proposed',
+        rating: 'down',
+        ratingNote: 'Not needed, leaks AIzaSyActiveNoteSecret9876543210',
+      },
     ],
     historySummary: {
       adopted: 1,
@@ -510,7 +517,8 @@ test('buildIdeatorRequest embeds Developer Taste & Ratings, scrubs rating notes,
   });
 
   assert.match(req.input, /\[spec_up1\].*\[rated: thumbs-up\]/);
-  assert.match(req.input, /\[spec_dn1\].*\[rated: thumbs-down\]/);
+  assert.match(req.input, /\[spec_dn1\].*\[rated: thumbs-down\] \(note: Not needed, leaks \[REDACTED\]\)/);
+  assert.equal(req.input.includes('AIzaSyActiveNoteSecret9876543210'), false);
   assert.match(req.input, /## Developer Taste & Ratings/);
   assert.match(req.input, /Angle ratings: branch_momentum \(2 up \/ 0 down\), creative_leverage \(0 up \/ 1 down\)/);
   assert.match(req.input, /Thumbs-up ideas.*Add ETag 304 test.*Exactly right/);
@@ -1090,6 +1098,12 @@ test('resolveAgyModelSlug, resolveAgyBinary precedence, buildAgyPromptText, and 
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'xhigh'), 'gemini-4-hydrogen-xhigh');
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen', 'bogus'), 'gemini-4-hydrogen-medium');
   assert.equal(resolveAgyModelSlug('gemini-4-hydrogen-low', 'high'), 'gemini-4-hydrogen-low');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'low'), 'gemini-helium-low');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'medium'), 'gemini-helium-medium');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'high'), 'gemini-helium-high');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'xhigh'), 'gemini-helium-xhigh');
+  assert.equal(resolveAgyModelSlug('gemini-helium', 'bogus'), 'gemini-helium-medium');
+  assert.equal(resolveAgyModelSlug('gemini-helium-low', 'high'), 'gemini-helium-low');
   assert.equal(resolveAgyModelSlug('claude-opus-4-6', 'low'), 'claude-opus-4-6');
 
   // Binary resolution precedence: SPECULATIVE_DEV_AGY_BIN > AGY_BIN > ideatorConfig.agyPath > PATH > fallbacks

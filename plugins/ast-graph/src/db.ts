@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -15,6 +16,24 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
   DatabaseSync: typeof DatabaseSyncType;
 };
 type DatabaseSync = DatabaseSyncType;
+const MAX_NODE_ID_LEN = 512;
+const MAX_NODE_NAME_LEN = 256;
+const MAX_NODE_QUALIFIED_NAME_LEN = 512;
+const MAX_NODE_SIGNATURE_LEN = 1024;
+const MAX_NODE_DOCSTRING_LEN = 2048;
+const MAX_NODE_PROPERTIES_JSON_LEN = 8192;
+
+function boundSymbolId(id: string): string {
+  if (id.length <= MAX_NODE_ID_LEN) return id;
+  const hash = crypto.createHash('sha256').update(id).digest('hex').slice(0, 16);
+  return `${id.slice(0, MAX_NODE_ID_LEN - 17)}~${hash}`;
+}
+
+function truncateNodeField(value: string, maxLen: number): string {
+  if (value.length <= maxLen) return value;
+  return `${value.slice(0, maxLen - 3)}...`;
+}
+
 import { buildFallbackStructuralOutline } from './adapters/fallback-outline.js';
 import { canonicalizeWorkspaceRoot, computeRepoId } from './assessor.js';
 import { activeLockOwner, syncLockPath } from './sync-lock.js';
@@ -860,7 +879,14 @@ export class AstGraphDatabase {
       `);
 
       for (const n of batch.nodes) {
-        const existingNode = selNodeRowid.get(n.id) as { rowid?: number | bigint } | undefined;
+        const nodeId = boundSymbolId(n.id);
+        const nodeName = truncateNodeField(n.name, MAX_NODE_NAME_LEN);
+        const nodeQualifiedName = truncateNodeField(n.qualifiedName, MAX_NODE_QUALIFIED_NAME_LEN);
+        const nodeSignature = truncateNodeField(n.signature ?? '', MAX_NODE_SIGNATURE_LEN);
+        const nodeDocstring = truncateNodeField(n.docstring ?? '', MAX_NODE_DOCSTRING_LEN);
+        const rawProps = JSON.stringify(n.properties ?? {});
+        const nodePropsJson = rawProps.length <= MAX_NODE_PROPERTIES_JSON_LEN ? rawProps : '{}';
+        const existingNode = selNodeRowid.get(nodeId) as { rowid?: number | bigint } | undefined;
         if (!ftsRebuildNeeded && existingNode?.rowid !== undefined) {
           try {
             delFtsByRowid.run(Number(existingNode.rowid));
@@ -869,10 +895,10 @@ export class AstGraphDatabase {
           }
         }
         const insRes = insNode.run(
-          n.id,
+          nodeId,
           n.kind,
-          n.name,
-          n.qualifiedName,
+          nodeName,
+          nodeQualifiedName,
           n.packageName,
           n.filePath,
           n.language,
@@ -880,16 +906,16 @@ export class AstGraphDatabase {
           n.startCol,
           n.endLine,
           n.endCol,
-          n.signature,
-          n.docstring,
+          nodeSignature,
+          nodeDocstring,
           n.exported ? 1 : 0,
           n.complexity,
-          JSON.stringify(n.properties ?? {}),
+          nodePropsJson,
         );
         const nodeRowid = Number(insRes.lastInsertRowid);
-        insLabel.run(n.id, n.kind);
+        insLabel.run(nodeId, n.kind);
         for (const label of n.labels) {
-          insLabel.run(n.id, label);
+          insLabel.run(nodeId, label);
         }
         if (!ftsRebuildNeeded) {
           try {
@@ -897,11 +923,11 @@ export class AstGraphDatabase {
             delFtsByRowid.run(nodeRowid);
             insFts.run(
               nodeRowid,
-              n.id,
-              n.name,
-              n.qualifiedName,
-              n.signature,
-              n.docstring,
+              nodeId,
+              nodeName,
+              nodeQualifiedName,
+              nodeSignature,
+              nodeDocstring,
               n.packageName,
               n.filePath,
             );
@@ -990,9 +1016,9 @@ export class AstGraphDatabase {
           const propStr =
             e.properties && Object.keys(e.properties).length > 0 ? JSON.stringify(e.properties) : '';
           insEdge.run(
-            internSym(e.srcId),
+            internSym(boundSymbolId(e.srcId)),
             internKind(e.kind),
-            internSym(e.dstId),
+            internSym(boundSymbolId(e.dstId)),
             internFile(e.filePath),
             e.line,
             e.col,

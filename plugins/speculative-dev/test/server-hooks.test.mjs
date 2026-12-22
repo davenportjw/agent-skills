@@ -2187,7 +2187,43 @@ test('Stale review endpoints, CLI restore/dismiss-stale, and live in-flight spec
     assert.equal(rateUp.ok, true);
     assert.equal(rateUp.rating, 'up');
     assert.equal(rateUp.proposal.rating, 'up');
+    assert.equal(rateUp.proposal.ratingNote, 'Helpful');
     assert.equal(rateUp.view.stats.thumbsUp, 1);
+    const signalCountAfterUp = rateUp.view.tasteMemory.signalCounter;
+
+    const rateUpNote = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'up', note: 'Clear scope' }),
+    }).then((r) => r.json());
+    assert.equal(rateUpNote.ok, true);
+    assert.equal(rateUpNote.proposal.ratingNote, 'Clear scope');
+    assert.equal(
+      rateUpNote.view.activeProposals.find((p) => p.id === 'spec_active01')?.ratingNote,
+      'Clear scope',
+    );
+    assert.equal(rateUpNote.view.stats.thumbsUp, 1);
+    assert.equal(rateUpNote.view.tasteMemory.signalCounter, signalCountAfterUp);
+
+    const rateUpClearNote = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rating: 'up', note: '' }),
+    }).then((r) => r.json());
+    assert.equal(rateUpClearNote.ok, true);
+    assert.equal(rateUpClearNote.proposal.ratingNote, undefined);
+    assert.equal(
+      rateUpClearNote.view.activeProposals.find((p) => p.id === 'spec_active01')?.ratingNote,
+      undefined,
+    );
+    assert.equal(rateUpClearNote.view.stats.thumbsUp, 1);
+    assert.equal(rateUpClearNote.view.tasteMemory.signalCounter, signalCountAfterUp);
+
+    const uiHtml = await fetch(`${baseUrl}/`).then((r) => r.text());
+    assert.ok(uiHtml.includes('rating-feedback-form'));
+    assert.ok(uiHtml.includes('rating-note-link'));
+    assert.ok(uiHtml.includes('Unclear description'));
+    assert.ok(uiHtml.includes('saveRatingNote'));
 
     const rateClear = await fetch(`${baseUrl}/api/proposals/spec_active01/rate`, {
       method: 'POST',
@@ -4779,5 +4815,32 @@ test('POST /api/notify hook heartbeats preserve 60s Keychain cache and support c
     clearKeychainCache();
     await srv.close();
     fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('ui/index.html inline script parses cleanly and includes expandable card title markup hooks', () => {
+  const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+  for (const token of [
+    'buildExpandableTitle',
+    'card-title-clamped',
+    'card-title-toggle',
+    'Show more',
+    'Show less',
+    'ResizeObserver',
+    'syncOverflow',
+    'session-topic-toggle',
+    'topic:',
+  ]) {
+    assert.ok(html.includes(token), `Expected ui/index.html to contain ${token}`);
+  }
+  const inlineScripts = [];
+  const scriptRe = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = scriptRe.exec(html)) !== null) {
+    if (match[1].trim()) inlineScripts.push(match[1]);
+  }
+  assert.ok(inlineScripts.length > 0, 'Expected at least one inline <script> block');
+  for (const code of inlineScripts) {
+    assert.doesNotThrow(() => new Function(code), 'Inline <script> in ui/index.html must be valid JS syntax');
   }
 });

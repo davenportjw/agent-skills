@@ -1,6 +1,13 @@
 {
   "agent-guardrails": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node --no-warnings ./scripts/guardrails.mjs session-start",
+        "timeout": 3
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "run_command",
@@ -23,6 +30,16 @@
         ]
       },
       {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/guardrails.mjs pre-edit",
+            "timeout": 3
+          }
+        ]
+      },
+      {
         "matcher": "swarm|invoke_subagent",
         "hooks": [
           {
@@ -41,6 +58,16 @@
             "type": "command",
             "command": "node --no-warnings ./scripts/guardrails.mjs post-edit",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/guardrails.mjs post-swarm",
+            "timeout": 3
           }
         ]
       }

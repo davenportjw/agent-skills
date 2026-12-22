@@ -68,6 +68,11 @@ export declare function extractGitLifecycleActions(commandLine: string, defaultC
  * Polymorphically parses stdin JSON from either Antigravity or Claude Code hook harnesses.
  */
 export declare function parseHookInput(eventTypeArg: string, rawStdinJson: string): ParsedHookInput;
+export declare const DEFAULT_BACKGROUND_MAX_OLD_SPACE_MB = 1024;
+/** True when `AST_GRAPH_DISABLE_HOOKS` opts out of hook execution (e.g. inside headless verifier runs). */
+export declare function isHooksDisabled(env?: NodeJS.ProcessEnv): boolean;
+/** Resolves the V8 heap cap (MB) for detached background sync workers from `AST_GRAPH_MAX_OLD_SPACE_MB`. */
+export declare function resolveBackgroundMaxOldSpaceMb(env?: NodeJS.ProcessEnv): number;
 /** Linked worktrees of `wsRoot` (excluding itself), capped so the hint stays small. */
 export declare function listLinkedWorktrees(wsRoot: string, limit?: number): string[];
 /** Short SessionStart hint: the exact CLI invocation, per-root `--workspace`, and delegation guidance. */
@@ -82,4 +87,15 @@ export declare function buildDelegationBriefOverwrite(parsed: ParsedHookInput, f
  * the harness-compatible stdout JSON response alongside timing telemetry.
  */
 export declare function handleHookInvocation(eventTypeArg: string, rawStdinJson: string, options?: HookInvocationOptions): Promise<HookResult>;
+/**
+ * Discards incoming hook stdin without buffering so a caller writing a large payload (> 64 KB)
+ * does not hit EPIPE when hooks exit early under `AST_GRAPH_DISABLE_HOOKS`.
+ */
+export declare function drainStdin(stream?: NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    readableEnded?: boolean;
+    destroyed?: boolean;
+    pause?: () => unknown;
+    unref?: () => void;
+}, idleTimeoutMs?: number, maxTotalMs?: number): Promise<void>;
 //# sourceMappingURL=hook-handler.d.ts.map

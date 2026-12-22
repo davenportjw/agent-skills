@@ -196,12 +196,14 @@ export function scrubSecrets(text) {
   return out;
 }
 
+const EFFORT_EXPANDABLE_MODELS = new Set(['gemini-4-hydrogen', 'gemini-helium']);
+
 export function resolveAgyModelSlug(model = DEFAULT_IDEATOR_MODEL, thinkingLevel = 'medium') {
   const rawModel = String(model || DEFAULT_IDEATOR_MODEL).trim() || DEFAULT_IDEATOR_MODEL;
-  if (rawModel === 'gemini-4-hydrogen') {
+  if (EFFORT_EXPANDABLE_MODELS.has(rawModel)) {
     const rawEffort = String(thinkingLevel || 'medium').trim().toLowerCase();
     const effort = VALID_AGY_EFFORTS.has(rawEffort) ? rawEffort : 'medium';
-    return `gemini-4-hydrogen-${effort}`;
+    return `${rawModel}-${effort}`;
   }
   return rawModel;
 }
@@ -916,7 +918,7 @@ function cleanIdeaTitle(raw) {
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/[.;:\s]+$/, '');
-  return truncateAtWord(cleaned, 84);
+  return truncateAtWord(cleaned, 240);
 }
 
 /**
@@ -1063,8 +1065,16 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       const pVal = p.gate?.effectivePAdopt ?? p.decision?.pAdopt;
       const scoreText = typeof pVal === 'number' ? ` P(adopt)=${Math.round(pVal * 100)}%` : '';
       const brText = p.branchContext ? ` branch=${p.branchContext}` : '';
+      const rateNote =
+        (p.rating === 'up' || p.rating === 'down') && typeof p.ratingNote === 'string' && p.ratingNote.trim()
+          ? ` (note: ${scrubSecrets(p.ratingNote).replace(/\s+/g, ' ').trim().slice(0, 160)})`
+          : '';
       const rateText =
-        p.rating === 'up' ? ' [rated: thumbs-up]' : p.rating === 'down' ? ' [rated: thumbs-down]' : '';
+        p.rating === 'up'
+          ? ` [rated: thumbs-up]${rateNote}`
+          : p.rating === 'down'
+            ? ` [rated: thumbs-down]${rateNote}`
+            : '';
       const sizeTag = p.ideaSize ? ` size=${p.ideaSize}` : '';
       const summary = scrubSecrets(p.impactSummary || p.rationale || '').slice(0, 160);
       const rawTech = p.technicalNotes || p.implementationSketch || '';

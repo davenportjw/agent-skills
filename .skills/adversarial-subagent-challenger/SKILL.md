@@ -13,21 +13,27 @@ Deploy an isolated **opposite-family frontier challenger** (Claude Opus challeng
 
 ## 1. Canonical Invocation (`cross-review.mjs`)
 
-Always launch standalone cross-family reviews via the bundled runner (which discovers live opposite-family models via `agy models`, suppresses Thinking Arcade hooks, omits `--sandbox` so local servers/Playwright/Flutter can run, enforces read-only repo cleanliness, and persists artifacts + lineage):
+Always launch standalone cross-family reviews via the bundled runner (which discovers live opposite-family models via `agy models`, suppresses Thinking Arcade / `ast-graph` / Speculative Dev hooks, filters generated `dist/`/`*.map`/lockfile noise out of `diff.patch` while including non-generated untracked files, omits `--sandbox` so local servers/Playwright/Flutter can run, reaps the verifier's entire POSIX process group on exit/timeout so probe servers never leak, enforces read-only repo cleanliness, and persists artifacts + lineage):
 
 ```bash
 node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs run \
   --repo /abs/path/to/repo \
   --author-family gemini \
-  --author-model gemini-4-neon-high \
+  --author-model gemini-4-neon-xhigh \
   --author-conversation "<conversation-id>" \
-  --tier ui \
+  --tier auto \
   --launch "npm run dev -> http://127.0.0.1:3000" \
   --test-cmd "npm test" \
   --prompt "<verbatim user request>"
 ```
 
-- **Tiers (`--tier`):**
+- **Tiers (`--tier`, default `auto`):**
+  - `auto` *(default)*: chooses a tier conditionally from the **non-generated** diff size and touched surface/risk:
+    - `≤ 3 files` and `≤ 80 lines` (and no UI or auth/security/schema/infra files) → `quick` (also for docs/tests-only diffs `≤ 400 lines`, generated-only diffs, or tiny `--parent` rechecks).
+    - `≤ 10 files` and `≤ 400 lines` → `lib` (unless UI → `ui`, API → `api`, or security-sensitive → `api`/`cli`).
+    - Larger diffs → full surface tier (`ui`, `api`, `cli`, or `lib`).
+    - `--parent` on non-tiny or UI/security diffs → `recheck`.
+  - `quick` (`150s`, `low` effort): Fast targeted diff + test/command check on frontier opposite-family model (`opus-5.5-low` / `gemini-4-neon-*-low`); no multi-script baseline benchmarking unless reproducing a concrete bug.
   - `blind` (`360s`, `high`, via `cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence premise>" --images "<p1,p2>"`): **Substantially Ignorant First-Look Critic** — runs inside an isolated temp `--sandbox` outside the repo with opaque neutral filenames (`frame_01.png`, `clip_01.mp4`), **ZERO** repo path, **ZERO** `git diff`, **ZERO** `AGENTS.md`/`RATERS.md`/`RATER_BRIEF.md`, and **ZERO** author excuses. Forces a *Literal What-I-See Inventory* + *Immediate WTF & Immersion Breakers* critique before any developer rationalization can contaminate judgment. Use this on visual/game/UI milestones before or alongside `--tier ui`!
   - `ui` (`480s`, `high`): Web UIs, games, design/IA changes — **Pass 1 live browser/app screenshots mandatory BEFORE opening source code or diffs**.
   - `api` (`480s`, `high`): Backend services, auth, infra — **Pass 1 live server + HTTP/auth probes mandatory**.
@@ -50,7 +56,7 @@ Every run automatically creates an immutable, git-clean bundle (auto-excluded vi
   runs/<review_id>/
     manifest.json                 # Author/verifier models & conversation:// IDs, git SHA, parent_review_id, verdict, product_used, tokens
     brief.md                      # Exact Context-Zero intake sent (proves zero narrative leak)
-    diff.patch                    # Exact git diff snapshot reviewed
+    diff.patch                    # Filtered unified diff of tracked changes plus non-generated untracked files (generated/lockfiles excluded; binary, invalid-UTF-8, oversized, and secret-like untracked files by path or key/token content noted without raw payload)
     review.md                     # Verifier report + Live Product Verification ledger
     raw.json                      # Raw agy JSON envelope
     evidence/                     # Screenshots (*.png), Playwright probes (*.mjs), CLI/HTTP logs (*.log)

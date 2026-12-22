@@ -24,13 +24,26 @@ export interface SyncLockHandle {
 }
 export declare const DEFAULT_HUNG_AFTER_MS: number;
 export declare function syncLockPath(dbPath: string): string;
+/**
+ * Machine-wide (per-user) lock file used by detached background hook syncs so only one repository
+ * or worktree indexes in the background at a time. Override via `AST_GRAPH_GLOBAL_SYNC_LOCK_PATH`
+ * (or implicitly alongside `AST_GRAPH_REGISTRY_PATH` for isolated test runs).
+ */
+export declare function globalSyncLockPath(): string;
 export declare function isProcessAlive(pid: number): boolean;
 export declare function readSyncLock(lockPath: string): SyncLockInfo | null;
 /** Returns the live owner of the lock, or null when the lock is free, orphaned, or hung. */
 export declare function activeLockOwner(lockPath: string, hungAfterMs?: number): SyncLockInfo | null;
 /**
- * Try to acquire the lock without waiting. Returns null when another live process holds it.
- * Re-entrant within one process (nested syncs share the outer handle).
+ * Try to acquire a specific lock file without waiting. Returns null when another live process
+ * holds it. Re-entrant within one process (nested syncs share the outer handle).
+ */
+export declare function tryAcquireLockFile(lockPath: string, options?: {
+    hungAfterMs?: number;
+}): SyncLockHandle | null;
+/**
+ * Try to acquire the per-repository lock without waiting. Returns null when another live process
+ * holds it. Re-entrant within one process (nested syncs share the outer handle).
  */
 export declare function tryAcquireSyncLock(dbPath: string, options?: {
     hungAfterMs?: number;

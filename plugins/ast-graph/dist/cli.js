@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { assessWorkspace, canonicalizeWorkspaceRoot, isUnindexableSystemDir, pruneGlobalRegistry, resolveGitHeadSignature, unregisterWorkspaceFromGlobalRegistry, } from './assessor.js';
 import { isWorkspaceFilesystemClean } from './candidate-files.js';
 import { AstGraphDatabase } from './db.js';
-import { activeLockOwner, syncLockPath } from './sync-lock.js';
+import { activeLockOwner, globalSyncLockPath, syncLockPath, tryAcquireLockFile, } from './sync-lock.js';
 import { execFile } from 'node:child_process';
 import { attachIntentGuardrailsToBlast, attachIntentGuardrailsToSymbol, buildDriftReport, buildFeaturesReport, buildIntentGraphPayload, captureAntigravitySessions, formatIntentGuardrailsLines, } from './intent-overlay.js';
 import { renderIntentGraphHtml } from './intent-ui.js';
@@ -1079,6 +1079,87 @@ export async function executeCliCommand(rawArgs, options) {
             }
         }
     }
+    if (command === 'sync') {
+        const isBackground = rawArgs.includes('--background') || process.env.AST_GRAPH_BACKGROUND_SYNC === '1';
+        const globalLockPath = globalSyncLockPath();
+        let globalLock = null;
+        if (isBackground) {
+            globalLock = tryAcquireLockFile(globalLockPath);
+            if (!globalLock) {
+                const owner = activeLockOwner(globalLockPath);
+                const data = {
+                    sync: {
+                        mode: 'skipped',
+                        reason: 'global_sync_busy',
+                        lockedBy: owner ? { pid: owner.pid, startedAt: owner.startedAt } : undefined,
+                    },
+                };
+                return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+            }
+        }
+        try {
+            return await withSqliteBusyRetry(async () => {
+                const syncDb = new AstGraphDatabase(dbPath);
+                try {
+                    const { AstGraphIndexer } = await import('./indexer.js');
+                    const indexer = new AstGraphIndexer(workspaceRoot, syncDb);
+                    const force = rawArgs.includes('--force') || rawArgs.includes('--full');
+                    const targetPaths = [];
+                    for (let i = 0; i < rawArgs.length; i += 1) {
+                        if (rawArgs[i] === '--target' && i + 1 < rawArgs.length) {
+                            const val = rawArgs[i + 1].trim();
+                            if (val && !val.startsWith('--')) {
+                                targetPaths.push(val);
+                                i += 1;
+                            }
+                        }
+                    }
+                    const exportSnapshots = rawArgs.includes('--export') && !rawArgs.includes('--no-export');
+                    const onHeartbeat = globalLock ? () => globalLock.heartbeat() : undefined;
+                    try {
+                        let syncResult;
+                        if (targetPaths.length > 0 && !force) {
+                            if (syncDb.getCounts().files === 0) {
+                                indexer.syncWorkspace({ full: true, exportSnapshots, onHeartbeat });
+                            }
+                            syncResult = indexer.syncWorkspace({
+                                full: false,
+                                targetPaths,
+                                exportSnapshots,
+                                onHeartbeat,
+                            });
+                        }
+                        else {
+                            syncResult =
+                                !force && !exportSnapshots
+                                    ? indexer.lazySyncIfDirty({ onHeartbeat })
+                                    : indexer.syncWorkspace({
+                                        full: force,
+                                        exportSnapshots,
+                                        onHeartbeat,
+                                    });
+                        }
+                        const counts = syncDb.getCounts();
+                        const data = { sync: syncResult, counts };
+                        return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+                    }
+                    catch (err) {
+                        if (isBackground && String(err?.message ?? err).includes('INDEX_BUILDING')) {
+                            const data = { sync: { mode: 'skipped', reason: 'index_building' } };
+                            return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
+                        }
+                        throw err;
+                    }
+                }
+                finally {
+                    syncDb.close();
+                }
+            });
+        }
+        finally {
+            globalLock?.release();
+        }
+    }
     // Fallback to direct SQLite WAL mode access (with bounded jittered retry on SQLITE_BUSY)
     return withSqliteBusyRetry(async () => {
         const db = new AstGraphDatabase(dbPath);
@@ -1091,41 +1172,6 @@ export async function executeCliCommand(rawArgs, options) {
                 }
                 return loadedIndexer;
             };
-            if (command === 'sync') {
-                const indexer = await getIndexer();
-                const force = rawArgs.includes('--force') || rawArgs.includes('--full');
-                const targetPaths = [];
-                for (let i = 0; i < rawArgs.length; i += 1) {
-                    if (rawArgs[i] === '--target' && i + 1 < rawArgs.length) {
-                        const val = rawArgs[i + 1].trim();
-                        if (val && !val.startsWith('--')) {
-                            targetPaths.push(val);
-                            i += 1;
-                        }
-                    }
-                }
-                const exportSnapshots = rawArgs.includes('--export') && !rawArgs.includes('--no-export');
-                let syncResult;
-                if (targetPaths.length > 0 && !force) {
-                    if (db.getCounts().files === 0) {
-                        indexer.syncWorkspace({ full: true, exportSnapshots });
-                    }
-                    syncResult = indexer.syncWorkspace({
-                        full: false,
-                        targetPaths,
-                        exportSnapshots,
-                    });
-                }
-                else {
-                    syncResult = indexer.syncWorkspace({
-                        full: force,
-                        exportSnapshots,
-                    });
-                }
-                const counts = db.getCounts();
-                const data = { sync: syncResult, counts };
-                return { exitCode: 0, output: JSON.stringify(data, null, 2), data };
-            }
             // Ensure graph is initialized and lazily up to date before querying (scoped for single-file outline).
             // Uses zero-TypeScript fast check when index is clean; dynamically loads AstGraphIndexer only when dirty.
             const outlineHint = command === 'outline' && rawTargets.length === 1 ? primaryTarget : undefined;
