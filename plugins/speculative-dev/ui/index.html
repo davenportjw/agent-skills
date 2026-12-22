@@ -2943,6 +2943,21 @@
         </div>
       </section>
 
+      <section id="adc-reauth-card" class="card setup-card" aria-labelledby="adc-reauth-title" hidden>
+        <div class="card-head">
+          <h2 id="adc-reauth-title" class="card-title">Re-authenticate Google Cloud ADC</h2>
+        </div>
+        <p class="setup-desc" id="adc-reauth-desc">
+          Your Google Cloud Vertex AI session expired. Run this command in your terminal to refresh credentials, then click Check auth.
+        </p>
+        <pre class="setup-cmd-box"><code id="adc-reauth-command">gcloud auth application-default login</code></pre>
+        <div class="actions">
+          <button id="btn-copy-adc-reauth" type="button" command="--copy" commandfor="adc-reauth-command" data-status-target="copy-adc-reauth-status">Copy command</button>
+          <button id="btn-check-adc-auth" class="primary" type="button">Check auth</button>
+          <span id="copy-adc-reauth-status" class="copy-status" role="status"></span>
+        </div>
+      </section>
+
       <div id="api-notice" class="notice" role="status" hidden></div>
 
       <section id="prefs-setup-card" class="prefs-banner" aria-label="Personalize speculative ideas" hidden>
@@ -3565,6 +3580,10 @@
     const authSource = document.getElementById('auth-source');
     const setupCard = document.getElementById('setup-card');
     const btnCheckKey = document.getElementById('btn-check-key');
+    const adcReauthCard = document.getElementById('adc-reauth-card');
+    const adcReauthTitle = document.getElementById('adc-reauth-title');
+    const adcReauthDesc = document.getElementById('adc-reauth-desc');
+    const btnCheckAdcAuth = document.getElementById('btn-check-adc-auth');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
     const uiUpdateBanner = document.getElementById('ui-update-banner');
@@ -6625,6 +6644,7 @@
 
       if (!view.decisionsConfigured) {
         setupCard.hidden = false;
+        if (adcReauthCard) adcReauthCard.hidden = true;
         if (view.decisionsAuthError) {
           apiNotice.className = 'notice error';
           apiNotice.textContent = view.decisionsAuthError;
@@ -6632,13 +6652,31 @@
         } else {
           apiNotice.hidden = true;
         }
+      } else if (view.decisionsNeedsReauth && adcReauthCard) {
+        setupCard.hidden = true;
+        const missingAdc = view.decisionsReauthKind === 'missing_adc';
+        if (adcReauthTitle) {
+          adcReauthTitle.textContent = missingAdc
+            ? 'Connect Google Cloud ADC'
+            : 'Re-authenticate Google Cloud ADC';
+        }
+        if (adcReauthDesc) {
+          adcReauthDesc.textContent = missingAdc
+            ? 'Google Cloud Application Default Credentials were not found. Run this command in your terminal, then click Check auth.'
+            : 'Your Google Cloud Vertex AI session expired and requires re-authentication. Run this command in your terminal, then click Check auth.';
+          adcReauthDesc.title = view.decisionsReauthError || view.lastScanError || '';
+        }
+        adcReauthCard.hidden = false;
+        apiNotice.hidden = true;
       } else if (view.lastScanError) {
         setupCard.hidden = true;
+        if (adcReauthCard) adcReauthCard.hidden = true;
         apiNotice.className = 'notice error';
         apiNotice.textContent = view.lastScanError;
         apiNotice.hidden = false;
       } else {
         setupCard.hidden = true;
+        if (adcReauthCard) adcReauthCard.hidden = true;
         apiNotice.hidden = true;
       }
 
@@ -7421,6 +7459,45 @@
         btnCheckKey.disabled = false;
       }
     });
+
+    if (btnCheckAdcAuth) {
+      btnCheckAdcAuth.addEventListener('click', async () => {
+        btnCheckAdcAuth.disabled = true;
+        const prevText = btnCheckAdcAuth.textContent;
+        btnCheckAdcAuth.textContent = 'Checking...';
+        try {
+          const res = await postJson('/api/auth/refresh', { verify: true });
+          if (res.view) renderView(res.view);
+          if (res.verified) {
+            const hasUnscored = (res.view?.activeProposals || []).some(
+              (p) => !p.decision && p.decisionStatus !== 'api_error',
+            );
+            showFeedback(
+              hasUnscored
+                ? 'Google Cloud ADC connected — scoring pending ideas...'
+                : 'Google Cloud ADC connected',
+            );
+            if (hasUnscored) {
+              postJson('/api/scan', { scoreOnly: true })
+                .then((scanRes) => {
+                  if (scanRes.view) renderView(scanRes.view);
+                })
+                .catch(() => {});
+            }
+          } else {
+            showFeedback(
+              'Still waiting for Google Cloud sign-in. Run the command above in your terminal, then click Check auth.',
+              true,
+            );
+          }
+        } catch (err) {
+          showFeedback(err.message || 'Failed to verify Google Cloud ADC', true);
+        } finally {
+          btnCheckAdcAuth.textContent = prevText;
+          btnCheckAdcAuth.disabled = false;
+        }
+      });
+    }
 
     btnDrainQueue.addEventListener('click', async () => {
       btnDrainQueue.disabled = true;

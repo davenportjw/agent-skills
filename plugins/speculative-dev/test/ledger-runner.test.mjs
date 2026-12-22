@@ -3062,3 +3062,231 @@ test('Deterministic speculative replay simulator verifies multi-turn transcript 
     sim.cleanup();
   }
 });
+
+test('Vertex ADC auth_error (invalid_rapt) never charges dailyDecisionCalls, short-circuits batch, preserves scored proposals, and backfills on recovery', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig(
+      {
+        decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' },
+        budget: { dailyDecisionCalls: 5 },
+      },
+      cfg.userConfigPath,
+    );
+
+    let adcCalls = 0;
+    let apiCalls = 0;
+    let adcHealthy = true;
+
+    const resolveAdcTokenImpl = async () => {
+      adcCalls += 1;
+      if (!adcHealthy) {
+        return {
+          ok: false,
+          accessToken: '',
+          source: 'none',
+          needsReauth: true,
+          error: 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.',
+        };
+      }
+      return { ok: true, accessToken: 'ya29.ValidTestToken', source: 'adc-authorized-user' };
+    };
+
+    const decisionsFetch = async () => {
+      apiCalls += 1;
+      const body = {
+        model: 'gemini-decision-2',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 110, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    const cand1 = makeCandidate({ title: 'First already scored task', repoPath: repo, repoName: path.basename(repo) });
+    const cand2 = makeCandidate({ title: 'Second task during rapt outage', repoPath: repo, repoName: path.basename(repo) });
+    const cand3 = makeCandidate({ title: 'Third task during rapt outage', repoPath: repo, repoName: path.basename(repo) });
+    const cand4 = makeCandidate({ title: 'Fourth task during rapt outage', repoPath: repo, repoName: path.basename(repo) });
+
+    // 1. Score cand1 while ADC is healthy (consumes 1 call)
+    const s1 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand1],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 1);
+    assert.equal(s1.state.dailyUsage.decisionCalls, 1);
+
+    // 2. ADC expires with invalid_rapt; scan with 3 new unscored candidates + 1 scored candidate
+    adcHealthy = false;
+    adcCalls = 0;
+    const s2 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand2, cand3, cand4, cand1],
+      reuseExistingScores: false,
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(adcCalls, 1, 'Scoring loop must short-circuit on first auth_error instead of retrying ADC for every candidate');
+    assert.equal(apiCalls, 1, 'Decisions API must not be called when ADC fails');
+    assert.equal(s2.state.dailyUsage.decisionCalls, 1, 'auth_error must NEVER increment dailyDecisionCalls');
+    assert.equal(s2.state.stats.decisionCallsTotal, 1);
+    assert.equal(s2.state.lastScanStatus, 'partial');
+    assert.match(s2.state.lastScanError, /gcloud auth application-default login/);
+
+    // Existing scored proposal preserved; new candidates held as auth_error
+    const p1AfterOutage = s2.state.proposals.find((p) => p.fingerprint === cand1.fingerprint);
+    const p2AfterOutage = s2.state.proposals.find((p) => p.fingerprint === cand2.fingerprint);
+    const p3AfterOutage = s2.state.proposals.find((p) => p.fingerprint === cand3.fingerprint);
+    assert.equal(p1AfterOutage.decisionStatus, 'scored');
+    assert.ok(p1AfterOutage.decision);
+    assert.equal(p2AfterOutage.decisionStatus, 'auth_error');
+    assert.equal(p3AfterOutage.decisionStatus, 'auth_error');
+
+    // 3. ADC recovers -> next scan scores all 3 held proposals cleanly within the remaining 4 calls
+    adcHealthy = true;
+    const s3 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand2, cand3, cand4],
+      reuseExistingScores: true,
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 4);
+    assert.equal(s3.state.dailyUsage.decisionCalls, 4);
+    assert.equal(s3.state.lastScanStatus, 'ok');
+    assert.equal(s3.state.lastScanError, '');
+    assert.equal(s3.state.proposals.find((p) => p.fingerprint === cand2.fingerprint)?.decisionStatus, 'scored');
+    assert.equal(s3.state.proposals.find((p) => p.fingerprint === cand4.fingerprint)?.decisionStatus, 'scored');
+
+    // 4. Even when legitimately at the daily call cap (tokens > 0), an expired Vertex ADC session
+    //    is still detected via cheap local ADC check instead of being masked by the call-cap error.
+    saveUserConfig(
+      {
+        decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' },
+        budget: { dailyDecisionCalls: 4 },
+      },
+      cfg.userConfigPath,
+    );
+    adcHealthy = false;
+    adcCalls = 0;
+    const cand5 = makeCandidate({ title: 'Fifth task at cap during rapt', repoPath: repo, repoName: path.basename(repo) });
+    const s4 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand5],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(adcCalls, 1, 'At-cap scan on vertex-adc must perform one cheap local ADC check');
+    assert.equal(apiCalls, 4, 'At-cap ADC pre-check must make zero Decisions API calls');
+    assert.equal(s4.state.decisionsNeedsReauth, true);
+    assert.equal(s4.view.decisionsNeedsReauth, true);
+    assert.match(s4.state.lastScanError, /gcloud auth application-default login/);
+
+    // 5. Legacy pre-fix state reconciliation: 200 decisionCalls with 0 decisionTokensUsed + auth_error
+    //    auto-reconciles to 0 calls, clears bogus call-cap message, resets budget_exhausted, and sets decisionsNeedsReauth.
+    const legacyState = readState(cfg.statePath);
+    delete legacyState.dailyUsage.authErrorCallsReconciled;
+    legacyState.dailyUsage.decisionCalls = 200;
+    legacyState.dailyUsage.decisionTokensUsed = 0;
+    legacyState.stats.decisionCallsTotal = 200;
+    legacyState.decisionsNeedsReauth = false;
+    legacyState.lastScanError = 'Daily Gemini Decisions API call cap reached (200/200); Raise Decision calls';
+    legacyState.proposals.push(
+      {
+        id: 'spec_legacy_auth',
+        fingerprint: 'fp_legacy_auth',
+        title: 'Legacy auth error proposal',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt)',
+      },
+      {
+        id: 'spec_legacy_cap',
+        fingerprint: 'fp_legacy_cap',
+        title: 'Legacy bogus cap proposal',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        decision: null,
+        decisionStatus: 'budget_exhausted',
+        decisionError: 'Daily Gemini Decisions API call cap reached (200/200); new candidate held.',
+      },
+    );
+    fs.writeFileSync(cfg.statePath, JSON.stringify(legacyState));
+    const reconciled = readState(cfg.statePath);
+    assert.equal(reconciled.dailyUsage.decisionCalls, 0);
+    assert.equal(reconciled.dailyUsage.authErrorCallsReconciled, true);
+    assert.equal(reconciled.stats.decisionCallsTotal, 0);
+    assert.match(reconciled.lastScanError, /invalid_rapt/);
+    assert.equal(reconciled.proposals.find((p) => p.id === 'spec_legacy_cap')?.decisionStatus, 'unscored');
+    const recView = buildViewPayload(reconciled, loadConfig({ userConfigPath: cfg.userConfigPath }), {});
+    assert.equal(recView.decisionsNeedsReauth, true);
+    assert.equal(recView.decisionsReauthKind, 'expired_session');
+
+    // 6. One-time reconciliation MUST NEVER refund subsequent api_error (500) calls across rescans,
+    //    even while leftover auth_error proposals still exist and decisionTokensUsed === 0.
+    adcHealthy = true;
+    let errFetchCalls = 0;
+    const error500Fetch = async () => {
+      errFetchCalls += 1;
+      return {
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({ error: { message: 'Internal error' } }),
+      };
+    };
+    const errCandA = makeCandidate({ title: 'API 500 cand A', repoPath: repo, repoName: path.basename(repo) });
+    const errCandB = makeCandidate({ title: 'API 500 cand B', repoPath: repo, repoName: path.basename(repo) });
+    const errCandC = makeCandidate({ title: 'API 500 cand C', repoPath: repo, repoName: path.basename(repo) });
+    const errCandD = makeCandidate({ title: 'API 500 cand D', repoPath: repo, repoName: path.basename(repo) });
+    const errCandE = makeCandidate({ title: 'API 500 cand E', repoPath: repo, repoName: path.basename(repo) });
+
+    // Round 1: reconciles legacy 200 -> 0 once, then charges 2 real HTTP 500 api_error calls -> persists 2 + reconciled flag
+    const rErr1 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [errCandA, errCandB],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: error500Fetch,
+    });
+    assert.equal(errFetchCalls, 2);
+    assert.equal(rErr1.state.dailyUsage.decisionCalls, 2);
+    assert.equal(rErr1.state.dailyUsage.authErrorCallsReconciled, true);
+
+    // Re-reading state must preserve those 2 charged calls (never refund again)
+    assert.equal(readState(cfg.statePath).dailyUsage.decisionCalls, 2);
+
+    // Round 2: charges 2 more -> reaches cap (4/4), third candidate blocked fail-closed!
+    const rErr2 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [errCandC, errCandD, errCandE],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: error500Fetch,
+    });
+    assert.equal(errFetchCalls, 4, 'Daily decisionCalls cap must still fail closed after one-time reconciliation');
+    assert.equal(rErr2.state.dailyUsage.decisionCalls, 4);
+    assert.equal(rErr2.state.proposals.find((p) => p.fingerprint === errCandE.fingerprint)?.decisionStatus, 'budget_exhausted');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});

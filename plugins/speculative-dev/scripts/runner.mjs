@@ -28,8 +28,10 @@ import {
   formatUnconfiguredDecisionsError,
   getIdeaSizeMeta,
   inferIdeaSize,
+  isAdcReauthError,
   normalizeIdeaSize,
   resolveDecisionsAuth,
+  resolveVertexAdcToken,
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
 import {
@@ -7248,7 +7250,40 @@ export async function runSpeculativeScan(options = {}) {
   let unconfiguredCount = 0;
   let errorCount = 0;
   let firstError = '';
+  let authAbortStatus = '';
+  let authAbortError = '';
+  let detectedNeedsReauth = false;
   let deltaDecisionCalls = 0;
+
+  // When daily Decisions API budget is exhausted and Vertex ADC is active, run one cheap
+  // local ADC check (zero Decisions API calls) so an expired ADC session is never masked
+  // behind a misleading "raise Decision calls" cap error.
+  if (candidates.length > 0 && (decisionCallsRemaining <= 0 || decisionTokensRemaining <= 0)) {
+    const preAuth = resolveDecisionsAuth(
+      config.decisions,
+      options.env || process.env,
+      authOpts(options),
+    );
+    if (preAuth.configured && preAuth.authType === 'vertex') {
+      const resolveAdc =
+        typeof options.resolveAdcTokenImpl === 'function'
+          ? options.resolveAdcTokenImpl
+          : resolveVertexAdcToken;
+      const adcRes = await resolveAdc({
+        env: options.env || process.env,
+        fetchImpl: options.fetchImpl,
+        execFileSyncImpl: options.execFileSyncImpl,
+        platform: options.platform,
+        nowMs: now.getTime(),
+      });
+      if (!adcRes?.ok || !adcRes.accessToken) {
+        authAbortStatus = 'auth_error';
+        authAbortError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
+        detectedNeedsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authAbortError));
+        if (!firstError) firstError = authAbortError;
+      }
+    }
+  }
 
   const lawsCacheByRepo = new Map();
   const astEnabled = config.ambientContext?.astGraph !== false;
@@ -7323,6 +7358,21 @@ export async function runSpeculativeScan(options = {}) {
       decision = existing.decision;
       decisionStatus = 'scored';
       reusedScoreCount += 1;
+    } else if (authAbortStatus) {
+      if (existing && existing.decision && existing.decisionStatus === 'scored') {
+        decision = existing.decision;
+        decisionStatus = 'scored';
+        reusedScoreCount += 1;
+      } else {
+        decision = null;
+        decisionStatus = authAbortStatus;
+        decisionError = authAbortError;
+        if (authAbortStatus === 'unconfigured') {
+          unconfiguredCount += 1;
+        } else {
+          errorCount += 1;
+        }
+      }
     } else if (decisionTokensRemaining <= 0) {
       if (existing && existing.decision && existing.decisionStatus === 'scored') {
         decision = existing.decision;
@@ -7384,10 +7434,23 @@ export async function runSpeculativeScan(options = {}) {
         if (!firstError) firstError = decisionError;
         if (decisionStatus === 'unconfigured') {
           unconfiguredCount += 1;
+          authAbortStatus = 'unconfigured';
+          authAbortError = decisionError;
+        } else if (decisionStatus === 'auth_error') {
+          // Unauthenticated/rejected requests (local ADC failure or HTTP 401/403) are not
+          // billed scoring calls, so never charge dailyDecisionCalls and abort remaining batch.
+          errorCount += 1;
+          authAbortStatus = 'auth_error';
+          authAbortError = decisionError;
+          if (res.needsReauth || isAdcReauthError(decisionError)) {
+            detectedNeedsReauth = true;
+          }
         } else {
           errorCount += 1;
-          decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
-          deltaDecisionCalls += 1;
+          if (res.apiCallAttempted !== false) {
+            decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
+            deltaDecisionCalls += 1;
+          }
         }
       }
     }
@@ -7467,6 +7530,9 @@ export async function runSpeculativeScan(options = {}) {
     dailyUsage: {
       ...latest.state.dailyUsage,
       decisionCalls: Number(latest.state.dailyUsage.decisionCalls || 0) + deltaDecisionCalls,
+      ...(deltaDecisionCalls > 0 || latest.state.dailyUsage.authErrorCallsReconciled === true
+        ? { authErrorCallsReconciled: true }
+        : {}),
       ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
       ideatorTokensUsed: Number(latest.state.dailyUsage.ideatorTokensUsed || 0) + deltaIdeatorTokens,
       decisionTokensUsed: Number(latest.state.dailyUsage.decisionTokensUsed || 0) + deltaDecisionTokens,
@@ -7675,6 +7741,14 @@ export async function runSpeculativeScan(options = {}) {
   } else {
     state.lastScanStatus = 'ok';
     state.lastScanError = firstError;
+  }
+
+  if (scoredCount > 0) {
+    state.decisionsNeedsReauth = false;
+  } else if (detectedNeedsReauth) {
+    state.decisionsNeedsReauth = true;
+  } else if (auth.source !== 'vertex-adc') {
+    state.decisionsNeedsReauth = false;
   }
 
   state = writeState(state, statePath);
