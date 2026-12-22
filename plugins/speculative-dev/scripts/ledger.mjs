@@ -973,6 +973,20 @@ function pruneLastScanByWorkspace(raw) {
   return out;
 }
 
+export function normalizeDaemonState(raw = {}) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const isoOrNull = (val) => (typeof val === 'string' && val.trim() ? val.trim() : null);
+  return {
+    lastBootId: typeof obj.lastBootId === 'string' ? obj.lastBootId.trim().slice(0, 80) : '',
+    lastStartedAt: isoOrNull(obj.lastStartedAt),
+    lastReconcileAt: isoOrNull(obj.lastReconcileAt),
+    lastReconcileSummary:
+      typeof obj.lastReconcileSummary === 'string' ? obj.lastReconcileSummary.trim().slice(0, 300) : '',
+    recoveredCount: Math.max(0, Math.round(Number(obj.recoveredCount || 0))),
+    interruptedCount: Math.max(0, Math.round(Number(obj.interruptedCount || 0))),
+  };
+}
+
 export function emptyState(now = new Date()) {
   return {
     version: 1,
@@ -982,6 +996,7 @@ export function emptyState(now = new Date()) {
     lastScanByWorkspace: {},
     lastScanStatus: 'idle',
     lastScanError: '',
+    lastScanSummary: '',
     lastIdeatorAt: null,
     lastIdeatorContextHash: '',
     lastIdeatorStatus: 'idle',
@@ -990,12 +1005,14 @@ export function emptyState(now = new Date()) {
     lastValidityCheckHash: '',
     lastValidityCheckStatus: 'idle',
     lastValidityCheckError: '',
+    lastValiditySummary: '',
     lastRotSweepAt: null,
     lastRotSweepSummary: '',
     lastScanSessionsCount: 0,
     decisionsNeedsReauth: false,
     proposalsClearedAt: null,
     onboardingNotifiedAt: null,
+    daemon: normalizeDaemonState({}),
     sessions: [],
     proposals: [],
     discardBlocks: [],
@@ -1138,6 +1155,8 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     ...base,
     ...parsed,
     lastScanError,
+    lastScanSummary:
+      typeof parsed.lastScanSummary === 'string' ? parsed.lastScanSummary.trim().slice(0, 260) : '',
     decisionsNeedsReauth: Boolean(parsed.decisionsNeedsReauth),
     mode: parsed.mode === 'auto-budget' ? 'auto-budget' : 'propose',
     lastScanByWorkspace: pruneLastScanByWorkspace(parsed.lastScanByWorkspace),
@@ -1171,6 +1190,8 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
         ? parsed.lastValidityCheckStatus.trim()
         : 'idle',
     lastValidityCheckError: typeof parsed.lastValidityCheckError === 'string' ? parsed.lastValidityCheckError : '',
+    lastValiditySummary:
+      typeof parsed.lastValiditySummary === 'string' ? parsed.lastValiditySummary.trim().slice(0, 260) : '',
     lastRotSweepAt:
       typeof parsed.lastRotSweepAt === 'string' && parsed.lastRotSweepAt.trim()
         ? parsed.lastRotSweepAt.trim()
@@ -1186,6 +1207,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     ratings,
     tasteMemory: normalizeTasteMemory(parsed.tasteMemory, fallbackSignals),
     backlog: normalizeBacklogState(parsed.backlog),
+    daemon: normalizeDaemonState(parsed.daemon),
     history,
   };
 }
@@ -4618,12 +4640,26 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ? 'missing_adc'
       : 'expired_session'
     : '';
+  const buildingActiveProposals = activeProposals.filter((p) => p.status === 'building');
+  const needsAttentionCount = buildingActiveProposals.filter(
+    (p) =>
+      p.build?.autoVerifyStatus === 'needs_attention' ||
+      p.build?.recoveryState === 'interrupted_on_restart' ||
+      p.build?.recoveryState === 'worktree_missing',
+  ).length;
+  const interruptedCount = buildingActiveProposals.filter(
+    (p) => p.build?.recoveryState === 'interrupted_on_restart',
+  ).length;
+  const flushedRedCount = state.proposals.filter((p) => p && p.status === 'flushed_red').length;
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
     lastScanAt: state.lastScanAt,
     lastScanStatus: state.lastScanStatus,
     lastScanError: state.lastScanError,
+    lastScanSummary: state.lastScanSummary || '',
+    lastValiditySummary: state.lastValiditySummary || '',
+    daemon: normalizeDaemonState(state.daemon),
     decisionsModel: auth.model || config.decisions?.model || DEFAULT_DECISIONS_MODEL,
     decisionsConfigured: Boolean(auth.configured),
     decisionsAuthSource: auth.source,
@@ -4689,7 +4725,10 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     stats: state.stats,
     counts: {
       readyBranches: activeProposals.filter((p) => p.status === 'ready_branch').length,
-      building: activeProposals.filter((p) => p.status === 'building').length,
+      building: buildingActiveProposals.length,
+      needsAttention: needsAttentionCount,
+      interrupted: interruptedCount,
+      flushedRed: flushedRedCount,
       queued: orderedQueue.length,
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
       stale: allStaleProposals.length,

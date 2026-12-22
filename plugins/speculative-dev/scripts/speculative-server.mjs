@@ -73,11 +73,13 @@ import {
   pollActiveBuildsAndDrain,
   promoteQueuedBuild,
   rateProposal,
+  reconcileBuildsOnStartup,
   refreshTasteMemory,
   registerBacklogRepo,
   removeBacklogItem,
   restoreDiscardBlockItem,
   restoreProposal,
+  resumeSpeculativeBuild,
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
@@ -385,6 +387,7 @@ export function createSpeculativeServer(options = {}) {
   const hasAuthOpts = Object.keys(authOpts).length > 0;
 
   const initialCfg = loadConfig({ userConfigPath, defaultsPath });
+  const initialDiskState = readState(statePath);
   const ambientEnabled =
     options.ambient === true ||
     (options.ambient !== false &&
@@ -414,13 +417,13 @@ export function createSpeculativeServer(options = {}) {
     inFlightDecisionTokensApprox: 0,
     pollIntervalMs: ambientPollIntervalMs,
     lastCheckAt: null,
-    lastAmbientScanAt: null,
-    lastValidityCheckAt: null,
+    lastAmbientScanAt: initialDiskState.lastScanAt || null,
+    lastValidityCheckAt: initialDiskState.lastValidityCheckAt || null,
     lastTriggerReason: '',
-    lastScanSummary: '',
-    lastValiditySummary: '',
-    lastRotSweepAt: null,
-    lastRotSweepSummary: '',
+    lastScanSummary: initialDiskState.lastScanSummary || '',
+    lastValiditySummary: initialDiskState.lastValiditySummary || '',
+    lastRotSweepAt: initialDiskState.lastRotSweepAt || null,
+    lastRotSweepSummary: initialDiskState.lastRotSweepSummary || '',
   };
 
   let closed = false;
@@ -530,6 +533,8 @@ export function createSpeculativeServer(options = {}) {
         : null;
     return {
       ...ambientState,
+      lastScanSummary: ambientState.lastScanSummary || state?.lastScanSummary || '',
+      lastValiditySummary: ambientState.lastValiditySummary || state?.lastValiditySummary || '',
       verifyingProposalIds: Array.from(activeVerifications),
       scanCooldownMinutes: cooldownMin,
       nextScanEligibleAt,
@@ -631,8 +636,10 @@ export function createSpeculativeServer(options = {}) {
     return enriched;
   }
 
+  let startupReconcileDone = options.reconcileOnStartup === false;
   let debounceTimer = null;
   function checkExternalChange() {
+    if (!startupReconcileDone) return;
     const nextSig = computeDiskSig();
     if (nextSig !== lastDiskSig) {
       lastDiskSig = nextSig;
@@ -784,6 +791,12 @@ export function createSpeculativeServer(options = {}) {
       setScanInFlightTokens(scanKey, 0);
       ambientState.lastAmbientScanAt = new Date().toISOString();
       ambientState.lastScanSummary = `harvested=${result.harvestedCount} creative=${result.ideatorCount ?? 0} stale=${result.staleMarkedCount ?? 0} scored=${result.scoredCount} reused=${result.reusedScoreCount ?? 0} active=${result.view.activeProposals.length}`;
+      try {
+        const latestDisk = readState(statePath);
+        writeState({ ...latestDisk, lastScanSummary: ambientState.lastScanSummary }, statePath);
+      } catch {
+        // non-fatal
+      }
       log(`[speculative-dev] ambient scan (${reason}): ${ambientState.lastScanSummary}`);
       broadcast(getFreshView());
       return result;
@@ -870,6 +883,12 @@ export function createSpeculativeServer(options = {}) {
         lastValidityMs = Number.isFinite(parsedRecorded) ? parsedRecorded : Date.now();
         ambientState.lastValidityCheckAt = recordedAt;
         ambientState.lastValiditySummary = `checked=${result.checkedProposals}p+${result.checkedBacklogItems}b discarded=${result.discardedCount} status=${result.status}`;
+        try {
+          const latestDisk = readState(statePath);
+          writeState({ ...latestDisk, lastValiditySummary: ambientState.lastValiditySummary }, statePath);
+        } catch {
+          // non-fatal
+        }
         log(`[speculative-dev] validity check (${reason}): ${ambientState.lastValiditySummary}`);
       } catch (err) {
         lastValidityFailedAtMs = Date.now();
@@ -1198,8 +1217,45 @@ export function createSpeculativeServer(options = {}) {
     void pollBuildsOnce();
   }
 
+  const startupReconcilePromise =
+    options.reconcileOnStartup === false
+      ? Promise.resolve(null)
+      : (async () => {
+          try {
+            const res = await reconcileBuildsOnStartup({
+              ...runnerOpts,
+              serverBootId,
+              includeView: false,
+            });
+            lastDiskSig = computeDiskSig();
+            if (res && !closed) {
+              if (
+                res.recoveredCount > 0 ||
+                res.interruptedCount > 0 ||
+                res.awaitingLsCount > 0 ||
+                res.missingCount > 0
+              ) {
+                log(`[speculative-dev] startup reconcile: ${res.daemon?.lastReconcileSummary || 'done'}`);
+              }
+              if (res.changed && sseClients.size > 0) {
+                broadcast(getFreshView());
+              }
+            }
+            return res;
+          } catch (err) {
+            log(`[speculative-dev] startup reconcile failed: ${err?.message || err}`);
+            return null;
+          } finally {
+            startupReconcileDone = true;
+          }
+        })();
+
   async function pollBuildsOnce(pollOpts = {}) {
     if (closed || buildPollInFlight) return null;
+    if (!startupReconcileDone) {
+      await startupReconcilePromise;
+      if (closed || buildPollInFlight) return null;
+    }
     const pollNow = pollOpts?.now instanceof Date ? pollOpts.now : undefined;
     const effectiveNow = pollNow || new Date();
     const effectiveNowMs = effectiveNow.getTime();
@@ -1213,7 +1269,14 @@ export function createSpeculativeServer(options = {}) {
     const hasRelevant = state.proposals.some(
       (p) =>
         p.status === 'queued' ||
-        (p.status === 'building' && p.build?.conversationId) ||
+        (p.status === 'building' &&
+          p.build?.executor === 'fleet' &&
+          p.build?.fleetJobId &&
+          !p.build?.fleetCollectedAt) ||
+        (p.status === 'building' &&
+          p.build?.conversationId &&
+          p.build?.recoveryState !== 'interrupted_on_restart' &&
+          p.build?.recoveryState !== 'worktree_missing') ||
         (effectiveMode === 'auto-budget' &&
           p.status === 'proposed' &&
           p.gate?.heldByActiveThread === true &&
@@ -2399,7 +2462,7 @@ export function createSpeculativeServer(options = {}) {
       }
 
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|resume|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -2446,6 +2509,65 @@ export function createSpeculativeServer(options = {}) {
             dispatchStatus: result.dispatchStatus || '',
             dispatchError: result.dispatchError || '',
             handoffCommand: result.handoffCommand || '',
+            view,
+          });
+          return;
+        }
+
+        if (action === 'resume') {
+          if (body.force !== undefined && typeof body.force !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid force flag. Expected boolean.',
+            });
+            return;
+          }
+          if (activeVerifications.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'VERIFY_IN_PROGRESS',
+              error: `Verification is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          const result = await resumeSpeculativeBuild(proposalId, {
+            ...runnerOpts,
+            force: body.force === true,
+            dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
+          });
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED' ||
+                    result.code === 'NOT_BUILDING' ||
+                    result.code === 'BUILDER_ACTIVE' ||
+                    result.code === 'NO_WORKTREE'
+                  ? 409
+                  : 400;
+            sendJson(res, status, { ...result, view: getFreshView() });
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            resumed: Boolean(result.resumed),
+            ...(result.reconciledAsAdopted
+              ? {
+                  reconciledAsAdopted: true,
+                  alreadyMergedExternally: true,
+                  outcome: 'adopted',
+                }
+              : {}),
+            dispatched: Boolean(result.dispatched),
+            dispatchStatus: result.dispatchStatus || '',
+            dispatchError: result.dispatchError || '',
+            conversationId: result.conversationId || '',
+            branch: result.branch || '',
+            worktreePath: result.worktreePath || '',
+            handoffCommand: result.handoffCommand || '',
+            proposal: result.proposal,
             view,
           });
           return;
@@ -2610,7 +2732,8 @@ export function createSpeculativeServer(options = {}) {
           if (
             result.outcome === 'ready_branch' ||
             result.outcome === 'flushed_red' ||
-            result.outcome === 'auto_merged'
+            result.outcome === 'auto_merged' ||
+            result.outcome === 'adopted'
           ) {
             const drain = await drainBuildQueue({
               ...runnerOpts,
@@ -2911,6 +3034,7 @@ export function createSpeculativeServer(options = {}) {
     triggerRotSweep,
     pollBrainActivity,
     pollBuildsOnce,
+    startupReconcilePromise,
     close: () =>
       new Promise((resolve) => {
         cleanup();
