@@ -754,7 +754,7 @@ function inspectFileSpan(filePath, startLine, endLine, { needTotalLines = false 
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size >= 4 * 1024 * 1024) return null;
-    if (st.size === 0) return { totalLines: 0, loadedEnd: endLine };
+    if (st.size === 0) return { totalLines: 0, loadedEnd: 0 };
     const hasRange = Number.isFinite(startLine) && Number.isFinite(endLine);
     const startLn = hasRange ? Math.max(1, startLine) : 1;
     // Fast path: when the whole file fits under READ_TOOL_MAX_BYTES, no byte truncation can occur.
@@ -975,7 +975,10 @@ export function handlePreRead(payload, opts = {}) {
   }
   if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
     const info = inspectFileSpan(key, s, e, { needTotalLines: false });
-    entry.coveredRanges.push({ s, e: info ? Math.min(e, info.loadedEnd) : e });
+    const coveredEnd = info ? Math.min(e, info.loadedEnd) : e;
+    if (coveredEnd >= s) {
+      entry.coveredRanges.push({ s, e: coveredEnd });
+    }
   }
   if (isSmallSlice) {
     entry.smallSlices.push({ s, e, span: e - s + 1 });

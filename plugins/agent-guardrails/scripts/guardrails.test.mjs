@@ -946,4 +946,15 @@ test("pre-read chunked span inspector accurately tracks byte-capped ranges on la
   handlePreRead({ conversationId: growCid, toolCall: { args: { Path: growingFile, StartLine: 71, EndLine: 120 } } });
   const growInv = handlePreInvocation({ conversationId: growCid, invocationNum: 1 });
   assert.equal(growInv.injectSteps, undefined, "Reading newly appended lines past prior EOF must not warn DUPLICATE READ");
+
+  // Empty file (0 bytes) must not record any covered lines so later growth never triggers DUPLICATE READ
+  const emptyFile = path.join(perfDir, "empty.log");
+  fs.writeFileSync(emptyFile, "", "utf8");
+  const emptyCid = "empty-growth-cid";
+  handlePreRead({ conversationId: emptyCid, toolCall: { args: { Path: emptyFile, StartLine: 1, EndLine: 50 } } });
+  fs.writeFileSync(emptyFile, "line 1\nline 2\nline 3\n", "utf8");
+  handlePreRead({ conversationId: emptyCid, toolCall: { args: { Path: emptyFile, StartLine: 1, EndLine: 3 } } });
+  handlePreRead({ conversationId: emptyCid, toolCall: { args: { Path: emptyFile, StartLine: 1, EndLine: 3 } } });
+  const emptyInv = handlePreInvocation({ conversationId: emptyCid, invocationNum: 1 });
+  assert.equal(emptyInv.injectSteps, undefined, "Reading lines appended to a previously empty file must not warn DUPLICATE READ");
 });
