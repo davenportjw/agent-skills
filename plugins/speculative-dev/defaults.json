@@ -88,5 +88,28 @@
     "reviewDebt": true,
     "astGraph": true,
     "crossRepo": true
+  },
+  "executor": {
+    "mode": "local",
+    "fleetBin": "~/.gemini/config/plugins/agy-fleet/bin/agy-fleet",
+    "fleetTags": [],
+    "fleetOS": "linux",
+    "syncMode": "auto",
+    "timeoutSeconds": 1800,
+    "dangerouslySkipPermissions": true,
+    "localOnlyRepoPatterns": [],
+    "localOnlyPathExtensions": [
+      ".gd",
+      ".gdshader",
+      ".gdshaderinc",
+      ".tscn",
+      ".tres",
+      ".xcodeproj",
+      ".xcworkspace",
+      ".swift",
+      ".metal",
+      ".storyboard"
+    ],
+    "fallbackToLocal": true
   }
 }

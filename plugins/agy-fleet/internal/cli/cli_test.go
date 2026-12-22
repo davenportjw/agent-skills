@@ -14,6 +14,7 @@ func TestCLIHelpAndInputValidation(t *testing.T) {
 	for _, args := range [][]string{
 		{"--help"},
 		{"dispatch", "--help"},
+		{"fanout", "--help"},
 		{"continue", "--help"},
 		{"wait", "--help"},
 		{"collect", "--help"},
@@ -22,6 +23,14 @@ func TestCLIHelpAndInputValidation(t *testing.T) {
 		if err := cli.Run(args); err != nil {
 			t.Errorf("cli.Run(%v) returned error: %v", args, err)
 		}
+	}
+
+	// Fanout with no tasks must fail with clear usage guidance.
+	if err := cli.Run([]string{"fanout"}); err == nil || !strings.Contains(err.Error(), "--file") {
+		t.Fatalf("expected missing fanout tasks error, got %v", err)
+	}
+	if err := cli.Run([]string{"fanout", "--task", "hi", "--retries", "-1"}); err == nil || !strings.Contains(err.Error(), "--retries") {
+		t.Fatalf("expected negative retries error, got %v", err)
 	}
 
 	// Sub-second timeout must be rejected rather than silently defaulting to 30m.

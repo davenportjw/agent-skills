@@ -33,6 +33,15 @@ import {
   scoreCandidateWithDecisions,
 } from './decisions-client.mjs';
 import {
+  VALID_EXECUTOR_MODES,
+  cleanupFleetBuild,
+  collectFleetBuildIntoWorktree,
+  dispatchFleetBuild,
+  normalizeExecutorConfig,
+  normalizeStringList,
+  pollFleetBuildStatus,
+} from './fleet-executor.mjs';
+import {
   buildCrossRepoContext,
   buildCrossSessionSnapshot,
   collectRepoProjectLaws,
@@ -2645,6 +2654,75 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     sanitized.astRiskGate = patch.astRiskGate;
   }
 
+  const executorPatch = {};
+  const rawExecutorMode =
+    patch.executorMode !== undefined
+      ? patch.executorMode
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.mode
+        : undefined;
+  if (rawExecutorMode !== undefined && rawExecutorMode !== null && rawExecutorMode !== '') {
+    const modeNorm = String(rawExecutorMode).trim().toLowerCase();
+    if (!VALID_EXECUTOR_MODES.has(modeNorm)) {
+      throw new Error(
+        `Invalid executorMode "${rawExecutorMode}" (expected "local", "hybrid", or "fleet")`,
+      );
+    }
+    executorPatch.mode = modeNorm;
+  }
+  const rawFleetOS =
+    patch.fleetOS !== undefined
+      ? patch.fleetOS
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.fleetOS
+        : undefined;
+  if (rawFleetOS !== undefined && rawFleetOS !== null) {
+    const osNorm = String(rawFleetOS).trim().toLowerCase();
+    if (osNorm !== '' && osNorm !== 'linux' && osNorm !== 'darwin') {
+      throw new Error(`Invalid fleetOS "${rawFleetOS}" (expected "", "linux", or "darwin")`);
+    }
+    executorPatch.fleetOS = osNorm;
+  }
+  const rawFleetTags =
+    patch.fleetTags !== undefined
+      ? patch.fleetTags
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.fleetTags
+        : undefined;
+  if (rawFleetTags !== undefined) {
+    executorPatch.fleetTags = normalizeStringList(rawFleetTags);
+  }
+  const rawFallback =
+    patch.fleetFallbackToLocal !== undefined
+      ? patch.fleetFallbackToLocal
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.fallbackToLocal
+        : undefined;
+  if (rawFallback !== undefined) {
+    if (typeof rawFallback !== 'boolean') {
+      throw new Error(`Invalid fleetFallbackToLocal value: ${rawFallback} (expected boolean)`);
+    }
+    executorPatch.fallbackToLocal = rawFallback;
+  }
+  const rawFleetModel =
+    patch.fleetModel !== undefined
+      ? patch.fleetModel
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.model
+        : undefined;
+  if (typeof rawFleetModel === 'string') {
+    executorPatch.model = rawFleetModel.trim();
+  }
+  const rawFleetBin =
+    patch.fleetBin !== undefined
+      ? patch.fleetBin
+      : patch.executor && typeof patch.executor === 'object'
+        ? patch.executor.fleetBin
+        : undefined;
+  if (typeof rawFleetBin === 'string' && rawFleetBin.trim()) {
+    executorPatch.fleetBin = rawFleetBin.trim();
+  }
+
   const harvesterPatch = {};
   if (patch.scanCooldownMinutes !== undefined) {
     const mins = parseStrictNumeric(patch.scanCooldownMinutes);
@@ -2714,6 +2792,7 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     {
       budget: sanitized,
       ...(Object.keys(harvesterPatch).length > 0 ? { harvester: harvesterPatch } : {}),
+      ...(Object.keys(executorPatch).length > 0 ? { executor: executorPatch } : {}),
     },
     userConfigPath,
   );
@@ -3820,13 +3899,66 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
     phase1.reserved;
 
   // Network dispatch runs outside the mutation lock so concurrent UI/queue requests are not blocked.
-  const dispatch = await dispatchAntigravityConversation(
-    reservedProposal,
-    prompt,
-    worktreeInfo,
-    config,
-    options,
-  );
+  const executorCfg = normalizeExecutorConfig(config.executor);
+  let dispatch;
+  let executorMeta = { executor: 'local' };
+
+  if (executorCfg.mode === 'hybrid' || executorCfg.mode === 'fleet') {
+    const fleetRes = await dispatchFleetBuild(
+      reservedProposal,
+      prompt,
+      worktreeInfo,
+      config,
+      options,
+    );
+    if (fleetRes.dispatched) {
+      dispatch = {
+        dispatched: true,
+        status: 'dispatched',
+        conversationId: fleetRes.conversationId || '',
+        error: '',
+      };
+      executorMeta = {
+        executor: 'fleet',
+        fleetJobId: fleetRes.fleetJobId,
+        fleetWorker: fleetRes.fleetWorker,
+        fleetSyncMode: fleetRes.fleetSyncMode,
+        fleetBranch: fleetRes.fleetBranch,
+        fleetRoutingReason: fleetRes.fleetRoutingReason || '',
+      };
+    } else if (fleetRes.fallbackToLocal) {
+      dispatch = await dispatchAntigravityConversation(
+        reservedProposal,
+        prompt,
+        worktreeInfo,
+        config,
+        options,
+      );
+      executorMeta = {
+        executor: 'local',
+        fleetRoutingReason: fleetRes.routingReason || '',
+      };
+    } else {
+      dispatch = {
+        dispatched: false,
+        status: 'worktree_ready',
+        conversationId: '',
+        error: fleetRes.error || fleetRes.routingReason || 'No matching agy-fleet worker available.',
+      };
+      executorMeta = {
+        executor: 'fleet',
+        fleetRoutingReason: fleetRes.routingReason || '',
+      };
+    }
+  } else {
+    dispatch = await dispatchAntigravityConversation(
+      reservedProposal,
+      prompt,
+      worktreeInfo,
+      config,
+      options,
+    );
+  }
 
   // Phase 2: Re-read fresh state from disk under lock and merge ONLY this proposal's dispatch metadata
   // so concurrent queue/discard/build writes that happened during dispatch are never clobbered.
@@ -3847,6 +3979,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
         updatedAt: nowIso,
         build: {
           ...fresh.state.proposals[curIdx].build,
+          ...executorMeta,
           dispatchStatus: dispatch.status,
           dispatchError: dispatch.error,
           conversationId: dispatch.conversationId,
@@ -3869,6 +4002,10 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       branch: worktreeInfo.branch,
       baseCommit: worktreeInfo.baseCommit,
       briefPath,
+      executor: executorMeta.executor,
+      ...(executorMeta.fleetJobId ? { fleetJobId: executorMeta.fleetJobId } : {}),
+      ...(executorMeta.fleetWorker ? { fleetWorker: executorMeta.fleetWorker } : {}),
+      ...(executorMeta.fleetRoutingReason ? { fleetRoutingReason: executorMeta.fleetRoutingReason } : {}),
       dispatchStatus: dispatch.status,
       dispatchError: dispatch.error,
       conversationId: dispatch.conversationId,
@@ -5005,10 +5142,10 @@ export async function pollActiveBuildsAndDrain(options = {}) {
   let changed = false;
   const verified = [];
 
-  // 1. Live monotonic sync of builder transcript tokens for ALL in-flight builds
+  // 1. Live monotonic sync of builder transcript tokens for ALL local in-flight builds
   //    (BEFORE checking RUN_STATE_IDLE or draining queue).
   const buildingWithConv = state.proposals.filter(
-    (p) => p.status === 'building' && p.build?.conversationId,
+    (p) => p.status === 'building' && p.build?.executor !== 'fleet' && p.build?.conversationId,
   );
   if (buildingWithConv.length > 0) {
     await withStateMutationLock(statePath, () => {
@@ -5030,10 +5167,283 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     });
   }
 
-  // 2. ALWAYS check and auto-verify idle in-flight builds — even if daily token limit is reached.
+  // 1b. Poll remote agy-fleet builds, sync remote token usage monotonically, collect finished
+  //     commits back into the local speculative worktree (with bounded retries + backoff), and run Silent Flush verification.
+  const maxFleetCollectRetries = Math.max(1, Math.round(Number(options.maxFleetCollectRetries ?? 3)));
+  const fleetCollectRetryDelayMs =
+    options.fleetCollectRetryDelayMs !== undefined
+      ? Math.max(0, Number(options.fleetCollectRetryDelayMs))
+      : minAgeMs === 0
+        ? 0
+        : 30_000;
+  const fleetBuilding = state.proposals.filter(
+    (p) =>
+      p.status === 'building' &&
+      p.build?.executor === 'fleet' &&
+      p.build?.fleetJobId &&
+      p.build?.worktreePath &&
+      !p.build?.fleetCollectedAt,
+  );
+  for (const prop of fleetBuilding) {
+    if (activeVerifications?.has(prop.id)) continue;
+    if (
+      fleetCollectRetryDelayMs > 0 &&
+      Number(prop.build.fleetCollectAttempts || 0) > 0 &&
+      prop.build.fleetCollectLastAttemptAt
+    ) {
+      const lastAttemptMs = Date.parse(prop.build.fleetCollectLastAttemptAt);
+      if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < fleetCollectRetryDelayMs) {
+        continue;
+      }
+    }
+    const fleetStatus = await pollFleetBuildStatus(prop.build, config.executor, options);
+    if (!fleetStatus.ok) continue;
+    checkedCount += 1;
+
+    // Monotonically sync remote AGY uncached tokens (input + output) into build & daily budget.
+    const remoteUncached = Math.max(
+      0,
+      Math.round(Number(fleetStatus.usage?.inputTokens || 0) + Number(fleetStatus.usage?.outputTokens || 0)),
+    );
+    if (remoteUncached > 0 || fleetStatus.conversationId) {
+      await withStateMutationLock(statePath, () => {
+        const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+        const idx = latest.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+        if (idx === -1) return;
+        const curProp = latest.state.proposals[idx];
+        const curBuild = curProp.build || {};
+        const prevAccounted = Math.max(0, Math.round(Number(curBuild.tokensUsed || 0)));
+        const prevSession = Math.max(
+          0,
+          Math.round(Number(curBuild.sessionTokensUsed ?? curBuild.tokensUsed ?? 0)),
+        );
+        const promptBase = Math.max(0, Math.round(Number(curBuild.promptTokensEstimate || 0)));
+        const nextSession = Math.max(prevSession, promptBase, remoteUncached);
+        const delta = Math.max(0, nextSession - prevSession);
+        const nextConv = fleetStatus.conversationId || curBuild.conversationId || '';
+        const runStateLabel = `FLEET_${String(fleetStatus.status || 'running').toUpperCase()}`;
+        if (delta > 0 || nextConv !== curBuild.conversationId || runStateLabel !== curBuild.builderRunState) {
+          const nextProposals = [...latest.state.proposals];
+          nextProposals[idx] = {
+            ...curProp,
+            build: {
+              ...curBuild,
+              conversationId: nextConv,
+              builderRunState: runStateLabel,
+              sessionTokensUsed: nextSession,
+              tokensUsed: prevAccounted + delta,
+              transcriptInputTokens: Number(fleetStatus.usage?.inputTokens || 0),
+              transcriptOutputTokens: Number(fleetStatus.usage?.outputTokens || 0),
+              transcriptCacheReadTokens: Number(fleetStatus.usage?.cacheReadTokens || 0),
+              tokensSyncedAt: now.toISOString(),
+            },
+          };
+          const nextState = {
+            ...latest.state,
+            proposals: nextProposals,
+            ...(delta > 0
+              ? {
+                  dailyUsage: {
+                    ...latest.state.dailyUsage,
+                    buildTokensUsed: Number(latest.state.dailyUsage.buildTokensUsed || 0) + delta,
+                    tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + delta,
+                  },
+                  stats: {
+                    ...latest.state.stats,
+                    lifetimeAgyTokensUsed: Number(latest.state.stats?.lifetimeAgyTokensUsed || 0) + delta,
+                    lifetimeTokensUsed: Number(latest.state.stats?.lifetimeTokensUsed || 0) + delta,
+                  },
+                }
+              : {}),
+          };
+          writeState(nextState, statePath);
+          state = nextState;
+          changed = true;
+        }
+      });
+    }
+
+    if (fleetStatus.status === 'done') {
+      activeVerifications?.add(prop.id);
+      let verRes = null;
+      let flushedReason = '';
+      try {
+        const colRes = await collectFleetBuildIntoWorktree(prop.build, config.executor, options);
+        if (!colRes.ok) {
+          const nextAttempts = Number(prop.build.fleetCollectAttempts || 0) + 1;
+          const collectErr = colRes.error || 'Failed to collect remote fleet build.';
+          if (nextAttempts < maxFleetCollectRetries) {
+            await withStateMutationLock(statePath, () => {
+              const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+              const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+              if (idx === -1) return;
+              const nextProposals = [...fresh.state.proposals];
+              nextProposals[idx] = {
+                ...nextProposals[idx],
+                build: {
+                  ...(nextProposals[idx].build || {}),
+                  fleetCollectAttempts: nextAttempts,
+                  fleetCollectLastAttemptAt: now.toISOString(),
+                  builderRunState: 'FLEET_COLLECT_RETRY',
+                  verifyReason: `Collect attempt ${nextAttempts}/${maxFleetCollectRetries} failed: ${collectErr}`,
+                },
+              };
+              writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+              changed = true;
+            });
+            continue;
+          }
+          // Retries exhausted: clean up remote + local worktree and flush red so the build slot is freed.
+          await cleanupFleetBuild(prop.build, config.executor, options);
+          flushedReason = `Failed to collect remote fleet build after ${nextAttempts} attempts: ${collectErr}`;
+          await withStateMutationLock(statePath, () => {
+            const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+            const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+            if (idx === -1) return;
+            const { state: resolvedState } = resolveProposalOutcome(fresh.state, prop.id, 'flushed_red', {
+              reason: flushedReason,
+              now,
+            });
+            const updatedProposals = resolvedState.proposals.map((p) =>
+              p.id === prop.id
+                ? {
+                    ...p,
+                    build: {
+                      ...(p.build || {}),
+                      fleetCollectAttempts: nextAttempts,
+                      fleetCollectLastAttemptAt: now.toISOString(),
+                      builderRunState: 'FLEET_COLLECT_FAILED',
+                      verifyReason: flushedReason,
+                    },
+                  }
+                : p,
+            );
+            writeState({ ...resolvedState, proposals: updatedProposals }, statePath);
+            changed = true;
+          });
+          if (isSpeculativeWorktreePath(prop.build.worktreePath)) {
+            removeSpeculativeWorktree(
+              prop.build.repoRoot || prop.repoPath,
+              prop.build.worktreePath,
+              prop.build.branch,
+            );
+          }
+          verified.push({
+            id: prop.id,
+            outcome: 'flushed_red',
+            diffLines: 0,
+            reason: flushedReason,
+          });
+          continue;
+        }
+        await withStateMutationLock(statePath, () => {
+          const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+          const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+          if (idx === -1) return;
+          const nextProposals = [...fresh.state.proposals];
+          nextProposals[idx] = {
+            ...nextProposals[idx],
+            build: {
+              ...(nextProposals[idx].build || {}),
+              fleetCollectedAt: now.toISOString(),
+              builderRunState: 'FLEET_DONE',
+            },
+          };
+          writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+          changed = true;
+        });
+        verRes = await flushWorktreeForProposalAsync(prop.id, {
+          ...options,
+          statePath,
+          userConfigPath,
+          defaultsPath,
+        });
+        // Remote fleet jobs have already terminated and cleaned up their remote worktree, so an empty
+        // diff or unmergeable result cannot be resumed — resolve as flushed_red to free the build slot.
+        if (verRes && (verRes.outcome === 'empty_diff' || verRes.outcome === 'needs_attention')) {
+          flushedReason =
+            verRes.verification?.reason ||
+            `Remote fleet job ${prop.build.fleetJobId} finished with ${verRes.outcome.replace('_', ' ')}.`;
+          await withStateMutationLock(statePath, () => {
+            const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+            const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+            if (idx === -1) return;
+            const { state: resolvedState } = resolveProposalOutcome(fresh.state, prop.id, 'flushed_red', {
+              reason: flushedReason,
+              now,
+            });
+            writeState(resolvedState, statePath);
+            changed = true;
+          });
+          if (isSpeculativeWorktreePath(prop.build.worktreePath)) {
+            removeSpeculativeWorktree(
+              prop.build.repoRoot || prop.repoPath,
+              prop.build.worktreePath,
+              prop.build.branch,
+            );
+          }
+          verified.push({
+            id: prop.id,
+            outcome: 'flushed_red',
+            diffLines: verRes.verification?.diffLines ?? 0,
+            reason: flushedReason,
+          });
+          continue;
+        }
+      } finally {
+        activeVerifications?.delete(prop.id);
+      }
+
+      if (verRes && (verRes.outcome === 'ready_branch' || verRes.outcome === 'flushed_red')) {
+        changed = true;
+        verified.push({
+          id: prop.id,
+          outcome: verRes.outcome,
+          diffLines: verRes.verification?.diffLines ?? 0,
+          reason: verRes.verification?.reason || '',
+        });
+      }
+    } else if (fleetStatus.status === 'failed' || fleetStatus.status === 'cancelled') {
+      activeVerifications?.add(prop.id);
+      try {
+        await cleanupFleetBuild(prop.build, config.executor, options);
+        await withStateMutationLock(statePath, () => {
+          const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+          const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+          if (idx === -1) return;
+          const reason =
+            fleetStatus.error || `Remote fleet job ${prop.build.fleetJobId} ended with status ${fleetStatus.status}.`;
+          const { state: resolvedState } = resolveProposalOutcome(fresh.state, prop.id, 'flushed_red', {
+            reason,
+            now,
+          });
+          writeState(resolvedState, statePath);
+          changed = true;
+        });
+        if (isSpeculativeWorktreePath(prop.build.worktreePath)) {
+          removeSpeculativeWorktree(
+            prop.build.repoRoot || prop.repoPath,
+            prop.build.worktreePath,
+            prop.build.branch,
+          );
+        }
+        verified.push({
+          id: prop.id,
+          outcome: 'flushed_red',
+          diffLines: 0,
+          reason: fleetStatus.error || `Remote fleet job ${fleetStatus.status}.`,
+        });
+      } finally {
+        activeVerifications?.delete(prop.id);
+      }
+    }
+  }
+
+  // 2. ALWAYS check and auto-verify idle in-flight local builds — even if daily token limit is reached.
   const dispatchedBuilding = state.proposals.filter(
     (p) =>
       p.status === 'building' &&
+      p.build?.executor !== 'fleet' &&
       p.build?.dispatchStatus === 'dispatched' &&
       p.build?.conversationId &&
       p.build?.worktreePath,
@@ -5958,6 +6368,9 @@ export function discardProposal(proposalId, options = {}) {
       existing.build.branch,
     );
     cleanedWorktree = res.removed;
+  }
+  if (existing.build?.executor === 'fleet' && existing.build?.fleetJobId) {
+    void cleanupFleetBuild(existing.build, config.executor, options).catch(() => {});
   }
   return {
     ok: true,

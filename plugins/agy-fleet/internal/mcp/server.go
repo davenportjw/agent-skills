@@ -301,6 +301,81 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"wait_command": fmt.Sprintf("~/.gemini/config/plugins/agy-fleet/bin/agy-fleet wait %s --worker %s", rec.JobID, w.Name),
 		}, false
 
+	case "fleet_fanout":
+		var args struct {
+			BatchID                    string             `json:"batch_id"`
+			Tasks                      []types.FanoutTask `json:"tasks"`
+			RepoPath                   string             `json:"repo_path"`
+			Tags                       []string           `json:"tags"`
+			OS                         string             `json:"os"`
+			GPU                        bool               `json:"gpu"`
+			MinMemoryMB                int64              `json:"min_memory_mb"`
+			SyncMode                   string             `json:"sync_mode"`
+			IncludeDirty               bool               `json:"include_dirty"`
+			Model                      string             `json:"model"`
+			Effort                     string             `json:"effort"`
+			Mode                       string             `json:"mode"`
+			Sandbox                    bool               `json:"sandbox"`
+			DangerouslySkipPermissions bool               `json:"dangerously_skip_permissions"`
+			SetupCommand               string             `json:"setup_command"`
+			RunEnvSetup                bool               `json:"run_env_setup"`
+			AutoCommit                 *bool              `json:"auto_commit"`
+			TimeoutSeconds             int                `json:"timeout_seconds"`
+			MaxRetries                 *int               `json:"max_retries"`
+			Wait                       bool               `json:"wait"`
+			Collect                    bool               `json:"collect"`
+			Cleanup                    bool               `json:"cleanup"`
+			CheckConflicts             *bool              `json:"check_conflicts"`
+			Force                      bool               `json:"force"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if len(args.Tasks) == 0 {
+			return map[string]any{"error": "tasks array is required and must be non-empty"}, true
+		}
+		autoCommit := true
+		if args.AutoCommit != nil {
+			autoCommit = *args.AutoCommit
+		}
+		maxRetries := 1
+		if args.MaxRetries != nil {
+			maxRetries = *args.MaxRetries
+		}
+		checkConflicts := true
+		if args.CheckConflicts != nil {
+			checkConflicts = *args.CheckConflicts
+		}
+		summary, err := cl.Fanout(ctx, args.Tasks, client.FanoutOptions{
+			BatchID:               args.BatchID,
+			DefaultRepoPath:       args.RepoPath,
+			DefaultTags:           args.Tags,
+			DefaultOS:             args.OS,
+			DefaultGPU:            args.GPU,
+			DefaultMinMemoryMB:    args.MinMemoryMB,
+			DefaultSyncMode:       args.SyncMode,
+			DefaultIncludeDirty:   args.IncludeDirty,
+			DefaultModel:          args.Model,
+			DefaultEffort:         args.Effort,
+			DefaultMode:           args.Mode,
+			DefaultSandbox:        args.Sandbox,
+			DefaultDangerously:    args.DangerouslySkipPermissions,
+			DefaultSetupCommand:   args.SetupCommand,
+			DefaultRunEnvSetup:    args.RunEnvSetup,
+			DefaultAutoCommit:     autoCommit,
+			DefaultTimeoutSeconds: args.TimeoutSeconds,
+			MaxRetries:            maxRetries,
+			Wait:                  args.Wait || args.Collect,
+			Collect:               args.Collect,
+			Cleanup:               args.Cleanup,
+			CheckConflicts:        checkConflicts,
+			ForceBranch:           args.Force,
+		})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return summary, summary.Failed > 0
+
 	case "fleet_continue":
 		var args struct {
 			JobID                      string `json:"job_id"`
@@ -465,6 +540,63 @@ func toolDefs() []toolDefinition {
 					"setup_command":                map[string]any{"type": "string"},
 					"run_env_setup":                map[string]any{"type": "boolean"},
 					"timeout_seconds":              map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			Name:        "fleet_fanout",
+			Description: "Schedule multiple independent tasks across reachable Tailscale workers using a centralized slot-aware scheduler (preventing thundering-herd races), capability routing, failover retries, optional wait/serial branch collection, and pairwise git merge-tree conflict checking. Note: stdio MCP handles one call at a time, so use wait=false (default) on MCP or run CLI `agy-fleet fanout --wait --collect` via run_command for long-running batches.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"tasks"},
+				"properties": map[string]any{
+					"batch_id":                     map[string]any{"type": "string", "description": "Optional batch name used in fleet/<batch_id>/<task_id> branch names."},
+					"repo_path":                    map[string]any{"type": "string", "description": "Default local git repo path for all tasks."},
+					"tags":                         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Default required capability tags."},
+					"os":                           map[string]any{"type": "string", "description": "Default required worker OS ('linux' or 'darwin')."},
+					"gpu":                          map[string]any{"type": "boolean", "description": "Default GPU/Metal requirement."},
+					"min_memory_mb":                map[string]any{"type": "integer", "description": "Default minimum worker memory in MiB."},
+					"sync_mode":                    map[string]any{"type": "string", "enum": []string{"auto", "origin", "bundle"}},
+					"include_dirty":                map[string]any{"type": "boolean"},
+					"model":                        map[string]any{"type": "string"},
+					"effort":                       map[string]any{"type": "string"},
+					"mode":                         map[string]any{"type": "string"},
+					"sandbox":                      map[string]any{"type": "boolean"},
+					"dangerously_skip_permissions": map[string]any{"type": "boolean"},
+					"setup_command":                map[string]any{"type": "string"},
+					"run_env_setup":                map[string]any{"type": "boolean"},
+					"auto_commit":                  map[string]any{"type": "boolean"},
+					"timeout_seconds":              map[string]any{"type": "integer"},
+					"max_retries":                  map[string]any{"type": "integer", "description": "Failover retries on transient dispatch errors (default 1)."},
+					"wait":                         map[string]any{"type": "boolean", "description": "Wait for all tasks with work-stealing overflow queueing (default false for async launch)."},
+					"collect":                      map[string]any{"type": "boolean", "description": "Collect finished commits serially into local branches (implies wait=true)."},
+					"cleanup":                      map[string]any{"type": "boolean", "description": "Delete remote job worktrees after collecting."},
+					"check_conflicts":              map[string]any{"type": "boolean", "description": "Run pairwise git merge-tree conflict checks on collected branches (default true when collect=true)."},
+					"force":                        map[string]any{"type": "boolean"},
+					"tasks": map[string]any{
+						"type":        "array",
+						"description": "List of independent tasks to schedule across workers.",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"prompt"},
+							"properties": map[string]any{
+								"id":                           map[string]any{"type": "string"},
+								"prompt":                       map[string]any{"type": "string"},
+								"repo_path":                    map[string]any{"type": "string"},
+								"branch":                       map[string]any{"type": "string"},
+								"worker":                       map[string]any{"type": "string"},
+								"tags":                         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"os":                           map[string]any{"type": "string"},
+								"gpu":                          map[string]any{"type": "boolean"},
+								"min_memory_mb":                map[string]any{"type": "integer"},
+								"model":                        map[string]any{"type": "string"},
+								"effort":                       map[string]any{"type": "string"},
+								"mode":                         map[string]any{"type": "string"},
+								"dangerously_skip_permissions": map[string]any{"type": "boolean"},
+								"timeout_seconds":              map[string]any{"type": "integer"},
+							},
+						},
+					},
 				},
 			},
 		},

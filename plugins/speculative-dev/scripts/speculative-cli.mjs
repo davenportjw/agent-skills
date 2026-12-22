@@ -8,6 +8,8 @@
  *   auth [status|set|clear|vertex]                 Inspect, save, verify, or configure Keychain / Vertex AI ADC
  *   scan [--workspace <dir>] [--quiet]             Harvest + score with gemini-decision-2
  *   mode [propose|auto-budget]                     Show or change operating mode
+ *   executor [local|hybrid|fleet] [--os linux] [--tags a,b] [--no-fallback]
+ *                                                  Show or configure local vs agy-fleet build executor
  *   budget [--tokens N] [--overflow drop|queue_next_day] [--concurrent N]
  *          [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--no-drain]
  *                                                 Show or update daily token limit, overflow policy & concurrency
@@ -281,7 +283,7 @@ function printStatus(view, { groupByBranch = false } = {}) {
   const maxConcurrent = b.maxConcurrentBuilds ?? view.policy?.maxConcurrentBuilds ?? 2;
   const queuedCount = b.queuedBuilds ?? view.counts?.queued ?? 0;
   const lines = [
-    `Speculative Dev (${view.mode})`,
+    `Speculative Dev (${view.mode}${view.executor?.mode && view.executor.mode !== 'local' ? ` · executor: ${view.executor.mode}` : ''})`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : view.decisionsAuthError || `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
     `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, AGY tokens ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${agyBreakdown}), Decisions API ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls${b.decisionCallsRemaining <= 0 ? ' [call cap reached]' : ''}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, max diff ${b.maxDiffLines} lines`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale${(view.counts.pendingFeedbackItems ?? 0) > 0 ? `, ${view.counts.pendingFeedbackItems} awaiting feedback` : ''}`,
@@ -539,8 +541,10 @@ function usageText() {
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
     '                                                 Review auto-discarded blocks, explain why, or restore',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
+    '  executor [local|hybrid|fleet] [--os linux] [--tags a,b] [--no-fallback]',
+    '                                                 Show or configure local vs agy-fleet build executor',
     '  budget [--tokens N] [--decision-tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
-    '         [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M]',
+    '         [--executor local|hybrid|fleet] [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M]',
     '         [--ttl H] [--stale-ttl H] [--discard-ttl H] [--rot-interval M] [--thread-quiet M] [--no-drain]',
     '                                                 Show or update AGY & Decisions token limits, overflow policy, concurrency, TTLs & timers',
     '  build <id> [--force] [--no-queue] [--no-dispatch]',
@@ -1107,10 +1111,52 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     }
   }
 
+  if (command === 'executor') {
+    const target = args[0];
+    const patch = {};
+    if (target) patch.executorMode = target;
+    if (flags.os !== undefined) patch.fleetOS = flags.os;
+    if (flags.tags !== undefined) patch.fleetTags = flags.tags;
+    if (flags.model !== undefined) patch.fleetModel = flags.model;
+    if (flags.bin !== undefined) patch.fleetBin = flags.bin;
+    if (flags['no-fallback']) patch.fleetFallbackToLocal = false;
+    else if (flags.fallback) patch.fleetFallbackToLocal = true;
+
+    if (Object.keys(patch).length === 0) {
+      const { view } = getView();
+      const ex = view.executor || { mode: 'local' };
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(ex, null, 2)
+            : `Executor: ${ex.mode} (os=${ex.fleetOS || 'any'}, tags=${(ex.fleetTags || []).join(',') || 'auto'}, fallbackToLocal=${ex.fallbackToLocal !== false}, bin=${ex.fleetBin})`,
+        );
+      }
+      return 0;
+    }
+    try {
+      const res = updateSpeculativeBudget(patch, runnerOpts);
+      if (io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+      const ex = res.view?.executor || res.config.executor;
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify({ ok: true, executor: ex, view: res.view }, null, 2)
+            : `Executor updated: mode=${ex.mode}, os=${ex.fleetOS || 'any'}, tags=${(ex.fleetTags || []).join(',') || 'auto'}, fallbackToLocal=${ex.fallbackToLocal !== false}.`,
+        );
+      }
+      return 0;
+    } catch (err) {
+      errOut(err?.message || String(err));
+      return 1;
+    }
+  }
+
   if (command === 'budget') {
     const patch = {};
     // Legacy `--builds` flag is ignored gracefully (daily build count cap replaced by daily token limit).
     if (flags.concurrent !== undefined) patch.maxConcurrentBuilds = flags.concurrent;
+    if (flags.executor !== undefined) patch.executorMode = flags.executor;
     if (flags.decisions !== undefined) patch.dailyDecisionCalls = flags.decisions;
     if (flags['decision-tokens'] !== undefined) patch.dailyDecisionTokenCap = flags['decision-tokens'];
     if (flags.ideator !== undefined) patch.dailyIdeatorCalls = flags.ideator;

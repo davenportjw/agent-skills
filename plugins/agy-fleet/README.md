@@ -11,8 +11,8 @@ A zero-dependency Go binary and Antigravity plugin for delegating `agy` coding, 
   - **Delta Bundle Collection:** `agy-fleet collect <job-id>` downloads only the worker's new commits (`baseSha..HEAD`) and imports them as a real local branch `fleet/<job-id>`.
 - **Per-Job Worktree Isolation:** Concurrent jobs on the same worker run in separate worktrees (`~/.agy-fleet/worktrees/<job-id>` on branch `fleet/<job-id>`).
 - **Dual Control Plane (MCP + Reactive CLI):**
-  - **MCP Server (`agy-fleet mcp`):** Fast discovery, job listing, status, async dispatch, continue, collect, cancel, and cleanup.
-  - **CLI (`agy-fleet dispatch ... --wait`):** Streams SSE progress and integrates with Antigravity's background task reactive wakeups for long-running or parallel fan-out jobs without polling.
+  - **MCP Server (`agy-fleet mcp`):** Fast discovery, job listing, status, async dispatch, slot-balanced `fleet_fanout`, continue, collect, cancel, and cleanup.
+  - **CLI (`agy-fleet dispatch ... --wait` & `agy-fleet fanout ... --wait --collect`):** Streams SSE progress, coordinates work-stealing multi-worker fan-out with capability routing + pairwise `git merge-tree` conflict checks, and integrates with Antigravity's background task reactive wakeups without polling.
 - **Tailscale-First Security:**
   - Refuses to start unauthenticated and refuses wildcard `0.0.0.0` binds unless explicitly overridden.
   - Supports per-worker or shared bearer tokens (`~/.agy-fleet/config.json` / `worker.json`, mode `0600`) and `tailscale serve` loopback `Tailscale-User-Login` verification.
@@ -59,15 +59,21 @@ Add `--serve` to bind `127.0.0.1` and expose TLS via `tailscale serve --bg 7420`
   --dangerously-skip-permissions \
   --wait \
   --collect
+
+# Or fan out multiple independent tasks with work-stealing & merge-tree conflict checks:
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet fanout \
+  --repo /path/to/repo --os linux --dangerously-skip-permissions --wait --collect --cleanup --fail-on-conflict \
+  --task "lint::Fix lint warnings in pkg/a and commit." \
+  --task "tests::Add regression tests in pkg/b and commit."
 ```
 
 ## Architecture
 
-- `cmd/agy-fleet/main.go` — Unified CLI entrypoint (`worker`, `mcp`, `workers`, `dispatch`, `continue`, `wait`, `status`, `jobs`, `logs`, `cancel`, `collect`, `cleanup`, `push`, `bootstrap`, `config`).
+- `cmd/agy-fleet/main.go` — Unified CLI entrypoint (`worker`, `mcp`, `workers`, `dispatch`, `fanout`, `continue`, `wait`, `status`, `jobs`, `logs`, `cancel`, `collect`, `cleanup`, `push`, `bootstrap`, `config`).
 - `internal/worker/` — HTTP + SSE daemon, auth middleware, per-repo locks, concurrency semaphore, detached process-group `agy -p --output-format stream-json` runner, worktree TTL GC, and `launchd`/`systemd` service installer.
-- `internal/gitops/` — Bare repo mirror sync, incremental delta git bundles, worktree lifecycle, auto-commit finalization, and local branch collection.
+- `internal/gitops/` — Bare repo mirror sync, incremental delta git bundles, worktree lifecycle, auto-commit finalization, local branch collection, and `git merge-tree` conflict checking.
 - `internal/tailscale/` — `tailscale status --json` peer discovery and Tailscale IP/MagicDNS URL resolution.
-- `internal/client/` — Coordinator HTTP/SSE client and capability-aware auto-scheduler.
+- `internal/client/` — Coordinator HTTP/SSE client, capability-aware selector, and work-stealing `Fanout` scheduler.
 - `internal/mcp/` — Pure stdlib JSON-RPC 2.0 stdio MCP server.
 
 ## Running Tests

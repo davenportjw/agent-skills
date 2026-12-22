@@ -84,9 +84,14 @@ Include this pill when presenting inbox results so the user can open the Right A
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs dismiss-stale
    ```
 
-## 3. Auth, Mode, Budget & Calibration Commands
+## 3. Auth, Mode, Executor, Budget & Calibration Commands
 
 ```bash
+# Configure local vs hybrid/fleet execution (offload Linux-compatible builds to agy-fleet workers)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs executor
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs executor hybrid --os linux
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs executor local
+
 # Check Decisions API key status, save to OS Keychain (TTY prompt or piped stdin), or clear
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth status --json
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs auth set --verify
