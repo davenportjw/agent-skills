@@ -175,12 +175,20 @@
     }
 
     .canvas {
-      max-width: 720px;
+      max-width: 1440px;
+      width: 100%;
       margin: 0 auto;
-      padding: 12px;
+      padding: 10px 14px 20px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
+    }
+
+    #settings-pane,
+    #how-it-works-pane {
+      max-width: 780px;
+      width: 100%;
+      margin-inline: auto;
     }
 
     .topbar {
@@ -188,9 +196,25 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding-bottom: 10px;
+      gap: 8px 12px;
+      padding-bottom: 8px;
       border-bottom: 1px solid var(--ui-border);
+    }
+
+    .topbar-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+      min-width: 0;
+    }
+
+    .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 8px;
+      margin-inline-start: auto;
     }
 
     .brand {
@@ -3436,47 +3460,1126 @@
       margin: 0 0 10px;
       line-height: 1.45;
     }
+
+    /* =====================================================================
+       10x Responsive Flow Board, Popovers, Live Build Strip & Detail Drawer
+       ===================================================================== */
+
+    .autoship-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      min-block-size: 28px;
+      border-radius: 999px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      font-size: 11.5px;
+      font-weight: 500;
+    }
+
+    .autoship-trigger:hover:not(:disabled) {
+      background: var(--ui-subtle);
+    }
+
+    .autoship-trigger-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ui-muted);
+      flex-shrink: 0;
+    }
+
+    .autoship-trigger-dot[data-mode="build"] {
+      background: var(--ui-accent);
+    }
+
+    .autoship-trigger-dot[data-mode="merge"] {
+      background: var(--ui-ok);
+    }
+
+    .autoship-trigger-caret {
+      color: var(--ui-muted);
+      font-size: 10px;
+      line-height: 1;
+    }
+
+    .budget-chip {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--ui-divider);
+      background: var(--ui-subtle);
+      color: var(--ui-muted);
+      font-size: 11px;
+      line-height: 1.3;
+    }
+
+    @media (max-width: 680px) {
+      .budget-chip {
+        padding: 2px 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        font-size: 10.5px;
+      }
+    }
+
+    .budget-chip-sep {
+      opacity: 0.5;
+      user-select: none;
+    }
+
+    button.overflow-trigger {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 8px;
+      min-inline-size: 28px;
+      min-block-size: 28px;
+      font-size: 15px;
+      line-height: 1;
+      letter-spacing: 0.05em;
+    }
+
+    /* Native [popover="auto"] anchored panels per Modern Web Guidance */
+    [popover].anchored-popover {
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      padding: 12px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+      max-width: min(380px, calc(100vw - 20px));
+    }
+
+    [popover].anchored-popover::backdrop {
+      background: transparent;
+    }
+
+    [popover].autoship-popover {
+      width: min(360px, calc(100vw - 20px));
+    }
+
+    [popover].more-actions-popover {
+      width: min(230px, calc(100vw - 20px));
+      padding: 6px;
+    }
+
+    @supports (position-area: block-end) {
+      [popover].anchored-popover {
+        inset: auto;
+        margin: 0;
+        margin-block-start: 6px;
+        position-area: block-end span-inline-start;
+        position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+      }
+    }
+
+    .popover-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+      padding-bottom: 8px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--ui-divider);
+    }
+
+    .popover-summary {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.35;
+      flex: 1 1 100%;
+    }
+
+    .autoship-popover .autoship-bar {
+      border: 0;
+      padding: 0;
+      margin: 0;
+      background: transparent;
+      gap: 10px 16px;
+    }
+
+    .popover-actions-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .popover-action-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      text-align: left;
+      padding: 6px 9px;
+      min-block-size: 30px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ui-fg);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .popover-action-btn:hover:not(:disabled) {
+      background: var(--ui-subtle);
+    }
+
+    .popover-action-btn.danger {
+      color: var(--ui-err);
+    }
+
+    .popover-sep {
+      border: 0;
+      border-top: 1px solid var(--ui-divider);
+      margin: 4px 2px;
+    }
+
+    /* Subtle daemon restart reconciliation chip */
+    .reconcile-chip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--ui-warn) 32%, var(--ui-border));
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+      font-size: 11.5px;
+    }
+
+    .reconcile-chip[data-tone="ok"] {
+      border-color: color-mix(in srgb, var(--ui-ok) 32%, var(--ui-border));
+      background: var(--ui-ok-bg);
+      color: var(--ui-ok);
+    }
+
+    .reconcile-chip[hidden] {
+      display: none;
+    }
+
+    /* Bar 2: Flow Pipeline Strip + Quick Filters */
+    .flow-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 10px;
+      padding: 4px 0 2px;
+    }
+
+    .flow-stage-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    button.stage-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      min-block-size: 28px;
+      border-radius: 999px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      color: var(--ui-muted);
+      font-size: 11.5px;
+      font-weight: 500;
+    }
+
+    button.stage-pill:hover:not(:disabled) {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    button.stage-pill[aria-pressed="true"] {
+      background: var(--ui-fg);
+      color: var(--ui-bg);
+      border-color: var(--ui-fg);
+    }
+
+    button.stage-pill[aria-pressed="true"] .stage-count {
+      background: color-mix(in srgb, var(--ui-bg) 20%, transparent);
+      color: var(--ui-bg);
+    }
+
+    button.stage-pill[data-stage="ready"][data-has-items="true"]:not([aria-pressed="true"]) {
+      border-color: color-mix(in srgb, var(--ui-ok) 45%, var(--ui-border));
+      color: var(--ui-ok);
+      background: var(--ui-ok-bg);
+    }
+
+    .stage-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: 17px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--ui-subtle);
+      color: var(--ui-muted);
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.5;
+    }
+
+    button.stage-pill[data-stage="ready"][data-has-items="true"]:not([aria-pressed="true"]) .stage-count {
+      background: color-mix(in srgb, var(--ui-ok) 18%, transparent);
+      color: var(--ui-ok);
+    }
+
+    .stage-live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .stage-live-dot[hidden] {
+      display: none;
+    }
+
+    .stage-live-dot.is-running {
+      background: var(--ui-ok);
+    }
+
+    .stage-live-dot.is-amber {
+      background: var(--ui-warn);
+    }
+
+    .flow-bar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-inline-start: auto;
+    }
+
+    .layout-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
+    button.layout-toggle-btn {
+      padding: 2px 7px;
+      min-block-size: 24px;
+      min-inline-size: 28px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--ui-muted);
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    button.layout-toggle-btn:hover:not(:disabled) {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+    }
+
+    button.layout-toggle-btn[aria-pressed="true"] {
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      box-shadow: inset 0 0 0 1px var(--ui-border);
+    }
+
+    /* Responsive Flow Container & 4-Column Board */
+    .flow-container {
+      container-type: inline-size;
+      container-name: flow;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .flow-board {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .flow-column {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    /* Priority order in stacked sidecar/list mode: Ready -> Building -> Queued -> Inbox */
+    .flow-column[data-column="ready_branch"] { order: 1; }
+    .flow-column[data-column="building"] { order: 2; }
+    .flow-column[data-column="queued"] { order: 3; }
+    .flow-column[data-column="proposed"] { order: 4; }
+
+    .flow-board[data-layout="list"] .flow-column[data-empty="true"],
+    .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
+      display: none;
+    }
+
+    .flow-col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 2px;
+      border-bottom: 1px solid var(--ui-divider);
+      background: var(--ui-bg);
+      position: sticky;
+      top: 0;
+      z-index: 4;
+    }
+
+    .flow-col-title-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .flow-col-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ui-muted);
+    }
+
+    .flow-column[data-column="ready_branch"] .flow-col-dot { background: var(--ui-ok); }
+    .flow-column[data-column="building"] .flow-col-dot { background: var(--ui-warn); }
+    .flow-column[data-column="queued"] .flow-col-dot { background: var(--ui-accent); }
+    .flow-column[data-column="proposed"] .flow-col-dot { background: var(--ui-muted); }
+
+    .flow-col-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      letter-spacing: -0.005em;
+    }
+
+    .flow-col-count {
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--ui-muted);
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--ui-subtle);
+    }
+
+    .flow-col-items {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .flow-col-empty {
+      padding: 14px 10px;
+      border-radius: 8px;
+      border: 1px dashed var(--ui-divider);
+      color: var(--ui-muted);
+      font-size: 11.5px;
+      text-align: center;
+    }
+
+    /* Forced Board layout (always 4 columns, horizontally scrollable if narrow) */
+    .flow-board[data-layout="board"] {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(230px, 1fr));
+      gap: 12px;
+      align-items: start;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
+
+    .flow-board[data-layout="board"] .flow-column {
+      background: color-mix(in srgb, var(--ui-subtle) 45%, var(--ui-bg));
+      border: 1px solid var(--ui-divider);
+      border-radius: 10px;
+      padding: 8px;
+    }
+
+    .flow-board[data-layout="board"] .flow-column[data-empty="true"] {
+      display: flex;
+    }
+
+    .flow-board[data-layout="board"] .flow-column[data-column="proposed"] { order: 1; }
+    .flow-board[data-layout="board"] .flow-column[data-column="queued"] { order: 2; }
+    .flow-board[data-layout="board"] .flow-column[data-column="building"] { order: 3; }
+    .flow-board[data-layout="board"] .flow-column[data-column="ready_branch"] { order: 4; }
+
+    .flow-board[data-layout="board"] .flow-col-head {
+      background: transparent;
+      border-bottom-color: var(--ui-divider);
+      padding: 2px 2px 6px;
+    }
+
+    /* Media query fallback for browsers without @container */
+    @media (min-width: 1080px) {
+      .flow-board[data-layout="auto"] {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(235px, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column {
+        background: color-mix(in srgb, var(--ui-subtle) 45%, var(--ui-bg));
+        border: 1px solid var(--ui-divider);
+        border-radius: 10px;
+        padding: 8px;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
+        display: flex;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 1; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 2; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 3; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 4; }
+
+      .flow-board[data-layout="auto"] .flow-col-head {
+        background: transparent;
+        padding: 2px 2px 6px;
+      }
+    }
+
+    /* Authoritative CSS Container Queries:
+       <720px: 1-col priority stack (sidecar)
+       720px-1039px: 2-col responsive board (tablet / medium pane)
+       >=1040px: 4-col full Kanban Flow Board */
+    @container flow (max-width: 719px) {
+      .flow-board[data-layout="auto"] {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 14px;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column {
+        background: transparent;
+        border: 0;
+        border-radius: 0;
+        padding: 0;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
+        display: none;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 1; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 2; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 3; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 4; }
+
+      .flow-board[data-layout="auto"] .flow-col-head {
+        background: var(--ui-bg);
+        padding: 5px 2px;
+      }
+    }
+
+    @container flow (min-width: 720px) and (max-width: 1039px) {
+      .flow-board[data-layout="auto"] {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column {
+        background: color-mix(in srgb, var(--ui-subtle) 45%, var(--ui-bg));
+        border: 1px solid var(--ui-divider);
+        border-radius: 10px;
+        padding: 8px;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
+        display: flex;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 1; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 2; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 3; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 4; }
+
+      .flow-board[data-layout="auto"] .flow-col-head {
+        background: transparent;
+        padding: 2px 2px 6px;
+      }
+    }
+
+    @container flow (min-width: 1040px) {
+      .flow-board[data-layout="auto"] {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(235px, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column {
+        background: color-mix(in srgb, var(--ui-subtle) 45%, var(--ui-bg));
+        border: 1px solid var(--ui-divider);
+        border-radius: 10px;
+        padding: 8px;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
+        display: flex;
+      }
+
+      .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 1; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 2; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 3; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 4; }
+
+      .flow-board[data-layout="auto"] .flow-col-head {
+        background: transparent;
+        padding: 2px 2px 6px;
+      }
+
+      .flow-focused-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+        gap: 10px;
+        align-items: start;
+      }
+    }
+
+    /* 10x Scannable Cards */
+    .flow-card {
+      padding: 10px 11px;
+      gap: 6px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    .flow-card:hover {
+      border-color: color-mix(in srgb, var(--ui-fg) 26%, var(--ui-border));
+    }
+
+    .flow-card:focus-visible,
+    .flow-card.is-kb-focused,
+    .queued-row:focus-visible,
+    .queued-row.is-kb-focused {
+      outline: 2px solid var(--ui-focus);
+      outline-offset: 2px;
+    }
+
+    .flow-card.card-ready {
+      border-color: color-mix(in srgb, var(--ui-ok) 48%, var(--ui-border));
+      box-shadow: inset 3px 0 0 var(--ui-ok);
+    }
+
+    .flow-card.card-building {
+      border-color: color-mix(in srgb, var(--ui-accent) 36%, var(--ui-border));
+    }
+
+    .flow-card.card-interrupted {
+      border-color: color-mix(in srgb, var(--ui-warn) 55%, var(--ui-border));
+      box-shadow: inset 3px 0 0 var(--ui-warn);
+    }
+
+    .card-eyebrow {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 6px;
+      font-size: 11px;
+      color: var(--ui-muted);
+      line-height: 1.3;
+    }
+
+    .repo-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: hsl(var(--repo-hue, 215) 62% 52%);
+    }
+
+    .card-repo {
+      font-weight: 500;
+      color: var(--ui-fg);
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .card-signal {
+      color: var(--ui-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .flow-card .card-title {
+      font-size: 13px;
+      line-height: 1.35;
+      font-weight: 600;
+    }
+
+    .flow-card .card-impact {
+      font-size: 12px;
+      color: var(--ui-muted);
+      line-height: 1.42;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+    }
+
+    .card-ready-meta {
+      font-size: 11px;
+      color: var(--ui-ok);
+      font-weight: 500;
+      line-height: 1.35;
+    }
+
+    /* Live Building Strip */
+    .build-live-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px 8px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--ui-subtle);
+      font-size: 11.5px;
+      color: var(--ui-fg);
+      line-height: 1.35;
+    }
+
+    .build-live-strip[data-state="interrupted"] {
+      background: var(--ui-warn-bg);
+      color: var(--ui-warn);
+    }
+
+    .build-live-strip[data-state="error"] {
+      background: var(--ui-err-bg);
+      color: var(--ui-err);
+    }
+
+    .build-live-strip[data-state="verifying"] {
+      background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-card));
+      color: var(--ui-accent);
+    }
+
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ui-ok);
+    }
+
+    .live-dot.is-amber {
+      background: var(--ui-warn);
+    }
+
+    .live-dot.is-red {
+      background: var(--ui-err);
+    }
+
+    .live-dot.is-accent {
+      background: var(--ui-accent);
+    }
+
+    @keyframes live-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.86); }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .live-dot.is-running,
+      .stage-live-dot.is-running {
+        animation: live-pulse 1.8s ease-in-out infinite;
+      }
+    }
+
+    .build-elapsed,
+    .build-tokens {
+      color: var(--ui-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .build-live-strip[data-state="interrupted"] .build-elapsed {
+      color: inherit;
+    }
+
+    /* Card Footer */
+    .card-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 2px;
+    }
+
+    .card-primary-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .card-secondary-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 2px;
+      margin-inline-start: auto;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .card-footer button,
+    .card-footer .btn-link {
+      padding: 4px 9px;
+      min-block-size: 26px;
+      font-size: 11.5px;
+    }
+
+    .btn-link.primary {
+      background: var(--ui-accent);
+      color: var(--ui-accent-fg);
+      border-color: transparent;
+    }
+
+    .btn-link.primary:hover {
+      filter: brightness(1.06);
+      background: var(--ui-accent);
+    }
+
+    button.card-icon-btn,
+    a.card-icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3px 6px;
+      min-inline-size: 26px;
+      min-block-size: 26px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ui-muted);
+      font-size: 11.5px;
+      font-weight: 500;
+      text-decoration: none;
+      line-height: 1.2;
+    }
+
+    button.card-icon-btn:hover:not(:disabled),
+    a.card-icon-btn:hover {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      text-decoration: none;
+    }
+
+    button.card-icon-btn[aria-pressed="true"] {
+      color: var(--ui-accent);
+      background: var(--ui-chip-focus-bg);
+    }
+
+    button.card-icon-btn.danger:hover:not(:disabled) {
+      color: var(--ui-err);
+      background: var(--ui-err-bg);
+    }
+
+    .card-footer .rating-group {
+      margin-left: 2px;
+      gap: 2px;
+    }
+
+    .card-footer button.rate-btn {
+      padding: 3px 5px;
+      min-inline-size: 26px;
+      min-block-size: 26px;
+      border-color: transparent;
+    }
+
+    .card-footer button.rate-btn svg {
+      width: 13px;
+      height: 13px;
+    }
+
+    /* Compact Queued 1-Row Stack */
+    .queued-row-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .queued-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 7px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      cursor: pointer;
+      min-width: 0;
+    }
+
+    .queued-row:hover {
+      border-color: color-mix(in srgb, var(--ui-fg) 26%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-subtle) 40%, var(--ui-card));
+    }
+
+    .queued-pos {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ui-accent);
+      flex-shrink: 0;
+      min-inline-size: 20px;
+    }
+
+    .queued-title {
+      flex: 1 1 140px;
+      min-width: 110px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ui-fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .queued-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .queued-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    button.queued-mini-btn {
+      padding: 2px 6px;
+      min-inline-size: 24px;
+      min-block-size: 24px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ui-muted);
+      font-size: 12px;
+      line-height: 1;
+    }
+
+    button.queued-mini-btn:hover:not(:disabled) {
+      background: var(--ui-subtle);
+      color: var(--ui-fg);
+      border-color: var(--ui-border);
+    }
+
+    /* Slide-Over Detail Drawer (<dialog id="proposal-drawer">) */
+    dialog.detail-drawer {
+      position: fixed;
+      inset: 0 0 0 auto;
+      height: 100dvh;
+      max-height: 100dvh;
+      width: min(520px, 94vw);
+      max-width: 94vw;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-left: 1px solid var(--ui-border);
+      border-radius: 0;
+      background: var(--ui-card);
+      color: var(--ui-fg);
+      box-shadow: -8px 0 32px rgba(0, 0, 0, 0.24);
+      overflow: hidden;
+    }
+
+    dialog.detail-drawer[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .drawer-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 16px 12px;
+      border-bottom: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      flex-shrink: 0;
+    }
+
+    .drawer-header-main {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .drawer-header-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px 7px;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .drawer-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--ui-fg);
+      word-break: break-word;
+    }
+
+    .drawer-close-btn {
+      flex-shrink: 0;
+      min-inline-size: 30px;
+      min-block-size: 30px;
+      font-size: 15px;
+      line-height: 1;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .drawer-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .drawer-section-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--ui-muted);
+    }
+
+    .drawer-telemetry-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+    }
+
+    .drawer-path-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .drawer-path-code {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ui-fg);
+    }
+
+    .drawer-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 11px 16px;
+      border-top: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      flex-shrink: 0;
+    }
   </style>
 </head>
 <body>
   <main class="canvas">
     <header class="topbar">
-      <div class="brand">
-        <h1>Speculative Dev</h1>
-        <span class="sync-status" id="sync-status" aria-live="polite">
-          <span class="sync-dot" id="sync-dot" data-state="synced"></span>
-          <span id="sync-label">Connecting</span>
-        </span>
+      <div class="topbar-left">
+        <div class="brand">
+          <h1>Speculative Dev</h1>
+          <span class="sync-status" id="sync-status" aria-live="polite">
+            <span class="sync-dot" id="sync-dot" data-state="synced"></span>
+            <span id="sync-label">Connecting</span>
+          </span>
+        </div>
+        <nav class="pane-nav" role="tablist" aria-label="Speculative Dev views">
+          <button id="tab-inbox" class="pane-tab" type="button" role="tab" aria-selected="true" aria-controls="inbox-pane">Inbox</button>
+          <button id="tab-settings" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane">Settings</button>
+          <button id="tab-how-it-works" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="how-it-works-pane">How it works</button>
+        </nav>
       </div>
-      <div class="controls">
+      <div class="topbar-right">
+        <button id="btn-autoship-trigger" class="autoship-trigger" type="button" popovertarget="autoship-popover" title="Configure Auto-build and Auto-merge ceilings">
+          <span id="autoship-trigger-dot" class="autoship-trigger-dot"></span>
+          <span id="autoship-trigger-label">Propose only</span>
+          <span class="autoship-trigger-caret" aria-hidden="true">▾</span>
+        </button>
+        <span class="budget-chip mono" aria-label="Live usage and auth status">
+          <span id="budget-inline">0/2 running · 0 builds · 0/24 ideas</span>
+          <span class="budget-chip-sep" aria-hidden="true">·</span>
+          <span id="tokens-inline" class="tokens-inline">AGY ~0/~400k</span>
+          <span class="budget-chip-sep" aria-hidden="true">·</span>
+          <span id="decision-tokens-inline" class="tokens-inline">Decisions ~0/~200k (0/200 calls)</span>
+          <span class="budget-chip-sep" aria-hidden="true">·</span>
+          <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
+        </span>
+        <button id="btn-scan" class="primary" type="button">Scan now</button>
+        <button id="btn-more-actions" class="overflow-trigger" type="button" popovertarget="more-actions-popover" aria-label="More actions" title="More actions">⋯</button>
+      </div>
+    </header>
+
+    <div id="autoship-popover" popover="auto" class="anchored-popover autoship-popover">
+      <div class="popover-head">
         <label class="mode-toggle" for="mode-switch">
           <input id="mode-switch" type="checkbox" switch>
           <span>Auto-build</span>
         </label>
-        <button id="btn-scan" class="primary" type="button">Scan now</button>
+        <span id="mode-summary" class="popover-summary">Propose only: reviews ideas before touching code</span>
       </div>
-    </header>
-
-    <nav class="pane-nav" role="tablist" aria-label="Speculative Dev views">
-      <button id="tab-inbox" class="pane-tab" type="button" role="tab" aria-selected="true" aria-controls="inbox-pane">Inbox</button>
-      <button id="tab-settings" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane">Settings</button>
-      <button id="tab-how-it-works" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="how-it-works-pane">How it works</button>
-    </nav>
-
-    <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
-    <div id="ui-update-banner" class="notice info ui-update-banner" role="status" aria-live="polite" hidden>
-      <span id="ui-update-banner-text"></span>
-      <button id="btn-reload-ui-now" class="compact-btn" type="button" hidden>Reload now</button>
-    </div>
-
-    <div id="inbox-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-inbox">
-      <div class="summary-bar">
-        <span id="mode-summary">Propose only: reviews ideas before touching code</span>
-        <span class="mono">
-          <span id="budget-inline">0/2 running · 0 builds · 0/24 ideas</span> · <span id="tokens-inline" class="tokens-inline">AGY ~0/~400k</span> · <span id="decision-tokens-inline" class="tokens-inline">Decisions ~0/~200k (0/200 calls)</span> · <span id="auth-source" class="auth-source" data-state="unconfigured">unconfigured</span>
-        </span>
-      </div>
-
       <section id="autoship-bar" class="autoship-bar" aria-label="Autoship settings">
         <div class="autoship-control">
           <div class="autoship-control-head">
@@ -3507,7 +4610,29 @@
           <button id="btn-open-autoship-gates" class="compact-btn" type="button" title="Configure confidence, review tax, and diff gates">Gates</button>
         </div>
       </section>
+    </div>
 
+    <div id="more-actions-popover" popover="auto" class="anchored-popover more-actions-popover">
+      <div class="popover-actions-list">
+        <button id="btn-check-validity" class="popover-action-btn" type="button" title="Run a quick validity scan across all active proposals and watched backlog items">Check validity</button>
+        <button id="btn-popout-board" class="popover-action-btn" type="button" title="Open Flow Board in a full browser tab">Pop out board</button>
+        <button id="btn-toggle-score-guide" class="popover-action-btn" type="button" title="Open the score, size, and review tax guide">Score &amp; size guide</button>
+        <hr class="popover-sep">
+        <button id="btn-clear-proposals" class="popover-action-btn danger" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
+      </div>
+    </div>
+
+    <div id="feedback-banner" class="notice info" role="status" aria-live="polite" hidden></div>
+    <div id="ui-update-banner" class="notice info ui-update-banner" role="status" aria-live="polite" hidden>
+      <span id="ui-update-banner-text"></span>
+      <button id="btn-reload-ui-now" class="compact-btn" type="button" hidden>Reload now</button>
+    </div>
+    <div id="daemon-reconcile-chip" class="reconcile-chip" role="status" aria-live="polite" hidden>
+      <span id="daemon-reconcile-text"></span>
+      <button id="btn-dismiss-reconcile" class="ghost-btn compact-btn" type="button">Dismiss</button>
+    </div>
+
+    <div id="inbox-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-inbox">
       <section id="setup-card" class="card setup-card" aria-labelledby="setup-card-title" hidden>
         <div class="card-head">
           <h2 id="setup-card-title" class="card-title">Connect Gemini API key</h2>
@@ -3552,47 +4677,6 @@
         </div>
       </section>
 
-      <details id="score-guide-panel" class="panel score-guide-panel" data-detail-key="score-guide">
-        <summary>Score, size &amp; rating guide · XS/S/M/L/XL scope, Keep likelihood, Review tax (0–3), and feedback</summary>
-        <div class="detail-body">
-          <div class="score-guide-grid">
-            <div class="score-guide-block">
-              <span class="score-guide-title">Idea size (rough scope)</span>
-              <span>Estimated scope so tiny wins and big bets stay easy to tell apart:</span>
-              <ul class="score-guide-list">
-                <li><span class="score-scale-tag">XS</span><span><strong>Tiny win</strong> (&lt;50 lines · 1 file): one-line guard, edge-case fix, or focused test</span></li>
-                <li><span class="score-scale-tag">S</span><span><strong>Quick win</strong> (~50–150 lines): isolated fix, guard, or crisp upgrade</span></li>
-                <li><span class="score-scale-tag">M</span><span><strong>Focused slice</strong> (~150–400 lines): multi-file workflow or module upgrade</span></li>
-                <li><span class="score-scale-tag">L</span><span><strong>Feature / subsystem</strong> (~400–1k+ lines): new capability or architectural rethink</span></li>
-                <li><span class="score-scale-tag">XL</span><span><strong>Big bet / epic</strong> (multi-branch): orthogonal feature or paradigm shift</span></li>
-              </ul>
-              <span class="score-guide-note">Build diff caps scale by size (<strong>XS</strong> &le; 150, <strong>S</strong> &le; 300, <strong>M</strong> &le; 700, <strong>L/XL</strong> &le; 2500 lines); passing diffs over the cap are held for review. <strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built). Use the <strong>Auto-build</strong> and <strong>Auto-merge</strong> sliders to graduate trust starting with <strong>XS</strong> or <strong>S</strong>.</span>
-            </div>
-            <div class="score-guide-block">
-              <span class="score-guide-title">Keep likelihood &amp; lane</span>
-              <span>Predicted chance (0–100%) you will keep the change, blended with your past outcomes.</span>
-              <span class="score-guide-note"><strong>auto_build</strong> = safe to build in Auto-build mode · <strong>propose_only</strong> = needs your review first · <strong>skip</strong> = filtered out.</span>
-            </div>
-            <div class="score-guide-block">
-              <span class="score-guide-title">Review tax (0–3 scale)</span>
-              <span>Expected human review effort (lower is faster to check):</span>
-              <ul class="score-guide-list">
-                <li><span class="score-scale-tag">0</span><span><strong>Trivial</strong> (&lt;1 min): isolated fix or test with clear pass/fail proof</span></li>
-                <li><span class="score-scale-tag">1</span><span><strong>Light</strong> (2–5 min): focused single-module diff under 120 lines</span></li>
-                <li><span class="score-scale-tag">2</span><span><strong>Moderate</strong> (5–15 min): multi-file logic or design choices</span></li>
-                <li><span class="score-scale-tag">3</span><span><strong>Heavy</strong> (15+ min): cross-cutting refactor or high conflict risk</span></li>
-              </ul>
-              <span class="score-guide-note">Auto-build only runs on ideas with review tax &le; <span id="guide-max-tax">1.25</span>.</span>
-            </div>
-            <div class="score-guide-block">
-              <span class="score-guide-title">Thumbs up / down ratings</span>
-              <span>Train future scans without building or discarding yet.</span>
-              <span class="score-guide-note"><strong>Thumbs up</strong> boosts similar ideas and nudges your prior up. <strong>Thumbs down</strong> steers future scans away and blocks Auto-build on that card. Add an optional short note (or pick a quick reason) to explain why — it feeds ideation, scoring, and Taste memory. Every 5 ratings/outcomes refreshes your Taste memory rules. Click an active thumb again to clear it.</span>
-            </div>
-          </div>
-        </div>
-      </details>
-
       <section id="queue-banner" class="queue-banner" aria-label="Build queue" hidden>
         <div class="queue-banner-text">
           <span id="queue-banner-title" class="queue-banner-title">Build queue</span>
@@ -3603,48 +4687,123 @@
         </div>
       </section>
 
-      <section id="proposals-section" aria-label="Speculative proposals">
-        <div class="proposals-toolbar">
+      <div class="flow-bar">
+        <div id="flow-stage-bar" class="flow-stage-bar" role="group" aria-label="Filter by workflow stage">
+          <button type="button" class="stage-pill" data-stage="all" aria-pressed="true">
+            <span>All in flow</span>
+            <span id="stage-count-all" class="stage-count">0</span>
+          </button>
+          <button type="button" class="stage-pill" data-stage="ready" aria-pressed="false" data-has-items="false">
+            <span>Ready</span>
+            <span id="stage-count-ready" class="stage-count">0</span>
+          </button>
+          <button type="button" class="stage-pill" data-stage="building" aria-pressed="false">
+            <span id="stage-dot-building" class="stage-live-dot" hidden></span>
+            <span>Building</span>
+            <span id="stage-count-building" class="stage-count">0</span>
+          </button>
+          <button type="button" class="stage-pill" data-stage="queued" aria-pressed="false">
+            <span>Queued</span>
+            <span id="stage-count-queued" class="stage-count">0</span>
+          </button>
+          <button type="button" class="stage-pill" data-stage="proposed" aria-pressed="false">
+            <span>Inbox</span>
+            <span id="stage-count-proposed" class="stage-count">0</span>
+          </button>
+          <button type="button" class="stage-pill" data-stage="done" aria-pressed="false">
+            <span>Done</span>
+            <span id="stage-count-done" class="stage-count">0</span>
+          </button>
+        </div>
+        <div class="flow-bar-controls">
           <span id="proposals-heading" class="proposals-heading">Proposals (0)</span>
-          <div class="proposals-toolbar-actions">
-            <div id="size-filter-bar" class="size-filter-bar" role="group" aria-label="Filter proposals by idea size">
-              <button type="button" class="size-filter-btn" data-size-filter="ALL" aria-pressed="true">All</button>
-              <button type="button" class="size-filter-btn" data-size-filter="XS" aria-pressed="false" aria-label="Filter XS Tiny win">XS</button>
-              <button type="button" class="size-filter-btn" data-size-filter="S" aria-pressed="false" aria-label="Filter S Quick win">S</button>
-              <button type="button" class="size-filter-btn" data-size-filter="M" aria-pressed="false" aria-label="Filter M Focused slice">M</button>
-              <button type="button" class="size-filter-btn" data-size-filter="L" aria-pressed="false" aria-label="Filter L Feature or subsystem">L</button>
-              <button type="button" class="size-filter-btn" data-size-filter="XL" aria-pressed="false" aria-label="Filter XL Big bet or epic">XL</button>
+          <div id="flow-layout-toggle" class="layout-toggle" role="group" aria-label="Board layout">
+            <button type="button" class="layout-toggle-btn" data-layout="auto" aria-pressed="true" title="4-column board when wide, priority list when narrow">Auto</button>
+            <button type="button" class="layout-toggle-btn" data-layout="board" aria-pressed="false" title="Always show 4-column Flow Board">Board</button>
+            <button type="button" class="layout-toggle-btn" data-layout="list" aria-pressed="false" title="Always show stacked priority list">List</button>
+          </div>
+          <div id="size-filter-bar" class="size-filter-bar" role="group" aria-label="Filter proposals by idea size">
+            <button type="button" class="size-filter-btn" data-size-filter="ALL" aria-pressed="true">All</button>
+            <button type="button" class="size-filter-btn" data-size-filter="XS" aria-pressed="false" aria-label="Filter XS Tiny win">XS</button>
+            <button type="button" class="size-filter-btn" data-size-filter="S" aria-pressed="false" aria-label="Filter S Quick win">S</button>
+            <button type="button" class="size-filter-btn" data-size-filter="M" aria-pressed="false" aria-label="Filter M Focused slice">M</button>
+            <button type="button" class="size-filter-btn" data-size-filter="L" aria-pressed="false" aria-label="Filter L Feature or subsystem">L</button>
+            <button type="button" class="size-filter-btn" data-size-filter="XL" aria-pressed="false" aria-label="Filter XL Big bet or epic">XL</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="repo-filter-bar" class="repo-filter-bar" hidden></div>
+
+      <div class="flow-container">
+        <section id="proposals-section" aria-label="Speculative proposals">
+          <div id="tournaments-list" class="list" style="margin-bottom: 10px;" hidden></div>
+          <div id="proposals-list" class="flow-board" data-layout="auto"></div>
+        </section>
+
+        <section id="discard-blocks-section" class="discard-blocks-section" aria-label="Auto-discarded ideas awaiting feedback" hidden>
+          <div id="discard-blocks-list" class="list"></div>
+        </section>
+
+        <details id="completed-section" class="panel completed-panel" data-detail-key="completed-ideas" hidden>
+          <summary id="completed-summary">Completed (0)</summary>
+          <div class="detail-body">
+            <div id="completed-list" class="list"></div>
+          </div>
+        </details>
+
+        <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
+          <summary id="stale-summary">Stale ideas to review (0)</summary>
+          <div class="detail-body">
+            <div class="stale-header-row">
+              <span>New sessions or branch changes flagged these older ideas as outdated or superseded.</span>
+              <button id="btn-dismiss-all-stale" class="danger" type="button">Dismiss all</button>
             </div>
-            <button id="btn-check-validity" class="compact-btn" type="button" title="Run a quick validity scan across all active proposals and watched backlog items">Check validity</button>
-            <button id="btn-clear-proposals" class="danger compact-btn" type="button" disabled title="Remove all proposals and reset scan caches for fresh testing">Clear all</button>
+            <div id="stale-list" class="list"></div>
           </div>
-        </div>
-        <div id="repo-filter-bar" class="repo-filter-bar" hidden></div>
-        <div id="tournaments-list" class="list" style="margin-top: 8px;" hidden></div>
-        <div id="proposals-list" class="list" style="margin-top: 8px;"></div>
-      </section>
+        </details>
 
-      <section id="discard-blocks-section" class="discard-blocks-section" aria-label="Auto-discarded ideas awaiting feedback" hidden>
-        <div id="discard-blocks-list" class="list"></div>
-      </section>
-
-      <details id="completed-section" class="panel completed-panel" data-detail-key="completed-ideas" hidden>
-        <summary id="completed-summary">Completed (0)</summary>
-        <div class="detail-body">
-          <div id="completed-list" class="list"></div>
-        </div>
-      </details>
-
-      <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
-        <summary id="stale-summary">Stale ideas to review (0)</summary>
-        <div class="detail-body">
-          <div class="stale-header-row">
-            <span>New sessions or branch changes flagged these older ideas as outdated or superseded.</span>
-            <button id="btn-dismiss-all-stale" class="danger" type="button">Dismiss all</button>
+        <details id="score-guide-panel" class="panel score-guide-panel" data-detail-key="score-guide">
+          <summary>Score, size &amp; rating guide · XS/S/M/L/XL scope, Keep likelihood, Review tax (0–3), and feedback</summary>
+          <div class="detail-body">
+            <div class="score-guide-grid">
+              <div class="score-guide-block">
+                <span class="score-guide-title">Idea size (rough scope)</span>
+                <span>Estimated scope so tiny wins and big bets stay easy to tell apart:</span>
+                <ul class="score-guide-list">
+                  <li><span class="score-scale-tag">XS</span><span><strong>Tiny win</strong> (&lt;50 lines · 1 file): one-line guard, edge-case fix, or focused test</span></li>
+                  <li><span class="score-scale-tag">S</span><span><strong>Quick win</strong> (~50–150 lines): isolated fix, guard, or crisp upgrade</span></li>
+                  <li><span class="score-scale-tag">M</span><span><strong>Focused slice</strong> (~150–400 lines): multi-file workflow or module upgrade</span></li>
+                  <li><span class="score-scale-tag">L</span><span><strong>Feature / subsystem</strong> (~400–1k+ lines): new capability or architectural rethink</span></li>
+                  <li><span class="score-scale-tag">XL</span><span><strong>Big bet / epic</strong> (multi-branch): orthogonal feature or paradigm shift</span></li>
+                </ul>
+                <span class="score-guide-note">Build diff caps scale by size (<strong>XS</strong> &le; 150, <strong>S</strong> &le; 300, <strong>M</strong> &le; 700, <strong>L/XL</strong> &le; 2500 lines); passing diffs over the cap are held for review. <strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built). Use the <strong>Auto-build</strong> and <strong>Auto-merge</strong> sliders to graduate trust starting with <strong>XS</strong> or <strong>S</strong>.</span>
+              </div>
+              <div class="score-guide-block">
+                <span class="score-guide-title">Keep likelihood &amp; lane</span>
+                <span>Predicted chance (0–100%) you will keep the change, blended with your past outcomes.</span>
+                <span class="score-guide-note"><strong>auto_build</strong> = safe to build in Auto-build mode · <strong>propose_only</strong> = needs your review first · <strong>skip</strong> = filtered out.</span>
+              </div>
+              <div class="score-guide-block">
+                <span class="score-guide-title">Review tax (0–3 scale)</span>
+                <span>Expected human review effort (lower is faster to check):</span>
+                <ul class="score-guide-list">
+                  <li><span class="score-scale-tag">0</span><span><strong>Trivial</strong> (&lt;1 min): isolated fix or test with clear pass/fail proof</span></li>
+                  <li><span class="score-scale-tag">1</span><span><strong>Light</strong> (2–5 min): focused single-module diff under 120 lines</span></li>
+                  <li><span class="score-scale-tag">2</span><span><strong>Moderate</strong> (5–15 min): multi-file logic or design choices</span></li>
+                  <li><span class="score-scale-tag">3</span><span><strong>Heavy</strong> (15+ min): cross-cutting refactor or high conflict risk</span></li>
+                </ul>
+                <span class="score-guide-note">Auto-build only runs on ideas with review tax &le; <span id="guide-max-tax">1.25</span>.</span>
+              </div>
+              <div class="score-guide-block">
+                <span class="score-guide-title">Thumbs up / down ratings</span>
+                <span>Train future scans without building or discarding yet.</span>
+                <span class="score-guide-note"><strong>Thumbs up</strong> boosts similar ideas and nudges your prior up. <strong>Thumbs down</strong> steers future scans away and blocks Auto-build on that card. Add an optional short note (or pick a quick reason) to explain why — it feeds ideation, scoring, and Taste memory. Every 5 ratings/outcomes refreshes your Taste memory rules. Click an active thumb again to clear it.</span>
+              </div>
+            </div>
           </div>
-          <div id="stale-list" class="list"></div>
-        </div>
-      </details>
+        </details>
+      </div>
     </div>
 
     <section id="settings-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
@@ -4186,6 +5345,18 @@
     </form>
   </dialog>
 
+  <dialog id="proposal-drawer" class="detail-drawer" closedby="any" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <div class="drawer-header-main">
+        <div id="drawer-header-meta" class="drawer-header-meta"></div>
+        <h2 id="drawer-title" class="drawer-title">Proposal details</h2>
+      </div>
+      <button id="btn-drawer-close" class="ghost-btn drawer-close-btn" type="button" aria-label="Close details" autofocus>✕</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-footer" class="drawer-footer"></div>
+  </dialog>
+
   <script>
     const modeSwitch = document.getElementById('mode-switch');
     const btnScan = document.getElementById('btn-scan');
@@ -4347,6 +5518,54 @@
     const discardTargetTitle = document.getElementById('discard-target-title');
     const discardReasonInput = document.getElementById('discard-reason');
     const btnDiscardCancel = document.getElementById('btn-discard-cancel');
+    const btnAutoshipTrigger = document.getElementById('btn-autoship-trigger');
+    const autoshipTriggerDot = document.getElementById('autoship-trigger-dot');
+    const autoshipTriggerLabel = document.getElementById('autoship-trigger-label');
+    const autoshipPopover = document.getElementById('autoship-popover');
+    const moreActionsPopover = document.getElementById('more-actions-popover');
+    const btnMoreActions = document.getElementById('btn-more-actions');
+    const btnPopoutBoard = document.getElementById('btn-popout-board');
+    const btnToggleScoreGuide = document.getElementById('btn-toggle-score-guide');
+    const scoreGuidePanel = document.getElementById('score-guide-panel');
+    const daemonReconcileChip = document.getElementById('daemon-reconcile-chip');
+    const daemonReconcileText = document.getElementById('daemon-reconcile-text');
+    const btnDismissReconcile = document.getElementById('btn-dismiss-reconcile');
+    const flowStageBar = document.getElementById('flow-stage-bar');
+    const flowLayoutToggle = document.getElementById('flow-layout-toggle');
+    const proposalDrawer = document.getElementById('proposal-drawer');
+    const drawerHeaderMeta = document.getElementById('drawer-header-meta');
+    const drawerTitle = document.getElementById('drawer-title');
+    const drawerBody = document.getElementById('drawer-body');
+    const drawerFooter = document.getElementById('drawer-footer');
+    const btnDrawerClose = document.getElementById('btn-drawer-close');
+
+    function hidePopoverSafe(popEl) {
+      if (!popEl) return;
+      try {
+        if (typeof popEl.hidePopover === 'function') {
+          if (popEl.matches(':popover-open')) popEl.hidePopover();
+          return;
+        }
+      } catch {
+        // ignore unsupported popover state errors
+      }
+      popEl.hidden = true;
+    }
+
+    // Lightweight toggle fallback for browsers without native Popover API
+    if (!('popover' in HTMLElement.prototype)) {
+      for (const popEl of [autoshipPopover, moreActionsPopover]) {
+        if (popEl) popEl.hidden = true;
+      }
+      for (const trigger of [btnAutoshipTrigger, btnMoreActions]) {
+        if (!trigger) continue;
+        trigger.addEventListener('click', () => {
+          const targetId = trigger.getAttribute('popovertarget');
+          const target = targetId ? document.getElementById(targetId) : null;
+          if (target) target.hidden = !target.hidden;
+        });
+      }
+    }
 
     // Progressive switch enhancement for browsers without native <input switch>
     const supportsNativeSwitch = 'switch' in HTMLInputElement.prototype;
@@ -4409,57 +5628,150 @@
     const syncingProjectPaths = new Set();
     const selectedImpactFocus = new Set();
     const selectedAvoidWork = new Set();
-    let activeSizeFilter = 'ALL';
-    try {
-      const savedSize = window.sessionStorage?.getItem('speculative_size_filter');
-      if (savedSize && ['ALL', 'XS', 'S', 'M', 'L', 'XL'].includes(savedSize)) {
-        activeSizeFilter = savedSize;
+    function readUiPref(key, fallback = '') {
+      try {
+        const fromLocal = window.localStorage?.getItem(key);
+        if (fromLocal !== null && fromLocal !== undefined) return fromLocal;
+        const fromSession = window.sessionStorage?.getItem(key);
+        if (fromSession !== null && fromSession !== undefined) {
+          try {
+            window.localStorage?.setItem(key, fromSession);
+          } catch {
+            // ignore quota/sandboxed localStorage restrictions
+          }
+          return fromSession;
+        }
+      } catch {
+        // ignore sandboxed storage restrictions
       }
-    } catch {
-      // ignore sandboxed sessionStorage restrictions
+      return fallback;
     }
+
+    function writeUiPref(key, value) {
+      try {
+        if (value === null || value === undefined || value === '') {
+          window.localStorage?.removeItem(key);
+        } else {
+          window.localStorage?.setItem(key, String(value));
+        }
+      } catch {
+        // ignore sandboxed storage restrictions
+      }
+    }
+
+    const FLOW_STAGES = ['all', 'ready', 'building', 'queued', 'proposed', 'done'];
+    const FLOW_LAYOUTS = ['auto', 'board', 'list'];
+
+    let activeFlowStage = (() => {
+      const saved = readUiPref('speculative_flow_stage', 'all');
+      return FLOW_STAGES.includes(saved) ? saved : 'all';
+    })();
+    function setActiveFlowStage(next) {
+      activeFlowStage = FLOW_STAGES.includes(next) ? next : 'all';
+      writeUiPref('speculative_flow_stage', activeFlowStage);
+    }
+
+    let flowLayout = (() => {
+      const saved = readUiPref('speculative_flow_layout', 'auto');
+      return FLOW_LAYOUTS.includes(saved) ? saved : 'auto';
+    })();
+    function setFlowLayout(next) {
+      flowLayout = FLOW_LAYOUTS.includes(next) ? next : 'auto';
+      writeUiPref('speculative_flow_layout', flowLayout);
+    }
+
+    let openDrawerProposalId = '';
+    let dismissedReconcileSig = readUiPref('speculative_dismissed_reconcile', '');
+
+    let activeSizeFilter = (() => {
+      const savedSize = readUiPref('speculative_size_filter', 'ALL');
+      return ['ALL', 'XS', 'S', 'M', 'L', 'XL'].includes(savedSize) ? savedSize : 'ALL';
+    })();
     function setActiveSizeFilter(next) {
       activeSizeFilter = ['ALL', 'XS', 'S', 'M', 'L', 'XL'].includes(next) ? next : 'ALL';
-      try {
-        window.sessionStorage?.setItem('speculative_size_filter', activeSizeFilter);
-      } catch {
-        // ignore
-      }
+      writeUiPref('speculative_size_filter', activeSizeFilter);
     }
-    let activeRepoFilter = '';
-    let groupByRepo = false;
-    try {
-      const savedRepo = window.sessionStorage?.getItem('speculative_repo_filter') || '';
-      activeRepoFilter = savedRepo === 'ALL' ? '' : savedRepo;
-      groupByRepo = window.sessionStorage?.getItem('speculative_repo_group') === '1';
-    } catch { /* ignore */ }
+
+    let activeRepoFilter = (() => {
+      const savedRepo = readUiPref('speculative_repo_filter', '');
+      return savedRepo === 'ALL' ? '' : savedRepo;
+    })();
+    let groupByRepo = readUiPref('speculative_repo_group', '0') === '1';
     function setActiveRepoFilter(next) {
       const cleaned = String(next || '').trim();
       activeRepoFilter = cleaned;
-      try {
-        if (cleaned) window.sessionStorage?.setItem('speculative_repo_filter', cleaned);
-        else window.sessionStorage?.removeItem('speculative_repo_filter');
-      } catch { /* ignore */ }
+      writeUiPref('speculative_repo_filter', cleaned || null);
     }
     function setGroupByRepo(next) {
       groupByRepo = Boolean(next);
-      try { window.sessionStorage?.setItem('speculative_repo_group', groupByRepo ? '1' : '0'); } catch { /* ignore */ }
+      writeUiPref('speculative_repo_group', groupByRepo ? '1' : '0');
     }
+
     const openDetailsKeys = new Set();
     try {
-      const savedKeys = JSON.parse(window.sessionStorage?.getItem('speculative_open_details') || '[]');
+      const savedKeys = JSON.parse(readUiPref('speculative_open_details', '[]') || '[]');
       if (Array.isArray(savedKeys)) {
         for (const k of savedKeys) if (typeof k === 'string') openDetailsKeys.add(k);
       }
     } catch {
-      // ignore sandboxed sessionStorage restrictions
+      // ignore malformed saved detail keys
     }
     function persistOpenDetailsKeys() {
-      try {
-        window.sessionStorage?.setItem('speculative_open_details', JSON.stringify(Array.from(openDetailsKeys)));
-      } catch {
-        // ignore
-      }
+      writeUiPref('speculative_open_details', JSON.stringify(Array.from(openDetailsKeys)));
+    }
+
+    if (flowStageBar) {
+      flowStageBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-stage]');
+        if (!btn) return;
+        const next = btn.getAttribute('data-stage') || 'all';
+        setActiveFlowStage(next);
+        if (currentView) renderView(currentView);
+      });
+    }
+
+    if (flowLayoutToggle) {
+      flowLayoutToggle.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-layout]');
+        if (!btn) return;
+        const next = btn.getAttribute('data-layout') || 'auto';
+        setFlowLayout(next);
+        if (currentView) renderView(currentView);
+      });
+    }
+
+    if (btnPopoutBoard) {
+      btnPopoutBoard.addEventListener('click', () => {
+        hidePopoverSafe(moreActionsPopover);
+        try {
+          window.open(window.location.href, '_blank', 'noopener');
+        } catch {
+          // ignore popup restrictions
+        }
+      });
+    }
+
+    if (btnToggleScoreGuide) {
+      btnToggleScoreGuide.addEventListener('click', () => {
+        hidePopoverSafe(moreActionsPopover);
+        setActivePane('inbox');
+        if (scoreGuidePanel) {
+          scoreGuidePanel.open = true;
+          openDetailsKeys.add('score-guide');
+          persistOpenDetailsKeys();
+          scoreGuidePanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
+
+    if (btnDismissReconcile) {
+      btnDismissReconcile.addEventListener('click', () => {
+        if (daemonReconcileChip) {
+          dismissedReconcileSig = daemonReconcileChip.dataset.sig || '';
+          writeUiPref('speculative_dismissed_reconcile', dismissedReconcileSig);
+          daemonReconcileChip.hidden = true;
+        }
+      });
     }
 
     const TITLE_COLLAPSE_THRESHOLD = 180;
@@ -4760,13 +6072,16 @@
       { id: 'how-it-works', tab: tabHowItWorks, panel: howItWorksPane },
     ];
 
-    function setActivePane(pane, { syncUrl = true } = {}) {
+    function setActivePane(pane, { syncUrl = true, persist = true } = {}) {
       const activeId = PANE_TABS.some((p) => p.id === pane) ? pane : 'inbox';
       for (const entry of PANE_TABS) {
         const isActive = entry.id === activeId;
         entry.tab.setAttribute('aria-selected', String(isActive));
         entry.tab.tabIndex = isActive ? 0 : -1;
         entry.panel.hidden = !isActive;
+      }
+      if (persist) {
+        writeUiPref('speculative_active_tab', activeId);
       }
       if (activeId === 'settings') {
         loadDiscoveredRepos(false);
@@ -4845,13 +6160,14 @@
         if (p === '/how-it-works' || p === '/how-it-works/' || p === '/how-it-works.html') return 'how-it-works';
         if (p === '/settings' || p === '/settings/' || p === '/settings.html') return 'settings';
         const q = new URLSearchParams(window.location.search).get('pane');
-        if (q === 'how-it-works' || q === 'settings') return q;
+        if (q === 'how-it-works' || q === 'settings' || q === 'inbox') return q;
       } catch {
         // ignore
       }
-      return 'inbox';
+      const savedTab = readUiPref('speculative_active_tab', 'inbox');
+      return ['inbox', 'settings', 'how-it-works'].includes(savedTab) ? savedTab : 'inbox';
     })();
-    setActivePane(initialPane, { syncUrl: false });
+    setActivePane(initialPane, { syncUrl: false, persist: false });
 
     document.addEventListener('toggle', (ev) => {
       const el = ev.target;
@@ -6167,53 +7483,171 @@
       );
     }
 
-    function renderProposalCard(proposal, view = currentView) {
-      const badge = statusMeta(proposal, view);
-      const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
-      const isActionBusy = (act) => hasInFlightProposalAction(proposal.id, act);
-      const pVal = proposal.gate?.effectivePAdopt ?? proposal.decision?.pAdopt ?? null;
-      const metaItems = [];
-      if (proposal.repoName) metaItems.push(proposal.repoName);
-      const originLabel = formatOriginLabel(proposal);
-      if (proposal.branchContext && !originLabel.startsWith('branch:')) {
-        metaItems.push(`branch: ${proposal.branchContext}`);
+    function formatReviewTimeShort(tax) {
+      const n = Number(tax);
+      if (!Number.isFinite(n)) return '';
+      if (n < 0.5) return '<1m review';
+      if (n < 1.5) return '~3m review';
+      if (n < 2.5) return '~10m review';
+      return '15m+ review';
+    }
+
+    function formatElapsedDuration(iso, nowMs = Date.now()) {
+      if (!iso) return '0s';
+      const startedMs = Date.parse(iso);
+      if (!Number.isFinite(startedMs)) return '0s';
+      const totalSec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+      if (totalSec < 60) return `${totalSec}s`;
+      const hrs = Math.floor(totalSec / 3600);
+      const mins = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+      if (hrs > 0) {
+        return `${hrs}h ${String(mins).padStart(2, '0')}m`;
       }
-      if (originLabel) metaItems.push(originLabel);
-      if (proposal.status === 'queued' && proposal.queue?.priority === 'auto') {
-        metaItems.push('auto-queued');
+      return `${mins}m ${String(secs).padStart(2, '0')}s`;
+    }
+
+    function getRepoColorHue(repoName) {
+      const str = String(repoName || '').trim();
+      if (!str) return 215;
+      let hash = 0;
+      for (let i = 0; i < str.length; i += 1) {
+        hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
       }
-      if (proposal.status === 'queued' && proposal.queue?.forNextDay) {
-        metaItems.push('next day');
+      const palette = [212, 152, 265, 28, 192, 332, 174, 42];
+      return palette[hash % palette.length];
+    }
+
+    function isBuildInterruptedOnRestart(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build || {};
+      return b.recoveryState === 'interrupted_on_restart' || b.holdKind === 'restart_interrupted';
+    }
+
+    function resolveBuilderChatUrl(proposal) {
+      const convId = String(proposal?.build?.conversationId || '').trim();
+      if (convId && SAFE_UI_CONVERSATION_ID_RE.test(convId)) {
+        return `conversation://${convId}`;
       }
-      if (proposal.status === 'proposed' && proposal.gate?.heldByActiveThread) {
-        metaItems.push(proposal.gate.threadContinued ? 'thread continued' : 'waiting for thread');
+      return '';
+    }
+
+    function tickElapsedTimers() {
+      if (document.visibilityState === 'hidden') return;
+      const nodes = document.querySelectorAll('[data-elapsed-since]');
+      if (nodes.length === 0) return;
+      const nowMs = Date.now();
+      for (const node of nodes) {
+        const since = node.getAttribute('data-elapsed-since');
+        if (since) {
+          node.textContent = formatElapsedDuration(since, nowMs);
+        }
       }
-      if (proposal.status === 'proposed' && proposal.gate?.droppedByTokenLimit) {
-        metaItems.push('token limit reached');
+    }
+    setInterval(tickElapsedTimers, 1000);
+
+    function buildLiveBuildStrip(proposal, view = currentView) {
+      const b = proposal.build || {};
+      const verifyingNow = isProposalVerifying(proposal.id, view);
+      const interrupted = isBuildInterruptedOnRestart(proposal);
+      const recovery = String(b.recoveryState || '');
+      const needsAttention = b.autoVerifyStatus === 'needs_attention';
+      const emptyDiff = b.autoVerifyStatus === 'empty_diff';
+      const startedIso = b.resumedAt || b.launchedAt || proposal.updatedAt || '';
+      const tokens = Math.max(0, Number(b.sessionTokensUsed ?? b.tokensUsed ?? 0));
+      const execLabel =
+        b.executor === 'fleet' || b.fleetWorker
+          ? `Fleet · ${b.fleetWorker || 'remote'}`
+          : 'Local';
+
+      if (verifyingNow) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'verifying' }, [
+          el('span', { className: 'live-dot is-accent is-running', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Running checks…' }),
+        ]);
       }
-      if (pVal !== null) metaItems.push(`Keep ${formatPct(pVal)}`);
-      if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
-      if (proposal.decision) {
-        const taxBucket = formatReviewTaxBucket(proposal.decision.reviewTax);
-        metaItems.push(`tax ${Number(proposal.decision.reviewTax).toFixed(1)}/3 (${taxBucket.label})`);
+      if (interrupted) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
+          el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Paused on restart · worktree preserved' }),
+        ]);
       }
-      if (proposal.build?.branch) metaItems.push(proposal.build.branch);
-      if (proposal.pinned) metaItems.push('pinned');
-      else if (proposal.ttlExpiresAt) {
-        const remM = Math.round((Date.parse(proposal.ttlExpiresAt) - Date.now()) / 60000);
-        metaItems.push(remM <= 0 ? 'TTL expired' : remM < 60 ? `expires in ${remM}m` : `expires in ${Math.round(remM / 60)}h`);
+      if (recovery === 'awaiting_ls') {
+        return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
+          el('span', { className: 'live-dot is-amber is-running', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Waiting for Antigravity server…' }),
+        ]);
       }
-      if (proposal.status === 'proposed' && proposal.lastValidatedAt) {
-        metaItems.push(`verified ${formatRelativeTime(proposal.lastValidatedAt)}`);
+      if (recovery === 'worktree_missing') {
+        return el('div', { className: 'build-live-strip', 'data-state': 'error' }, [
+          el('span', { className: 'live-dot is-red', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Worktree missing · discard or rebuild' }),
+        ]);
       }
-      if (proposal.status === 'proposed' && !proposal.pinned) {
-        if (proposal.freshnessState === 'rot_risk') metaItems.push('needs check');
-        else if (proposal.freshnessState === 'aging') metaItems.push('aging');
+      if (needsAttention) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
+          el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Needs review · worktree preserved' }),
+        ]);
       }
-      if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
-        metaItems.push('builder finished · no changes');
+      if (emptyDiff) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'idle' }, [
+          el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Finished with no code changes yet' }),
+        ]);
       }
 
+      const isManualWorktreeReady =
+        b.executor !== 'fleet' &&
+        b.dispatchStatus === 'worktree_ready' &&
+        String(b.builderRunState || '').toUpperCase() !== 'RUN_STATE_RUNNING';
+
+      if (isManualWorktreeReady) {
+        const readyChildren = [
+          el('span', { className: 'live-dot is-accent', 'aria-hidden': 'true' }),
+          el('span', { textContent: `Worktree ready · ${execLabel}` }),
+        ];
+        if (tokens > 0) {
+          readyChildren.push(
+            el('span', { className: 'provenance-sep', 'aria-hidden': 'true', textContent: '·' }),
+            el('span', {
+              className: 'build-tokens mono',
+              textContent: `${formatTokensCompact(tokens)} tokens`,
+            }),
+          );
+        }
+        return el('div', { className: 'build-live-strip', 'data-state': 'idle' }, readyChildren);
+      }
+
+      const stripChildren = [
+        el('span', { className: 'live-dot is-running', 'aria-hidden': 'true' }),
+        el('span', { textContent: `Running · ${execLabel}` }),
+      ];
+      if (startedIso) {
+        stripChildren.push(
+          el('span', { className: 'provenance-sep', 'aria-hidden': 'true', textContent: '·' }),
+          el('span', {
+            className: 'build-elapsed mono',
+            'data-elapsed-since': startedIso,
+            textContent: formatElapsedDuration(startedIso),
+          }),
+        );
+      }
+      if (tokens > 0) {
+        stripChildren.push(
+          el('span', { className: 'provenance-sep', 'aria-hidden': 'true', textContent: '·' }),
+          el('span', {
+            className: 'build-tokens mono',
+            textContent: `${formatTokensCompact(tokens)} tokens`,
+          }),
+        );
+      }
+      return el('div', { className: 'build-live-strip', 'data-state': 'running' }, stripChildren);
+    }
+
+    function buildProposalActions(proposal, view = currentView, { inDrawer = false } = {}) {
+      const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
+      const isActionBusy = (act) => hasInFlightProposalAction(proposal.id, act);
       const b = view?.budget || {};
       const slotsRemaining = Number(
         b.concurrentSlotsRemaining ?? Number(b.maxConcurrentBuilds ?? 2) - Number(b.runningBuilds ?? 0),
@@ -6221,7 +7655,9 @@
       const tokenLimitReached = Boolean(b.tokenLimitReached) || Number(b.tokensRemaining ?? 1) <= 0;
       const willQueue = slotsRemaining <= 0 || tokenLimitReached;
 
-      const actionButtons = [];
+      const primaryButtons = [];
+      const secondaryButtons = [];
+
       if (proposal.status === 'proposed') {
         const isBuildingStart = isActionBusy('build');
         const btnBuild = el(
@@ -6237,7 +7673,7 @@
                     ? 'Queue for tomorrow'
                     : willQueue
                       ? 'Queue build'
-                      : 'Build branch',
+                      : 'Build',
                 }),
           },
           isBuildingStart ? [createInlineSpinner(), 'Starting...'] : [],
@@ -6245,8 +7681,9 @@
         if (!isBuildingStart) {
           btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
         }
-        actionButtons.push(btnBuild);
-        if (!proposal.tournament) {
+        primaryButtons.push(btnBuild);
+
+        if (inDrawer && !proposal.tournament) {
           const isRacing = isActionBusy('tournament');
           const btnRace = el(
             'button',
@@ -6261,7 +7698,7 @@
           if (!isRacing) {
             btnRace.addEventListener('click', () => runProposalAction(proposal.id, 'tournament', btnRace));
           }
-          actionButtons.push(btnRace);
+          secondaryButtons.push(btnRace);
         }
       } else if (proposal.status === 'queued') {
         if (Number(proposal.queuePosition ?? 1) > 1) {
@@ -6274,7 +7711,7 @@
           if (!isPromoting) {
             btnPromote.addEventListener('click', () => runProposalAction(proposal.id, 'promote', btnPromote));
           }
-          actionButtons.push(btnPromote);
+          primaryButtons.push(btnPromote);
         }
         const isUnqueuing = isActionBusy('unqueue');
         const btnUnqueue = el('button', {
@@ -6285,11 +7722,14 @@
         if (!isUnqueuing) {
           btnUnqueue.addEventListener('click', () => runProposalAction(proposal.id, 'unqueue', btnUnqueue));
         }
-        actionButtons.push(btnUnqueue);
+        primaryButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
         const riskCapHeld = isRiskCapNeedsAttention(proposal);
         const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
+        const interrupted = isBuildInterruptedOnRestart(proposal);
+        const chatUrl = resolveBuilderChatUrl(proposal);
         const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+
         if (verifyingNow) {
           const btnVerify = el(
             'button',
@@ -6302,7 +7742,59 @@
             },
             [createInlineSpinner(), 'Checking...'],
           );
-          actionButtons.push(btnVerify);
+          primaryButtons.push(btnVerify);
+        } else if (interrupted) {
+          const isResuming = isActionBusy('resume');
+          const btnResume = el(
+            'button',
+            {
+              className: isResuming ? 'primary is-busy' : 'primary',
+              type: 'button',
+              'data-action': 'resume-build',
+              title: 'Resume build in the preserved worktree',
+              ...(isResuming ? { disabled: true, 'aria-busy': 'true' } : { textContent: 'Resume' }),
+            },
+            isResuming ? [createInlineSpinner(), 'Resuming...'] : [],
+          );
+          if (!isResuming) {
+            btnResume.addEventListener('click', () => runProposalAction(proposal.id, 'resume', btnResume));
+          }
+          primaryButtons.push(btnResume);
+
+          const btnVerify = el('button', {
+            type: 'button',
+            textContent: 'Run checks',
+            title: 'Check diff size, run tests, and prepare branch for merge',
+          });
+          btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
+          primaryButtons.push(btnVerify);
+
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: 'Chat',
+                title: 'Open previous builder conversation',
+              }),
+            );
+          }
+        } else if (chatUrl && !riskCapHeld && !diffCapHeld) {
+          primaryButtons.push(
+            el('a', {
+              className: 'btn-link primary',
+              href: chatUrl,
+              textContent: 'Open chat',
+              title: 'Watch the live builder conversation',
+            }),
+          );
+          const btnVerify = el('button', {
+            type: 'button',
+            textContent: 'Run checks',
+            title: 'Check diff size, run tests, and prepare branch for merge',
+          });
+          btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
+          primaryButtons.push(btnVerify);
         } else {
           const btnVerify = el('button', {
             className: 'primary',
@@ -6311,7 +7803,7 @@
             title: 'Check diff size, run tests, and prepare branch for merge',
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
-          actionButtons.push(btnVerify);
+          primaryButtons.push(btnVerify);
           if (riskCapHeld) {
             const btnVerifyAnyway = el('button', {
               type: 'button',
@@ -6323,7 +7815,7 @@
             btnVerifyAnyway.addEventListener('click', () =>
               runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreAstRisk: true }),
             );
-            actionButtons.push(btnVerifyAnyway);
+            primaryButtons.push(btnVerifyAnyway);
           } else if (diffCapHeld) {
             const btnVerifyAnyway = el('button', {
               type: 'button',
@@ -6335,7 +7827,17 @@
             btnVerifyAnyway.addEventListener('click', () =>
               runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreDiffCap: true }),
             );
-            actionButtons.push(btnVerifyAnyway);
+            primaryButtons.push(btnVerifyAnyway);
+          }
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
           }
         }
       } else if (proposal.status === 'ready_branch') {
@@ -6369,91 +7871,53 @@
         if (!isMerging && !isConflicted) {
           btnMerge.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnMerge));
         }
-        actionButtons.push(btnMerge);
+        primaryButtons.push(btnMerge);
+      }
+
+      if (!inDrawer) {
+        const btnDetails = el('button', {
+          type: 'button',
+          className: 'card-icon-btn',
+          'data-action': 'open-details',
+          textContent: 'Details',
+          title: 'Open full details, challenge notes, and technical breakdown',
+        });
+        btnDetails.addEventListener('click', () => openProposalDrawer(proposal.id));
+        secondaryButtons.push(btnDetails);
       }
 
       const isPinning = isActionBusy('pin');
       const btnPin = el('button', {
         type: 'button',
+        className: inDrawer ? '' : 'card-icon-btn',
         'aria-pressed': String(Boolean(proposal.pinned)),
         textContent: proposal.pinned ? 'Pinned' : 'Pin',
+        title: proposal.pinned ? 'Unpin proposal' : 'Pin proposal (exempt from TTL expiry)',
         ...(isPinning ? { disabled: true, 'aria-busy': 'true' } : {}),
       });
       if (!isPinning) {
         btnPin.addEventListener('click', () => runProposalAction(proposal.id, 'pin', btnPin));
       }
-      const btnDiscard = el('button', { className: 'danger', type: 'button', textContent: 'Discard' });
+      const btnDiscard = el('button', {
+        className: inDrawer ? 'danger' : 'card-icon-btn danger',
+        type: 'button',
+        textContent: 'Discard',
+        title: 'Discard proposal',
+      });
       btnDiscard.addEventListener('click', () => openDiscardDialog(proposal));
-      actionButtons.push(btnPin, btnDiscard);
-      actionButtons.push(buildRatingControls(proposal));
+      secondaryButtons.push(btnPin, btnDiscard, buildRatingControls(proposal));
 
-      const detailKey = `proposal:${proposal.id}`;
-      const details = el('details', { 'data-detail-key': detailKey }, [
-        el('summary', { textContent: 'Technical notes & scoring' }),
-        buildDecisionBreakdown(proposal),
-      ]);
-      if (openDetailsKeys.has(detailKey)) details.open = true;
+      return { primaryButtons, secondaryButtons };
+    }
 
-      const impactText = proposal.impactSummary || proposal.rationale || '';
-      const sizeId = resolveIdeaSize(proposal);
-      const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
-      const cardChildren = [
-        el('div', { className: 'card-head' }, [
-          buildExpandableTitle('h2', proposal.title, proposal.id),
-          el('div', { className: 'card-badges' }, [
-            el('span', {
-              className: sizeMeta.cls,
-              textContent: sizeMeta.id,
-              title: `Idea size ${sizeMeta.id} · ${sizeMeta.label} (${sizeMeta.scope})`,
-            }),
-            el('span', { className: badge.cls, textContent: badge.label }),
-          ]),
-        ]),
-        el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }),
-      ];
-      const provenanceRow = buildCardProvenanceRow(proposal);
-      if (provenanceRow) {
-        cardChildren.push(provenanceRow);
-      }
-      if (proposal.status === 'ready_branch') {
-        const mr = proposal.build?.mergeReadiness || null;
-        const rot = proposal.build?.mergeRot || null;
-        const targetBranch = rot?.baseBranch || mr?.baseBranch || proposal.build?.baseBranch || 'base';
-        const behind = Number(rot?.commitsBehind || 0);
-        const behindPart = behind > 0 ? `${behind} behind` : '';
-        if (rot?.status === 'conflicted') {
-          const files = Array.isArray(rot.conflictFiles) && rot.conflictFiles.length > 0
-            ? ` (${rot.conflictFiles.slice(0, 3).join(', ')}${rot.conflictFiles.length > 3 ? ` +${rot.conflictFiles.length - 3}` : ''})`
-            : '';
-          cardChildren.push(
-            el('p', {
-              className: 'queue-note error',
-              textContent: `Merge conflict with ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}${files} — rebase or discard before merging.`,
-            }),
-          );
-        } else if (rot?.status === 'already_merged') {
-          cardChildren.push(
-            el('div', {
-              className: 'meta-row mono',
-              textContent: `Already merged into ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}`,
-            }),
-          );
-        } else if (mr?.clean) {
-          const nCommits = Number(mr.commitsAhead ?? 1);
-          const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
-          const mergeSummary = [
-            `Clean to merge into ${targetBranch}`,
-            `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
-            behindPart,
-            shortSha,
-          ]
-            .filter(Boolean)
-            .join(' · ');
-          cardChildren.push(el('div', { className: 'meta-row mono', textContent: mergeSummary }));
-        }
-      }
+    function buildProposalStatusNotices(proposal, view = currentView) {
+      const nodes = [];
+      const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
+      const mergingNow = proposal.status === 'ready_branch' && hasInFlightProposalAction(proposal.id, 'adopt');
+      const cardNoticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+
       if (proposal.nonBuildable) {
-        cardChildren.push(
+        nodes.push(
           el('p', {
             className: 'queue-note error',
             textContent:
@@ -6463,28 +7927,15 @@
         );
       }
       if (proposal.status === 'queued' && proposal.queue?.lastError) {
-        cardChildren.push(
+        nodes.push(
           el('p', {
             className: 'queue-note error',
             textContent: `Last error: ${proposal.queue.lastError}`,
           }),
         );
       }
-      if (impactText) {
-        cardChildren.push(el('p', { className: 'card-impact card-rationale', textContent: impactText }));
-      }
-      if (proposal.challengeNote) {
-        cardChildren.push(
-          el('p', { className: 'card-challenge' }, [
-            el('span', { className: 'card-challenge-label', textContent: 'Challenge:' }),
-            proposal.challengeNote,
-          ]),
-        );
-      }
-      const mergingNow = proposal.status === 'ready_branch' && isActionBusy('adopt');
-      const cardNoticeId = `proposal-notice-${safeDomId(proposal.id)}`;
       if (verifyingNow) {
-        cardChildren.push(
+        nodes.push(
           el('p', {
             id: cardNoticeId,
             className: 'queue-note info',
@@ -6500,7 +7951,7 @@
           proposal.build?.mergeReadiness?.baseBranch ||
           proposal.build?.baseBranch ||
           'target branch';
-        cardChildren.push(
+        nodes.push(
           el('p', {
             className: 'queue-note info',
             role: 'status',
@@ -6511,7 +7962,7 @@
         );
       } else if (proposalInlineNotices.has(proposal.id)) {
         const inlineNotice = proposalInlineNotices.get(proposal.id);
-        cardChildren.push(
+        nodes.push(
           el('p', {
             id: cardNoticeId,
             className: inlineNotice.isError ? 'queue-note error' : 'queue-note info',
@@ -6521,7 +7972,7 @@
           }),
         );
         if (inlineNotice.command) {
-          cardChildren.push(
+          nodes.push(
             el('pre', {
               className: 'setup-cmd-box',
               'data-merge-fallback-cmd': 'true',
@@ -6529,8 +7980,12 @@
             }),
           );
         }
-      } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'needs_attention') {
-        cardChildren.push(
+      } else if (
+        proposal.status === 'building' &&
+        proposal.build?.autoVerifyStatus === 'needs_attention' &&
+        !isBuildInterruptedOnRestart(proposal)
+      ) {
+        nodes.push(
           el('p', {
             id: cardNoticeId,
             className: 'queue-note error',
@@ -6539,7 +7994,7 @@
           }),
         );
       } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
-        cardChildren.push(
+        nodes.push(
           el('p', {
             className: 'queue-note',
             textContent: 'Builder finished with no code changes yet. Wait for edits or discard.',
@@ -6550,7 +8005,7 @@
         proposal.build?.lastVerifyOutcome === 'empty_diff' &&
         proposal.build?.verifyReason
       ) {
-        cardChildren.push(
+        nodes.push(
           el('p', {
             className: 'queue-note error',
             role: 'status',
@@ -6559,11 +8014,455 @@
           }),
         );
       }
-      cardChildren.push(el('div', { className: 'actions' }, actionButtons));
+      return nodes;
+    }
+
+    function renderQueuedRow(proposal, view = currentView) {
+      const sizeId = resolveIdeaSize(proposal);
+      const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
+      const repoName = resolveProposalRepo(proposal);
+      const pos = Number(proposal.queuePosition ?? 1);
+      const isActionBusy = (act) => hasInFlightProposalAction(proposal.id, act);
+
+      const actionEls = [];
+      if (pos > 1) {
+        const isPromoting = isActionBusy('promote');
+        const btnPromote = el('button', {
+          type: 'button',
+          className: 'queued-mini-btn',
+          'aria-label': `Move ${proposal.title} to front of queue`,
+          title: 'Move to front',
+          textContent: isPromoting ? '…' : '↑',
+          ...(isPromoting ? { disabled: true, 'aria-busy': 'true' } : {}),
+        });
+        btnPromote.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (!isPromoting) runProposalAction(proposal.id, 'promote', btnPromote);
+        });
+        actionEls.push(btnPromote);
+      }
+      const isUnqueuing = isActionBusy('unqueue');
+      const btnUnqueue = el('button', {
+        type: 'button',
+        className: 'queued-mini-btn',
+        'aria-label': `Unqueue ${proposal.title}`,
+        title: 'Unqueue',
+        textContent: isUnqueuing ? '…' : '✕',
+        ...(isUnqueuing ? { disabled: true, 'aria-busy': 'true' } : {}),
+      });
+      btnUnqueue.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (!isUnqueuing) runProposalAction(proposal.id, 'unqueue', btnUnqueue);
+      });
+      actionEls.push(btnUnqueue);
+
+      const metaChildren = [];
+      if (repoName) {
+        const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
+        dot.style.setProperty('--repo-hue', String(getRepoColorHue(repoName)));
+        metaChildren.push(dot, el('span', { className: 'card-repo', textContent: repoName, title: repoName }));
+      }
+      metaChildren.push(
+        el('span', {
+          className: sizeMeta.cls,
+          textContent: sizeMeta.id,
+          title: `Idea size ${sizeMeta.id} · ${sizeMeta.label}`,
+        }),
+      );
+      if (proposal.queue?.forNextDay) {
+        metaChildren.push(el('span', { className: 'pill unscored', textContent: 'next day' }));
+      }
+
+      const row = el(
+        'article',
+        {
+          className: 'queued-row',
+          tabIndex: 0,
+          'data-proposal-id': proposal.id,
+          'data-idea-size': sizeMeta.id,
+          'data-stage': 'queued',
+        },
+        [
+          el('span', { className: 'queued-pos mono', textContent: `#${pos}` }),
+          el('span', { className: 'queued-title', textContent: proposal.title, title: proposal.title }),
+          el('div', { className: 'queued-meta' }, metaChildren),
+          el('div', { className: 'queued-actions' }, actionEls),
+        ],
+      );
+      row.addEventListener('click', (ev) => {
+        if (ev.target.closest('button, a, input, textarea, select')) return;
+        openProposalDrawer(proposal.id);
+      });
+
+      if (proposal.queue?.lastError) {
+        return el('div', { className: 'queued-row-wrap' }, [
+          row,
+          el('p', { className: 'queue-note error', textContent: `Last error: ${proposal.queue.lastError}` }),
+        ]);
+      }
+      return row;
+    }
+
+    function renderProposalCard(proposal, view = currentView) {
+      if (proposal.status === 'queued') {
+        return renderQueuedRow(proposal, view);
+      }
+
+      const pVal = proposal.gate?.effectivePAdopt ?? proposal.decision?.pAdopt ?? null;
+      const sizeId = resolveIdeaSize(proposal);
+      const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
+      const repoName = resolveProposalRepo(proposal);
+      const interrupted = isBuildInterruptedOnRestart(proposal);
+
+      const eyebrowChildren = [];
+      if (repoName) {
+        const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
+        dot.style.setProperty('--repo-hue', String(getRepoColorHue(repoName)));
+        eyebrowChildren.push(
+          dot,
+          el('span', { className: 'card-repo', textContent: repoName, title: repoName }),
+        );
+      }
+      eyebrowChildren.push(
+        el('span', {
+          className: sizeMeta.cls,
+          textContent: sizeMeta.id,
+          title: `Idea size ${sizeMeta.id} · ${sizeMeta.label} (${sizeMeta.scope})`,
+        }),
+      );
+
+      const signalParts = [];
+      if (proposal.status === 'ready_branch') {
+        if (typeof proposal.build?.diffLines === 'number') {
+          const n = proposal.build.diffLines;
+          signalParts.push(`+${n} line${n === 1 ? '' : 's'}`);
+        }
+        if (pVal !== null) signalParts.push(`${formatPct(pVal)} likely`);
+      } else {
+        if (pVal !== null) signalParts.push(`${formatPct(pVal)} likely`);
+        if (proposal.decision) {
+          const revTime = formatReviewTimeShort(proposal.decision.reviewTax);
+          if (revTime) signalParts.push(revTime);
+        }
+      }
+      if (signalParts.length > 0) {
+        eyebrowChildren.push(
+          el('span', { className: 'card-signal', textContent: signalParts.join(' · ') }),
+        );
+      }
+      if (proposal.status === 'proposed' && proposal.gate?.heldByActiveThread) {
+        eyebrowChildren.push(
+          el('span', {
+            className: 'pill unscored',
+            textContent: proposal.gate.threadContinued ? 'thread continued' : 'waiting for thread',
+          }),
+        );
+      }
+      if (proposal.status === 'proposed' && proposal.gate?.droppedByTokenLimit) {
+        eyebrowChildren.push(el('span', { className: 'pill stale', textContent: 'token limit' }));
+      }
+      if (proposal.pinned) {
+        eyebrowChildren.push(el('span', { className: 'pill unscored', textContent: 'Pinned' }));
+      }
+
+      const cardChildren = [
+        el('div', { className: 'card-eyebrow' }, eyebrowChildren),
+        buildExpandableTitle('h2', proposal.title, proposal.id),
+      ];
+
+      const impactText = proposal.impactSummary || proposal.rationale || '';
+      if (impactText) {
+        cardChildren.push(el('p', { className: 'card-impact card-rationale', textContent: impactText }));
+      }
+
+      if (proposal.status === 'building') {
+        cardChildren.push(buildLiveBuildStrip(proposal, view));
+      }
+
+      if (proposal.status === 'ready_branch') {
+        const mr = proposal.build?.mergeReadiness || null;
+        const rot = proposal.build?.mergeRot || null;
+        const targetBranch = rot?.baseBranch || mr?.baseBranch || proposal.build?.baseBranch || 'base';
+        const behind = Number(rot?.commitsBehind || 0);
+        const behindPart = behind > 0 ? `${behind} behind` : '';
+        if (rot?.status === 'conflicted') {
+          const files =
+            Array.isArray(rot.conflictFiles) && rot.conflictFiles.length > 0
+              ? ` (${rot.conflictFiles.slice(0, 2).join(', ')}${rot.conflictFiles.length > 2 ? ` +${rot.conflictFiles.length - 2}` : ''})`
+              : '';
+          cardChildren.push(
+            el('p', {
+              className: 'queue-note error',
+              textContent: `Merge conflict with ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}${files}`,
+            }),
+          );
+        } else if (rot?.status === 'already_merged') {
+          cardChildren.push(
+            el('div', {
+              className: 'card-ready-meta',
+              textContent: `Already merged into ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}`,
+            }),
+          );
+        } else if (mr?.clean) {
+          const nCommits = Number(mr.commitsAhead ?? 1);
+          const mergeSummary = [
+            `Clean to merge into ${targetBranch}`,
+            `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
+            behindPart,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          cardChildren.push(el('div', { className: 'card-ready-meta', textContent: mergeSummary }));
+        }
+      }
+
+      for (const noticeNode of buildProposalStatusNotices(proposal, view)) {
+        cardChildren.push(noticeNode);
+      }
+
+      const { primaryButtons, secondaryButtons } = buildProposalActions(proposal, view, { inDrawer: false });
+      cardChildren.push(
+        el('div', { className: 'card-footer' }, [
+          el('div', { className: 'card-primary-actions' }, primaryButtons),
+          el('div', { className: 'card-secondary-actions' }, secondaryButtons),
+        ]),
+      );
+
       const ratingFeedback = buildRatingFeedbackSection(proposal);
       if (ratingFeedback) cardChildren.push(ratingFeedback);
-      cardChildren.push(details);
-      return el('article', { className: 'card', 'data-proposal-id': proposal.id, 'data-idea-size': sizeMeta.id }, cardChildren);
+
+      const cardClasses = ['card', 'flow-card'];
+      if (proposal.status === 'ready_branch') cardClasses.push('card-ready');
+      else if (proposal.status === 'building') {
+        cardClasses.push('card-building');
+        if (interrupted) cardClasses.push('card-interrupted');
+      }
+
+      const card = el(
+        'article',
+        {
+          className: cardClasses.join(' '),
+          tabIndex: 0,
+          'data-proposal-id': proposal.id,
+          'data-idea-size': sizeMeta.id,
+          'data-stage': proposal.status || 'proposed',
+        },
+        cardChildren,
+      );
+
+      card.addEventListener('click', (ev) => {
+        if (ev.target.closest('button, a, input, textarea, select, summary, details, label, form')) {
+          return;
+        }
+        openProposalDrawer(proposal.id);
+      });
+
+      return card;
+    }
+
+    function findProposalById(proposalId, view = currentView) {
+      if (!proposalId || !view) return null;
+      const pools = [
+        view.activeProposals,
+        view.completedProposals,
+        view.staleProposals,
+        view.resolvedProposals,
+      ];
+      for (const pool of pools) {
+        if (!Array.isArray(pool)) continue;
+        const hit = pool.find((p) => p && p.id === proposalId);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    function renderProposalDrawer(proposal, view = currentView) {
+      if (!proposalDrawer || !proposal) return;
+      const prevScroll = drawerBody ? drawerBody.scrollTop : 0;
+      const badge = statusMeta(proposal, view);
+      const sizeId = resolveIdeaSize(proposal);
+      const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
+      const repoName = resolveProposalRepo(proposal);
+      const originLabel = formatOriginLabel(proposal);
+
+      if (drawerHeaderMeta) {
+        const metaNodes = [
+          el('span', { className: badge.cls, textContent: badge.label }),
+          el('span', {
+            className: sizeMeta.cls,
+            textContent: `${sizeMeta.id} · ${sizeMeta.label}`,
+            title: sizeMeta.scope,
+          }),
+        ];
+        if (repoName) {
+          const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
+          dot.style.setProperty('--repo-hue', String(getRepoColorHue(repoName)));
+          metaNodes.push(dot, el('span', { className: 'card-repo', textContent: repoName }));
+        }
+        if (originLabel) {
+          metaNodes.push(el('span', { className: 'pill unscored', textContent: originLabel }));
+        }
+        drawerHeaderMeta.replaceChildren(...metaNodes);
+      }
+
+      if (drawerTitle) {
+        drawerTitle.textContent = proposal.title || proposal.id;
+      }
+
+      if (drawerBody) {
+        const bodyNodes = [];
+
+        if (proposal.status === 'building' || proposal.build?.branch || proposal.build?.worktreePath) {
+          const telNodes = [];
+          if (proposal.status === 'building') {
+            telNodes.push(buildLiveBuildStrip(proposal, view));
+          }
+          const chatUrl = resolveBuilderChatUrl(proposal);
+          if (chatUrl) {
+            telNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('span', { textContent: 'Builder chat' }),
+                el('a', {
+                  className: 'session-chip session-link',
+                  href: chatUrl,
+                  textContent: 'Open chat',
+                }),
+              ]),
+            );
+          }
+          if (proposal.build?.branch) {
+            const branchCodeId = `drawer-branch-${safeDomId(proposal.id)}`;
+            telNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('code', {
+                  id: branchCodeId,
+                  className: 'drawer-path-code mono',
+                  textContent: proposal.build.branch,
+                  title: proposal.build.branch,
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'compact-btn',
+                  command: '--copy',
+                  commandfor: branchCodeId,
+                  textContent: 'Copy branch',
+                }),
+              ]),
+            );
+          }
+          if (proposal.build?.worktreePath) {
+            const wtCodeId = `drawer-wt-${safeDomId(proposal.id)}`;
+            telNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('code', {
+                  id: wtCodeId,
+                  className: 'drawer-path-code mono',
+                  textContent: proposal.build.worktreePath,
+                  title: proposal.build.worktreePath,
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'compact-btn',
+                  command: '--copy',
+                  commandfor: wtCodeId,
+                  textContent: 'Copy path',
+                }),
+              ]),
+            );
+          }
+          if (telNodes.length > 0) {
+            bodyNodes.push(el('div', { className: 'drawer-telemetry-box' }, telNodes));
+          }
+        }
+
+        const impactText = proposal.impactSummary || proposal.rationale || '';
+        if (impactText) {
+          bodyNodes.push(
+            el('div', { className: 'drawer-section' }, [
+              el('span', { className: 'drawer-section-label', textContent: 'Impact summary' }),
+              el('p', { className: 'card-rationale', textContent: impactText }),
+            ]),
+          );
+        }
+
+        if (proposal.challengeNote) {
+          bodyNodes.push(
+            el('p', { className: 'card-challenge' }, [
+              el('span', { className: 'card-challenge-label', textContent: 'Challenge:' }),
+              proposal.challengeNote,
+            ]),
+          );
+        }
+
+        const provRow = buildCardProvenanceRow(proposal);
+        if (provRow) {
+          bodyNodes.push(provRow);
+        }
+
+        for (const noticeNode of buildProposalStatusNotices(proposal, view)) {
+          bodyNodes.push(noticeNode);
+        }
+
+        const ratingFeedback = buildRatingFeedbackSection(proposal);
+        if (ratingFeedback) bodyNodes.push(ratingFeedback);
+
+        const techDetails = el('details', { open: true }, [
+          el('summary', { textContent: 'Technical notes & scoring' }),
+          buildDecisionBreakdown(proposal),
+        ]);
+        bodyNodes.push(techDetails);
+
+        drawerBody.replaceChildren(...bodyNodes);
+        drawerBody.scrollTop = prevScroll;
+      }
+
+      if (drawerFooter) {
+        const isActiveStatus = ['proposed', 'queued', 'building', 'ready_branch'].includes(proposal.status);
+        if (isActiveStatus) {
+          const { primaryButtons, secondaryButtons } = buildProposalActions(proposal, view, { inDrawer: true });
+          drawerFooter.replaceChildren(...primaryButtons, ...secondaryButtons);
+        } else {
+          const btnCloseFooter = el('button', { type: 'button', textContent: 'Close' });
+          btnCloseFooter.addEventListener('click', closeProposalDrawer);
+          drawerFooter.replaceChildren(btnCloseFooter);
+        }
+      }
+    }
+
+    function openProposalDrawer(proposalId) {
+      if (!proposalDrawer || !proposalId) return;
+      const proposal = findProposalById(proposalId, currentView);
+      if (!proposal) return;
+      openDrawerProposalId = proposal.id;
+      renderProposalDrawer(proposal, currentView);
+      if (!proposalDrawer.open) {
+        if (typeof proposalDrawer.showModal === 'function') {
+          proposalDrawer.showModal();
+        } else {
+          proposalDrawer.setAttribute('open', '');
+        }
+      }
+    }
+
+    function closeProposalDrawer() {
+      openDrawerProposalId = '';
+      if (proposalDrawer && proposalDrawer.open) {
+        if (typeof proposalDrawer.close === 'function') {
+          proposalDrawer.close();
+        } else {
+          proposalDrawer.removeAttribute('open');
+        }
+      }
+    }
+
+    if (btnDrawerClose) {
+      btnDrawerClose.addEventListener('click', closeProposalDrawer);
+    }
+    if (proposalDrawer) {
+      proposalDrawer.addEventListener('close', () => {
+        openDrawerProposalId = '';
+        flushPendingUiReload();
+      });
     }
 
     function renderCompletedCard(proposal) {
@@ -8060,13 +9959,56 @@
           : `Auto-budget: builds up to size ${effBuild} in isolated worktrees`
         : 'Propose only: scores ideas before touching any branch';
 
+      if (autoshipTriggerLabel) {
+        autoshipTriggerLabel.textContent =
+          effBuild === 'off'
+            ? 'Propose only'
+            : `Auto-build: ${effBuild} · Merge: ${effMerge === 'off' ? 'Off' : effMerge}`;
+      }
+      if (autoshipTriggerDot) {
+        if (effBuild === 'off') {
+          delete autoshipTriggerDot.dataset.mode;
+        } else if (effMerge !== 'off') {
+          autoshipTriggerDot.dataset.mode = 'merge';
+        } else {
+          autoshipTriggerDot.dataset.mode = 'build';
+        }
+      }
+
+      if (daemonReconcileChip && daemonReconcileText) {
+        const daemonInfo = view.daemon || {};
+        const recCount = Number(daemonInfo.recoveredCount || 0);
+        const livePaused = (view.activeProposals || []).filter((p) => isBuildInterruptedOnRestart(p)).length;
+        const liveAwaiting = (view.activeProposals || []).filter(
+          (p) => p?.status === 'building' && p?.build?.recoveryState === 'awaiting_ls',
+        ).length;
+        if (recCount > 0 || livePaused > 0 || liveAwaiting > 0) {
+          const bootKey = daemonInfo.lastBootId || daemonInfo.bootId || 'boot';
+          const sig = `${bootKey}:${recCount}:${daemonInfo.lastReconcileAt || ''}`;
+          if (sig !== dismissedReconcileSig) {
+            const parts = [];
+            if (recCount > 0) parts.push(`${recCount} already merged`);
+            if (livePaused > 0) parts.push(`${livePaused} paused (worktree preserved)`);
+            if (liveAwaiting > 0) parts.push(`${liveAwaiting} reconnecting`);
+            daemonReconcileText.textContent = `Recovered after restart: ${parts.join(' · ')}`;
+            daemonReconcileChip.dataset.sig = sig;
+            daemonReconcileChip.dataset.tone = livePaused > 0 || liveAwaiting > 0 ? 'warn' : 'ok';
+            daemonReconcileChip.hidden = false;
+          } else {
+            daemonReconcileChip.hidden = true;
+          }
+        } else {
+          daemonReconcileChip.hidden = true;
+        }
+      }
+
       const b = view.budget || {};
       const runningBuilds = Number(b.runningBuilds ?? view.counts?.building ?? 0);
       const maxConcurrent = Number(b.maxConcurrentBuilds ?? view.policy?.maxConcurrentBuilds ?? 2);
       const queuedBuilds = Number(b.queuedBuilds ?? view.counts?.queued ?? 0);
       const queuePart = queuedBuilds > 0 ? ` · ${queuedBuilds} queued` : '';
       budgetInline.textContent =
-        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} builds${queuePart} · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
+        `${runningBuilds}/${maxConcurrent} running · ${b.buildsUsed ?? 0} today${queuePart} · ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} ideas`;
 
       const inFlightAgyTok = Math.max(0, Number(b.agyInFlightTokensApprox ?? b.inFlightTokensApprox ?? 0));
       const agyTokTotal = Number(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.agyTokensUsed ?? b.tokensUsed ?? 0);
@@ -8398,7 +10340,149 @@
         }
       }
 
-      if (active.length === 0) {
+      const stageCounts = {
+        all: filteredActive.length,
+        ready: 0,
+        building: 0,
+        queued: 0,
+        proposed: 0,
+        done: Math.max(
+          Array.isArray(view.completedProposals) ? view.completedProposals.length : 0,
+          Number(view.counts?.completed ?? 0),
+        ),
+      };
+      let hasRunningBuild = false;
+      let hasInterruptedOrAttentionBuild = false;
+      for (const p of filteredActive) {
+        if (p.status === 'ready_branch') stageCounts.ready += 1;
+        else if (p.status === 'building') {
+          stageCounts.building += 1;
+          if (isBuildInterruptedOnRestart(p) || p.build?.autoVerifyStatus === 'needs_attention') {
+            hasInterruptedOrAttentionBuild = true;
+          } else {
+            hasRunningBuild = true;
+          }
+        } else if (p.status === 'queued') stageCounts.queued += 1;
+        else stageCounts.proposed += 1;
+      }
+
+      if (flowStageBar) {
+        for (const btn of flowStageBar.querySelectorAll('[data-stage]')) {
+          const st = btn.getAttribute('data-stage') || 'all';
+          btn.setAttribute('aria-pressed', String(activeFlowStage === st));
+          if (st === 'ready') {
+            btn.dataset.hasItems = String(stageCounts.ready > 0);
+          }
+        }
+        const setCountText = (id, val) => {
+          const node = document.getElementById(id);
+          if (node) node.textContent = String(val);
+        };
+        setCountText('stage-count-all', stageCounts.all);
+        setCountText('stage-count-ready', stageCounts.ready);
+        setCountText('stage-count-building', stageCounts.building);
+        setCountText('stage-count-queued', stageCounts.queued);
+        setCountText('stage-count-proposed', stageCounts.proposed);
+        setCountText('stage-count-done', stageCounts.done);
+        const stageDotBuilding = document.getElementById('stage-dot-building');
+        if (stageDotBuilding) {
+          if (hasInterruptedOrAttentionBuild) {
+            stageDotBuilding.hidden = false;
+            stageDotBuilding.className = 'stage-live-dot is-amber';
+          } else if (hasRunningBuild) {
+            stageDotBuilding.hidden = false;
+            stageDotBuilding.className = 'stage-live-dot is-running';
+          } else {
+            stageDotBuilding.hidden = true;
+          }
+        }
+      }
+
+      if (flowLayoutToggle) {
+        for (const btn of flowLayoutToggle.querySelectorAll('[data-layout]')) {
+          const val = btn.getAttribute('data-layout') || 'auto';
+          btn.setAttribute('aria-pressed', String(flowLayout === val));
+        }
+      }
+
+      const appendGroupedOrFlat = (container, items) => {
+        if (groupByRepo && canGroupByRepo) {
+          const UNSCOPED_GROUP = Symbol('unscoped');
+          const groups = new Map();
+          for (const p of items) {
+            const key = resolveProposalRepo(p) || UNSCOPED_GROUP;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(p);
+          }
+          const sortedKeys = Array.from(groups.keys()).sort((a, b) =>
+            a === UNSCOPED_GROUP ? 1 : b === UNSCOPED_GROUP ? -1 : a.localeCompare(b),
+          );
+          for (const groupKey of sortedKeys) {
+            const label = groupKey === UNSCOPED_GROUP ? 'Other' : groupKey;
+            const groupItems = groups.get(groupKey) || [];
+            container.append(
+              el('div', { className: 'repo-group', 'data-repo-group-name': label }, [
+                el('div', { className: 'repo-group-header' }, [
+                  el('span', { textContent: label }),
+                  el('span', {
+                    className: 'repo-group-count',
+                    textContent: `${groupItems.length} proposal${groupItems.length === 1 ? '' : 's'}`,
+                  }),
+                ]),
+                ...groupItems.map((p) => renderProposalCard(p, view)),
+              ]),
+            );
+          }
+        } else {
+          for (const p of items) {
+            container.append(renderProposalCard(p, view));
+          }
+        }
+      };
+
+      const completedForDone = Array.isArray(view.completedProposals)
+        ? view.completedProposals
+        : resolved.filter((r) => r && r.status === 'adopted');
+
+      if (activeFlowStage === 'done') {
+        proposalsList.className = 'list';
+        delete proposalsList.dataset.layout;
+        const doneItems = [...completedForDone];
+        const flushedRecent = resolved.filter((r) => r && r.status === 'flushed_red').slice(0, 6);
+        if (doneItems.length === 0 && flushedRecent.length === 0) {
+          proposalsList.append(
+            el('div', {
+              className: 'empty-state',
+              textContent: 'No completed or recent finished branches yet.',
+            }),
+          );
+        } else {
+          for (const item of doneItems) {
+            const cCard = renderCompletedCard(item);
+            cCard.style.cursor = 'pointer';
+            cCard.addEventListener('click', () => openProposalDrawer(item.id));
+            proposalsList.append(cCard);
+          }
+          for (const item of flushedRecent) {
+            proposalsList.append(
+              el('article', { className: 'completed-card', 'data-proposal-id': item.id }, [
+                el('div', { className: 'card-head' }, [
+                  el('h3', { className: 'card-title', textContent: item.title }),
+                  el('div', { className: 'card-badges' }, [
+                    el('span', { className: 'pill stale', textContent: 'Failed checks' }),
+                  ]),
+                ]),
+                el('div', {
+                  className: 'meta-row',
+                  textContent: [item.repoName, item.build?.verifyReason].filter(Boolean).join(' · '),
+                }),
+              ]),
+            );
+          }
+        }
+      } else if (active.length === 0) {
+        proposalsList.className = 'list';
+        delete proposalsList.dataset.layout;
         proposalsList.append(
           el('div', {
             className: 'empty-state',
@@ -8409,6 +10493,8 @@
           }),
         );
       } else if (filteredActive.length === 0) {
+        proposalsList.className = 'list';
+        delete proposalsList.dataset.layout;
         const showAllBtn = el('button', {
           type: 'button',
           className: 'compact-btn',
@@ -8418,6 +10504,7 @@
         showAllBtn.addEventListener('click', () => {
           setActiveSizeFilter('ALL');
           setActiveRepoFilter('');
+          setActiveFlowStage('all');
           if (currentView) renderView(currentView);
         });
         proposalsList.append(
@@ -8426,36 +10513,148 @@
             showAllBtn,
           ]),
         );
-      } else if (groupByRepo && canGroupByRepo) {
-        const UNSCOPED_GROUP = Symbol('unscoped');
-        const groups = new Map();
-        for (const p of filteredActive) {
-          const key = resolveProposalRepo(p) || UNSCOPED_GROUP;
-          if (!groups.has(key)) groups.set(key, []);
-          groups.get(key).push(p);
-        }
-        const sortedKeys = Array.from(groups.keys()).sort((a, b) =>
-          a === UNSCOPED_GROUP ? 1 : b === UNSCOPED_GROUP ? -1 : a.localeCompare(b),
-        );
-        for (const groupKey of sortedKeys) {
-          const label = groupKey === UNSCOPED_GROUP ? 'Other' : groupKey;
-          const items = groups.get(groupKey) || [];
+      } else if (activeFlowStage === 'all') {
+        const columns = [
+          {
+            key: 'proposed',
+            title: 'Inbox',
+            items: filteredActive.filter((p) => !['ready_branch', 'building', 'queued'].includes(p.status)),
+            emptyText: 'No ideas waiting',
+          },
+          {
+            key: 'queued',
+            title: 'Queued',
+            items: filteredActive
+              .filter((p) => p.status === 'queued')
+              .sort((a, b) => Number(a.queuePosition ?? 999) - Number(b.queuePosition ?? 999)),
+            emptyText: 'Queue is clear',
+          },
+          {
+            key: 'building',
+            title: 'Building',
+            items: filteredActive.filter((p) => p.status === 'building'),
+            emptyText: 'No active builds',
+          },
+          {
+            key: 'ready_branch',
+            title: 'Ready to Merge',
+            items: filteredActive.filter((p) => p.status === 'ready_branch'),
+            emptyText: 'No branches ready',
+          },
+        ];
+
+        proposalsList.className = 'flow-board';
+        proposalsList.dataset.layout = flowLayout;
+        for (const col of columns) {
+          const itemsWrap = el('div', { className: 'flow-col-items' });
+          if (col.items.length === 0) {
+            itemsWrap.append(el('div', { className: 'flow-col-empty', textContent: col.emptyText }));
+          } else if (col.key === 'proposed') {
+            appendGroupedOrFlat(itemsWrap, col.items);
+          } else {
+            for (const p of col.items) {
+              itemsWrap.append(renderProposalCard(p, view));
+            }
+          }
           proposalsList.append(
-            el('div', { className: 'repo-group', 'data-repo-group-name': label }, [
-              el('div', { className: 'repo-group-header' }, [
-                el('span', { textContent: label }),
-                el('span', {
-                  className: 'repo-group-count',
-                  textContent: `${items.length} proposal${items.length === 1 ? '' : 's'}`,
-                }),
-              ]),
-              ...items.map((p) => renderProposalCard(p, view)),
-            ]),
+            el(
+              'section',
+              {
+                className: 'flow-column',
+                'data-column': col.key,
+                'data-empty': String(col.items.length === 0),
+                'aria-label': `${col.title} (${col.items.length})`,
+              },
+              [
+                el('div', { className: 'flow-col-head' }, [
+                  el('div', { className: 'flow-col-title-wrap' }, [
+                    el('span', { className: 'flow-col-dot', 'aria-hidden': 'true' }),
+                    el('h2', { className: 'flow-col-title', textContent: col.title }),
+                  ]),
+                  el('span', { className: 'flow-col-count', textContent: String(col.items.length) }),
+                ]),
+                itemsWrap,
+              ],
+            ),
           );
         }
       } else {
-        for (const p of filteredActive) {
-          proposalsList.append(renderProposalCard(p, view));
+        const stageMap = {
+          ready: (p) => p.status === 'ready_branch',
+          building: (p) => p.status === 'building',
+          queued: (p) => p.status === 'queued',
+          proposed: (p) => !['ready_branch', 'building', 'queued'].includes(p.status),
+        };
+        const matcher = stageMap[activeFlowStage] || (() => true);
+        const stageItems = filteredActive.filter(matcher);
+        if (activeFlowStage === 'queued') {
+          stageItems.sort((a, b) => Number(a.queuePosition ?? 999) - Number(b.queuePosition ?? 999));
+        }
+        proposalsList.className =
+          activeFlowStage === 'queued' || (groupByRepo && canGroupByRepo && activeFlowStage === 'proposed')
+            ? 'list'
+            : 'list flow-focused-grid';
+        delete proposalsList.dataset.layout;
+        if (stageItems.length === 0) {
+          const btnAll = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Show all stages',
+            style: 'margin-left: 8px;',
+          });
+          btnAll.addEventListener('click', () => {
+            setActiveFlowStage('all');
+            if (currentView) renderView(currentView);
+          });
+          proposalsList.append(
+            el('div', { className: 'empty-state' }, [`No proposals in ${activeFlowStage} right now.`, btnAll]),
+          );
+        } else if (activeFlowStage === 'proposed') {
+          appendGroupedOrFlat(proposalsList, stageItems);
+        } else {
+          for (const p of stageItems) {
+            proposalsList.append(renderProposalCard(p, view));
+          }
+        }
+      }
+
+      if (proposalDrawer && proposalDrawer.open && openDrawerProposalId) {
+        const liveMatch = findProposalById(openDrawerProposalId, view);
+        if (liveMatch) {
+          const activeInDrawer =
+            document.activeElement &&
+            proposalDrawer.contains(document.activeElement) &&
+            document.activeElement.matches?.('input[data-rating-note-for]');
+          const drawerRatingFocus = activeInDrawer
+            ? {
+                id: document.activeElement.getAttribute('data-rating-note-for') || '',
+                start: document.activeElement.selectionStart,
+                end: document.activeElement.selectionEnd,
+                dir: document.activeElement.selectionDirection || undefined,
+              }
+            : null;
+          renderProposalDrawer(liveMatch, view);
+          if (drawerRatingFocus) {
+            const restored = proposalDrawer.querySelector(
+              `input[data-rating-note-for="${drawerRatingFocus.id}"]`,
+            );
+            if (restored && !restored.disabled) {
+              restored.focus({ preventScroll: true });
+              try {
+                if (typeof drawerRatingFocus.start === 'number' && typeof drawerRatingFocus.end === 'number') {
+                  restored.setSelectionRange(
+                    drawerRatingFocus.start,
+                    drawerRatingFocus.end,
+                    drawerRatingFocus.dir,
+                  );
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } else {
+          closeProposalDrawer();
         }
       }
 
@@ -8994,6 +11193,22 @@
           } else {
             showFeedback(`Marked complete${mergeHint}${warnHint}${drainSuffix}`);
           }
+        } else if (action === 'resume') {
+          if (res.reconciledAsAdopted) {
+            showFeedback('Branch was already merged — marked complete');
+          } else if (res.dispatched) {
+            showFeedback(
+              res.branch
+                ? `Resumed builder on ${res.branch} in preserved worktree`
+                : 'Resumed builder in preserved worktree',
+            );
+          } else {
+            showFeedback(
+              res.branch
+                ? `Worktree ready on ${res.branch} — open Details for manual handoff command`
+                : 'Worktree ready — open Details for manual handoff command',
+            );
+          }
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');
         } else if (action === 'pin') {
@@ -9022,7 +11237,12 @@
           showFeedback(busyMsg);
         } else {
           const errMsg = err.message || `Failed to ${action} proposal`;
-          const fallbackCmd = typeof err?.data?.mergeCommand === 'string' ? err.data.mergeCommand.trim() : '';
+          const fallbackCmd =
+            typeof err?.data?.mergeCommand === 'string' && err.data.mergeCommand.trim()
+              ? err.data.mergeCommand.trim()
+              : typeof err?.data?.handoffCommand === 'string' && err.data.handoffCommand.trim()
+                ? err.data.handoffCommand.trim()
+                : '';
           const nextView = err.view || currentView;
           const nextStatus =
             nextView?.activeProposals?.find((p) => p.id === proposalId)?.status ||
@@ -9156,7 +11376,10 @@
       flushPendingUiReload();
     });
 
-    btnClearProposals.addEventListener('click', openClearProposalsDialog);
+    btnClearProposals.addEventListener('click', () => {
+      hidePopoverSafe(moreActionsPopover);
+      openClearProposalsDialog();
+    });
     btnClearProposalsSettings.addEventListener('click', openClearProposalsDialog);
 
     // Progressive enhancement for <dialog closedby="any"> light-dismiss where unsupported
@@ -9304,6 +11527,7 @@
 
     if (btnOpenAutoshipGates) {
       btnOpenAutoshipGates.addEventListener('click', () => {
+        hidePopoverSafe(autoshipPopover);
         setActivePane('settings');
         if (autoshipPanel) {
           autoshipPanel.open = true;
@@ -9592,6 +11816,7 @@
 
     if (btnCheckValidity) {
       btnCheckValidity.addEventListener('click', async () => {
+        hidePopoverSafe(moreActionsPopover);
         validityCheckInFlight = true;
         btnCheckValidity.disabled = true;
         btnCheckValidity.textContent = 'Checking...';
@@ -10138,6 +12363,67 @@
     });
     window.addEventListener('pagehide', stopPolling);
     window.addEventListener('beforeunload', stopPolling);
+
+    // Keyboard triage (j/k move card focus, Enter opens Detail Drawer, 1-6 switch flow stage)
+    document.addEventListener('keydown', (ev) => {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.isComposing || ev.keyCode === 229) return;
+      if (inboxPane && inboxPane.hidden) return;
+      if (document.querySelector('dialog[open]')) return;
+      const target = ev.target;
+      if (
+        target &&
+        typeof target.closest === 'function' &&
+        target.closest('input, textarea, select, [contenteditable="true"]')
+      ) {
+        return;
+      }
+      if (ev.key >= '1' && ev.key <= '6') {
+        const stageIdx = Number(ev.key) - 1;
+        const nextStage = FLOW_STAGES[stageIdx];
+        if (nextStage) {
+          ev.preventDefault();
+          setActiveFlowStage(nextStage);
+          if (currentView) renderView(currentView);
+        }
+        return;
+      }
+      if (ev.key === 'j' || ev.key === 'k') {
+        const cards = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).filter(
+          (node) => node.offsetParent !== null,
+        );
+        if (cards.length === 0) return;
+        ev.preventDefault();
+        const curIdx = cards.findIndex(
+          (node) => node === document.activeElement || node.classList.contains('is-kb-focused'),
+        );
+        const delta = ev.key === 'j' ? 1 : -1;
+        const nextIdx =
+          curIdx < 0
+            ? delta > 0
+              ? 0
+              : cards.length - 1
+            : (curIdx + delta + cards.length) % cards.length;
+        for (const c of cards) c.classList.remove('is-kb-focused');
+        const nextCard = cards[nextIdx];
+        if (nextCard) {
+          nextCard.classList.add('is-kb-focused');
+          nextCard.focus();
+        }
+        return;
+      }
+      if (
+        ev.key === 'Enter' &&
+        target &&
+        typeof target.matches === 'function' &&
+        target.matches('[data-proposal-id]')
+      ) {
+        const pid = target.getAttribute('data-proposal-id');
+        if (pid) {
+          ev.preventDefault();
+          openProposalDrawer(pid);
+        }
+      }
+    });
 
     pollState({ background: false, force: true });
   </script>

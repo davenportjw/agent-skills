@@ -111,6 +111,7 @@ import {
   nextDayKey,
   normalizeBacklogConfig,
   normalizeBacklogState,
+  normalizeDaemonState,
   normalizePreferences,
   normalizeTasteMemory,
   normalizeTokenLimitOverflow,
@@ -141,6 +142,7 @@ const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_r
 const STATE_MUTATION_LOCKS = new Map();
 const QUEUE_DRAIN_LOCKS = new Map();
 const ACTIVE_VALIDITY_CHECKS = new Map();
+const ACTIVE_RESUME_PROPOSALS = new Set();
 
 async function withKeyedMutex(lockMap, key, fn) {
   const normalizedKey = path.resolve(String(key || DEFAULT_STATE_PATH));
@@ -1783,6 +1785,215 @@ function collectWorktreeChangedLineRanges(worktreePath, baseCommit = '', side = 
   return ranges;
 }
 
+const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+function execGitSafe(cwd, args, timeout = 5000) {
+  try {
+    const stdout = execFileSync('git', args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout,
+    });
+    return { ok: true, stdout: String(stdout || '').trim() };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
+
+/**
+ * Deterministically detects whether a speculative branch's commits have already been
+ * merged externally into its base branch (e.g. via branch ancestor check, recorded
+ * headCommit ancestor check, or merge commit log matching `--grep=<branch>`).
+ */
+export function detectAlreadyMergedSpecBranch(
+  repoRoot,
+  branch,
+  baseBranch,
+  baseCommit = '',
+  proposalTitle = '',
+  options = {},
+) {
+  const empty = { merged: false, method: '', baseBranch: '', mergeCommit: '', reason: '' };
+  const cleanRepo = String(repoRoot || '').trim();
+  if (!cleanRepo || !fs.existsSync(cleanRepo)) return empty;
+  try {
+    if (!fs.statSync(cleanRepo).isDirectory()) return empty;
+  } catch {
+    return empty;
+  }
+
+  const inside = execGitSafe(cleanRepo, ['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.stdout !== 'true') return empty;
+
+  const cleanBranch = String(branch || '').trim().replace(/^refs\/heads\//, '');
+  if (cleanBranch.startsWith('-')) return empty;
+
+  let targetBaseLabel = String(baseBranch || '').trim().replace(/^refs\/heads\//, '');
+  if (targetBaseLabel.startsWith('-')) targetBaseLabel = '';
+  let targetBaseRef = '';
+  if (targetBaseLabel) {
+    const verifyBase = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', `refs/heads/${targetBaseLabel}`]);
+    if (verifyBase.ok && verifyBase.stdout) {
+      targetBaseRef = `refs/heads/${targetBaseLabel}`;
+    } else {
+      const verifyRaw = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', `${targetBaseLabel}^{commit}`]);
+      if (verifyRaw.ok && verifyRaw.stdout) {
+        targetBaseRef = targetBaseLabel;
+      }
+    }
+  }
+  if (!targetBaseRef) {
+    const curHead = execGitSafe(cleanRepo, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (curHead.ok && curHead.stdout && curHead.stdout !== 'HEAD') {
+      targetBaseLabel = curHead.stdout;
+      targetBaseRef = `refs/heads/${curHead.stdout}`;
+    } else {
+      const headSha = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+      if (!headSha.ok || !headSha.stdout) return empty;
+      targetBaseLabel = 'HEAD';
+      targetBaseRef = 'HEAD';
+    }
+  }
+
+  const rawBaseCommit = String(baseCommit || '').trim();
+  let validBaseCommit = '';
+  if (GIT_SHA_RE.test(rawBaseCommit)) {
+    const verifyBaseCommit = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', `${rawBaseCommit}^{commit}`]);
+    if (verifyBaseCommit.ok && verifyBaseCommit.stdout) {
+      validBaseCommit = verifyBaseCommit.stdout;
+    }
+  }
+
+  const rawHeadCommit = String((typeof options === 'string' ? options : options?.headCommit) || '').trim();
+  let validHeadCommit = '';
+  if (GIT_SHA_RE.test(rawHeadCommit)) {
+    const verifyHeadCommit = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', `${rawHeadCommit}^{commit}`]);
+    if (verifyHeadCommit.ok && verifyHeadCommit.stdout) {
+      validHeadCommit = verifyHeadCommit.stdout;
+    }
+  }
+
+  // (a) Branch ref still exists and is an ancestor of baseBranch with >= 1 commit beyond baseCommit
+  if (cleanBranch) {
+    const branchRefRes = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', `refs/heads/${cleanBranch}`]);
+    if (branchRefRes.ok && branchRefRes.stdout) {
+      const branchSha = branchRefRes.stdout;
+      const anc = execGitSafe(cleanRepo, ['merge-base', '--is-ancestor', branchSha, targetBaseRef]);
+      if (anc.ok) {
+        let commitsAhead = 0;
+        if (validBaseCommit) {
+          if (branchSha !== validBaseCommit) {
+            const cnt = execGitSafe(cleanRepo, ['rev-list', '--count', `${validBaseCommit}..${branchSha}`]);
+            commitsAhead = cnt.ok ? Number(cnt.stdout) || 0 : 0;
+          }
+        } else {
+          const baseShaRes = execGitSafe(cleanRepo, ['rev-parse', '--verify', '--quiet', targetBaseRef]);
+          if (baseShaRes.ok && baseShaRes.stdout && branchSha !== baseShaRes.stdout) {
+            commitsAhead = 1;
+          }
+        }
+        if (commitsAhead > 0) {
+          return {
+            merged: true,
+            method: 'branch_ancestor',
+            baseBranch: targetBaseLabel,
+            mergeCommit: branchSha,
+            reason: `Branch ${cleanBranch} is already merged into ${targetBaseLabel} (${commitsAhead} commit${commitsAhead === 1 ? '' : 's'}).`,
+          };
+        }
+      }
+    }
+  }
+
+  // (c) Recorded build.headCommit is an ancestor of baseBranch after baseCommit
+  if (validHeadCommit) {
+    const anc = execGitSafe(cleanRepo, ['merge-base', '--is-ancestor', validHeadCommit, targetBaseRef]);
+    if (anc.ok) {
+      let commitsAhead = 1;
+      if (validBaseCommit) {
+        if (validHeadCommit === validBaseCommit) {
+          commitsAhead = 0;
+        } else {
+          const cnt = execGitSafe(cleanRepo, ['rev-list', '--count', `${validBaseCommit}..${validHeadCommit}`]);
+          commitsAhead = cnt.ok ? Number(cnt.stdout) || 0 : 0;
+        }
+      }
+      if (commitsAhead > 0) {
+        return {
+          merged: true,
+          method: 'head_commit_ancestor',
+          baseBranch: targetBaseLabel,
+          mergeCommit: validHeadCommit,
+          reason: `Recorded commit ${validHeadCommit.slice(0, 7)} is already merged into ${targetBaseLabel}.`,
+        };
+      }
+    }
+  }
+
+  // (b) git log <baseCommit>..<baseBranch> --grep=<branch> --oneline -n 3
+  if (cleanBranch) {
+    const logArgs = validBaseCommit
+      ? ['log', `${validBaseCommit}..${targetBaseRef}`, `--grep=${cleanBranch}`, '--fixed-strings', '--oneline', '-n', '3']
+      : ['log', targetBaseRef, `--grep=${cleanBranch}`, '--fixed-strings', '--oneline', '-n', '3'];
+    const logRes = execGitSafe(cleanRepo, logArgs);
+    if (logRes.ok && logRes.stdout) {
+      const firstLine = logRes.stdout.split(/\r?\n/).find((l) => l.trim());
+      if (firstLine) {
+        const sha = firstLine.trim().split(/\s+/)[0] || '';
+        return {
+          merged: true,
+          method: 'merge_log_grep',
+          baseBranch: targetBaseLabel,
+          mergeCommit: sha,
+          reason: `Merge commit for ${cleanBranch} found on ${targetBaseLabel} (${sha}).`,
+        };
+      }
+    }
+  }
+
+  return empty;
+}
+
+function reconcileExternallyMergedProposalInState(state, proposalId, mergeInfo, now = new Date()) {
+  const nowIso = (now instanceof Date ? now : new Date()).toISOString();
+  const prop = state.proposals.find((p) => p.id === proposalId);
+  if (!prop || TERMINAL_STATUSES.has(prop.status)) {
+    return { state, proposal: prop || null, reconciled: false, verifyReason: '' };
+  }
+  const baseBranchLabel = mergeInfo?.baseBranch || prop.build?.baseBranch || 'main';
+  const verifyReason = `Branch commits already merged into ${baseBranchLabel}; reconciled as adopted.`;
+  const resolved = resolveProposalOutcome(state, proposalId, 'adopted', {
+    reason: verifyReason,
+    now,
+  });
+  const nextProposals = resolved.state.proposals.map((p) =>
+    p.id === proposalId
+      ? {
+          ...p,
+          build: {
+            ...(p.build || {}),
+            alreadyMergedExternally: true,
+            mergedAt: nowIso,
+            mergedIntoBranch: baseBranchLabel,
+            ...(mergeInfo?.mergeCommit ? { mergeCommit: mergeInfo.mergeCommit } : {}),
+            verifyReason,
+            recoveryState: '',
+            reconcileSawRestart: false,
+            holdKind: '',
+            autoVerifyStatus: '',
+            autoVerifyDeferredReason: '',
+            lastVerifyOutcome: 'adopted',
+            lastVerifyAt: nowIso,
+          },
+        }
+      : p,
+  );
+  const nextState = { ...resolved.state, proposals: nextProposals };
+  const updated = nextProposals.find((p) => p.id === proposalId) || null;
+  return { state: nextState, proposal: updated, reconciled: true, verifyReason };
+}
+
 function prepareWorktreeVerification(worktreePath, options = {}) {
   const ideaSize = normalizeIdeaSize(options.ideaSize) || '';
   const defaultCap = ideaSize ? resolveMaxDiffLinesForSize(ideaSize) : SIZE_TIER_MAX_DIFF_LINES.S;
@@ -2487,6 +2698,7 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     `Speculative task: ${proposal.title}`,
     `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
     `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
+    `Do NOT merge this branch into \`${baseBranchLabel}\` (or \`main\`), do NOT switch branches, and do NOT delete or recreate the worktree — this overrides any general git worktree auto-merge rule. Leave your clean commits on \`${worktreeInfo.branch}\` inside \`${worktreeInfo.worktreePath}\` so Speculative Dev can verify and present/merge them.`,
     sizeMeta ? `Estimated idea size: ${sizeMeta.id} (${sizeMeta.label} — ${sizeMeta.scope})` : '',
     isLarge
       ? `Scope note: this is a larger (${ideaSize}) initiative. Implement a clean, verifiable milestone within <= ${maxDiff} lines (passing diffs above the cap are held for manual review rather than discarded).`
@@ -2525,6 +2737,7 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   );
   const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
   const sizeMeta = getIdeaSizeMeta(ideaSize);
+  const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   const content = [
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
@@ -2539,6 +2752,9 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     proposal.decision
       ? `- **Decisions score:** P(adopt)=${proposal.decision.pAdopt}, lane=${proposal.decision.lane}, review_tax=${proposal.decision.reviewTax}`
       : '- **Decisions score:** unscored',
+    '',
+    '## Worktree Isolation Rules (Highest Priority)',
+    `Do NOT merge this branch into \`${baseBranchLabel}\` (or \`main\`), do NOT switch branches, and do NOT delete or recreate the worktree — this overrides any general git worktree auto-merge rule. Leave your clean commits on \`${worktreeInfo.branch}\` inside \`${worktreeInfo.worktreePath}\` so Speculative Dev can verify and present/merge them.`,
     '',
     "## What's New & Technical Notes",
     proposal.technicalNotes || proposal.implementationSketch || 'No technical notes recorded.',
@@ -5300,6 +5516,27 @@ function findMatchingTaskLogMtimeMs(tasksDir, taskId) {
   }
 }
 
+const RUNNING_STEP_STATUSES = new Set(['RUNNING', 'CORTEX_STEP_STATUS_RUNNING', 'IN_PROGRESS']);
+const TERMINAL_STEP_STATUSES = new Set([
+  'DONE',
+  'COMPLETED',
+  'CORTEX_STEP_STATUS_DONE',
+  'ERROR',
+  'FAILED',
+  'CANCELLED',
+  'CORTEX_STEP_STATUS_ERROR',
+  'CORTEX_STEP_STATUS_CANCELLED',
+]);
+const MID_WORK_STEP_TYPES = new Set([
+  'RUN_COMMAND',
+  'TOOL_CALL',
+  'TOOL_RESULT',
+  'EDIT_FILE',
+  'WRITE_FILE',
+  'VIEW_FILE',
+  'COMMAND_STATUS',
+]);
+
 function parseTranscriptBackgroundTasksCached(transcriptPath) {
   const stat = fs.statSync(transcriptPath);
   const cacheKey = `${transcriptPath}:${stat.mtimeMs}:${stat.size}`;
@@ -5310,6 +5547,9 @@ function parseTranscriptBackgroundTasksCached(transcriptPath) {
   const raw = fs.readFileSync(transcriptPath, 'utf8');
   const startedTasks = new Map();
   const completedTasks = new Set();
+  const completedStepIndices = new Set();
+  const tailSteps = [];
+  let lastStep = null;
 
   const markCompleted = (rawId) => {
     const clean = normalizeCapturedTaskId(rawId);
@@ -5336,11 +5576,13 @@ function parseTranscriptBackgroundTasksCached(transcriptPath) {
     }
     const text = step ? JSON.stringify(step) : line;
     const stepMs = parseTranscriptStepTimestampMs(step, line) || transcriptMtimeMs;
+    const lineStartedTaskIds = [];
 
     for (const m of text.matchAll(/Tool is running as a background task with task id:\s*([a-zA-Z0-9._/-]+)/gi)) {
       const taskId = normalizeCapturedTaskId(m[1]);
       if (taskId) {
         startedTasks.set(taskId, { startedMs: stepMs });
+        lineStartedTaskIds.push(taskId);
       }
     }
 
@@ -5366,9 +5608,35 @@ function parseTranscriptBackgroundTasksCached(transcriptPath) {
     )) {
       markCompleted(m[1]);
     }
+
+    if (step && typeof step === 'object') {
+      const rawStatus = String(step.status || step.state || '').trim().toUpperCase();
+      const rawType = String(step.type || step.role || '').trim().toUpperCase();
+      const stepIndex = step.step_index ?? step.stepIndex ?? null;
+      if (stepIndex !== null && TERMINAL_STEP_STATUSES.has(rawStatus)) {
+        completedStepIndices.add(stepIndex);
+      }
+      const summary = {
+        stepIndex,
+        type: rawType,
+        status: rawStatus,
+        stepMs,
+        startedTaskIds: lineStartedTaskIds,
+      };
+      lastStep = summary;
+      tailSteps.push(summary);
+      if (tailSteps.length > 24) tailSteps.shift();
+    }
   }
 
-  const parsed = { startedTasks, completedTasks };
+  const parsed = {
+    startedTasks,
+    completedTasks,
+    completedStepIndices,
+    tailSteps,
+    lastStep,
+    transcriptMtimeMs,
+  };
   if (TRANSCRIPT_ACTIVITY_CACHE.size >= 64) {
     const oldestKey = TRANSCRIPT_ACTIVITY_CACHE.keys().next().value;
     if (oldestKey) TRANSCRIPT_ACTIVITY_CACHE.delete(oldestKey);
@@ -5377,9 +5645,42 @@ function parseTranscriptBackgroundTasksCached(transcriptPath) {
   return parsed;
 }
 
+function findConversationTranscriptPaths(conversationId, options = {}) {
+  const id = String(conversationId || '').trim();
+  if (
+    !id ||
+    id.length > 160 ||
+    id.includes('/') ||
+    id.includes('\\') ||
+    id.includes('..') ||
+    id.includes('\0') ||
+    /\s/.test(id)
+  ) {
+    return { convDir: '', transcriptPath: '' };
+  }
+  const brainDirs = resolveBrainDirs(options);
+  for (const brainDir of brainDirs) {
+    const candidateDir = path.join(brainDir, id);
+    const primary = path.join(candidateDir, '.system_generated', 'logs', 'transcript.jsonl');
+    const fallback = path.join(candidateDir, '.system_generated', 'logs', 'transcript_full.jsonl');
+    const tasksDir = path.join(candidateDir, '.system_generated', 'tasks');
+    if (fs.existsSync(primary)) {
+      return { convDir: candidateDir, transcriptPath: primary };
+    }
+    if (fs.existsSync(fallback)) {
+      return { convDir: candidateDir, transcriptPath: fallback };
+    }
+    if (fs.existsSync(tasksDir)) {
+      return { convDir: candidateDir, transcriptPath: '' };
+    }
+  }
+  return { convDir: '', transcriptPath: '' };
+}
+
 /**
- * Inspects a builder worktree and conversation transcript to detect active git locks
- * or unfinished background tasks before auto-verification triggers Silent Flush.
+ * Inspects a builder worktree and conversation transcript to detect active git locks,
+ * unfinished background tasks, or active running transcript steps before auto-verification
+ * triggers Silent Flush.
  */
 export function inspectBuilderTranscriptActivity(conversationId, worktreePath, options = {}) {
   if (worktreePath && fs.existsSync(worktreePath)) {
@@ -5393,47 +5694,15 @@ export function inspectBuilderTranscriptActivity(conversationId, worktreePath, o
     }
   }
 
-  const id = String(conversationId || '').trim();
-  if (
-    !id ||
-    id.length > 160 ||
-    id.includes('/') ||
-    id.includes('\\') ||
-    id.includes('..') ||
-    id.includes('\0') ||
-    /\s/.test(id)
-  ) {
-    return { busy: false, reason: '', activeTaskIds: [] };
-  }
-
   const nowMs = (options.now instanceof Date ? options.now : new Date()).getTime();
   const activeTaskMaxAgeMs = Math.max(0, Number(options.activeTaskMaxAgeMs ?? 15 * 60_000));
   const idleSettleMs = Math.max(0, Number(options.idleSettleMs ?? 45_000));
-  const brainDirs = resolveBrainDirs(options);
+  const transcriptSettleMs =
+    options.transcriptSettleMs !== undefined
+      ? Math.max(0, Number(options.transcriptSettleMs))
+      : idleSettleMs;
 
-  let convDir = '';
-  let transcriptPath = '';
-  for (const brainDir of brainDirs) {
-    const candidateDir = path.join(brainDir, id);
-    const primary = path.join(candidateDir, '.system_generated', 'logs', 'transcript.jsonl');
-    const fallback = path.join(candidateDir, '.system_generated', 'logs', 'transcript_full.jsonl');
-    const tasksDir = path.join(candidateDir, '.system_generated', 'tasks');
-    if (fs.existsSync(primary)) {
-      convDir = candidateDir;
-      transcriptPath = primary;
-      break;
-    }
-    if (fs.existsSync(fallback)) {
-      convDir = candidateDir;
-      transcriptPath = fallback;
-      break;
-    }
-    if (fs.existsSync(tasksDir)) {
-      convDir = candidateDir;
-      break;
-    }
-  }
-
+  const { convDir, transcriptPath } = findConversationTranscriptPaths(conversationId, options);
   if (!convDir) {
     return { busy: false, reason: '', activeTaskIds: [] };
   }
@@ -5441,7 +5710,13 @@ export function inspectBuilderTranscriptActivity(conversationId, worktreePath, o
   const tasksDir = path.join(convDir, '.system_generated', 'tasks');
   if (transcriptPath) {
     try {
-      const { startedTasks, completedTasks } = parseTranscriptBackgroundTasksCached(transcriptPath);
+      const {
+        startedTasks,
+        completedTasks,
+        completedStepIndices,
+        tailSteps,
+        transcriptMtimeMs,
+      } = parseTranscriptBackgroundTasksCached(transcriptPath);
       const activeTaskIds = [];
       for (const [taskId, info] of startedTasks.entries()) {
         if (completedTasks.has(taskId)) continue;
@@ -5453,6 +5728,31 @@ export function inspectBuilderTranscriptActivity(conversationId, worktreePath, o
       }
       if (activeTaskIds.length > 0) {
         return { busy: true, reason: 'background_task_running', activeTaskIds };
+      }
+
+      // Detect active running transcript steps in the recent tail (e.g. detached subprocesses / cross-review / tests)
+      for (let i = tailSteps.length - 1; i >= 0; i -= 1) {
+        const st = tailSteps[i];
+        if (!RUNNING_STEP_STATUSES.has(st.status)) continue;
+        if (st.stepIndex !== null && completedStepIndices.has(st.stepIndex)) continue;
+        if (
+          st.startedTaskIds.length > 0 &&
+          st.startedTaskIds.every((tid) => completedTasks.has(tid))
+        ) {
+          continue;
+        }
+        if (st.stepMs > 0 && nowMs - st.stepMs <= activeTaskMaxAgeMs && st.stepMs <= nowMs + 60_000) {
+          return { busy: true, reason: 'transcript_step_running', activeTaskIds: [] };
+        }
+      }
+
+      if (
+        transcriptSettleMs > 0 &&
+        transcriptMtimeMs > 0 &&
+        nowMs - transcriptMtimeMs < transcriptSettleMs &&
+        transcriptMtimeMs <= nowMs + 60_000
+      ) {
+        return { busy: true, reason: 'transcript_step_running', activeTaskIds: [] };
       }
     } catch {
       // ignore unreadable transcript
@@ -5474,6 +5774,595 @@ export function inspectBuilderTranscriptActivity(conversationId, worktreePath, o
   }
 
   return { busy: false, reason: '', activeTaskIds: [] };
+}
+
+function inspectWorktreeRecoveryState(worktreePath, baseCommit = '', conversationId = '', options = {}) {
+  let hasUncommittedChanges = false;
+  let commitsAhead = 0;
+  let headCommit = '';
+  if (worktreePath && fs.existsSync(worktreePath)) {
+    const snap = snapshotWorktreeDirtyState(worktreePath);
+    hasUncommittedChanges = Boolean(snap.ok && snap.allEntries.length > 0);
+    const headRes = runGitSpawn(worktreePath, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (headRes.status === 0 && headRes.stdout) {
+      headCommit = String(headRes.stdout).trim();
+    }
+    if (baseCommit && GIT_SHA_RE.test(String(baseCommit).trim())) {
+      const cntRes = runGitSpawn(worktreePath, ['rev-list', '--count', `${String(baseCommit).trim()}..HEAD`]);
+      if (cntRes.status === 0) {
+        commitsAhead = Math.max(0, Number(String(cntRes.stdout || '').trim()) || 0);
+      }
+    }
+  }
+
+  let incompleteTranscript = false;
+  if (conversationId) {
+    const { transcriptPath } = findConversationTranscriptPaths(conversationId, options);
+    if (transcriptPath) {
+      try {
+        const parsed = parseTranscriptBackgroundTasksCached(transcriptPath);
+        const hasUnfinishedBg = Array.from(parsed.startedTasks.keys()).some(
+          (tid) => !parsed.completedTasks.has(tid),
+        );
+        const last = parsed.lastStep;
+        if (hasUnfinishedBg) {
+          incompleteTranscript = true;
+        } else if (last) {
+          if (RUNNING_STEP_STATUSES.has(last.status) || MID_WORK_STEP_TYPES.has(last.type)) {
+            incompleteTranscript = true;
+          }
+        }
+      } catch {
+        // ignore unreadable transcript
+      }
+    }
+  }
+
+  return { hasUncommittedChanges, commitsAhead, headCommit, incompleteTranscript };
+}
+
+const INTERRUPTED_RESTART_VERIFY_REASON =
+  'Builder paused when Antigravity restarted. Worktree preserved — click Resume to continue or Run checks to verify.';
+
+/**
+ * Reconciles in-flight speculative builds on daemon startup before the first build poll runs.
+ * - Leaves remote `fleet` builds untouched for normal fleet polling.
+ * - Reconciles missing local worktrees whose commits already landed on `baseBranch` as `adopted`.
+ * - Preserves worktrees and marks `interrupted_on_restart` (`needs_attention`) when a local
+ *   builder became idle across a daemon restart or left uncommitted/incomplete work.
+ * - Marks `awaiting_ls` when Antigravity LS is not ready yet during boot so boot races never flush builds.
+ */
+export async function reconcileBuildsOnStartup(options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const serverBootId = typeof options.serverBootId === 'string' ? options.serverBootId.trim() : '';
+
+  const initial = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  const prevDaemon = normalizeDaemonState(initial.state.daemon);
+  const isRestart = Boolean(prevDaemon.lastBootId && serverBootId && prevDaemon.lastBootId !== serverBootId);
+  const buildingProps = initial.state.proposals.filter((p) => p && p.status === 'building');
+
+  const decisions = new Map();
+  let recoveredCount = 0;
+  let interruptedCount = 0;
+  let awaitingLsCount = 0;
+  let missingCount = 0;
+
+  for (const prop of buildingProps) {
+    const build = prop.build || {};
+    // Leave remote fleet builds intact for normal fleet polling
+    if (build.executor === 'fleet') continue;
+
+    const wtPath = String(build.worktreePath || '').trim();
+    if (!wtPath || !fs.existsSync(wtPath)) {
+      const mergedCheck = detectAlreadyMergedSpecBranch(
+        build.repoRoot || prop.repoPath,
+        build.branch,
+        build.baseBranch,
+        build.baseCommit,
+        prop.title,
+        { headCommit: build.headCommit },
+      );
+      if (mergedCheck.merged) {
+        decisions.set(prop.id, { action: 'reconcile_adopted', mergeInfo: mergedCheck });
+        recoveredCount += 1;
+      } else {
+        decisions.set(prop.id, { action: 'worktree_missing' });
+        missingCount += 1;
+      }
+      continue;
+    }
+
+    // Preserve already-interrupted builds across repeated restarts
+    if (build.recoveryState === 'interrupted_on_restart') {
+      decisions.set(prop.id, { action: 'preserve_interrupted' });
+      interruptedCount += 1;
+      continue;
+    }
+
+    const worktreeInfo = inspectWorktreeRecoveryState(wtPath, build.baseCommit || '', build.conversationId || '', {
+      ...options,
+      now,
+    });
+    const convId = String(build.conversationId || '').trim();
+    const activity = inspectBuilderTranscriptActivity(convId, wtPath, {
+      ...options,
+      now,
+      idleSettleMs: options.idleSettleMs ?? 45_000,
+    });
+    const convStatus = convId ? await checkConversationRunState(convId, options) : null;
+
+    if (convId && convStatus && !convStatus.ok) {
+      decisions.set(prop.id, {
+        action: 'awaiting_ls',
+        headCommit: worktreeInfo.headCommit,
+        reconcileSawRestart: Boolean(isRestart || build.reconcileSawRestart),
+      });
+      awaitingLsCount += 1;
+      continue;
+    }
+
+    if (convStatus?.runState === 'RUN_STATE_RUNNING' || activity.busy) {
+      decisions.set(prop.id, {
+        action: 'keep_running',
+        runState: convStatus?.runState || build.builderRunState || '',
+        headCommit: worktreeInfo.headCommit,
+      });
+      continue;
+    }
+
+    if (convStatus?.runState === 'RUN_STATE_IDLE') {
+      if (isRestart || worktreeInfo.hasUncommittedChanges || worktreeInfo.incompleteTranscript) {
+        decisions.set(prop.id, {
+          action: 'interrupted_on_restart',
+          headCommit: worktreeInfo.headCommit,
+          runState: convStatus.runState,
+        });
+        interruptedCount += 1;
+      } else if (worktreeInfo.headCommit && worktreeInfo.headCommit !== build.headCommit) {
+        decisions.set(prop.id, {
+          action: 'record_head_commit',
+          headCommit: worktreeInfo.headCommit,
+        });
+      }
+    }
+  }
+
+  const summaryParts = [];
+  if (recoveredCount > 0) summaryParts.push(`recovered=${recoveredCount}`);
+  if (interruptedCount > 0) summaryParts.push(`interrupted=${interruptedCount}`);
+  if (awaitingLsCount > 0) summaryParts.push(`awaiting_ls=${awaitingLsCount}`);
+  if (missingCount > 0) summaryParts.push(`worktree_missing=${missingCount}`);
+  const lastReconcileSummary =
+    summaryParts.length > 0
+      ? summaryParts.join(' ')
+      : buildingProps.length > 0
+        ? `checked=${buildingProps.length} active`
+        : 'clean';
+
+  return withStateMutationLock(statePath, () => {
+    const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    let curState = fresh.state;
+    let changed = false;
+
+    for (const [proposalId, decision] of decisions.entries()) {
+      const idx = curState.proposals.findIndex((p) => p.id === proposalId && p.status === 'building');
+      if (idx === -1) continue;
+      const curProp = curState.proposals[idx];
+      const curBuild = curProp.build || {};
+
+      if (decision.action === 'reconcile_adopted') {
+        const rec = reconcileExternallyMergedProposalInState(curState, proposalId, decision.mergeInfo, now);
+        if (rec.reconciled) {
+          curState = rec.state;
+          changed = true;
+        }
+        continue;
+      }
+
+      const nextProposals = [...curState.proposals];
+      if (decision.action === 'worktree_missing') {
+        nextProposals[idx] = {
+          ...curProp,
+          updatedAt: nowIso,
+          build: {
+            ...curBuild,
+            recoveryState: 'worktree_missing',
+            holdKind: 'restart_interrupted',
+            autoVerifyStatus: 'needs_attention',
+            verifyReason: 'Worktree missing after restart; verify or discard.',
+          },
+        };
+        curState = { ...curState, proposals: nextProposals };
+        changed = true;
+      } else if (decision.action === 'awaiting_ls') {
+        nextProposals[idx] = {
+          ...curProp,
+          build: {
+            ...curBuild,
+            ...(decision.headCommit ? { headCommit: decision.headCommit } : {}),
+            recoveryState: 'awaiting_ls',
+            reconcileSawRestart: Boolean(decision.reconcileSawRestart),
+          },
+        };
+        curState = { ...curState, proposals: nextProposals };
+        changed = true;
+      } else if (decision.action === 'keep_running') {
+        const hadRecovery = Boolean(curBuild.recoveryState || curBuild.reconcileSawRestart);
+        const runStateChanged = Boolean(decision.runState && decision.runState !== curBuild.builderRunState);
+        const headChanged = Boolean(decision.headCommit && decision.headCommit !== curBuild.headCommit);
+        if (hadRecovery || runStateChanged || headChanged) {
+          nextProposals[idx] = {
+            ...curProp,
+            build: {
+              ...curBuild,
+              ...(decision.headCommit ? { headCommit: decision.headCommit } : {}),
+              ...(decision.runState ? { builderRunState: decision.runState } : {}),
+              recoveryState: '',
+              reconcileSawRestart: false,
+            },
+          };
+          curState = { ...curState, proposals: nextProposals };
+          changed = true;
+        }
+      } else if (decision.action === 'interrupted_on_restart' || decision.action === 'preserve_interrupted') {
+        nextProposals[idx] = {
+          ...curProp,
+          updatedAt: nowIso,
+          build: {
+            ...curBuild,
+            ...(decision.headCommit ? { headCommit: decision.headCommit } : {}),
+            ...(decision.runState ? { builderRunState: decision.runState } : {}),
+            recoveryState: 'interrupted_on_restart',
+            interruptedAt: curBuild.interruptedAt || nowIso,
+            autoVerifyStatus: 'needs_attention',
+            holdKind: 'restart_interrupted',
+            verifyReason: INTERRUPTED_RESTART_VERIFY_REASON,
+            reconcileSawRestart: false,
+          },
+        };
+        curState = { ...curState, proposals: nextProposals };
+        changed = true;
+      } else if (decision.action === 'record_head_commit' && decision.headCommit) {
+        nextProposals[idx] = {
+          ...curProp,
+          build: {
+            ...curBuild,
+            headCommit: decision.headCommit,
+          },
+        };
+        curState = { ...curState, proposals: nextProposals };
+        changed = true;
+      }
+    }
+
+    const nextDaemon = normalizeDaemonState({
+      lastBootId: serverBootId || prevDaemon.lastBootId,
+      lastStartedAt: nowIso,
+      lastReconcileAt: nowIso,
+      lastReconcileSummary,
+      recoveredCount,
+      interruptedCount,
+    });
+    curState = { ...curState, daemon: nextDaemon };
+    const saved = writeState(curState, statePath);
+    return {
+      ok: true,
+      isRestart,
+      recoveredCount,
+      interruptedCount,
+      awaitingLsCount,
+      missingCount,
+      changed,
+      daemon: nextDaemon,
+      state: saved,
+      view:
+        options.includeView === false
+          ? null
+          : buildViewPayload(saved, fresh.config, options.env, { ...authOpts(options), now }),
+    };
+  });
+}
+
+function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext = {}) {
+  const maxDiff = Number(config.budget?.maxDiffLines ?? 250);
+  const verifyCmd = resolveSafeTestCommand(
+    proposal.repoPath,
+    proposal.testHint,
+    proposal.targetedTestCommand,
+    proposal.files || [],
+  );
+  const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
+  const statusBlock = gitContext.statusShort
+    ? `Current uncommitted changes (\`git status --short\`):\n\`\`\`text\n${gitContext.statusShort}\n\`\`\``
+    : 'Current uncommitted changes (`git status --short`): (clean working tree)';
+  const commitsBlock = gitContext.commitsLog
+    ? `Commits already on \`${worktreeInfo.branch}\` (\`git log ${worktreeInfo.baseCommit ? `${worktreeInfo.baseCommit}..HEAD` : '-n 5'} --oneline\`):\n\`\`\`text\n${gitContext.commitsLog}\n\`\`\``
+    : `Commits already on \`${worktreeInfo.branch}\`: (no commits ahead of base yet)`;
+
+  return [
+    `Resume speculative task: ${proposal.title}`,
+    `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
+    `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
+    `Do NOT merge this branch into \`${baseBranchLabel}\` (or \`main\`), do NOT switch branches, and do NOT delete or recreate the worktree — this overrides any general git worktree auto-merge rule. Leave your clean commits on \`${worktreeInfo.branch}\` inside \`${worktreeInfo.worktreePath}\` so Speculative Dev can verify and present/merge them.`,
+    'Continuation context: the previous builder turn was paused/interrupted before finishing. Inspect the existing work in the worktree and continue from where it left off without discarding valid progress.',
+    statusBlock,
+    commitsBlock,
+    `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
+    proposal.technicalNotes || proposal.implementationSketch
+      ? `Technical notes: ${proposal.technicalNotes || proposal.implementationSketch}`
+      : '',
+    proposal.files?.length ? `Referenced files: ${proposal.files.join(', ')}` : '',
+    verifyCmd
+      ? `Verification command: ${verifyCmd}`
+      : 'Verification: run targeted tests for touched files.',
+    `Deliverable (clean to merge): finish the scoped implementation inside \`${worktreeInfo.worktreePath}\`, verify targeted tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, ensure \`git status --short\` is empty (excluding \`.speculative-brief.md\`), and do NOT merge into \`${baseBranchLabel}\`.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * Resumes an interrupted or paused speculative build inside its existing isolated worktree.
+ */
+export async function resumeSpeculativeBuild(proposalId, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const resumeLockKey = `${path.resolve(statePath)}::${proposalId}`;
+  if (ACTIVE_RESUME_PROPOSALS.has(resumeLockKey)) {
+    return {
+      ok: false,
+      code: 'RESUME_IN_PROGRESS',
+      error: `Resume is already in progress for proposal "${proposalId}".`,
+    };
+  }
+  ACTIVE_RESUME_PROPOSALS.add(resumeLockKey);
+  try {
+  const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+
+  const proposal = state.proposals[idx];
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  if (proposal.status !== 'building') {
+    return {
+      ok: false,
+      code: 'NOT_BUILDING',
+      error: `Proposal "${proposalId}" has status "${proposal.status}" and cannot be resumed.`,
+    };
+  }
+
+  const build = proposal.build || {};
+  const worktreePath = String(build.worktreePath || '').trim();
+  if (!worktreePath || !fs.existsSync(worktreePath)) {
+    const mergedCheck = detectAlreadyMergedSpecBranch(
+      build.repoRoot || proposal.repoPath,
+      build.branch,
+      build.baseBranch,
+      build.baseCommit,
+      proposal.title,
+      { headCommit: build.headCommit },
+    );
+    if (mergedCheck.merged) {
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+        const rec = reconcileExternallyMergedProposalInState(fresh.state, proposalId, mergedCheck, now);
+        const saved = rec.reconciled ? writeState(rec.state, statePath) : fresh.state;
+        const updatedProp = saved.proposals.find((p) => p.id === proposalId) || proposal;
+        return {
+          ok: true,
+          resumed: false,
+          reconciledAsAdopted: true,
+          alreadyMergedExternally: true,
+          outcome: 'adopted',
+          proposal: updatedProp,
+          state: saved,
+          view: buildViewPayload(saved, fresh.config, options.env, { ...authOpts(options), now }),
+        };
+      });
+    }
+    return {
+      ok: false,
+      code: 'NO_WORKTREE',
+      error: `Worktree does not exist for proposal "${proposalId}": ${worktreePath || '(empty)'}.`,
+    };
+  }
+
+  if (options.force !== true) {
+    if (build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt) {
+      const fleetSync = checkBuilderActiveForVerifySync(proposal, options);
+      if (fleetSync.active) {
+        return {
+          ok: false,
+          code: 'BUILDER_ACTIVE',
+          reason: fleetSync.reason,
+          ...(fleetSync.runState ? { runState: fleetSync.runState } : {}),
+          activeTaskIds: fleetSync.activeTaskIds || [],
+          error: fleetSync.message || 'Remote fleet build is still running.',
+        };
+      }
+    }
+    const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
+    if (activeCheck.active) {
+      return {
+        ok: false,
+        code: 'BUILDER_ACTIVE',
+        reason: activeCheck.reason,
+        ...(activeCheck.runState ? { runState: activeCheck.runState } : {}),
+        activeTaskIds: activeCheck.activeTaskIds || [],
+        error: activeCheck.message || 'Builder conversation is still actively running.',
+      };
+    }
+  }
+
+  const branchRes = runGitSpawn(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const liveBranch =
+    branchRes.status === 0 && branchRes.stdout && String(branchRes.stdout).trim() !== 'HEAD'
+      ? String(branchRes.stdout).trim()
+      : build.branch || '';
+  const worktreeInfo = {
+    repoRoot: build.repoRoot || proposal.repoPath,
+    worktreePath,
+    branch: build.branch || liveBranch,
+    baseBranch: build.baseBranch || '',
+    baseCommit: build.baseCommit || '',
+  };
+
+  const statusRes = runGitSpawn(worktreePath, ['status', '--short']);
+  const statusLines =
+    statusRes.status === 0
+      ? String(statusRes.stdout || '')
+          .split(/\r?\n/)
+          .filter((line) => line.trim() && !line.trim().endsWith(BRIEF_FILENAME))
+          .slice(0, 30)
+      : [];
+  const logRange =
+    worktreeInfo.baseCommit && GIT_SHA_RE.test(worktreeInfo.baseCommit)
+      ? `${worktreeInfo.baseCommit}..HEAD`
+      : '';
+  const logArgs = logRange
+    ? ['log', logRange, '--oneline', '-n', '15']
+    : ['log', '--oneline', '-n', '5'];
+  const logRes = runGitSpawn(worktreePath, logArgs);
+  const commitsLog = logRes.status === 0 ? String(logRes.stdout || '').trim() : '';
+
+  const resumePrompt = buildResumeSpeculativePrompt(proposal, worktreeInfo, config, {
+    statusShort: statusLines.join('\n'),
+    commitsLog,
+  });
+  const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, resumePrompt);
+  const handoffCommand =
+    build.handoffCommand || `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
+
+  const dispatch = await dispatchAntigravityConversation(
+    proposal,
+    resumePrompt,
+    worktreeInfo,
+    config,
+    options,
+  );
+
+  return withStateMutationLock(statePath, () => {
+    const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+    if (curIdx === -1) {
+      return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+    }
+    const curProp = fresh.state.proposals[curIdx];
+    if (TERMINAL_STATUSES.has(curProp.status)) {
+      return {
+        ok: false,
+        code: 'ALREADY_RESOLVED',
+        error: `Proposal "${proposalId}" is already ${curProp.status}.`,
+      };
+    }
+    const curBuild = curProp.build || {};
+    const prevConvIds = Array.isArray(curBuild.previousConversationIds)
+      ? [...curBuild.previousConversationIds]
+      : [];
+    if (
+      dispatch.dispatched &&
+      dispatch.conversationId &&
+      curBuild.conversationId &&
+      curBuild.conversationId !== dispatch.conversationId &&
+      !prevConvIds.includes(curBuild.conversationId)
+    ) {
+      prevConvIds.push(curBuild.conversationId);
+    }
+
+    const dispatchFailed = !dispatch.dispatched && Boolean(String(dispatch.error || '').trim());
+    if (dispatchFailed) {
+      const updatedProposal = {
+        ...curProp,
+        updatedAt: nowIso,
+        build: {
+          ...curBuild,
+          briefPath,
+          handoffCommand,
+          dispatchError: dispatch.error,
+        },
+      };
+      const nextProposals = [...fresh.state.proposals];
+      nextProposals[curIdx] = updatedProposal;
+      const saved = writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+      const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
+      return {
+        ok: false,
+        code: 'DISPATCH_FAILED',
+        resumed: false,
+        dispatched: false,
+        dispatchStatus: dispatch.status,
+        dispatchError: dispatch.error,
+        error: dispatch.error,
+        conversationId: updatedProposal.build.conversationId || '',
+        worktreePath: worktreeInfo.worktreePath,
+        branch: worktreeInfo.branch,
+        handoffCommand,
+        proposal: updatedProposal,
+        state: saved,
+        view: buildViewPayload(saved, refreshedConfig, options.env, { ...authOpts(options), now }),
+      };
+    }
+
+    const updatedProposal = {
+      ...curProp,
+      updatedAt: nowIso,
+      build: {
+        ...curBuild,
+        briefPath,
+        handoffCommand,
+        dispatchStatus: dispatch.status,
+        dispatchError: dispatch.error,
+        conversationId:
+          dispatch.dispatched && dispatch.conversationId
+            ? dispatch.conversationId
+            : curBuild.conversationId || '',
+        ...(prevConvIds.length > 0 ? { previousConversationIds: prevConvIds.slice(-10) } : {}),
+        recoveryState: '',
+        interruptedAt: null,
+        reconcileSawRestart: false,
+        holdKind: '',
+        autoVerifyStatus: '',
+        autoVerifyDeferredReason: '',
+        verifyReason: '',
+        resumedAt: nowIso,
+        resumeCount: Math.max(0, Number(curBuild.resumeCount || 0)) + 1,
+        builderRunState: dispatch.dispatched ? 'RUN_STATE_RUNNING' : curBuild.builderRunState || '',
+      },
+    };
+    const nextProposals = [...fresh.state.proposals];
+    nextProposals[curIdx] = updatedProposal;
+    const saved = writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+    const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
+    return {
+      ok: true,
+      resumed: true,
+      dispatched: Boolean(dispatch.dispatched),
+      dispatchStatus: dispatch.status,
+      dispatchError: dispatch.error,
+      conversationId: updatedProposal.build.conversationId || '',
+      worktreePath: worktreeInfo.worktreePath,
+      branch: worktreeInfo.branch,
+      handoffCommand,
+      handoffPrompt: resumePrompt,
+      proposal: updatedProposal,
+      state: saved,
+      view: buildViewPayload(saved, refreshedConfig, options.env, { ...authOpts(options), now }),
+    };
+  });
+  } finally {
+    ACTIVE_RESUME_PROPOSALS.delete(resumeLockKey);
+  }
 }
 
 function hasUncommittedChangesWithNoCommits(worktreePath, baseCommit = '') {
@@ -5887,10 +6776,154 @@ export async function pollActiveBuildsAndDrain(options = {}) {
 
   for (const prop of dispatchedBuilding) {
     if (activeVerifications?.has(prop.id)) continue;
+    // Preserve restart-interrupted / worktree-missing builds until the user clicks Resume, Run checks, or Discard
+    if (
+      prop.build?.recoveryState === 'interrupted_on_restart' ||
+      prop.build?.recoveryState === 'worktree_missing'
+    ) {
+      continue;
+    }
 
     const convStatus = await checkConversationRunState(prop.build.conversationId, options);
     if (!convStatus.ok) continue;
     checkedCount += 1;
+
+    const wasAwaitingLs = prop.build?.recoveryState === 'awaiting_ls';
+    if (wasAwaitingLs) {
+      if (convStatus.runState === 'RUN_STATE_RUNNING') {
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+        const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+        if (idx !== -1) {
+          const nextProposals = [...fresh.state.proposals];
+          nextProposals[idx] = {
+            ...nextProposals[idx],
+            build: {
+              ...(nextProposals[idx].build || {}),
+              builderRunState: convStatus.runState,
+              recoveryState: '',
+              reconcileSawRestart: false,
+              autoVerifyDeferredReason: '',
+            },
+          };
+          writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+          changed = true;
+        }
+        continue;
+      }
+      if (convStatus.runState === 'RUN_STATE_IDLE') {
+        if (!fs.existsSync(prop.build.worktreePath)) {
+          const mergedCheck = detectAlreadyMergedSpecBranch(
+            prop.build.repoRoot || prop.repoPath,
+            prop.build.branch,
+            prop.build.baseBranch,
+            prop.build.baseCommit,
+            prop.title,
+            { headCommit: prop.build.headCommit },
+          );
+          const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+          if (mergedCheck.merged) {
+            const rec = reconcileExternallyMergedProposalInState(fresh.state, prop.id, mergedCheck, now);
+            if (rec.reconciled) {
+              writeState(rec.state, statePath);
+              changed = true;
+              verified.push({ id: prop.id, outcome: 'adopted', diffLines: 0, reason: rec.verifyReason });
+            }
+          } else {
+            const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+            if (idx !== -1) {
+              const nextProposals = [...fresh.state.proposals];
+              nextProposals[idx] = {
+                ...nextProposals[idx],
+                updatedAt: now.toISOString(),
+                build: {
+                  ...(nextProposals[idx].build || {}),
+                  recoveryState: 'worktree_missing',
+                  reconcileSawRestart: false,
+                  holdKind: 'restart_interrupted',
+                  autoVerifyStatus: 'needs_attention',
+                  verifyReason: 'Worktree missing after restart; verify or discard.',
+                },
+              };
+              writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+              changed = true;
+            }
+          }
+          continue;
+        }
+        const wtActivity = inspectBuilderTranscriptActivity(
+          prop.build.conversationId,
+          prop.build.worktreePath,
+          { ...options, now, idleSettleMs },
+        );
+        if (wtActivity.busy) {
+          const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+          const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+          if (idx !== -1) {
+            const nextProposals = [...fresh.state.proposals];
+            nextProposals[idx] = {
+              ...nextProposals[idx],
+              build: {
+                ...(nextProposals[idx].build || {}),
+                builderRunState: convStatus.runState,
+                recoveryState: '',
+                reconcileSawRestart: false,
+                autoVerifyDeferredReason: wtActivity.reason,
+              },
+            };
+            writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+            changed = true;
+          }
+          continue;
+        }
+        const wtInfo = inspectWorktreeRecoveryState(
+          prop.build.worktreePath,
+          prop.build.baseCommit || '',
+          prop.build.conversationId,
+          { ...options, now },
+        );
+        if (prop.build.reconcileSawRestart || wtInfo.hasUncommittedChanges || wtInfo.incompleteTranscript) {
+          const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+          const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+          if (idx !== -1) {
+            const nextProposals = [...fresh.state.proposals];
+            nextProposals[idx] = {
+              ...nextProposals[idx],
+              updatedAt: now.toISOString(),
+              build: {
+                ...(nextProposals[idx].build || {}),
+                ...(wtInfo.headCommit ? { headCommit: wtInfo.headCommit } : {}),
+                builderRunState: convStatus.runState,
+                recoveryState: 'interrupted_on_restart',
+                interruptedAt: nextProposals[idx].build?.interruptedAt || now.toISOString(),
+                reconcileSawRestart: false,
+                autoVerifyStatus: 'needs_attention',
+                holdKind: 'restart_interrupted',
+                verifyReason: INTERRUPTED_RESTART_VERIFY_REASON,
+              },
+            };
+            writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+            changed = true;
+          }
+          continue;
+        }
+        // Cleanly finished after awaiting_ls without restart interruption: clear awaiting_ls and continue to normal verification
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+        const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
+        if (idx !== -1) {
+          const nextProposals = [...fresh.state.proposals];
+          nextProposals[idx] = {
+            ...nextProposals[idx],
+            build: {
+              ...(nextProposals[idx].build || {}),
+              recoveryState: '',
+              reconcileSawRestart: false,
+            },
+          };
+          writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+          changed = true;
+        }
+      }
+    }
 
     const launchedMs = prop.build.launchedAt ? Date.parse(prop.build.launchedAt) : 0;
     const updateMs = convStatus.updateTime ? Date.parse(convStatus.updateTime) : 0;
@@ -5954,7 +6987,8 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       if (
         verRes.outcome === 'ready_branch' ||
         verRes.outcome === 'flushed_red' ||
-        verRes.outcome === 'auto_merged'
+        verRes.outcome === 'auto_merged' ||
+        verRes.outcome === 'adopted'
       ) {
         changed = true;
         verified.push({
@@ -6654,6 +7688,9 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         testExitCode: verification.testExitCode,
         ...(latencyMs !== null ? { latencyMs } : {}),
         autoVerifyStatus: '',
+        recoveryState: '',
+        reconcileSawRestart: false,
+        interruptedAt: null,
         holdKind: '',
         lastVerifyOutcome: 'ready_branch',
         lastVerifyAt: nowIso,
@@ -6728,6 +7765,9 @@ function formatActiveBuilderGuardMessage(reason, build = null) {
   if (reason === 'background_task_active') {
     return 'Builder background task recently wrote output; wait a moment for it to finish before verifying.';
   }
+  if (reason === 'transcript_step_running') {
+    return 'Builder transcript still has an active running step; wait for it to finish before verifying.';
+  }
   if (reason === 'fleet_build_running') {
     return `Remote fleet build (${build?.fleetJobId || 'job'}) is still running; wait for it to finish before verifying.`;
   }
@@ -6780,6 +7820,10 @@ export function checkBuilderActiveForVerifySync(proposal, options = {}) {
   const activity = inspectBuilderTranscriptActivity(build.conversationId || '', build.worktreePath || '', {
     ...options,
     idleSettleMs,
+    transcriptSettleMs:
+      options.manualVerifyTranscriptSettleMs !== undefined
+        ? Math.max(0, Number(options.manualVerifyTranscriptSettleMs))
+        : 0,
   });
   if (activity.busy) {
     return {
@@ -6911,6 +7955,41 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     const activeCheck = checkBuilderActiveForVerifySync(proposal, options);
     if (activeCheck.active) {
       return buildActiveBuilderGuardResponse(state, config, statePath, proposalId, activeCheck, options);
+    }
+  }
+
+  if (!fs.existsSync(build.worktreePath)) {
+    const mergedCheck = detectAlreadyMergedSpecBranch(
+      build.repoRoot || proposal.repoPath,
+      build.branch,
+      build.baseBranch,
+      build.baseCommit,
+      proposal.title,
+      { headCommit: build.headCommit },
+    );
+    if (mergedCheck.merged) {
+      const now = options.now instanceof Date ? options.now : new Date();
+      const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+      const synced = syncBuildTranscriptTokens(state, proposalId, options);
+      const rec = reconcileExternallyMergedProposalInState(synced.state, proposalId, mergedCheck, now);
+      const saved = rec.reconciled ? writeState(rec.state, statePath) : synced.state;
+      const updated = saved.proposals.find((p) => p.id === proposalId) || proposal;
+      return {
+        ok: true,
+        outcome: 'adopted',
+        alreadyMergedExternally: true,
+        verification: {
+          ok: true,
+          outcome: 'adopted',
+          reason: rec.verifyReason,
+          diffLines: 0,
+          maxDiffLines,
+          flushed: false,
+        },
+        proposal: updated,
+        state: saved,
+        view: buildViewPayload(saved, config, options.env, authOpts(options)),
+      };
     }
   }
 
@@ -7208,6 +8287,55 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
       builderRunState: 'FLEET_DONE',
     };
     collectedRemoteNow = true;
+  }
+
+  if (!fs.existsSync(activeBuild.worktreePath)) {
+    const mergedCheck = detectAlreadyMergedSpecBranch(
+      activeBuild.repoRoot || proposal.repoPath,
+      activeBuild.branch,
+      activeBuild.baseBranch,
+      activeBuild.baseCommit,
+      proposal.title,
+      { headCommit: activeBuild.headCommit },
+    );
+    if (mergedCheck.merged) {
+      const now = options.now instanceof Date ? options.now : new Date();
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+        if (curIdx === -1) {
+          return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+        }
+        const curProp = fresh.state.proposals[curIdx];
+        if (TERMINAL_STATUSES.has(curProp.status)) {
+          return {
+            ok: false,
+            code: 'ALREADY_RESOLVED',
+            error: `Proposal "${proposalId}" is already ${curProp.status}.`,
+          };
+        }
+        const synced = syncBuildTranscriptTokens(fresh.state, proposalId, options);
+        const rec = reconcileExternallyMergedProposalInState(synced.state, proposalId, mergedCheck, now);
+        const saved = rec.reconciled ? writeState(rec.state, fresh.statePath) : synced.state;
+        const updated = saved.proposals.find((p) => p.id === proposalId) || curProp;
+        return {
+          ok: true,
+          outcome: 'adopted',
+          alreadyMergedExternally: true,
+          verification: {
+            ok: true,
+            outcome: 'adopted',
+            reason: rec.verifyReason,
+            diffLines: 0,
+            maxDiffLines,
+            flushed: false,
+          },
+          proposal: updated,
+          state: saved,
+          view: buildViewPayload(saved, fresh.config, options.env, authOpts(options)),
+        };
+      });
+    }
   }
 
   const worktreeChangedFiles = listWorktreeChangedFiles(activeBuild.worktreePath, activeBuild.baseCommit || '');

@@ -1,0 +1,594 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_INDEX_PATH = path.resolve(__dirname, '..', 'ui', 'index.html');
+const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+
+function extractInlineScript(docHtml) {
+  const scripts = [];
+  const re = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = re.exec(docHtml)) !== null) {
+    if (match[1].trim()) scripts.push(match[1]);
+  }
+  return scripts.join('\n');
+}
+
+function extractFunctionSource(source, fnName) {
+  const marker = `function ${fnName}(`;
+  const start = source.indexOf(marker);
+  assert.ok(start >= 0, `Expected function ${fnName} in ui/index.html`);
+  let parenDepth = 0;
+  let paramsEnd = -1;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let escaped = false;
+  let braceStart = -1;
+  for (let i = start; i < source.length; i += 1) {
+    const ch = source[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inTemplate = true; continue; }
+    if (paramsEnd < 0) {
+      if (ch === '(') parenDepth += 1;
+      else if (ch === ')') {
+        parenDepth -= 1;
+        if (parenDepth === 0) paramsEnd = i;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      if (braceStart < 0) braceStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (braceStart >= 0 && depth === 0) {
+        return source.slice(start, i + 1);
+      }
+    }
+  }
+  throw new Error(`Could not find closing brace for ${fnName}`);
+}
+
+function createFakeDom() {
+  class FakeClassList {
+    constructor(node) {
+      this._node = node;
+      this._set = new Set();
+    }
+    _syncFromString(str) {
+      this._set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+    add(...cls) { for (const c of cls) if (c) this._set.add(c); }
+    remove(...cls) { for (const c of cls) this._set.delete(c); }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+      } else if (force) this._set.add(c);
+      else this._set.delete(c);
+    }
+    contains(c) { return this._set.has(c); }
+    toString() { return Array.from(this._set).join(' '); }
+  }
+
+  class FakeNode {
+    constructor(tag, text = null) {
+      this.tagName = tag ? String(tag).toUpperCase() : '#TEXT';
+      this._text = text;
+      this.children = [];
+      this.childNodes = [];
+      this.attrs = new Map();
+      this.dataset = {};
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) { this._props.set(k, v); },
+        getPropertyValue(k) { return this._props.get(k) || ''; },
+      };
+      this.listeners = new Map();
+      this.classList = new FakeClassList(this);
+      this.hidden = false;
+      this.disabled = false;
+      this.open = false;
+      this.scrollTop = 0;
+      this.parentNode = null;
+    }
+    get className() { return this.classList.toString(); }
+    set className(val) { this.classList._syncFromString(val); }
+    get textContent() {
+      if (this._text !== null) return this._text;
+      return this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(val) {
+      this._text = String(val ?? '');
+      this.childNodes = [];
+      this.children = [];
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === 'id') this.id = String(v);
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    }
+    getAttribute(k) {
+      if (k === 'id' && this.id) return this.id;
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    removeAttribute(k) { this.attrs.delete(k); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n === null || n === undefined) continue;
+        const node = typeof n === 'string' ? new FakeNode(null, n) : n;
+        node.parentNode = this;
+        this.childNodes.push(node);
+        if (node.tagName !== '#TEXT') this.children.push(node);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.childNodes = [];
+      this.children = [];
+      this._text = null;
+      this.append(...nodes);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    querySelectorAll(selector) {
+      const results = [];
+      const matchNode = (node) => {
+        if (node.tagName === '#TEXT') return false;
+        if (selector.startsWith('.')) {
+          return node.classList.contains(selector.slice(1));
+        }
+        const attrMatch = selector.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        if (attrMatch) {
+          const [, name, expected] = attrMatch;
+          const actual = node.getAttribute(name);
+          return expected === undefined ? actual !== null : actual === expected;
+        }
+        return node.tagName.toLowerCase() === selector.toLowerCase();
+      };
+      const walk = (n) => {
+        for (const child of n.children) {
+          if (matchNode(child)) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  return {
+    FakeNode,
+    document: {
+      createElement: (tag) => new FakeNode(tag),
+      createElementNS: (_ns, tag) => new FakeNode(tag),
+      createTextNode: (text) => new FakeNode(null, String(text)),
+    },
+  };
+}
+
+test('ui/index.html inline script parses cleanly and obeys safety & Modern Web Guidance invariants', () => {
+  const script = extractInlineScript(html);
+  assert.ok(script.length > 5000, 'Expected substantial inline script');
+  assert.doesNotThrow(() => new Function(script), 'Inline <script> must parse with zero syntax errors');
+
+  // Strict security and CSS hygiene invariants
+  assert.doesNotMatch(html, /\.innerHTML\b/, 'Must never use .innerHTML');
+  assert.equal(html.includes('--ui-surface'), false, 'Must never use undefined --ui-surface CSS var');
+  assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|gstatic|googleapis)/i, 'Must stay offline with zero CDN links');
+  assert.doesNotMatch(html, /role="dialog"/, 'Native <dialog> must not carry redundant role="dialog"');
+  assert.doesNotMatch(html, /aria-modal=/, 'Native modal <dialog> must not set aria-modal');
+  assert.doesNotMatch(html, /role="menu"/, 'Plain popover button groups must not use role="menu"');
+  assert.doesNotMatch(html, /aria-haspopup=/, 'Plain popover triggers must not set aria-haspopup');
+  assert.doesNotMatch(html, /body\s*\{[^}]*overflow\s*:\s*hidden/i, 'Must never set overflow: hidden on body');
+});
+
+test('Responsive Flow Board CSS container queries, popovers, and native modal drawer contracts exist', () => {
+  // Container query + @media fallback
+  assert.match(html, /\.flow-container\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*flow;/);
+  assert.match(html, /@container\s+flow\s+\(min-width:\s*1040px\)/);
+  assert.match(html, /@container\s+flow\s+\(max-width:\s*719px\)/);
+  assert.match(html, /@media\s+\(min-width:\s*1080px\)/);
+  assert.match(html, /grid-template-columns:\s*repeat\(4,\s*minmax\((?:230|235)px,\s*1fr\)\)/);
+
+  // Two-bar top chrome & interactive controls
+  assert.match(html, /id="btn-autoship-trigger"[^>]*popovertarget="autoship-popover"/);
+  assert.match(html, /id="autoship-popover"[^>]*popover="auto"/);
+  assert.match(html, /id="btn-more-actions"[^>]*popovertarget="more-actions-popover"/);
+  assert.match(html, /id="more-actions-popover"[^>]*popover="auto"/);
+  assert.match(html, /@supports\s*\(position-area:\s*block-end\)\s*\{[\s\S]*?inset:\s*auto;[\s\S]*?margin:\s*0;[\s\S]*?position-area:\s*block-end\s+span-inline-start;[\s\S]*?position-try-fallbacks:\s*flip-block,\s*flip-inline,\s*flip-block\s+flip-inline;/);
+
+  // Flow stage strip + layout toggle + daemon reconciliation chip
+  assert.match(html, /id="flow-stage-bar"/);
+  for (const stage of ['all', 'ready', 'building', 'queued', 'proposed', 'done']) {
+    assert.match(html, new RegExp(`data-stage="${stage}"`), `Expected flow stage pill for ${stage}`);
+  }
+  assert.match(html, /id="flow-layout-toggle"/);
+  for (const layout of ['auto', 'board', 'list']) {
+    assert.match(html, new RegExp(`data-layout="${layout}"`), `Expected layout toggle button for ${layout}`);
+  }
+  assert.match(html, /id="daemon-reconcile-chip"/);
+
+  // Native <dialog> Slide-Over Detail Drawer with light-dismiss & overscroll containment
+  assert.match(html, /<dialog\s+id="proposal-drawer"\s+class="detail-drawer"\s+closedby="any"\s+aria-labelledby="drawer-title">/);
+  assert.match(html, /dialog:modal\s*\{[^}]*overscroll-behavior:\s*contain;/);
+  assert.match(html, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden;[^}]*overscroll-behavior:\s*contain;/);
+  assert.match(html, /if\s*\(!\('closedBy'\s+in\s+HTMLDialogElement\.prototype\)\)/);
+
+  // Keyboard triage hooks
+  assert.match(html, /ev\.key\s*>=\s*'1'\s*&&\s*ev\.key\s*<=\s*'6'/);
+  assert.match(html, /ev\.key\s*===\s*'j'\s*\|\|\s*ev\.key\s*===\s*'k'/);
+});
+
+test('localStorage persistence migrates legacy sessionStorage keys cleanly without throwing', () => {
+  const script = extractInlineScript(html);
+  const readFn = extractFunctionSource(script, 'readUiPref');
+  const writeFn = extractFunctionSource(script, 'writeUiPref');
+
+  // Ensure all 7 UI state keys use localStorage via readUiPref/writeUiPref
+  for (const key of [
+    'speculative_active_tab',
+    'speculative_flow_stage',
+    'speculative_flow_layout',
+    'speculative_size_filter',
+    'speculative_repo_filter',
+    'speculative_repo_group',
+    'speculative_open_details',
+  ]) {
+    assert.ok(script.includes(`'${key}'`), `Expected persistent key ${key}`);
+  }
+
+  const localStore = new Map();
+  const sessionStore = new Map([['speculative_size_filter', 'XS']]);
+  const makeStorage = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  });
+
+  const sandbox = {
+    window: {
+      localStorage: makeStorage(localStore),
+      sessionStorage: makeStorage(sessionStore),
+    },
+  };
+  vm.runInNewContext(`${readFn}\n${writeFn}`, sandbox);
+
+  // Migrates from sessionStorage into localStorage
+  assert.equal(sandbox.readUiPref('speculative_size_filter', 'ALL'), 'XS');
+  assert.equal(localStore.get('speculative_size_filter'), 'XS');
+
+  // Subsequent writes go to localStorage and removals clear cleanly
+  sandbox.writeUiPref('speculative_flow_stage', 'building');
+  assert.equal(localStore.get('speculative_flow_stage'), 'building');
+  assert.equal(sandbox.readUiPref('speculative_flow_stage', 'all'), 'building');
+
+  sandbox.writeUiPref('speculative_repo_filter', '');
+  assert.equal(localStore.has('speculative_repo_filter'), false);
+});
+
+test('Live Building helpers format elapsed time, review time, chat URL, restart recovery, and risk-cap parity', () => {
+  const script = extractInlineScript(html);
+  const fns = [
+    'formatReviewTimeShort',
+    'formatElapsedDuration',
+    'getRepoColorHue',
+    'isBuildInterruptedOnRestart',
+    'resolveBuilderChatUrl',
+    'isRiskCapNeedsAttention',
+    'isDiffCapNeedsAttention',
+  ].map((name) => extractFunctionSource(script, name));
+
+  const sandbox = {
+    SAFE_UI_CONVERSATION_ID_RE: /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/,
+  };
+  vm.runInNewContext(fns.join('\n'), sandbox);
+
+  assert.equal(sandbox.formatReviewTimeShort(0.2), '<1m review');
+  assert.equal(sandbox.formatReviewTimeShort(1.1), '~3m review');
+  assert.equal(sandbox.formatReviewTimeShort(2.0), '~10m review');
+  assert.equal(sandbox.formatReviewTimeShort(2.8), '15m+ review');
+
+  const baseNow = Date.parse('2026-12-22T22:30:00Z');
+  assert.equal(sandbox.formatElapsedDuration('2026-12-22T22:29:42Z', baseNow), '18s');
+  assert.equal(sandbox.formatElapsedDuration('2026-12-22T22:27:46Z', baseNow), '2m 14s');
+  assert.equal(sandbox.formatElapsedDuration('2026-12-22T21:25:00Z', baseNow), '1h 05m');
+  assert.equal(sandbox.formatElapsedDuration('2026-12-22T23:00:00Z', baseNow), '0s');
+
+  assert.equal(
+    sandbox.isBuildInterruptedOnRestart({ status: 'building', build: { recoveryState: 'interrupted_on_restart' } }),
+    true,
+  );
+  assert.equal(
+    sandbox.isBuildInterruptedOnRestart({ status: 'building', build: { holdKind: 'restart_interrupted' } }),
+    true,
+  );
+  assert.equal(
+    sandbox.isBuildInterruptedOnRestart({ status: 'building', build: { recoveryState: '' } }),
+    false,
+  );
+  assert.equal(
+    sandbox.isBuildInterruptedOnRestart({ status: 'proposed', build: { recoveryState: 'interrupted_on_restart' } }),
+    false,
+  );
+
+  assert.equal(
+    sandbox.resolveBuilderChatUrl({ build: { conversationId: 'conv-1234567890ab' } }),
+    'conversation://conv-1234567890ab',
+  );
+  assert.equal(
+    sandbox.resolveBuilderChatUrl({ build: { conversationId: 'javascript:alert(1)' } }),
+    '',
+  );
+
+  assert.equal(
+    sandbox.isRiskCapNeedsAttention({
+      status: 'building',
+      build: { autoVerifyStatus: 'needs_attention', holdKind: 'ast_risk_cap' },
+    }),
+    true,
+  );
+  assert.equal(
+    sandbox.isRiskCapNeedsAttention({
+      status: 'building',
+      build: { autoVerifyStatus: 'needs_attention', holdKind: 'sensitive' },
+    }),
+    false,
+  );
+});
+
+test('Flow Board card, live building strip, compact queued row, and Detail Drawer render clean DOM structures', () => {
+  const script = extractInlineScript(html);
+  const { document, FakeNode } = createFakeDom();
+
+  const fns = [
+    'el',
+    'safeDomId',
+    'formatPct',
+    'formatTokensCompact',
+    'formatReviewTaxBucket',
+    'formatReviewTimeShort',
+    'formatElapsedDuration',
+    'getRepoColorHue',
+    'isBuildInterruptedOnRestart',
+    'resolveBuilderChatUrl',
+    'isRiskCapNeedsAttention',
+    'isDiffCapNeedsAttention',
+    'resolveIdeaSize',
+    'resolveProposalRepo',
+    'formatOriginLabel',
+    'statusMeta',
+    'buildLiveBuildStrip',
+    'buildProposalActions',
+    'buildProposalStatusNotices',
+    'renderQueuedRow',
+    'renderProposalCard',
+    'renderProposalDrawer',
+  ].map((name) => extractFunctionSource(script, name));
+
+  const actionCalls = [];
+  let openedDrawerId = '';
+
+  const drawerHeaderMeta = new FakeNode('div');
+  const drawerTitle = new FakeNode('h2');
+  const drawerBody = new FakeNode('div');
+  const drawerFooter = new FakeNode('div');
+  const proposalDrawer = new FakeNode('dialog');
+
+  const sandbox = {
+    document,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Boolean,
+    Object,
+    Set,
+    Map,
+    SAFE_UI_CONVERSATION_ID_RE: /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/,
+    IDEA_SIZE_META: {
+      XS: { id: 'XS', label: 'Tiny win', scope: '<50 lines · 1 file', cls: 'pill size-pill size-xs' },
+      S: { id: 'S', label: 'Quick win', scope: '~50–150 lines · 1–2 files', cls: 'pill size-pill size-s' },
+      M: { id: 'M', label: 'Focused slice', scope: '~150–400 lines · multi-file', cls: 'pill size-pill size-m' },
+      L: { id: 'L', label: 'Feature / subsystem', scope: '~400–1k+ lines · new capability', cls: 'pill size-pill size-l' },
+      XL: { id: 'XL', label: 'Big bet / epic', scope: 'Multi-branch', cls: 'pill size-pill size-xl' },
+    },
+    currentView: { budget: { maxConcurrentBuilds: 2, runningBuilds: 1, tokensRemaining: 100000 } },
+    proposalInlineNotices: new Map(),
+    proposalDrawer,
+    drawerHeaderMeta,
+    drawerTitle,
+    drawerBody,
+    drawerFooter,
+    hasInFlightProposalAction: () => false,
+    isProposalVerifying: () => false,
+    createInlineSpinner: () => new FakeNode('progress'),
+    buildExpandableTitle: (tag, text) => {
+      const h = new FakeNode(tag);
+      h.className = 'card-title';
+      h.textContent = text;
+      return h;
+    },
+    buildRatingControls: () => {
+      const g = new FakeNode('div');
+      g.className = 'rating-group';
+      return g;
+    },
+    buildRatingFeedbackSection: () => null,
+    buildCardProvenanceRow: () => null,
+    buildDecisionBreakdown: (p) => {
+      const d = new FakeNode('div');
+      d.textContent = `Tech breakdown for ${p.id}`;
+      return d;
+    },
+    openProposalDrawer: (id) => { openedDrawerId = id; },
+    closeProposalDrawer: () => {},
+    openDiscardDialog: () => {},
+    runProposalAction: (id, action, _btn, payload) => { actionCalls.push({ id, action, payload }); },
+  };
+
+  vm.runInNewContext(fns.join('\n'), sandbox);
+
+  // 1. Compact Queued Row
+  const queuedNode = sandbox.renderProposalCard({
+    id: 'spec_q2',
+    status: 'queued',
+    queuePosition: 2,
+    title: 'Add retry jitter to fleet sync',
+    repoName: 'agent-skills',
+    ideaSize: 'S',
+    decision: { pAdopt: 0.72, reviewTax: 0.8, lane: 'propose_only' },
+  });
+  assert.equal(queuedNode.classList.contains('queued-row'), true);
+  assert.match(queuedNode.textContent, /#2/);
+  assert.match(queuedNode.textContent, /Add retry jitter to fleet sync/);
+  assert.match(queuedNode.textContent, /↑/);
+  assert.match(queuedNode.textContent, /✕/);
+  assert.equal(queuedNode.textContent.includes('propose_only'), false, 'No raw lane jargon on compact row');
+
+  // 2. Scannable Proposed Card (no raw propose_only / tax X/3 / challenge note clutter on card face)
+  const proposedCard = sandbox.renderProposalCard({
+    id: 'spec_p1',
+    status: 'proposed',
+    title: 'Tighten schema validation for CLI flags',
+    repoName: 'agent-skills',
+    ideaSize: 'XS',
+    impactSummary: 'Prevents silent flag typos from falling back to defaults.',
+    challengeNote: 'Verify legacy flag aliases remain supported.',
+    decision: { pAdopt: 0.81, reviewTax: 0.4, lane: 'propose_only' },
+  });
+  assert.equal(proposedCard.classList.contains('flow-card'), true);
+  assert.match(proposedCard.textContent, /81% likely/);
+  assert.match(proposedCard.textContent, /<1m review/);
+  assert.equal(proposedCard.textContent.includes('propose_only'), false);
+  assert.equal(proposedCard.textContent.includes('tax 0.4/3'), false);
+  assert.equal(proposedCard.textContent.includes('Verify legacy flag aliases'), false, 'Challenge belongs in drawer');
+
+  // 3. Running Building Card with Live Build Strip, elapsed timer, tokens, and Open chat CTA
+  const runningCard = sandbox.renderProposalCard({
+    id: 'spec_b1',
+    status: 'building',
+    title: 'Implement worktree restart recovery',
+    repoName: 'agent-skills',
+    ideaSize: 'M',
+    build: {
+      conversationId: 'conv-live-1234567890',
+      launchedAt: new Date(Date.now() - 134_000).toISOString(),
+      sessionTokensUsed: 273400,
+      executor: 'local',
+      branch: 'spec/restart-recovery',
+      worktreePath: '/tmp/wt/spec-restart-recovery',
+    },
+  });
+  assert.equal(runningCard.classList.contains('card-building'), true);
+  const liveStrip = runningCard.querySelector('.build-live-strip');
+  assert.ok(liveStrip, 'Building card must render .build-live-strip');
+  assert.match(liveStrip.textContent, /Running · Local/);
+  assert.match(liveStrip.textContent, /273k tokens/);
+  assert.ok(liveStrip.querySelector('[data-elapsed-since]'), 'Must include live elapsed timer attribute');
+  const openChatLink = runningCard.querySelector('a');
+  assert.ok(openChatLink, 'Running building card with conversationId must show Open chat link');
+  assert.equal(openChatLink.href, 'conversation://conv-live-1234567890');
+  assert.equal(openChatLink.textContent, 'Open chat');
+
+  // 4. Restart-Interrupted Building Card with amber status & Resume primary CTA
+  const interruptedCard = sandbox.renderProposalCard({
+    id: 'spec_b2',
+    status: 'building',
+    title: 'Resume preserved build after restart',
+    repoName: 'agent-skills',
+    ideaSize: 'S',
+    build: {
+      conversationId: 'conv-prev-1234567890',
+      recoveryState: 'interrupted_on_restart',
+      holdKind: 'restart_interrupted',
+      branch: 'spec/resume-test',
+      worktreePath: '/tmp/wt/spec-resume-test',
+    },
+  });
+  assert.equal(interruptedCard.classList.contains('card-interrupted'), true);
+  assert.match(interruptedCard.textContent, /Paused on restart · worktree preserved/);
+  const resumeBtn = interruptedCard.querySelector('[data-action="resume-build"]');
+  assert.ok(resumeBtn, 'Interrupted card must render Resume button');
+  assert.equal(resumeBtn.textContent, 'Resume');
+  resumeBtn.listeners.get('click')[0]();
+  assert.deepEqual(actionCalls.at(-1), { id: 'spec_b2', action: 'resume', payload: undefined });
+
+  // 5. Ready to Merge Hero Card
+  const readyCard = sandbox.renderProposalCard({
+    id: 'spec_r1',
+    status: 'ready_branch',
+    title: 'Add fast diff-cap unit tests',
+    repoName: 'agent-skills',
+    ideaSize: 'XS',
+    build: {
+      diffLines: 42,
+      branch: 'spec/diff-cap-tests',
+      baseBranch: 'main',
+      mergeReadiness: { clean: true, baseBranch: 'main', commitsAhead: 1, headCommit: 'abc1234def' },
+    },
+  });
+  assert.equal(readyCard.classList.contains('card-ready'), true);
+  assert.match(readyCard.textContent, /Clean to merge into main · 1 commit/);
+  assert.match(readyCard.textContent, /\+42 lines/);
+  assert.match(readyCard.textContent, /Merge/);
+
+  // 6. Detail Drawer renders full untruncated Impact Summary, Challenge note, copy buttons, & tech breakdown
+  sandbox.renderProposalDrawer({
+    id: 'spec_p1',
+    status: 'building',
+    title: 'Tighten schema validation for CLI flags',
+    repoName: 'agent-skills',
+    ideaSize: 'M',
+    impactSummary: 'Full untruncated impact explanation for the drawer.',
+    challengeNote: 'Verify legacy flag aliases remain supported.',
+    build: {
+      conversationId: 'conv-live-1234567890',
+      branch: 'spec/cli-flags',
+      worktreePath: '/tmp/wt/cli-flags',
+    },
+  });
+  assert.equal(drawerTitle.textContent, 'Tighten schema validation for CLI flags');
+  assert.match(drawerBody.textContent, /Full untruncated impact explanation for the drawer/);
+  assert.match(drawerBody.textContent, /Verify legacy flag aliases remain supported/);
+  assert.match(drawerBody.textContent, /spec\/cli-flags/);
+  assert.match(drawerBody.textContent, /\/tmp\/wt\/cli-flags/);
+  assert.match(drawerBody.textContent, /Technical notes & scoring/);
+  assert.equal(openedDrawerId, '');
+});
