@@ -28,6 +28,26 @@ func TestCLIHelpAndInputValidation(t *testing.T) {
 		}
 	}
 
+	// Pack subcommands missing required positional args must return errors (exit 1), while --help exits 0.
+	for _, badArgs := range [][]string{
+		{"pack", "init"},
+		{"pack", "show"},
+		{"pack", "apply"},
+	} {
+		if err := cli.Run(badArgs); err == nil {
+			t.Errorf("expected error for %v, got nil", badArgs)
+		}
+	}
+	for _, helpArgs := range [][]string{
+		{"pack", "init", "--help"},
+		{"pack", "show", "--help"},
+		{"pack", "apply", "--help"},
+	} {
+		if err := cli.Run(helpArgs); err != nil {
+			t.Errorf("expected nil for %v, got %v", helpArgs, err)
+		}
+	}
+
 	// Pack init must save a valid pack manifest into AGY_FLEET_DIR/packs.
 	if err := cli.Run([]string{"pack", "init", "my-custom", "--from", "web-node", "--max-bundle-mb", "4096"}); err != nil {
 		t.Fatalf("pack init failed: %v", err)

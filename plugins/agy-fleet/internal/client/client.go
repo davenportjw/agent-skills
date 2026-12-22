@@ -442,6 +442,9 @@ func (c *Client) SelectWorkerWithSelector(ctx context.Context, sel types.WorkerS
 		}
 	}
 	if best == nil {
+		if sel.Pack != "" {
+			return nil, fmt.Errorf("no reachable trusted worker with free capacity matches --pack %q", sel.Pack)
+		}
 		return nil, errors.New("no reachable worker with free capacity matches the requested constraints")
 	}
 	return best, nil

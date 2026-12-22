@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ func runWorkerApplyPack(ctx context.Context, args []string) error {
 	packRef := fs.String("pack", "", "Built-in or saved pack name")
 	noRestart := fs.Bool("no-restart", false, "Do not reinstall/restart the worker service after applying pack")
 	skipVerify := fs.Bool("skip-verify", false, "Skip post-apply verification commands")
+	strict := fs.Bool("strict", false, "Exit non-zero if any post-apply verification check fails")
 	asJSON := fs.Bool("json", false, "Output JSON result")
 	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
@@ -85,7 +87,13 @@ func runWorkerApplyPack(ctx context.Context, args []string) error {
 	}
 
 	if *asJSON {
-		return printJSON(res)
+		if jerr := printJSON(res); jerr != nil {
+			return jerr
+		}
+		if *strict && res.Pack.Verified != nil && !*res.Pack.Verified {
+			return errors.New("one or more pack verification checks failed (--strict)")
+		}
+		return nil
 	}
 	fmt.Printf("Applied pack %s (%s) -> %s\n", res.Pack.Name, res.Pack.Digest, res.PackBinDir)
 	for k, v := range res.Pack.Tools {
@@ -96,6 +104,9 @@ func runWorkerApplyPack(ctx context.Context, args []string) error {
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	if *strict && res.Pack.Verified != nil && !*res.Pack.Verified {
+		return errors.New("one or more pack verification checks failed (--strict)")
 	}
 	return nil
 }
@@ -162,8 +173,12 @@ func runPackList(args []string) error {
 }
 
 func runPackShow(args []string) error {
-	if len(args) == 0 || isHelpFlag(args[0]) {
-		fmt.Println("usage: agy-fleet pack show <pack-or-file> [--json]")
+	const usage = "usage: agy-fleet pack show <pack-or-file> [--json]"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
 		return nil
 	}
 	ref := args[0]
@@ -203,8 +218,12 @@ func runPackShow(args []string) error {
 }
 
 func runPackInit(args []string) error {
-	if len(args) == 0 || isHelpFlag(args[0]) {
-		fmt.Println("usage: agy-fleet pack init <name> [--from dev-standard] [--max-bundle-mb 4096] [--max-jobs 2] [--repos /path/a,/path/b]")
+	const usage = "usage: agy-fleet pack init <name> [--from dev-standard] [--max-bundle-mb 4096] [--max-jobs 2] [--repos /path/a,/path/b]"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Println(usage)
 		return nil
 	}
 	name := args[0]
@@ -241,6 +260,7 @@ func runPackInit(args []string) error {
 
 func runPackStatus(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("pack status", flag.ContinueOnError)
+	failOnDrift := fs.Bool("fail-on-drift", false, "Exit non-zero if any trusted worker is not IN_SYNC")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	var targetRef string
 	var flagArgs []string
@@ -315,7 +335,11 @@ func runPackStatus(ctx context.Context, args []string) error {
 			r.SyncState = "DIFFERENT(" + h.Pack.Name + ")"
 		case h.Pack.Digest == refSpec.Digest():
 			r.Expected = refSpec.Digest()
-			r.SyncState = "IN_SYNC"
+			if h.Pack.Verified != nil && !*h.Pack.Verified {
+				r.SyncState = "UNVERIFIED"
+			} else {
+				r.SyncState = "IN_SYNC"
+			}
 		default:
 			r.Expected = refSpec.Digest()
 			r.SyncState = "DRIFTED"
@@ -323,8 +347,21 @@ func runPackStatus(ctx context.Context, args []string) error {
 		rows = append(rows, r)
 	}
 
+	driftedCount := 0
+	for _, r := range rows {
+		if r.SyncState != "IN_SYNC" {
+			driftedCount++
+		}
+	}
+
 	if *asJSON {
-		return printJSON(rows)
+		if jerr := printJSON(rows); jerr != nil {
+			return jerr
+		}
+		if *failOnDrift && (driftedCount > 0 || len(rows) == 0) {
+			return fmt.Errorf("pack drift detected (%d/%d workers not IN_SYNC)", driftedCount, len(rows))
+		}
+		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "WORKER\tPACK\tDIGEST\tSTATE\tMAX_BUNDLE\tTOOLCHAINS")
@@ -347,12 +384,21 @@ func runPackStatus(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Worker, p, d, r.SyncState, mb, tc)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if *failOnDrift && (driftedCount > 0 || len(rows) == 0) {
+		return fmt.Errorf("pack drift detected (%d/%d workers not IN_SYNC)", driftedCount, len(rows))
+	}
+	return nil
 }
 
 func runPackApply(ctx context.Context, args []string) error {
-	const usage = "usage: agy-fleet pack apply <pack-or-file> <worker|--all> [--sync-binary=true] [--seed-repos=true] [--seed-repo /path] [--src dir] [--dry-run] [--json]"
-	if len(args) == 0 || isHelpFlag(args[0]) {
+	const usage = "usage: agy-fleet pack apply <pack-or-file> <worker|--all> [--sync-binary=true] [--seed-repos=true] [--seed-repo /path] [--src dir] [--no-restart] [--strict] [--force] [--dry-run] [--json]"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	if isHelpFlag(args[0]) {
 		fmt.Println(usage)
 		return nil
 	}
@@ -376,6 +422,9 @@ func runPackApply(ctx context.Context, args []string) error {
 	var extraRepos stringSliceFlag
 	fs.Var(&extraRepos, "seed-repo", "Local git repo path to pre-seed onto target worker(s) (repeatable)")
 	srcDir := fs.String("src", "", "Path to agy-fleet Go source directory (auto-detected if omitted)")
+	noRestart := fs.Bool("no-restart", false, "Do not restart remote worker service after applying pack")
+	strict := fs.Bool("strict", false, "Fail apply if any remote verification check fails")
+	force := fs.Bool("force", false, "Restart and apply even if a target worker has active jobs")
 	dryRun := fs.Bool("dry-run", false, "Show planned changes without modifying remote workers")
 	asJSON := fs.Bool("json", false, "Output JSON summary")
 	if helped, err := parseFlags(fs, flagArgs); helped || err != nil {
@@ -493,14 +542,18 @@ func runPackApply(ctx context.Context, args []string) error {
 	if *dryRun {
 		var reports []targetReport
 		for _, t := range targets {
-			reports = append(reports, targetReport{
+			dr := targetReport{
 				Worker:      t.name,
 				SSHHost:     t.sshHost,
 				Pack:        spec.Name,
 				Digest:      spec.Digest(),
 				Status:      "dry_run",
 				SeededRepos: reposToSeed,
-			})
+			}
+			if t.info != nil && t.info.Health != nil && t.info.Health.ActiveJobs > 0 && !*force && !*noRestart {
+				dr.Warnings = append(dr.Warnings, fmt.Sprintf("worker has %d active job(s); apply will refuse restart without --force or --no-restart", t.info.Health.ActiveJobs))
+			}
+			reports = append(reports, dr)
 		}
 		if *asJSON {
 			return printJSON(map[string]any{"pack": spec.Name, "digest": spec.Digest(), "source": srcLabel, "targets": reports})
@@ -508,6 +561,9 @@ func runPackApply(ctx context.Context, args []string) error {
 		fmt.Printf("Dry run: pack %s (%s, %s) would apply to %d worker(s):\n", spec.Name, spec.Digest(), srcLabel, len(reports))
 		for _, r := range reports {
 			fmt.Printf("  - %s (%s)\n", r.Worker, r.SSHHost)
+			for _, w := range r.Warnings {
+				fmt.Printf("    warning: %s\n", w)
+			}
 		}
 		return nil
 	}
@@ -521,8 +577,15 @@ func runPackApply(ctx context.Context, args []string) error {
 	}()
 
 	modDir := ""
+	syncBinaryWarn := ""
 	if *syncBinary {
 		modDir = locateFleetSourceDir(*srcDir)
+		if modDir == "" {
+			syncBinaryWarn = "skipped --sync-binary because agy-fleet Go source directory (go.mod) was not found; pass --src <dir> or --sync-binary=false"
+			if !*asJSON {
+				fmt.Fprintf(os.Stderr, "[pack:%s] warning: %s\n", spec.Name, syncBinaryWarn)
+			}
+		}
 	}
 
 	var reports []targetReport
@@ -534,6 +597,17 @@ func runPackApply(ctx context.Context, args []string) error {
 			SSHHost: t.sshHost,
 			Pack:    spec.Name,
 			Digest:  spec.Digest(),
+		}
+		if syncBinaryWarn != "" {
+			rep.Warnings = append(rep.Warnings, syncBinaryWarn)
+		}
+		// Guard against restarting a worker with active in-flight jobs unless --force or --no-restart is passed.
+		if t.info != nil && t.info.Health != nil && t.info.Health.ActiveJobs > 0 && !*force && !*noRestart {
+			rep.Status = "busy"
+			rep.Error = fmt.Sprintf("worker has %d active job(s); wait for completion or pass --force (or --no-restart)", t.info.Health.ActiveJobs)
+			reports = append(reports, rep)
+			anyFailed = true
+			continue
 		}
 		if !*asJSON {
 			fmt.Fprintf(os.Stderr, "[pack:%s] applying to %s (%s)...\n", spec.Name, t.name, t.sshHost)
@@ -619,25 +693,56 @@ func runPackApply(ctx context.Context, args []string) error {
 		}
 
 		// 3. Apply pack on remote worker via `agy-fleet worker apply-pack --file - --json`.
-		applyCmd := exec.CommandContext(ctx, "ssh", "--", t.sshHost, "~/.agy-fleet/bin/agy-fleet worker apply-pack --file - --json")
+		remoteCmd := "~/.agy-fleet/bin/agy-fleet worker apply-pack --file - --json"
+		if *noRestart {
+			remoteCmd += " --no-restart"
+		}
+		if *strict {
+			remoteCmd += " --strict"
+		}
+		applyCmd := exec.CommandContext(ctx, "ssh", "--", t.sshHost, remoteCmd)
 		applyCmd.Stdin = strings.NewReader(string(specBytes))
-		applyOut, applyErr := applyCmd.CombinedOutput()
+		var applyStdout, applyStderr bytes.Buffer
+		applyCmd.Stdout = &applyStdout
+		applyCmd.Stderr = &applyStderr
+		applyErr := applyCmd.Run()
 		if applyErr != nil {
+			combined := strings.TrimSpace(applyStderr.String())
+			if outStr := strings.TrimSpace(applyStdout.String()); outStr != "" {
+				if combined != "" {
+					combined += " | " + outStr
+				} else {
+					combined = outStr
+				}
+			}
 			rep.Status = "failed"
-			rep.Error = fmt.Sprintf("remote apply-pack failed: %s (%v)", strings.TrimSpace(string(applyOut)), applyErr)
+			rep.Error = fmt.Sprintf("remote apply-pack failed: %s (%v)", combined, applyErr)
 			reports = append(reports, rep)
 			anyFailed = true
 			continue
 		}
 		var applyRes pack.ApplyResult
-		if jerr := json.Unmarshal(applyOut, &applyRes); jerr == nil {
+		parsedApply := false
+		if jerr := json.Unmarshal(applyStdout.Bytes(), &applyRes); jerr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("failed to parse remote apply-pack JSON output: %v", jerr))
+		} else {
+			parsedApply = true
 			rep.Tools = applyRes.Pack.Tools
 			rep.Verified = applyRes.Verified
 			rep.Warnings = append(rep.Warnings, applyRes.Warnings...)
 		}
+		if errText := strings.TrimSpace(applyStderr.String()); errText != "" {
+			rep.Warnings = append(rep.Warnings, "remote stderr: "+errText)
+		}
 
 		// 4. Pre-seed any repos configured in the pack or via --seed-repo over SSH.
-		if len(reposToSeed) > 0 && remoteHome != "" {
+		remoteDataDir := ""
+		if parsedApply && strings.TrimSpace(applyRes.PackBinDir) != "" {
+			remoteDataDir = filepath.Dir(applyRes.PackBinDir)
+		} else if remoteHome != "" {
+			remoteDataDir = remoteHome + "/.agy-fleet"
+		}
+		if len(reposToSeed) > 0 && remoteDataDir != "" {
 			for _, localRepo := range reposToSeed {
 				repoInfo, rerr := gitops.InspectLocalRepo(ctx, localRepo)
 				if rerr != nil {
@@ -651,7 +756,7 @@ func runPackApply(ctx context.Context, args []string) error {
 				if !*asJSON {
 					fmt.Fprintf(os.Stderr, "[pack:%s] seeding repo mirror %s -> %s...\n", spec.Name, repoInfo.RepoKey, t.name)
 				}
-				remoteBare := remoteHome + "/.agy-fleet/repos/" + repoInfo.RepoKey + ".git"
+				remoteBare := remoteDataDir + "/repos/" + repoInfo.RepoKey + ".git"
 				initScript := fmt.Sprintf("mkdir -p %q && ([ -d %q ] || git init --bare %q)", filepath.Dir(remoteBare), remoteBare, remoteBare)
 				if out, ierr := exec.CommandContext(ctx, "ssh", "--", t.sshHost, initScript).CombinedOutput(); ierr != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("init mirror %s failed: %s", repoInfo.RepoKey, strings.TrimSpace(string(out))))
@@ -669,7 +774,7 @@ func runPackApply(ctx context.Context, args []string) error {
 		}
 
 		// 5. Verify worker came back healthy with matching pack digest.
-		if t.info != nil {
+		if t.info != nil && !*noRestart {
 			time.Sleep(800 * time.Millisecond)
 			tok := t.info.AuthToken
 			if tok == "" {
@@ -684,7 +789,11 @@ func runPackApply(ctx context.Context, args []string) error {
 			}
 		}
 
-		rep.Status = "ok"
+		if parsedApply && applyRes.Pack.Verified != nil && !*applyRes.Pack.Verified {
+			rep.Status = "unverified"
+		} else {
+			rep.Status = "ok"
+		}
 		reports = append(reports, rep)
 	}
 

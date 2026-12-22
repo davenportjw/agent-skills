@@ -356,9 +356,9 @@ type ApplyOptions struct {
 	LogWriter    io.Writer
 }
 
-// ApplyLocal installs all pack tools into user-space (<dataDir>/tools/), atomically updates
-// <dataDir>/pack-bin symlinks, updates worker.json metadata (preserving auth/bind/name),
-// and runs verification checks. Zero sudo required.
+// ApplyLocal installs all pack tools into user-space (<dataDir>/tools/), reconciles
+// <dataDir>/pack-bin symlinks, runs verification checks, and updates worker.json metadata
+// (preserving auth/bind/name without persisting transient env vars). Zero sudo required.
 func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyResult, error) {
 	if err := spec.Validate(); err != nil {
 		return nil, err
@@ -376,9 +376,16 @@ func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyR
 		}
 	}
 
+	wcfg, err := config.LoadWorkerConfigFile()
+	if err != nil {
+		return nil, err
+	}
+
 	dataDir := strings.TrimSpace(opts.DataDir)
 	if dataDir == "" {
-		var err error
+		dataDir = strings.TrimSpace(wcfg.DataDir)
+	}
+	if dataDir == "" {
 		dataDir, err = config.BaseDir()
 		if err != nil {
 			return nil, err
@@ -402,7 +409,7 @@ func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyR
 		logOut = io.Discard
 	}
 
-	// Stage new symlinks in a temp map so pack-bin is updated cleanly without stale tool links.
+	// Stage desired symlinks in a map, then reconcile pack-bin cleanly without stale tool links.
 	desiredLinks := make(map[string]string)
 	installedVersions := make(map[string]string)
 
@@ -418,7 +425,19 @@ func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyR
 		installedVersions[tool.Name] = detectedVer
 	}
 
-	// Reconcile pack-bin symlinks: remove stale symlinks, install/update desired symlinks.
+	// Reconcile pack-bin symlinks: atomically swap desired symlinks via rename, then remove stale links.
+	for binName, target := range desiredLinks {
+		linkPath := filepath.Join(packBin, binName)
+		tmpLink := linkPath + ".tmp"
+		_ = os.Remove(tmpLink)
+		if err := os.Symlink(target, tmpLink); err != nil {
+			return nil, fmt.Errorf("symlink %s -> %s: %w", linkPath, target, err)
+		}
+		if err := os.Rename(tmpLink, linkPath); err != nil {
+			_ = os.Remove(tmpLink)
+			return nil, fmt.Errorf("replace symlink %s -> %s: %w", linkPath, target, err)
+		}
+	}
 	if existingEntries, err := os.ReadDir(packBin); err == nil {
 		for _, e := range existingEntries {
 			if _, keep := desiredLinks[e.Name()]; !keep {
@@ -426,44 +445,11 @@ func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyR
 			}
 		}
 	}
-	for binName, target := range desiredLinks {
-		linkPath := filepath.Join(packBin, binName)
-		_ = os.Remove(linkPath)
-		if err := os.Symlink(target, linkPath); err != nil {
-			return nil, fmt.Errorf("symlink %s -> %s: %w", linkPath, target, err)
-		}
-	}
 
-	// Update worker.json cleanly while preserving existing auth token, bind, port, and name.
-	wcfg, err := config.LoadWorkerConfig()
-	if err != nil {
-		return nil, err
-	}
-	packState := types.PackState{
-		Name:      spec.Name,
-		Digest:    spec.Digest(),
-		AppliedAt: time.Now().UTC(),
-		Tools:     installedVersions,
-	}
-	wcfg.Pack = &packState
-	wcfg.PackEnv = cloneStringMap(spec.Env)
-	if spec.MaxJobs > 0 {
-		wcfg.MaxConcurrentJobs = spec.MaxJobs
-	}
-	if spec.MaxBundleMB > 0 {
-		wcfg.MaxBundleMB = spec.MaxBundleMB
-	}
-	wcfg.Tags = mergePackTags(wcfg.Tags, spec.Name, spec.Tags)
-	if err := config.SaveWorkerConfig(wcfg); err != nil {
-		return nil, fmt.Errorf("save worker.json: %w", err)
-	}
-
-	// Run verification checks using the new pack-bin PATH + PackEnv.
-	res := &ApplyResult{
-		Pack:       packState,
-		PackBinDir: packBin,
-		Verified:   make(map[string]string),
-	}
+	// Run verification checks BEFORE persisting pack state so verification status is recorded accurately.
+	verifiedMap := make(map[string]string)
+	var warnings []string
+	allVerified := true
 	if !opts.SkipVerify {
 		childEnv := BuildPackChildEnv(os.Environ(), dataDir, spec.Env)
 		for _, checkCmd := range spec.Verify {
@@ -478,13 +464,41 @@ func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyR
 			cancel()
 			line := firstNonEmptyLine(string(out))
 			if verr != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("verify %q failed: %s (%v)", trimmed, line, verr))
+				allVerified = false
+				warnings = append(warnings, fmt.Sprintf("verify %q failed: %s (%v)", trimmed, line, verr))
 			} else {
-				res.Verified[trimmed] = line
+				verifiedMap[trimmed] = line
 			}
 		}
 	}
-	return res, nil
+
+	// Persist worker.json cleanly (loaded from disk without env overrides).
+	packState := types.PackState{
+		Name:      spec.Name,
+		Digest:    spec.Digest(),
+		AppliedAt: time.Now().UTC(),
+		Tools:     installedVersions,
+		Verified:  config.BoolPtr(allVerified),
+	}
+	wcfg.Pack = &packState
+	wcfg.PackEnv = cloneStringMap(spec.Env)
+	if spec.MaxJobs > 0 {
+		wcfg.MaxConcurrentJobs = spec.MaxJobs
+	}
+	if spec.MaxBundleMB > 0 {
+		wcfg.MaxBundleMB = spec.MaxBundleMB
+	}
+	wcfg.Tags = mergePackTags(wcfg.Tags, spec.Name, spec.Tags)
+	if err := config.SaveWorkerConfig(wcfg); err != nil {
+		return nil, fmt.Errorf("save worker.json: %w", err)
+	}
+
+	return &ApplyResult{
+		Pack:       packState,
+		PackBinDir: packBin,
+		Verified:   verifiedMap,
+		Warnings:   warnings,
+	}, nil
 }
 
 // BuildPackChildEnv prepends <dataDir>/pack-bin to PATH and applies pack env vars (plus RUSTUP_HOME/CARGO_HOME if present).
@@ -768,6 +782,11 @@ func downloadAndExtractTarGz(ctx context.Context, hc *http.Client, url, destDir 
 	}
 	defer os.RemoveAll(tmpDir)
 
+	realRoot, err := filepath.EvalSymlinks(tmpDir)
+	if err != nil {
+		return fmt.Errorf("resolve extraction root: %w", err)
+	}
+
 	gz, err := gzip.NewReader(resp.Body)
 	if err != nil {
 		return fmt.Errorf("gzip reader %s: %w", url, err)
@@ -787,9 +806,13 @@ func downloadAndExtractTarGz(ctx context.Context, hc *http.Client, url, destDir 
 		if rel == "" {
 			continue
 		}
-		target, err := types.SafeSubpath(tmpDir, rel)
+		target, err := types.SafeSubpath(realRoot, rel)
 		if err != nil {
 			return fmt.Errorf("unsafe tar entry %q: %w", hdr.Name, err)
+		}
+		// Reject any path traversing an existing symlink (prevents chained symlink escapes like d->. + d/l->../outside).
+		if err := ensureNoSymlinkInPath(realRoot, target); err != nil {
+			return fmt.Errorf("unsafe tar path %q: %w", hdr.Name, err)
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
@@ -799,6 +822,12 @@ func downloadAndExtractTarGz(ctx context.Context, hc *http.Client, url, destDir 
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
+			}
+			if err := verifyParentInsideRoot(realRoot, target); err != nil {
+				return fmt.Errorf("unsafe tar parent for %q: %w", hdr.Name, err)
+			}
+			if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to write tar file %q through existing symlink", hdr.Name)
 			}
 			mode := os.FileMode(hdr.Mode) & 0o777
 			if mode == 0 {
@@ -819,13 +848,15 @@ func downloadAndExtractTarGz(ctx context.Context, hc *http.Client, url, destDir 
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			// Guard against symlinks escaping the extraction root.
-			if filepath.IsAbs(hdr.Linkname) {
-				continue
+			if err := verifyParentInsideRoot(realRoot, target); err != nil {
+				return fmt.Errorf("unsafe tar symlink parent for %q: %w", hdr.Name, err)
 			}
-			resolved := filepath.Clean(filepath.Join(filepath.Dir(target), hdr.Linkname))
-			if resolved != tmpDir && !strings.HasPrefix(resolved, tmpDir+string(os.PathSeparator)) {
-				continue
+			realParent, perr := filepath.EvalSymlinks(filepath.Dir(target))
+			if perr != nil {
+				return perr
+			}
+			if err := validateRelativeSymlinkTarget(realRoot, realParent, hdr.Name, hdr.Linkname); err != nil {
+				return err
 			}
 			_ = os.Remove(target)
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
@@ -836,6 +867,91 @@ func downloadAndExtractTarGz(ctx context.Context, hc *http.Client, url, destDir 
 
 	_ = os.RemoveAll(destDir)
 	return os.Rename(tmpDir, destDir)
+}
+
+// validateRelativeSymlinkTarget ensures a tarball symlink target is strictly relative, stays inside
+// realRoot at every traversal step, never uses '..' after a non-'..' segment (preventing reverse-order
+// symlink collapse), never points to realRoot or realParent (preventing d->. chains), and never
+// traverses an existing symlink.
+func validateRelativeSymlinkTarget(realRoot, realParent, entryName, linkname string) error {
+	if strings.TrimSpace(linkname) == "" || filepath.IsAbs(linkname) || strings.HasPrefix(linkname, "/") || strings.HasPrefix(linkname, "\\") {
+		return fmt.Errorf("refusing absolute or empty symlink %q -> %q in tarball", entryName, linkname)
+	}
+	parts := strings.Split(filepath.ToSlash(linkname), "/")
+	cur := realParent
+	seenNonDotDot := false
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if seenNonDotDot {
+				return fmt.Errorf("refusing non-normalized '..' symlink %q -> %q in tarball", entryName, linkname)
+			}
+			if cur == realRoot {
+				return fmt.Errorf("refusing escaping symlink %q -> %q in tarball", entryName, linkname)
+			}
+			cur = filepath.Dir(cur)
+			if cur != realRoot && !strings.HasPrefix(cur, realRoot+string(os.PathSeparator)) {
+				return fmt.Errorf("refusing escaping symlink %q -> %q in tarball", entryName, linkname)
+			}
+			continue
+		}
+		seenNonDotDot = true
+		cur = filepath.Join(cur, part)
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing chained symlink %q -> %q (hits existing symlink %q)", entryName, linkname, cur)
+		}
+	}
+	resolved := filepath.Clean(cur)
+	if resolved != realRoot && !strings.HasPrefix(resolved, realRoot+string(os.PathSeparator)) {
+		return fmt.Errorf("refusing escaping symlink %q -> %q in tarball", entryName, linkname)
+	}
+	if resolved == realRoot || resolved == realParent {
+		return fmt.Errorf("refusing self/root symlink %q -> %q in tarball", entryName, linkname)
+	}
+	if err := ensureNoSymlinkInPath(realRoot, resolved); err != nil {
+		return fmt.Errorf("refusing chained symlink %q -> %q: %w", entryName, linkname, err)
+	}
+	return nil
+}
+
+// ensureNoSymlinkInPath walks every existing path component between rootDir and targetPath
+// and returns an error if any component is a symlink.
+func ensureNoSymlinkInPath(rootDir, targetPath string) error {
+	rel, err := filepath.Rel(rootDir, targetPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return fmt.Errorf("path %q escapes root %q", targetPath, rootDir)
+	}
+	cur := rootDir
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, lerr := os.Lstat(cur)
+		if errors.Is(lerr, os.ErrNotExist) {
+			break
+		}
+		if lerr != nil {
+			return lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("component %q is a symlink", cur)
+		}
+	}
+	return nil
+}
+
+func verifyParentInsideRoot(realRoot, targetPath string) error {
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(targetPath))
+	if err != nil {
+		return err
+	}
+	if realParent != realRoot && !strings.HasPrefix(realParent, realRoot+string(os.PathSeparator)) {
+		return fmt.Errorf("resolved parent %q escapes root %q", realParent, realRoot)
+	}
+	return nil
 }
 
 func stripTarPath(raw string, strip int) string {

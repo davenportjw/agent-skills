@@ -36,6 +36,7 @@ import {
 } from './decisions-client.mjs';
 import {
   VALID_EXECUTOR_MODES,
+  VALID_PACK_NAME_RE,
   cleanupFleetBuild,
   collectFleetBuildIntoWorktree,
   dispatchFleetBuild,
@@ -2701,7 +2702,13 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
         ? patch.executor.fleetPack
         : undefined;
   if (typeof rawFleetPack === 'string') {
-    executorPatch.fleetPack = rawFleetPack.trim().toLowerCase();
+    const packNorm = rawFleetPack.trim().toLowerCase();
+    if (packNorm !== '' && !VALID_PACK_NAME_RE.test(packNorm)) {
+      throw new Error(
+        `Invalid fleetPack "${rawFleetPack}" (must match ${VALID_PACK_NAME_RE})`,
+      );
+    }
+    executorPatch.fleetPack = packNorm;
   }
   const rawFallback =
     patch.fleetFallbackToLocal !== undefined

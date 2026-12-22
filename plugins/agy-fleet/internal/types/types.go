@@ -39,6 +39,7 @@ type PackState struct {
 	Digest    string            `json:"digest"`
 	AppliedAt time.Time         `json:"applied_at,omitzero"`
 	Tools     map[string]string `json:"tools,omitempty"`
+	Verified  *bool             `json:"verified,omitempty"`
 }
 
 // HealthResponse is returned by GET /health on each worker daemon.

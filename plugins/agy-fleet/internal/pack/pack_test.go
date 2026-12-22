@@ -222,3 +222,190 @@ func TestPackApplyLocalProvisionsToolsUpdatesWorkerConfigAndReconcilesSymlinks(t
 		t.Fatalf("expected node symlink to remain in pack-bin, err=%v", err)
 	}
 }
+
+type tarEntry struct {
+	name     string
+	typeflag byte
+	linkname string
+	content  string
+}
+
+func buildCustomTarGz(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		tf := e.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: tf,
+			Linkname: e.linkname,
+			Mode:     0o755,
+			Size:     int64(len(e.content)),
+		}
+		if tf != tar.TypeReg {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if tf == tar.TypeReg && len(e.content) > 0 {
+			if _, err := tw.Write([]byte(e.content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestPackTarSymlinkChainEscapeBlockedAndLegitSymlinkAllowed(t *testing.T) {
+	// 1. Reproduce chained symlink escape: top/d -> ., top/d/l -> ../escaped, top/d/l/pwned.txt.
+	chainEscapeTar := buildCustomTarGz(t, []tarEntry{
+		{name: "top/d", typeflag: tar.TypeSymlink, linkname: "."},
+		{name: "top/d/l", typeflag: tar.TypeSymlink, linkname: "../escaped"},
+		{name: "top/d/l/pwned.txt", typeflag: tar.TypeReg, content: "pwned\n"},
+	})
+	// 2. Reproduce non-normalized '..' after non-'..' symlink target escape.
+	collapseEscapeTar := buildCustomTarGz(t, []tarEntry{
+		{name: "top/a/b/c/l", typeflag: tar.TypeSymlink, linkname: "../.."},
+		{name: "top/x/y", typeflag: tar.TypeSymlink, linkname: "../a/b/c/l/../../escaped"},
+	})
+	// 3. Legitimate Node-style relative symlink (bin/npm -> ../lib/npm-cli.js) must succeed.
+	legitTar := buildCustomTarGz(t, []tarEntry{
+		{name: "node-v22.14.0/bin/node", typeflag: tar.TypeReg, content: "#!/bin/sh\necho v22.14.0\n"},
+		{name: "node-v22.14.0/lib/npm-cli.js", typeflag: tar.TypeReg, content: "#!/bin/sh\necho 10.9.2\n"},
+		{name: "node-v22.14.0/bin/npm", typeflag: tar.TypeSymlink, linkname: "../lib/npm-cli.js"},
+	})
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chain.tar.gz":
+			_, _ = w.Write(chainEscapeTar)
+		case "/collapse.tar.gz":
+			_, _ = w.Write(collapseEscapeTar)
+		case "/legit.tar.gz":
+			_, _ = w.Write(legitTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	fleetDir := t.TempDir()
+	t.Setenv("AGY_FLEET_DIR", fleetDir)
+	spec := &pack.PackSpec{
+		Name:  "sec-test",
+		OS:    []string{runtime.GOOS},
+		Tools: []pack.ToolSpec{{Name: "node", Version: "22.14.0"}},
+	}
+
+	if _, err := pack.ApplyLocal(context.Background(), spec, pack.ApplyOptions{
+		DataDir:      fleetDir,
+		HTTPClient:   ts.Client(),
+		DownloadBase: map[string]string{"node": ts.URL + "/chain.tar.gz"},
+		SkipVerify:   true,
+	}); err == nil {
+		t.Fatalf("expected chained symlink escape tarball to fail, got nil")
+	}
+	if _, err := os.Stat(filepath.Join(fleetDir, "tools", "escaped", "pwned.txt")); !os.IsNotExist(err) {
+		t.Fatalf("escape file was written outside extraction root!")
+	}
+
+	if _, err := pack.ApplyLocal(context.Background(), spec, pack.ApplyOptions{
+		DataDir:      fleetDir,
+		HTTPClient:   ts.Client(),
+		DownloadBase: map[string]string{"node": ts.URL + "/collapse.tar.gz"},
+		SkipVerify:   true,
+	}); err == nil {
+		t.Fatalf("expected non-normalized '..' symlink tarball to fail, got nil")
+	}
+
+	res, err := pack.ApplyLocal(context.Background(), spec, pack.ApplyOptions{
+		DataDir:      fleetDir,
+		HTTPClient:   ts.Client(),
+		DownloadBase: map[string]string{"node": ts.URL + "/legit.tar.gz"},
+		SkipVerify:   true,
+	})
+	if err != nil {
+		t.Fatalf("expected legitimate Node symlink tarball to succeed, got %v", err)
+	}
+	if res.Pack.Name != "sec-test" {
+		t.Fatalf("unexpected pack result: %+v", res.Pack)
+	}
+}
+
+func TestPackApplyLocalRecordsUnverifiedHonorsDataDirAndNeverPersistsEnvSecrets(t *testing.T) {
+	fleetDir := t.TempDir()
+	customDataDir := filepath.Join(t.TempDir(), "custom-worker-data")
+	t.Setenv("AGY_FLEET_DIR", fleetDir)
+	t.Setenv("AGY_FLEET_TOKEN", "agyf_transient_env_secret_must_not_persist")
+	t.Setenv("AGY_BIN", "/transient/env/agy")
+
+	if err := config.SaveWorkerConfig(&config.WorkerConfig{
+		Name:    "env-test-worker",
+		Bind:    "127.0.0.1:7420",
+		Port:    7420,
+		DataDir: customDataDir,
+		Token:   "agyf_disk_token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	uvTar := buildFakeTarGz(t, map[string]string{
+		"uv-pkg/uv": "#!/bin/sh\necho uv 0.6.12\n",
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(uvTar)
+	}))
+	defer ts.Close()
+
+	spec := &pack.PackSpec{
+		Name:   "verify-fail-pack",
+		OS:     []string{runtime.GOOS},
+		Tools:  []pack.ToolSpec{{Name: "uv", Version: "0.6.12"}},
+		Verify: []string{"uv --version", "false"},
+	}
+
+	// Leave opts.DataDir empty so ApplyLocal must pick up customDataDir from worker.json.
+	res, err := pack.ApplyLocal(context.Background(), spec, pack.ApplyOptions{
+		HTTPClient:   ts.Client(),
+		DownloadBase: map[string]string{"uv": ts.URL + "/uv.tar.gz"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyLocal failed: %v", err)
+	}
+	if res.PackBinDir != pack.PackBinDir(customDataDir) {
+		t.Fatalf("expected custom data_dir pack-bin %q, got %q", pack.PackBinDir(customDataDir), res.PackBinDir)
+	}
+	if res.Pack.Verified == nil || *res.Pack.Verified {
+		t.Fatalf("expected Pack.Verified=false when verify command fails, got %v", res.Pack.Verified)
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("expected verification failure warning, got none")
+	}
+
+	// Reload from disk without env overrides: disk token must stay untouched and env secret must NOT be persisted.
+	diskCfg, err := config.LoadWorkerConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskCfg.Token != "agyf_disk_token" {
+		t.Fatalf("env token leaked into worker.json: got %q", diskCfg.Token)
+	}
+	if diskCfg.AgyBin == "/transient/env/agy" {
+		t.Fatalf("env AGY_BIN leaked into worker.json: got %q", diskCfg.AgyBin)
+	}
+	if diskCfg.Pack == nil || diskCfg.Pack.Verified == nil || *diskCfg.Pack.Verified {
+		t.Fatalf("expected persisted Pack.Verified=false, got %+v", diskCfg.Pack)
+	}
+}

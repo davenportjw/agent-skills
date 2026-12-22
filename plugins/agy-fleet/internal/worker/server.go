@@ -155,6 +155,28 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
 	diskFreeGB := diskFree(s.cfg.DataDir)
 
+	var livePack *types.PackState
+	if s.cfg.Pack != nil {
+		cp := *s.cfg.Pack
+		// Verify that every provisioned tool still has its binary present in pack-bin.
+		if s.cfg.DataDir != "" && len(cp.Tools) > 0 {
+			packBin := pack.PackBinDir(s.cfg.DataDir)
+			allPresent := cp.Verified == nil || *cp.Verified
+			for toolName := range cp.Tools {
+				binName := toolName
+				if toolName == "rust" {
+					binName = "rustc"
+				}
+				if _, serr := os.Stat(packBin + string(os.PathSeparator) + binName); serr != nil {
+					allPresent = false
+					break
+				}
+			}
+			cp.Verified = config.BoolPtr(allPresent)
+		}
+		livePack = &cp
+	}
+
 	resp := types.HealthResponse{
 		Status:            "ok",
 		Name:              s.cfg.Name,
@@ -168,7 +190,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Metal:             metal,
 		Tags:              s.cfg.Tags,
 		Toolchains:        toolchains,
-		Pack:              s.cfg.Pack,
+		Pack:              livePack,
 		MaxBundleMB:       s.cfg.MaxBundleMB,
 		AgyVersion:        agyVer,
 		AgyAvailable:      agyOK,

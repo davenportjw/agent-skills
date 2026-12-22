@@ -149,6 +149,17 @@ func SaveCoordinatorConfig(cfg *CoordinatorConfig) error {
 }
 
 func LoadWorkerConfig() (*WorkerConfig, error) {
+	cfg, err := LoadWorkerConfigFile()
+	if err != nil {
+		return cfg, err
+	}
+	applyWorkerEnv(cfg)
+	return cfg, nil
+}
+
+// LoadWorkerConfigFile loads ~/.agy-fleet/worker.json without merging transient environment overrides
+// (such as AGY_FLEET_TOKEN or AGY_BIN), so callers that update and re-save worker.json never persist env secrets.
+func LoadWorkerConfigFile() (*WorkerConfig, error) {
 	base, err := BaseDir()
 	if err != nil {
 		return nil, err
@@ -168,7 +179,6 @@ func LoadWorkerConfig() (*WorkerConfig, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			applyWorkerEnv(cfg)
 			return cfg, nil
 		}
 		return nil, err
@@ -194,7 +204,6 @@ func LoadWorkerConfig() (*WorkerConfig, error) {
 	if cfg.MaxBundleMB <= 0 {
 		cfg.MaxBundleMB = 512
 	}
-	applyWorkerEnv(cfg)
 	return cfg, nil
 }
 

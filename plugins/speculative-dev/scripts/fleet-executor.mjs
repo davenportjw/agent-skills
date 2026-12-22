@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFileCb);
 
 export const VALID_EXECUTOR_MODES = new Set(['local', 'hybrid', 'fleet']);
+export const VALID_PACK_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 
 export const DEFAULT_LOCAL_ONLY_EXTENSIONS = [
   '.gd',
@@ -23,7 +24,6 @@ export const DEFAULT_LOCAL_ONLY_EXTENSIONS = [
 
 export const DEFAULT_LOCAL_ONLY_SEGMENTS = [
   'godot',
-  'bay-godot',
   'xcodeproj',
   'xcworkspace',
 ];
@@ -176,13 +176,16 @@ export function classifyProposalForFleet(proposal = {}, repoRoot = '', executorC
         requiredOS: '',
       };
     }
-    const segments = normPath.toLowerCase().split('/').filter(Boolean);
-    for (const seg of segments) {
-      const matchedSeg = localSegList.find((ls) => seg === ls || seg.includes(ls));
+    const isDirOnly = normPath.endsWith('/');
+    const allSegments = normPath.toLowerCase().split('/').filter(Boolean);
+    const dirSegments = isDirOnly ? allSegments : allSegments.slice(0, -1);
+    for (const seg of dirSegments) {
+      const tokens = seg.split(/[-_.]/).filter(Boolean);
+      const matchedSeg = localSegList.find((ls) => seg === ls || tokens.includes(ls));
       if (matchedSeg) {
         return {
           eligible: false,
-          reason: `Target path "${f}" requires local graphics/macOS tooling (segment "${matchedSeg}").`,
+          reason: `Target path "${f}" requires local graphics/macOS tooling (directory segment "${seg}" matched "${matchedSeg}").`,
           requiredTags: [],
           requiredOS: '',
         };
@@ -637,6 +640,13 @@ export async function collectFleetBuildIntoWorktree(build = {}, executorConfig =
   }
 }
 
+function sanitizeRepoSegment(raw = '') {
+  const cleaned = String(raw || '')
+    .replace(/[^a-zA-Z0-9._-]/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  return cleaned.length > 63 ? cleaned.slice(0, 63) : cleaned;
+}
+
 export function resolveRepoKeyHint(repoRoot = '') {
   const dir = String(repoRoot || '').trim();
   if (!dir) return '';
@@ -653,14 +663,18 @@ export function resolveRepoKeyHint(repoRoot = '') {
       }
       const parts = s.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
       if (parts.length >= 2) {
-        return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+        const owner = sanitizeRepoSegment(parts[parts.length - 2]);
+        const repo = sanitizeRepoSegment(parts[parts.length - 1]);
+        if (owner && repo) {
+          return `${owner}/${repo}`;
+        }
       }
     }
   } catch {
     // non-fatal best-effort repo key hint
   }
-  const base = path.basename(dir);
-  return base ? `local/${base}` : '';
+  const base = sanitizeRepoSegment(path.basename(dir)) || 'repo';
+  return `local/${base}`;
 }
 
 export async function cleanupFleetBuild(build = {}, executorConfig = {}, options = {}) {

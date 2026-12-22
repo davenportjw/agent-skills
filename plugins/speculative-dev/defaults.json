@@ -113,7 +113,6 @@
     ],
     "localOnlyPathSegments": [
       "godot",
-      "bay-godot",
       "xcodeproj",
       "xcworkspace"
     ],
