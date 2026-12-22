@@ -158,15 +158,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	var livePack *types.PackState
 	if s.cfg.Pack != nil {
 		cp := *s.cfg.Pack
-		// Verify that every provisioned tool still has its binary present in pack-bin.
-		if s.cfg.DataDir != "" && len(cp.Tools) > 0 {
+		// Verify that every provisioned binary still exists in pack-bin.
+		if s.cfg.DataDir != "" && (len(cp.Bins) > 0 || len(cp.Tools) > 0) {
 			packBin := pack.PackBinDir(s.cfg.DataDir)
 			allPresent := cp.Verified == nil || *cp.Verified
-			for toolName := range cp.Tools {
-				binName := toolName
-				if toolName == "rust" {
-					binName = "rustc"
+			expectedBins := cp.Bins
+			if len(expectedBins) == 0 {
+				for toolName := range cp.Tools {
+					binName := toolName
+					if toolName == "rust" {
+						binName = "rustc"
+					}
+					expectedBins = append(expectedBins, binName)
 				}
+			}
+			for _, binName := range expectedBins {
 				if _, serr := os.Stat(packBin + string(os.PathSeparator) + binName); serr != nil {
 					allPresent = false
 					break

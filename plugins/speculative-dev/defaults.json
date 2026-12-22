@@ -103,6 +103,7 @@
       ".gd",
       ".gdshader",
       ".gdshaderinc",
+      ".godot",
       ".tscn",
       ".tres",
       ".xcodeproj",

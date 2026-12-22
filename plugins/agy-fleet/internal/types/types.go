@@ -39,6 +39,7 @@ type PackState struct {
 	Digest    string            `json:"digest"`
 	AppliedAt time.Time         `json:"applied_at,omitzero"`
 	Tools     map[string]string `json:"tools,omitempty"`
+	Bins      []string          `json:"bins,omitempty"`
 	Verified  *bool             `json:"verified,omitempty"`
 }
 

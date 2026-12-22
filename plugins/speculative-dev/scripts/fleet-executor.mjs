@@ -13,6 +13,7 @@ export const DEFAULT_LOCAL_ONLY_EXTENSIONS = [
   '.gd',
   '.gdshader',
   '.gdshaderinc',
+  '.godot',
   '.tscn',
   '.tres',
   '.xcodeproj',

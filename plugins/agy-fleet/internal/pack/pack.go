@@ -473,11 +473,18 @@ func ApplyLocal(ctx context.Context, spec *PackSpec, opts ApplyOptions) (*ApplyR
 	}
 
 	// Persist worker.json cleanly (loaded from disk without env overrides).
+	provisionedBins := make([]string, 0, len(desiredLinks))
+	for binName := range desiredLinks {
+		provisionedBins = append(provisionedBins, binName)
+	}
+	sort.Strings(provisionedBins)
+
 	packState := types.PackState{
 		Name:      spec.Name,
 		Digest:    spec.Digest(),
 		AppliedAt: time.Now().UTC(),
 		Tools:     installedVersions,
+		Bins:      provisionedBins,
 		Verified:  config.BoolPtr(allVerified),
 	}
 	wcfg.Pack = &packState

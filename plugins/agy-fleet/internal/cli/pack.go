@@ -358,8 +358,13 @@ func runPackStatus(ctx context.Context, args []string) error {
 		if jerr := printJSON(rows); jerr != nil {
 			return jerr
 		}
-		if *failOnDrift && (driftedCount > 0 || len(rows) == 0) {
-			return fmt.Errorf("pack drift detected (%d/%d workers not IN_SYNC)", driftedCount, len(rows))
+		if *failOnDrift {
+			if len(rows) == 0 {
+				return errors.New("pack drift check failed: no trusted workers discovered")
+			}
+			if driftedCount > 0 {
+				return fmt.Errorf("pack drift detected (%d/%d workers not IN_SYNC)", driftedCount, len(rows))
+			}
 		}
 		return nil
 	}
@@ -387,8 +392,13 @@ func runPackStatus(ctx context.Context, args []string) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	if *failOnDrift && (driftedCount > 0 || len(rows) == 0) {
-		return fmt.Errorf("pack drift detected (%d/%d workers not IN_SYNC)", driftedCount, len(rows))
+	if *failOnDrift {
+		if len(rows) == 0 {
+			return errors.New("pack drift check failed: no trusted workers discovered")
+		}
+		if driftedCount > 0 {
+			return fmt.Errorf("pack drift detected (%d/%d workers not IN_SYNC)", driftedCount, len(rows))
+		}
 	}
 	return nil
 }

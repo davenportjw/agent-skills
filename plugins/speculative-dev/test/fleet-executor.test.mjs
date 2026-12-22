@@ -116,6 +116,18 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   assert.equal(godotDirProp.eligible, false);
   assert.match(godotDirProp.reason, /bay-godot/);
 
+  // Root Godot project manifest (project.godot) must stay local.
+  const godotProjectProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['project.godot'],
+    },
+    '/tmp/turflight',
+    cfg,
+  );
+  assert.equal(godotProjectProp.eligible, false);
+  assert.match(godotProjectProp.reason, /\.godot/);
+
   // Non-Godot directory files whose filename happens to contain "godot" stay fleet-eligible.
   const godotBridgeProp = classifyProposalForFleet(
     {
