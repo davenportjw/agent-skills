@@ -879,6 +879,87 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     assert.equal(rBlockedHub.ok, false);
     assert.equal(rBlockedHub.outcome, 'flushed_red');
     assert.match(rBlockedHub.verification?.reason || '', /untestedHub/);
+
+    // Sequence 4: Risk-cap hold -> Verify anyway (ignoreAstRisk: true) -> Merge (adopt) succeeds cleanly!
+    const { wt: wt3 } = seedBuildingProposal(statePath, repoDir, 'accept-and-merge', {
+      id: 'spec_trans003',
+      files: ['src/tested_hub.ts'],
+    });
+    fs.writeFileSync(
+      path.join(wt3.worktreePath, 'src', 'tested_hub.ts'),
+      'export function testedFn() { return 1; }\n' + body150,
+    );
+    const rHold3 = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans003/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rHold3.outcome, 'needs_attention');
+    assert.equal(rHold3.proposal.build.holdKind, 'ast_risk_cap');
+
+    const rAccept3 = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans003/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreAstRisk: true }),
+      })
+    ).json();
+    assert.equal(rAccept3.ok, true);
+    assert.equal(rAccept3.outcome, 'ready_branch');
+    assert.equal(rAccept3.proposal.build.acceptedMaxDiffLines, 250);
+
+    // 4a. Unchanged risk-cap-accepted branch merges cleanly into main via POST /adopt!
+    const rMergeRes = await fetch(`${baseUrl}/api/proposals/spec_trans003/adopt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(rMergeRes.status, 200);
+    const rMergeBody = await rMergeRes.json();
+    assert.equal(rMergeBody.ok, true);
+    assert.equal(rMergeBody.merged, true);
+    assert.equal(fs.existsSync(wt3.worktreePath), false, 'merged worktree should be cleaned up');
+    assert.match(fs.readFileSync(path.join(repoDir, 'src', 'tested_hub.ts'), 'utf8'), /export const t149 = 149;/);
+
+    // 4b. Verify CHECKS_STALE demotion sets holdKind='stale_checks' and hides Verify anyway
+    git(repoDir, ['reset', '--hard', 'HEAD~1']);
+    const { wt: wt4 } = seedBuildingProposal(statePath, repoDir, 'accept-then-stale', {
+      id: 'spec_trans004',
+      files: ['src/tested_hub.ts'],
+    });
+    fs.writeFileSync(
+      path.join(wt4.worktreePath, 'src', 'tested_hub.ts'),
+      'export function testedFn() { return 1; }\n' + body150,
+    );
+    const rAccept4 = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans004/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreAstRisk: true }),
+      })
+    ).json();
+    assert.equal(rAccept4.ok, true);
+    // Add an extra commit after checks passed so adopt demotes with CHECKS_STALE
+    fs.appendFileSync(path.join(wt4.worktreePath, 'src', 'tested_hub.ts'), 'export const extra = 1;\n');
+    git(wt4.worktreePath, ['add', 'src/tested_hub.ts']);
+    git(wt4.worktreePath, ['commit', '-m', 'extra unchecked commit']);
+    const rStaleRes = await fetch(`${baseUrl}/api/proposals/spec_trans004/adopt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(rStaleRes.status, 409);
+    const rStaleBody = await rStaleRes.json();
+    assert.equal(rStaleBody.code, 'CHECKS_STALE');
+    assert.equal(rStaleBody.proposal.build.holdKind, 'stale_checks');
+    assert.equal(rStaleBody.proposal.build.acceptedMaxDiffLines, null);
+    assert.equal(
+      isRiskCapNeedsAttention(rStaleBody.proposal),
+      false,
+      'must NOT show Verify anyway on a CHECKS_STALE demotion',
+    );
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

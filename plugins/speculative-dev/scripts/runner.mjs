@@ -6425,6 +6425,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         autoVerifyStatus: '',
         autoVerifyDeferredReason: '',
         holdKind: '',
+        acceptedMaxDiffLines: null,
         diffLines: 0,
         mergeReadiness: null,
         structuralRisk: null,
@@ -6463,6 +6464,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         autoVerifyStatus: 'needs_attention',
         autoVerifyDeferredReason: '',
         holdKind: resolvedHoldKind,
+        acceptedMaxDiffLines: null,
         lastVerifyOutcome: 'needs_attention',
         lastVerifyAt: nowIso,
         diffLines: typeof verification.diffLines === 'number' ? verification.diffLines : null,
@@ -6512,6 +6514,10 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         ...build,
         verifiedAt: nowIso,
         diffLines: verification.diffLines,
+        acceptedMaxDiffLines:
+          typeof verification.maxDiffLines === 'number' && Number.isFinite(verification.maxDiffLines)
+            ? verification.maxDiffLines
+            : null,
         testExitCode: verification.testExitCode,
         ...(latencyMs !== null ? { latencyMs } : {}),
         autoVerifyStatus: '',
@@ -7508,10 +7514,17 @@ export function adoptProposal(proposalId, options = {}) {
       : '';
 
   const checkedHead = String(existing.build?.mergeReadiness?.headCommit || '').trim();
-  const effectiveMaxDiffLines =
+  const baseCap = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+  const riskCap =
     existing.build?.structuralRisk?.effectiveMaxDiffLines !== undefined
-      ? normalizeMaxDiffLines(existing.build.structuralRisk.effectiveMaxDiffLines, config.budget?.maxDiffLines ?? 250)
-      : normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+      ? normalizeMaxDiffLines(existing.build.structuralRisk.effectiveMaxDiffLines, baseCap)
+      : baseCap;
+  const acceptedCap =
+    typeof existing.build?.acceptedMaxDiffLines === 'number' && Number.isFinite(existing.build.acceptedMaxDiffLines)
+      ? normalizeMaxDiffLines(existing.build.acceptedMaxDiffLines, baseCap)
+      : null;
+  const effectiveMaxDiffLines =
+    acceptedCap !== null ? Math.max(riskCap, Math.min(acceptedCap, Math.max(baseCap, riskCap))) : riskCap;
   const demoteStaleChecks = (reason, readiness) => {
     const nowDemote = (options.now instanceof Date ? options.now : new Date()).toISOString();
     const demotedProposals = state.proposals.map((p) =>
@@ -7524,6 +7537,8 @@ export function adoptProposal(proposalId, options = {}) {
               ...(p.build || {}),
               autoVerifyStatus: 'needs_attention',
               autoVerifyDeferredReason: '',
+              holdKind: 'stale_checks',
+              acceptedMaxDiffLines: null,
               lastVerifyOutcome: 'needs_attention',
               lastVerifyAt: nowDemote,
               verifyReason: reason,
