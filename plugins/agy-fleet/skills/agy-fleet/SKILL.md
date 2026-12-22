@@ -34,6 +34,22 @@ For tasks taking longer than a few seconds—or when fanning out across multiple
 
 Alternatively, start asynchronously via MCP (`fleet_dispatch`) and then wait reactively via `run_command` using the returned `wait_command`.
 
+### Automated Multi-Worker Fan-Out (`agy-fleet fanout` / `fleet_fanout`)
+
+When a job splits into 2+ independent workstreams, use **`agy-fleet fanout`** instead of firing simultaneous `dispatch --worker auto` commands. `fanout` uses a centralized in-memory slot reservation pool (preventing thundering-herd races), routes by auto-probed OS/toolchain/GPU capabilities, queues overflow tasks with work-stealing as slots free up, fails over on transient dispatch errors, collects branches serially (`fleet/<batch>/<task>`), and runs a pairwise `git merge-tree` conflict matrix across all collected branches:
+
+```bash
+~/.gemini/config/plugins/agy-fleet/bin/agy-fleet fanout \
+  --repo /abs/path/to/repo \
+  --os linux \
+  --dangerously-skip-permissions \
+  --wait --collect --cleanup \
+  --task "client-tests::Fix failing tests in internal/client and commit cleanly." \
+  --task "worker-tests::Fix failing tests in internal/worker and commit cleanly."
+```
+
+Or pass a JSON task array/manifest via `--file tasks.json` (or `--file -` on stdin) with per-task `tags`, `os`, `gpu`, `min_memory_mb`, `repo_path`, `branch`, or `worker` pins. You can also call the `fleet_fanout` MCP tool (`wait: false` for immediate slot-balanced async launch, or `wait: true` for short batches).
+
 ### Hybrid Git Repo Sync (`--sync auto|origin|bundle`)
 
 Workers do **not** need repositories pre-cloned:

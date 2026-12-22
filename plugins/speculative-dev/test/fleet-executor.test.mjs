@@ -1,0 +1,510 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  classifyProposalForFleet,
+  normalizeExecutorConfig,
+  selectFleetWorkerForProposal,
+} from '../scripts/fleet-executor.mjs';
+import { writeState, emptyState, saveUserConfig } from '../scripts/ledger.mjs';
+import {
+  discardProposal,
+  launchSpeculativeBuild,
+  pollActiveBuildsAndDrain,
+  updateSpeculativeBudget,
+} from '../scripts/runner.mjs';
+import { runCli } from '../scripts/speculative-cli.mjs';
+
+function makeTempDir(prefix = 'spec-fleet-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeTempRepo() {
+  const dir = makeTempDir('spec-fleet-repo-');
+  const git = (args) =>
+    execFileSync('git', args, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@local',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@local',
+      },
+      stdio: 'pipe',
+    });
+  git(['init', '-b', 'main']);
+  fs.writeFileSync(path.join(dir, 'index.mjs'), 'export const value = 1;\n', 'utf8');
+  git(['add', 'index.mjs']);
+  git(['commit', '-m', 'init']);
+  return dir;
+}
+
+function seedProposalState(statePath, userConfigPath, proposal, executorConfig = { mode: 'hybrid' }) {
+  saveUserConfig({ mode: 'propose', executor: executorConfig }, userConfigPath);
+  const st = emptyState(new Date('2026-12-22T12:00:00Z'));
+  st.proposals = [proposal];
+  writeState(st, statePath);
+}
+
+test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/macOS local', () => {
+  const cfg = normalizeExecutorConfig({ mode: 'hybrid', fleetOS: 'linux', localOnlyRepoPatterns: ['bay-kiosk'] });
+
+  const nodeProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/web-app',
+      files: ['src/app.ts', 'test/app.test.ts'],
+      testHint: 'npm test',
+    },
+    '/tmp/web-app',
+    cfg,
+  );
+  assert.equal(nodeProp.eligible, true);
+  assert.equal(nodeProp.requiredOS, 'linux');
+  assert.deepEqual(nodeProp.requiredTags, ['node']);
+
+  const pyProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/ml-tools',
+      files: ['scripts/report.py'],
+      testHint: 'uv run pytest',
+    },
+    '/tmp/ml-tools',
+    cfg,
+  );
+  assert.equal(pyProp.eligible, true);
+  assert.deepEqual(pyProp.requiredTags, ['python']);
+
+  const godotProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/golf-game',
+      files: ['apps/bay-godot/scripts/stage.gd'],
+      testHint: 'godot --headless',
+    },
+    '/tmp/golf-game',
+    cfg,
+  );
+  assert.equal(godotProp.eligible, false);
+  assert.match(godotProp.reason, /\.gd/);
+
+  const repoPatternProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/bay-kiosk-app',
+      files: ['src/index.ts'],
+    },
+    '/tmp/bay-kiosk-app',
+    cfg,
+  );
+  assert.equal(repoPatternProp.eligible, false);
+  assert.match(repoPatternProp.reason, /localOnlyRepoPatterns/);
+});
+
+test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU preservation', () => {
+  const workers = [
+    {
+      name: 'mac-gpu',
+      trusted: true,
+      reachable: true,
+      health: {
+        os: 'darwin',
+        arch: 'arm64',
+        cpus: 12,
+        metal: true,
+        agy_available: true,
+        max_concurrent_jobs: 2,
+        active_jobs: 0,
+        toolchains: ['node', 'python'],
+      },
+    },
+    {
+      name: 'nuc-gm1-debian',
+      trusted: true,
+      reachable: true,
+      health: {
+        os: 'linux',
+        arch: 'amd64',
+        cpus: 8,
+        agy_available: true,
+        max_concurrent_jobs: 2,
+        active_jobs: 0,
+        toolchains: ['node', 'python'],
+        tags: ['linux'],
+      },
+    },
+    {
+      name: 'jason-mini-pc-debian',
+      trusted: true,
+      reachable: true,
+      health: {
+        os: 'linux',
+        arch: 'amd64',
+        cpus: 8,
+        agy_available: true,
+        max_concurrent_jobs: 2,
+        active_jobs: 0,
+        toolchains: ['python'],
+        tags: ['linux'],
+      },
+    },
+  ];
+
+  // Node task must select nuc-gm1-debian (jason-mini-pc-debian lacks node).
+  const nodePick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['node'] });
+  assert.equal(nodePick.worker?.name, 'nuc-gm1-debian');
+
+  // If nuc is busy (1/2) and task only needs python, pick jason-mini-pc-debian (2/2 free).
+  workers[1].health.active_jobs = 1;
+  const pyPick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['python'] });
+  assert.equal(pyPick.worker?.name, 'jason-mini-pc-debian');
+
+  // No matching worker for rust.
+  const rustPick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['rust'] });
+  assert.equal(rustPick.worker, null);
+  assert.match(rustPick.reason, /No healthy trusted/);
+});
+
+test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, collects into worktree, and auto-verifies', async () => {
+  const dir = makeTempDir();
+  const repoDir = makeTempRepo();
+  const statePath = path.join(dir, 'state.json');
+  const userConfigPath = path.join(dir, 'config.json');
+
+  const proposal = {
+    id: 'spec_fleet_1',
+    slug: 'add-helper-mjs',
+    title: 'Add helper utility',
+    status: 'proposed',
+    repoPath: repoDir,
+    repoName: path.basename(repoDir),
+    files: ['index.mjs'],
+    testHint: '',
+    technicalNotes: 'Add exported helper function.',
+    createdAt: '2026-12-22T12:00:00Z',
+    updatedAt: '2026-12-22T12:00:00Z',
+  };
+  seedProposalState(statePath, userConfigPath, proposal, {
+    mode: 'hybrid',
+    fleetOS: 'linux',
+    fleetBin: '/fake/agy-fleet',
+  });
+
+  const fleetCalls = [];
+  let remoteStatus = 'running';
+
+  const fleetExecImpl = async (_bin, args) => {
+    fleetCalls.push(args);
+    const sub = args[0];
+    if (sub === 'workers') {
+      return {
+        stdout: JSON.stringify([
+          {
+            name: 'nuc-gm1-debian',
+            trusted: true,
+            reachable: true,
+            health: {
+              os: 'linux',
+              arch: 'amd64',
+              cpus: 8,
+              agy_available: true,
+              max_concurrent_jobs: 2,
+              active_jobs: 0,
+              toolchains: ['node', 'python'],
+            },
+          },
+        ]),
+        stderr: '',
+      };
+    }
+    if (sub === 'dispatch') {
+      return {
+        stdout: JSON.stringify({
+          worker: 'nuc-gm1-debian',
+          sync_mode: 'bundle',
+          job: {
+            job_id: 'job-fleet-123',
+            branch: 'fleet/job-fleet-123',
+            status: 'running',
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'status') {
+      return {
+        stdout: JSON.stringify({
+          job_id: 'job-fleet-123',
+          worker_name: 'nuc-gm1-debian',
+          status: remoteStatus,
+          conversation_id: 'remote-conv-99',
+          commits_ahead: remoteStatus === 'done' ? 1 : 0,
+          usage: {
+            input_tokens: 1200,
+            output_tokens: 450,
+            cache_read_tokens: 9000,
+            total_tokens: 10650,
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'collect') {
+      // Simulate agy-fleet collect creating the temp branch with a real commit on top of HEAD in repoDir.
+      const branchIdx = args.indexOf('--branch');
+      const tempBranch = args[branchIdx + 1];
+      const tempWt = makeTempDir('spec-fleet-remote-sim-');
+      execFileSync('git', ['worktree', 'add', '-b', tempBranch, tempWt, 'HEAD'], { cwd: repoDir, stdio: 'pipe' });
+      fs.writeFileSync(path.join(tempWt, 'index.mjs'), 'export const value = 1;\nexport const helper = () => 42;\n', 'utf8');
+      execFileSync('git', ['add', 'index.mjs'], { cwd: tempWt, stdio: 'pipe' });
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fleet', '-c', 'user.email=fleet@local', 'commit', '-m', 'feat: add helper'],
+        { cwd: tempWt, stdio: 'pipe' },
+      );
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tempWt, encoding: 'utf8' }).trim();
+      execFileSync('git', ['worktree', 'remove', '--force', tempWt], { cwd: repoDir, stdio: 'pipe' });
+      return {
+        stdout: JSON.stringify({
+          branch: tempBranch,
+          head_sha: headSha,
+          has_commits: true,
+          commit_log: `${headSha.slice(0, 7)} feat: add helper`,
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'cleanup' || sub === 'cancel') {
+      return { stdout: 'ok\n', stderr: '' };
+    }
+    throw new Error(`Unexpected fleet args: ${args.join(' ')}`);
+  };
+
+  const commonOpts = {
+    statePath,
+    userConfigPath,
+    fleetExecImpl,
+    existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    now: new Date('2026-12-22T12:01:00Z'),
+  };
+
+  // 1. Launch speculative build -> should dispatch to nuc-gm1-debian via agy-fleet!
+  const launched = await launchSpeculativeBuild('spec_fleet_1', {
+    ...commonOpts,
+    dispatchConversation: false,
+  });
+  assert.equal(launched.ok, true);
+  assert.equal(launched.executor, 'fleet');
+  assert.equal(launched.fleetJobId, 'job-fleet-123');
+  assert.equal(launched.fleetWorker, 'nuc-gm1-debian');
+  assert.equal(launched.dispatchStatus, 'dispatched');
+
+  // 2. Poll while running -> should monotonically sync uncached tokens (1200 + 450 = 1650, NOT cache_read_tokens!).
+  const poll1 = await pollActiveBuildsAndDrain({
+    ...commonOpts,
+    drain: false,
+    promoteDeferred: false,
+    now: new Date('2026-12-22T12:02:00Z'),
+  });
+  assert.equal(poll1.checkedCount, 1);
+  assert.equal(poll1.verified.length, 0);
+  const propAfterPoll1 = poll1.state.proposals.find((p) => p.id === 'spec_fleet_1');
+  assert.equal(propAfterPoll1.status, 'building');
+  assert.equal(propAfterPoll1.build.builderRunState, 'FLEET_RUNNING');
+  assert.ok(propAfterPoll1.build.sessionTokensUsed >= 1650);
+  assert.equal(propAfterPoll1.build.transcriptCacheReadTokens, 9000);
+
+  // 3. Poll once remote job finishes -> collects into local worktree, cleans remote, Silent Flushes to ready_branch!
+  remoteStatus = 'done';
+  const poll2 = await pollActiveBuildsAndDrain({
+    ...commonOpts,
+    drain: false,
+    promoteDeferred: false,
+    testCommand: '',
+    now: new Date('2026-12-22T12:03:00Z'),
+  });
+  assert.equal(poll2.verified.length, 1);
+  assert.equal(poll2.verified[0].outcome, 'ready_branch');
+  const finalProp = poll2.state.proposals.find((p) => p.id === 'spec_fleet_1');
+  assert.equal(finalProp.status, 'ready_branch');
+  assert.ok(finalProp.build.fleetCollectedAt);
+  // Confirm remote cleanup was called and temp branch deleted.
+  assert.ok(fleetCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fleet-123'));
+  const branches = spawnSync('git', ['branch', '--list', 'fleet/spec-import-*'], {
+    cwd: repoDir,
+    encoding: 'utf8',
+  }).stdout.trim();
+  assert.equal(branches, '');
+});
+
+test('hybrid executor keeps local-only Godot proposals local and CLI executor command persists settings', async () => {
+  const dir = makeTempDir();
+  const repoDir = makeTempRepo();
+  const statePath = path.join(dir, 'state.json');
+  const userConfigPath = path.join(dir, 'config.json');
+
+  // Test CLI `executor` command updates config cleanly.
+  const outLines = [];
+  const rc = await runCli(
+    ['executor', 'hybrid', '--os', 'linux', '--tags', 'linux,node', '--state', statePath, '--config', userConfigPath, '--json'],
+    { stdout: (s) => outLines.push(s), stderr: () => {}, notify: false },
+  );
+  assert.equal(rc, 0);
+  const cliJson = JSON.parse(outLines.join('\n'));
+  assert.equal(cliJson.executor.mode, 'hybrid');
+  assert.deepEqual(cliJson.executor.fleetTags, ['linux', 'node']);
+
+  // Seed a Godot proposal and verify fleetExecImpl is never called in hybrid mode.
+  const st = emptyState(new Date('2026-12-22T12:00:00Z'));
+  st.proposals = [
+    {
+      id: 'spec_godot_1',
+      slug: 'godot-shader',
+      title: 'Polish shader in Godot',
+      status: 'proposed',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['stage.gd', 'wind.gdshader'],
+      createdAt: '2026-12-22T12:00:00Z',
+      updatedAt: '2026-12-22T12:00:00Z',
+    },
+  ];
+  writeState(st, statePath);
+
+  let fleetCalled = false;
+  const res = await launchSpeculativeBuild('spec_godot_1', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+    fleetExecImpl: async () => {
+      fleetCalled = true;
+      throw new Error('should not call fleet for Godot proposal');
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(fleetCalled, false);
+  assert.equal(res.executor, 'local');
+  assert.match(res.fleetRoutingReason, /\.gd/);
+
+  // Test updateSpeculativeBudget rejects invalid executorMode.
+  assert.throws(
+    () => updateSpeculativeBudget({ executorMode: 'warp-drive' }, { statePath, userConfigPath }),
+    /Invalid executorMode/,
+  );
+
+  // Clean up created worktree via discardProposal.
+  const disc = discardProposal('spec_godot_1', { statePath, userConfigPath });
+  assert.equal(disc.ok, true);
+});
+
+test('failed remote fleet job flushes red and releases build slot; discarding running fleet job cleans remote', async () => {
+  const dir = makeTempDir();
+  const repoDir = makeTempRepo();
+  const statePath = path.join(dir, 'state.json');
+  const userConfigPath = path.join(dir, 'config.json');
+
+  seedProposalState(
+    statePath,
+    userConfigPath,
+    {
+      id: 'spec_fleet_fail',
+      slug: 'failing-remote',
+      title: 'Failing remote build',
+      status: 'proposed',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['index.mjs'],
+      createdAt: '2026-12-22T12:00:00Z',
+      updatedAt: '2026-12-22T12:00:00Z',
+    },
+    { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+  );
+
+  const calls = [];
+  const fleetExecImpl = async (_bin, args) => {
+    calls.push(args);
+    if (args[0] === 'workers') {
+      return {
+        stdout: JSON.stringify([
+          {
+            name: 'nuc-gm1-debian',
+            trusted: true,
+            reachable: true,
+            health: { os: 'linux', arch: 'amd64', cpus: 8, agy_available: true, max_concurrent_jobs: 2, active_jobs: 0, toolchains: ['node'] },
+          },
+        ]),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'dispatch') {
+      return {
+        stdout: JSON.stringify({
+          worker: 'nuc-gm1-debian',
+          sync_mode: 'bundle',
+          job: { job_id: 'job-fail-9', branch: 'fleet/job-fail-9', status: 'running' },
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'status') {
+      return {
+        stdout: JSON.stringify({
+          job_id: 'job-fail-9',
+          status: 'failed',
+          error: 'tests timed out on remote worker',
+        }),
+        stderr: '',
+      };
+    }
+    return { stdout: 'ok\n', stderr: '' };
+  };
+
+  const opts = {
+    statePath,
+    userConfigPath,
+    fleetExecImpl,
+    existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    now: new Date('2026-12-22T12:01:00Z'),
+  };
+
+  const launched = await launchSpeculativeBuild('spec_fleet_fail', opts);
+  assert.equal(launched.ok, true);
+  assert.equal(launched.fleetJobId, 'job-fail-9');
+  assert.equal(fs.existsSync(launched.worktreePath), true);
+
+  const polled = await pollActiveBuildsAndDrain({ ...opts, drain: false, promoteDeferred: false });
+  assert.equal(polled.verified.length, 1);
+  assert.equal(polled.verified[0].outcome, 'flushed_red');
+  assert.equal(polled.state.proposals[0].status, 'flushed_red');
+  assert.equal(fs.existsSync(launched.worktreePath), false);
+  assert.ok(calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fail-9'));
+
+  // Verify discarding an active remote fleet build triggers best-effort remote cancel + cleanup.
+  seedProposalState(
+    statePath,
+    userConfigPath,
+    {
+      id: 'spec_fleet_discard',
+      slug: 'discard-remote',
+      title: 'Discard active remote build',
+      status: 'proposed',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['index.mjs'],
+      createdAt: '2026-12-22T12:00:00Z',
+      updatedAt: '2026-12-22T12:00:00Z',
+    },
+    { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+  );
+  const activeLaunch = await launchSpeculativeBuild('spec_fleet_discard', opts);
+  assert.equal(activeLaunch.ok, true);
+  calls.length = 0;
+  const discRes = discardProposal('spec_fleet_discard', opts);
+  assert.equal(discRes.ok, true);
+  // Wait a tick for best-effort async cleanup promises.
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(calls.some((c) => c[0] === 'cancel' && c[1] === 'job-fail-9'));
+  assert.ok(calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fail-9'));
+});

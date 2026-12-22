@@ -121,8 +121,11 @@ WantedBy=default.target
 		if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
 			return "", fmt.Errorf("systemctl daemon-reload: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		if out, err := exec.Command("systemctl", "--user", "enable", "--now", systemdUnit).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("systemctl enable --now: %s (%w)", strings.TrimSpace(string(out)), err)
+		if out, err := exec.Command("systemctl", "--user", "enable", systemdUnit).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("systemctl enable: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+		if out, err := exec.Command("systemctl", "--user", "restart", systemdUnit).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("systemctl restart: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
 		return fmt.Sprintf("installed and started systemd user unit %s", unitPath), nil
 

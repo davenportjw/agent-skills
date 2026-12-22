@@ -52,6 +52,76 @@ type CollectSummary struct {
 	HasCommits bool   `json:"has_commits"`
 }
 
+// MergeConflictPair describes a predicted merge conflict between two local branches.
+type MergeConflictPair struct {
+	BranchA string   `json:"branch_a"`
+	BranchB string   `json:"branch_b"`
+	Files   []string `json:"files,omitempty"`
+	Message string   `json:"message,omitempty"`
+}
+
+// CheckMergeTreeConflict checks whether merging branchA and branchB in localDir would conflict
+// using `git merge-tree --write-tree --name-only` without touching the working tree or index.
+// Returns (nil, nil) when the two branches merge cleanly.
+func CheckMergeTreeConflict(ctx context.Context, localDir, branchA, branchB string) (*MergeConflictPair, error) {
+	if err := types.ValidateGitRef(branchA); err != nil {
+		return nil, err
+	}
+	if err := types.ValidateGitRef(branchB); err != nil {
+		return nil, err
+	}
+	stdout, stderr, err := runGit(ctx, nil, "-C", localDir, "merge-tree", "--write-tree", "--name-only", "refs/heads/"+branchA, "refs/heads/"+branchB)
+	if err == nil {
+		return nil, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		files := parseMergeTreeConflictFiles(stdout)
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			if len(files) > 0 {
+				msg = fmt.Sprintf("merge conflict in %d file(s): %s", len(files), strings.Join(files, ", "))
+			} else {
+				msg = "merge conflict detected between branches"
+			}
+		}
+		return &MergeConflictPair{
+			BranchA: branchA,
+			BranchB: branchB,
+			Files:   files,
+			Message: msg,
+		}, nil
+	}
+	return nil, fmt.Errorf("git merge-tree %s %s failed: %s (%w)", branchA, branchB, strings.TrimSpace(stderr), err)
+}
+
+func parseMergeTreeConflictFiles(stdout string) []string {
+	lines := strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
+	if len(lines) <= 1 {
+		return nil
+	}
+	// Output format for `git merge-tree --write-tree --name-only`:
+	// Line 0: <tree-oid>
+	// Lines 1..k: conflicted file paths (terminated by an empty line before informational messages)
+	var files []string
+	seen := make(map[string]bool)
+	for _, raw := range lines[1:] {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			break
+		}
+		if strings.HasPrefix(trimmed, "CONFLICT ") || strings.HasPrefix(trimmed, "Auto-merging ") {
+			continue
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			files = append(files, trimmed)
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
 func runGit(ctx context.Context, stdin []byte, args ...string) (string, string, error) {
 	fullArgs := append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)

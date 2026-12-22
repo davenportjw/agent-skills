@@ -186,6 +186,31 @@ type WorkerSelector struct {
 	MinMemoryMB int64    `json:"min_memory_mb,omitempty"`
 }
 
+// FanoutTask describes one independent subtask in a coordinated multi-worker fan-out batch.
+type FanoutTask struct {
+	ID                         string   `json:"id,omitempty"`
+	Prompt                     string   `json:"prompt"`
+	RepoPath                   string   `json:"repo_path,omitempty"`
+	Branch                     string   `json:"branch,omitempty"`
+	Worker                     string   `json:"worker,omitempty"`
+	Tags                       []string `json:"tags,omitempty"`
+	OS                         string   `json:"os,omitempty"`
+	GPU                        bool     `json:"gpu,omitempty"`
+	MinMemoryMB                int64    `json:"min_memory_mb,omitempty"`
+	SyncMode                   string   `json:"sync_mode,omitempty"`
+	IncludeDirty               *bool    `json:"include_dirty,omitempty"`
+	Model                      string   `json:"model,omitempty"`
+	Effort                     string   `json:"effort,omitempty"`
+	Mode                       string   `json:"mode,omitempty"`
+	Sandbox                    *bool    `json:"sandbox,omitempty"`
+	DangerouslySkipPermissions *bool    `json:"dangerously_skip_permissions,omitempty"`
+	JSONSchema                 string   `json:"json_schema,omitempty"`
+	SetupCommand               string   `json:"setup_command,omitempty"`
+	RunEnvSetup                *bool    `json:"run_env_setup,omitempty"`
+	AutoCommit                 *bool    `json:"auto_commit,omitempty"`
+	TimeoutSeconds             int      `json:"timeout_seconds,omitempty"`
+}
+
 // WorkerInfo combines discovery metadata with a live health probe.
 type WorkerInfo struct {
 	Name        string          `json:"name"`

@@ -69,8 +69,8 @@ func TestMCPProtocolAndFleetWorkersTool(t *testing.T) {
 		t.Fatalf("unexpected protocolVersion: %v", res["protocolVersion"])
 	}
 
-	// Verify tools/list contains fleet_workers, fleet_dispatch, fleet_collect and capability selector params.
-	if !strings.Contains(lines[1], `"fleet_workers"`) || !strings.Contains(lines[1], `"fleet_dispatch"`) || !strings.Contains(lines[1], `"fleet_collect"`) || !strings.Contains(lines[1], `"min_memory_mb"`) || !strings.Contains(lines[1], `"gpu"`) {
+	// Verify tools/list contains fleet_workers, fleet_dispatch, fleet_fanout, fleet_collect and capability selector params.
+	if !strings.Contains(lines[1], `"fleet_workers"`) || !strings.Contains(lines[1], `"fleet_dispatch"`) || !strings.Contains(lines[1], `"fleet_fanout"`) || !strings.Contains(lines[1], `"fleet_collect"`) || !strings.Contains(lines[1], `"min_memory_mb"`) || !strings.Contains(lines[1], `"gpu"`) {
 		t.Fatalf("tools/list missing expected tools/fields: %s", lines[1])
 	}
 
@@ -109,5 +109,17 @@ func TestMCPProtocolAndFleetWorkersTool(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 config permissions, got %o", info.Mode().Perm())
+	}
+}
+
+func TestMCPFleetFanoutToolValidation(t *testing.T) {
+	t.Setenv("AGY_FLEET_DIR", t.TempDir())
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleet_fanout","arguments":{"tasks":[]}}}` + "\n"
+	var out bytes.Buffer
+	if err := mcp.NewServer(strings.NewReader(input), &out).Serve(context.Background()); err != nil {
+		t.Fatalf("MCP serve failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "tasks array is required") || !strings.Contains(out.String(), `"isError":true`) {
+		t.Fatalf("expected validation error for empty fanout tasks, got: %s", out.String())
 	}
 }

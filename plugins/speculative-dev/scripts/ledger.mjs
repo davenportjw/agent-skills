@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
+import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import {
   DEFAULT_DECISIONS_MODEL,
   IDEA_SIZE_CATALOG,
@@ -786,6 +787,7 @@ export function loadConfig(options = {}) {
     memory: { ...(defaults.memory || {}), ...(user.memory || {}) },
     backlog: normalizeBacklogConfig({ ...(defaults.backlog || {}), ...(user.backlog || {}) }),
     ambientContext: { ...(defaults.ambientContext || {}), ...(user.ambientContext || {}) },
+    executor: normalizeExecutorConfig({ ...(defaults.executor || {}), ...(user.executor || {}) }),
   };
 }
 
@@ -803,6 +805,7 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     memory: { ...(current.memory || {}), ...(patch.memory || {}) },
     backlog: { ...(current.backlog || {}), ...(patch.backlog || {}) },
     ambientContext: { ...(current.ambientContext || {}), ...(patch.ambientContext || {}) },
+    executor: { ...(current.executor || {}), ...(patch.executor || {}) },
   };
   writeJsonAtomic(userConfigPath, next);
   return next;
@@ -1250,6 +1253,7 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     discardBlockTtlHours,
     rotSweepMinutes,
     builderModel: cap.builderModel || 'flash',
+    executorMode: normalizeExecutorConfig(config.executor).mode,
   };
 }
 
@@ -4502,6 +4506,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       astGraph: config.ambientContext?.astGraph !== false,
       crossRepo: config.ambientContext?.crossRepo !== false,
     },
+    executor: normalizeExecutorConfig(config.executor),
     knownRepos,
     calibration: prior,
     stats: state.stats,

@@ -50,6 +50,8 @@ func Run(args []string) error {
 		return runListWorkers(ctx, rest)
 	case "dispatch":
 		return runDispatch(ctx, rest)
+	case "fanout":
+		return runFanout(ctx, rest)
 	case "continue":
 		return runContinue(ctx, rest)
 	case "wait":
@@ -86,6 +88,7 @@ Usage:
 Coordinator commands:
   workers      Discover online Tailscale workers and probe live capacity
   dispatch     Sync repo (origin or delta bundle) and launch a remote agy job
+  fanout       Schedule a batch of independent tasks across workers with slot-aware queueing
   continue     Send a follow-up turn to an existing job's conversation & worktree
   wait         Stream events and block until a job finishes (reactive wakeup friendly)
   status       Show detailed status, recent steps, diff stat, and usage for a job
