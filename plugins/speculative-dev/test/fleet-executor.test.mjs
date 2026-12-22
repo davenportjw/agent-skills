@@ -593,6 +593,7 @@ test('fleet collect retries transient errors, flushes red when retries exhaust, 
     fleetExecImpl,
     existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
     maxFleetCollectRetries: 2,
+    fleetCollectRetryDelayMs: 30_000,
     now: new Date('2026-12-22T12:01:00Z'),
   };
 
@@ -606,12 +607,28 @@ test('fleet collect retries transient errors, flushes red when retries exhaust, 
   assert.equal(p1.state.proposals[0].build.fleetCollectAttempts, 1);
   assert.equal(p1.state.proposals[0].build.builderRunState, 'FLEET_COLLECT_RETRY');
 
-  // Poll 2: fails collect again -> retries exhausted (2/2), cleans remote + local worktree, flushes red!
-  const p2 = await pollActiveBuildsAndDrain({ ...opts, drain: false, promoteDeferred: false });
+  // Immediate poll within backoff window (10s < 30s) -> skipped cleanly without burning retry budget.
+  const pBackoff = await pollActiveBuildsAndDrain({
+    ...opts,
+    drain: false,
+    promoteDeferred: false,
+    now: new Date('2026-12-22T12:01:10Z'),
+  });
+  assert.equal(collectAttempts, 1);
+  assert.equal(pBackoff.state.proposals[0].status, 'building');
+
+  // Poll 2 after backoff window (40s >= 30s): fails collect again -> retries exhausted (2/2), flushes red with updated verifyReason!
+  const p2 = await pollActiveBuildsAndDrain({
+    ...opts,
+    drain: false,
+    promoteDeferred: false,
+    now: new Date('2026-12-22T12:01:40Z'),
+  });
   assert.equal(collectAttempts, 2);
   assert.equal(p2.verified.length, 1);
   assert.equal(p2.verified[0].outcome, 'flushed_red');
   assert.equal(p2.state.proposals[0].status, 'flushed_red');
+  assert.match(p2.state.proposals[0].build.verifyReason, /after 2 attempts/);
   assert.equal(fs.existsSync(launched.worktreePath), false);
   assert.ok(calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-col-1'));
 

@@ -255,6 +255,18 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		if prevTask, exists := seenBranches[branchKey]; exists {
 			return nil, fmt.Errorf("task %q target branch %q collides with task %q (branch names must be unique case-insensitively per repo)", id, targetBranch, prevTask)
 		}
+		// Reject nested git ref prefix collisions (e.g. "fleet/a" and "fleet/a/b") before dispatching.
+		lowerBranch := strings.ToLower(targetBranch)
+		for existingKey, prevTask := range seenBranches {
+			sepIdx := strings.IndexByte(existingKey, 0)
+			if sepIdx <= 0 || existingKey[:sepIdx] != rb.info.RootDir {
+				continue
+			}
+			other := existingKey[sepIdx+1:]
+			if strings.HasPrefix(lowerBranch, other+"/") || strings.HasPrefix(other, lowerBranch+"/") {
+				return nil, fmt.Errorf("task %q target branch %q conflicts as a nested git ref prefix with task %q", id, targetBranch, prevTask)
+			}
+		}
 		seenBranches[branchKey] = id
 
 		syncMode := strings.TrimSpace(t.SyncMode)

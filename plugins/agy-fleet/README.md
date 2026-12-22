@@ -62,7 +62,7 @@ Add `--serve` to bind `127.0.0.1` and expose TLS via `tailscale serve --bg 7420`
 
 # Or fan out multiple independent tasks with work-stealing & merge-tree conflict checks:
 ~/.gemini/config/plugins/agy-fleet/bin/agy-fleet fanout \
-  --repo /path/to/repo --os linux --dangerously-skip-permissions --wait --collect --cleanup \
+  --repo /path/to/repo --os linux --dangerously-skip-permissions --wait --collect --cleanup --fail-on-conflict \
   --task "lint::Fix lint warnings in pkg/a and commit." \
   --task "tests::Add regression tests in pkg/b and commit."
 ```

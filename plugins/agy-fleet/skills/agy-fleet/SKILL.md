@@ -48,7 +48,7 @@ When a job splits into 2+ independent workstreams, use **`agy-fleet fanout`** in
   --task "worker-tests::Fix failing tests in internal/worker and commit cleanly."
 ```
 
-Or pass a JSON task array/manifest via `--file tasks.json` (or `--file -` on stdin) with per-task `tags`, `os`, `gpu`, `min_memory_mb`, `repo_path`, `branch`, or `worker` pins. You can also call the `fleet_fanout` MCP tool (`wait: false` for immediate slot-balanced async launch, or `wait: true` for short batches).
+Or pass a JSON task array/manifest via `--file tasks.json` (or `--file -` on stdin) with per-task `tags`, `os`, `gpu`, `min_memory_mb`, `repo_path`, `branch`, or `worker` pins. Pass `--fail-on-conflict` in scripts/CI to exit non-zero if the pairwise merge-tree check detects conflicts (re-using an explicit `--batch` name overwrites earlier `fleet/<batch>/*` branches; omit `--batch` for unique batch IDs). You can also call the `fleet_fanout` MCP tool (`wait: false` for immediate slot-balanced async launch, or `wait: true` for short batches).
 
 ### Hybrid Git Repo Sync (`--sync auto|origin|bundle`)
 

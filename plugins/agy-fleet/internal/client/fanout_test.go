@@ -367,4 +367,13 @@ func TestFanoutRejectsCaseCollidingIDsAndDuplicateTargetBranches(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "collides with task") {
 		t.Fatalf("expected duplicate target branch collision error, got %v", err)
 	}
+
+	// Nested git ref prefix collisions (e.g. fleet/dfd and fleet/dfd/q) must be rejected before dispatching.
+	_, err = cl.Fanout(context.Background(), []types.FanoutTask{
+		{ID: "parent", Prompt: "first", Branch: "fleet/dfd"},
+		{ID: "child", Prompt: "second", Branch: "fleet/dfd/q"},
+	}, client.FanoutOptions{DefaultRepoPath: repoDir})
+	if err == nil || !strings.Contains(err.Error(), "nested git ref prefix") {
+		t.Fatalf("expected nested git ref prefix collision error, got %v", err)
+	}
 }

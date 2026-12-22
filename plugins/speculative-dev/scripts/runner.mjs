@@ -5168,8 +5168,14 @@ export async function pollActiveBuildsAndDrain(options = {}) {
   }
 
   // 1b. Poll remote agy-fleet builds, sync remote token usage monotonically, collect finished
-  //     commits back into the local speculative worktree (with bounded retries), and run Silent Flush verification.
+  //     commits back into the local speculative worktree (with bounded retries + backoff), and run Silent Flush verification.
   const maxFleetCollectRetries = Math.max(1, Math.round(Number(options.maxFleetCollectRetries ?? 3)));
+  const fleetCollectRetryDelayMs =
+    options.fleetCollectRetryDelayMs !== undefined
+      ? Math.max(0, Number(options.fleetCollectRetryDelayMs))
+      : minAgeMs === 0
+        ? 0
+        : 30_000;
   const fleetBuilding = state.proposals.filter(
     (p) =>
       p.status === 'building' &&
@@ -5180,6 +5186,16 @@ export async function pollActiveBuildsAndDrain(options = {}) {
   );
   for (const prop of fleetBuilding) {
     if (activeVerifications?.has(prop.id)) continue;
+    if (
+      fleetCollectRetryDelayMs > 0 &&
+      Number(prop.build.fleetCollectAttempts || 0) > 0 &&
+      prop.build.fleetCollectLastAttemptAt
+    ) {
+      const lastAttemptMs = Date.parse(prop.build.fleetCollectLastAttemptAt);
+      if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < fleetCollectRetryDelayMs) {
+        continue;
+      }
+    }
     const fleetStatus = await pollFleetBuildStatus(prop.build, config.executor, options);
     if (!fleetStatus.ok) continue;
     checkedCount += 1;
@@ -5267,6 +5283,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
                 build: {
                   ...(nextProposals[idx].build || {}),
                   fleetCollectAttempts: nextAttempts,
+                  fleetCollectLastAttemptAt: now.toISOString(),
                   builderRunState: 'FLEET_COLLECT_RETRY',
                   verifyReason: `Collect attempt ${nextAttempts}/${maxFleetCollectRetries} failed: ${collectErr}`,
                 },
@@ -5287,7 +5304,21 @@ export async function pollActiveBuildsAndDrain(options = {}) {
               reason: flushedReason,
               now,
             });
-            writeState(resolvedState, statePath);
+            const updatedProposals = resolvedState.proposals.map((p) =>
+              p.id === prop.id
+                ? {
+                    ...p,
+                    build: {
+                      ...(p.build || {}),
+                      fleetCollectAttempts: nextAttempts,
+                      fleetCollectLastAttemptAt: now.toISOString(),
+                      builderRunState: 'FLEET_COLLECT_FAILED',
+                      verifyReason: flushedReason,
+                    },
+                  }
+                : p,
+            );
+            writeState({ ...resolvedState, proposals: updatedProposals }, statePath);
             changed = true;
           });
           if (isSpeculativeWorktreePath(prop.build.worktreePath)) {
