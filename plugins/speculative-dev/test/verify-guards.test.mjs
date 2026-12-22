@@ -670,6 +670,9 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       assert.equal(blocked.code, 'BUILDER_ACTIVE');
       assert.equal(blocked.reason, 'fleet_build_running');
       assert.equal(blocked.runState, `FLEET_${activeState.toUpperCase()}`);
+      if (activeState === 'setup') {
+        assert.match(blocked.error, /is still setting up/i);
+      }
       assert.equal(fs.existsSync(wtLive.worktreePath), true);
     }
 

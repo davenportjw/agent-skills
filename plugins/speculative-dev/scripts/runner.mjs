@@ -6479,6 +6479,8 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
       };
     }
     if (fleetStatus.status !== 'done') {
+      const statusPhrase =
+        fleetStatus.status === 'setup' ? 'setting up' : fleetStatus.status || 'running';
       if (guardActive) {
         const activeState = `FLEET_${String(fleetStatus.status || 'running').toUpperCase()}`;
         const activeCheck = {
@@ -6486,7 +6488,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
           reason: 'fleet_build_running',
           runState: activeState,
           activeTaskIds: [],
-          message: `Remote fleet build ${activeBuild.fleetJobId}${workerSuffix} is still ${fleetStatus.status || 'running'}; wait for it to finish before verifying.`,
+          message: `Remote fleet build ${activeBuild.fleetJobId}${workerSuffix} is still ${statusPhrase}; wait for it to finish before verifying.`,
         };
         return withStateMutationLock(statePath, () => {
           const fresh = loadSyncedStateAndConfig(options);
@@ -6506,7 +6508,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
         verification: {
           ok: false,
           outcome: 'empty_diff',
-          reason: `Remote fleet build ${activeBuild.fleetJobId}${workerSuffix} is still ${fleetStatus.status || 'running'}. Wait for it to finish before verifying.`,
+          reason: `Remote fleet build ${activeBuild.fleetJobId}${workerSuffix} is still ${statusPhrase}. Wait for it to finish before verifying.`,
           diffLines: 0,
           maxDiffLines,
           flushed: false,
