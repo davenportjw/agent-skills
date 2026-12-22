@@ -4897,6 +4897,31 @@
       return Array.isArray(serverList) && serverList.includes(proposalId);
     }
 
+    function isRiskCapNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      if (typeof b.holdKind === 'string' && b.holdKind) {
+        return b.holdKind === 'ast_risk_cap';
+      }
+      if (Array.isArray(b.mergeReadiness?.sensitiveFiles) && b.mergeReadiness.sensitiveFiles.length > 0) {
+        return false;
+      }
+      const sr = b.structuralRisk;
+      if (!sr || sr.blocked === true) return false;
+      const eff = Number(sr.effectiveMaxDiffLines);
+      const base = Number(sr.baseMaxDiffLines);
+      const diff = Number(b.diffLines);
+      return (
+        Number.isFinite(eff) &&
+        Number.isFinite(base) &&
+        Number.isFinite(diff) &&
+        diff > eff &&
+        diff <= base
+      );
+    }
+
     function hasAnyVerifyingProposal(view = currentView) {
       for (const actions of inFlightProposalActions.values()) {
         if (actions?.has('verify')) return true;
@@ -5530,6 +5555,8 @@
           const deferredLabels = {
             background_task_running: 'Waiting for builder background task',
             background_task_active: 'Waiting for builder background task',
+            builder_running: 'Waiting for builder conversation to finish',
+            fleet_build_running: 'Waiting for remote fleet build to finish',
             git_index_locked: 'Waiting for git operation to finish',
             idle_settle_grace: 'Waiting for builder to settle',
             uncommitted_settle_grace: 'Waiting for builder to finish committing',
@@ -5745,6 +5772,8 @@
         }
         actionButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
+        const riskCapHeld = isRiskCapNeedsAttention(proposal);
+        const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
         if (verifyingNow) {
           const btnVerify = el(
             'button',
@@ -5767,6 +5796,19 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           actionButtons.push(btnVerify);
+          if (riskCapHeld) {
+            const btnVerifyAnyway = el('button', {
+              type: 'button',
+              'data-action': 'verify-ignore-ast-risk',
+              'aria-describedby': noticeId,
+              title: 'Accept diff size over the AST risk-weighted cap and run tests',
+              textContent: 'Verify anyway',
+            });
+            btnVerifyAnyway.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreAstRisk: true }),
+            );
+            actionButtons.push(btnVerifyAnyway);
+          }
         }
       } else if (proposal.status === 'ready_branch') {
         const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
@@ -5912,9 +5954,11 @@
         );
       }
       const mergingNow = proposal.status === 'ready_branch' && isActionBusy('adopt');
+      const cardNoticeId = `proposal-notice-${safeDomId(proposal.id)}`;
       if (verifyingNow) {
         cardChildren.push(
           el('p', {
+            id: cardNoticeId,
             className: 'queue-note info',
             role: 'status',
             'aria-live': 'polite',
@@ -5941,6 +5985,7 @@
         const inlineNotice = proposalInlineNotices.get(proposal.id);
         cardChildren.push(
           el('p', {
+            id: cardNoticeId,
             className: inlineNotice.isError ? 'queue-note error' : 'queue-note info',
             role: inlineNotice.isError ? 'alert' : 'status',
             'data-inline-notice': 'true',
@@ -5959,6 +6004,7 @@
       } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'needs_attention') {
         cardChildren.push(
           el('p', {
+            id: cardNoticeId,
             className: 'queue-note error',
             role: 'status',
             textContent: `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`,
@@ -8178,7 +8224,7 @@
       }
     }
 
-    async function runProposalAction(proposalId, action, button) {
+    async function runProposalAction(proposalId, action, button, payload = {}) {
       if (hasInFlightProposalAction(proposalId, action)) {
         return;
       }
@@ -8192,7 +8238,7 @@
         renderView(currentView);
       }
       try {
-        const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, {});
+        const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, payload);
         removeInFlightProposalAction(proposalId, action);
         let verifyDetail = '';
         if (action === 'verify' && !res.ok && (res.outcome === 'empty_diff' || res.outcome === 'needs_attention')) {

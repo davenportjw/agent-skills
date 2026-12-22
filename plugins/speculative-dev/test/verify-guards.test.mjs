@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 
 import { emptyState, writeState } from '../scripts/ledger.mjs';
 import {
@@ -42,6 +43,7 @@ function seedSimpleRepo(withAstDb = false) {
   );
   fs.writeFileSync(path.join(repoDir, 'src', 'app.js'), 'export function run() { return 1; }\n');
   fs.writeFileSync(path.join(repoDir, 'src', 'tested_hub.ts'), 'export function testedFn() { return 1; }\n');
+  fs.writeFileSync(path.join(repoDir, 'src', 'untested_hub.ts'), 'export function untestedHub(x) {\n  return x + 1;\n}\n');
   fs.writeFileSync(path.join(repoDir, 'tests', 'tested_hub.test.ts'), 'import { testedFn } from "../src/tested_hub";\n');
   git(repoDir, ['add', '.']);
   git(repoDir, ['commit', '-m', 'init']);
@@ -62,8 +64,16 @@ function seedSimpleRepo(withAstDb = false) {
     insS.run(1, 'n_thub');
     insN.run('n_ttest', 'TestCase', 'testFn', 'testFn', 'pkg', 'tests/tested_hub.test.ts', 'typescript', 1, 1, 1, '{}');
     insS.run(2, 'n_ttest');
+    insN.run('n_uhub', 'Function', 'untestedHub', 'untestedHub', 'pkg', 'src/untested_hub.ts', 'typescript', 1, 3, 24, '{}');
+    insS.run(3, 'n_uhub');
+    insN.run('n_uc1', 'Function', 'uc1', 'uc1', 'pkg', 'src/uc1.ts', 'typescript', 1, 1, 1, '{}');
+    insS.run(4, 'n_uc1');
+    insN.run('n_uc2', 'Function', 'uc2', 'uc2', 'pkg', 'src/uc2.ts', 'typescript', 1, 1, 1, '{}');
+    insS.run(5, 'n_uc2');
     db.prepare("INSERT INTO edge_kinds VALUES (1, 'CALLS'), (2, 'TESTS_SYMBOL')").run();
     insE.run(2, 2, 1, 1, 1);
+    insE.run(4, 1, 3, 1, 1);
+    insE.run(5, 1, 3, 1, 1);
     for (let i = 1; i <= 10; i += 1) {
       insN.run(`n_tc_${i}`, 'Function', `tc_${i}`, `tc_${i}`, 'pkg', `src/tc_${i}.ts`, 'typescript', 1, 1, 1, '{}');
       insS.run(10 + i, `n_tc_${i}`);
@@ -720,7 +730,7 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
     assert.equal(poll2.verified.length, 0);
     assert.equal(fs.existsSync(wtRisk.worktreePath), true);
 
-    // 4. HTTP POST /api/proposals/:id/verify with ignoreAstRisk: true accepts the preserved risk-capped worktree
+    // 4. Served UI HTML exposes Verify anyway button for risk-cap needs_attention (with aria-describedby & ignoreAstRisk)
     const srv = createSpeculativeServer({
       port: 0,
       statePath,
@@ -732,7 +742,15 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
       const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
       const html = await (await fetch(`${baseUrl}/`)).text();
+      assert.match(html, /function isRiskCapNeedsAttention\(proposal\)/);
+      assert.match(html, /'data-action':\s*'verify-ignore-ast-risk'/);
+      assert.match(html, /textContent:\s*'Verify anyway'/);
+      assert.match(html, /\{\s*ignoreAstRisk:\s*true\s*\}/);
+      assert.match(html, /'aria-describedby':\s*noticeId/);
+      assert.match(html, /builder_running:\s*'Waiting for builder conversation to finish'/);
+      assert.match(html, /fleet_build_running:\s*'Waiting for remote fleet build to finish'/);
       const csrfMatch = html.match(/name="speculative-csrf"\s+content="([^"]+)"/);
+      // HTTP POST /api/proposals/:id/verify with ignoreAstRisk: true accepts the preserved risk-capped worktree
       const acceptRes = await fetch(`${baseUrl}/api/proposals/spec_fleetrisk1/verify`, {
         method: 'POST',
         headers: {
@@ -749,6 +767,201 @@ test('fleet guard covers FLEET_SYNCING/SETUP/uncollected states, allows live don
       await srv.close();
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and risk_cap->empty_diff transitions, and ignoreAstRisk does not bypass blocked hubs', { skip: !DatabaseSync }, async () => {
+  const tmpDir = makeTempDir('spec-verify-transitions-');
+  const repoDir = seedSimpleRepo(true);
+  const statePath = path.join(tmpDir, 'state.json');
+  const userConfigPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(userConfigPath, JSON.stringify({ mode: 'propose', budget: { maxDiffLines: 250 } }));
+
+  const srv = createSpeculativeServer({
+    port: 0,
+    statePath,
+    userConfigPath,
+    ambientEnabled: false,
+    buildPollIntervalMs: 0,
+  });
+
+  try {
+    await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+    const html = await (await fetch(`${baseUrl}/`)).text();
+    const csrfMatch = html.match(/name="speculative-csrf"\s+content="([^"]+)"/);
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-speculative-csrf': csrfMatch[1],
+    };
+
+    // Extract the real isRiskCapNeedsAttention function from served HTML and execute it directly
+    const fnMatch = html.match(/function isRiskCapNeedsAttention\(proposal\)\s*\{[\s\S]*?\n    \}/);
+    assert.ok(fnMatch, 'isRiskCapNeedsAttention must be present in served HTML');
+    const isRiskCapNeedsAttention = vm.runInNewContext(`(${fnMatch[0]})`);
+
+    // Sequence 1: Sensitive hold (.env) -> delete .env & grow hub diff to 150 lines -> Verify
+    const { wt: wt1 } = seedBuildingProposal(statePath, repoDir, 'sens-then-risk', {
+      id: 'spec_trans001',
+      files: ['src/tested_hub.ts'],
+    });
+    fs.writeFileSync(path.join(wt1.worktreePath, '.env'), 'API_KEY=secret\n');
+    const rSens = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans001/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rSens.outcome, 'needs_attention');
+    assert.equal(rSens.proposal.build.holdKind, 'sensitive');
+    assert.equal(isRiskCapNeedsAttention(rSens.proposal), false, 'must NOT show Verify anyway on sensitive hold');
+
+    fs.rmSync(path.join(wt1.worktreePath, '.env'), { force: true });
+    const body150 = Array.from({ length: 150 }, (_, i) => `export const t${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(
+      path.join(wt1.worktreePath, 'src', 'tested_hub.ts'),
+      'export function testedFn() { return 1; }\n' + body150,
+    );
+    const rRiskAfterSens = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans001/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rRiskAfterSens.outcome, 'needs_attention');
+    assert.equal(rRiskAfterSens.proposal.build.holdKind, 'ast_risk_cap');
+    assert.equal(rRiskAfterSens.proposal.build.mergeReadiness, null, 'stale sensitive mergeReadiness must be cleared');
+    assert.equal(
+      isRiskCapNeedsAttention(rRiskAfterSens.proposal),
+      true,
+      'must show Verify anyway after sensitive hold transitions to risk-cap hold',
+    );
+
+    // Sequence 2: Risk-cap hold -> revert worktree to clean -> Verify -> empty_diff clears button
+    git(wt1.worktreePath, ['checkout', '--', '.']);
+    const rEmptyAfterRisk = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans001/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rEmptyAfterRisk.outcome, 'empty_diff');
+    assert.equal(rEmptyAfterRisk.proposal.build.autoVerifyStatus, '');
+    assert.equal(rEmptyAfterRisk.proposal.build.holdKind, '');
+    assert.equal(rEmptyAfterRisk.proposal.build.lastVerifyOutcome, 'empty_diff');
+    assert.equal(
+      isRiskCapNeedsAttention(rEmptyAfterRisk.proposal),
+      false,
+      'must NOT show Verify anyway after risk-cap hold reverts to empty_diff',
+    );
+
+    // Sequence 3: ignoreAstRisk: true must NOT bypass untested blocked-hub protection
+    const { wt: wt2 } = seedBuildingProposal(statePath, repoDir, 'ignore-risk-blocked-hub', {
+      id: 'spec_trans002',
+      files: ['src/untested_hub.ts'],
+    });
+    fs.writeFileSync(
+      path.join(wt2.worktreePath, 'src', 'untested_hub.ts'),
+      'export function untestedHub(x) {\n  return x + 99;\n}\n',
+    );
+    const rBlockedHub = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans002/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreAstRisk: true }),
+      })
+    ).json();
+    assert.equal(rBlockedHub.ok, false);
+    assert.equal(rBlockedHub.outcome, 'flushed_red');
+    assert.match(rBlockedHub.verification?.reason || '', /untestedHub/);
+
+    // Sequence 4: Risk-cap hold -> Verify anyway (ignoreAstRisk: true) -> Merge (adopt) succeeds cleanly!
+    const { wt: wt3 } = seedBuildingProposal(statePath, repoDir, 'accept-and-merge', {
+      id: 'spec_trans003',
+      files: ['src/tested_hub.ts'],
+    });
+    fs.writeFileSync(
+      path.join(wt3.worktreePath, 'src', 'tested_hub.ts'),
+      'export function testedFn() { return 1; }\n' + body150,
+    );
+    const rHold3 = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans003/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(rHold3.outcome, 'needs_attention');
+    assert.equal(rHold3.proposal.build.holdKind, 'ast_risk_cap');
+
+    const rAccept3 = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans003/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreAstRisk: true }),
+      })
+    ).json();
+    assert.equal(rAccept3.ok, true);
+    assert.equal(rAccept3.outcome, 'ready_branch');
+    assert.equal(rAccept3.proposal.build.acceptedMaxDiffLines, 250);
+
+    // 4a. Unchanged risk-cap-accepted branch merges cleanly into main via POST /adopt!
+    const rMergeRes = await fetch(`${baseUrl}/api/proposals/spec_trans003/adopt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(rMergeRes.status, 200);
+    const rMergeBody = await rMergeRes.json();
+    assert.equal(rMergeBody.ok, true);
+    assert.equal(rMergeBody.merged, true);
+    assert.equal(fs.existsSync(wt3.worktreePath), false, 'merged worktree should be cleaned up');
+    assert.match(fs.readFileSync(path.join(repoDir, 'src', 'tested_hub.ts'), 'utf8'), /export const t149 = 149;/);
+
+    // 4b. Verify CHECKS_STALE demotion sets holdKind='stale_checks' and hides Verify anyway
+    git(repoDir, ['reset', '--hard', 'HEAD~1']);
+    const { wt: wt4 } = seedBuildingProposal(statePath, repoDir, 'accept-then-stale', {
+      id: 'spec_trans004',
+      files: ['src/tested_hub.ts'],
+    });
+    fs.writeFileSync(
+      path.join(wt4.worktreePath, 'src', 'tested_hub.ts'),
+      'export function testedFn() { return 1; }\n' + body150,
+    );
+    const rAccept4 = await (
+      await fetch(`${baseUrl}/api/proposals/spec_trans004/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ignoreAstRisk: true }),
+      })
+    ).json();
+    assert.equal(rAccept4.ok, true);
+    // Add an extra commit after checks passed so adopt demotes with CHECKS_STALE
+    fs.appendFileSync(path.join(wt4.worktreePath, 'src', 'tested_hub.ts'), 'export const extra = 1;\n');
+    git(wt4.worktreePath, ['add', 'src/tested_hub.ts']);
+    git(wt4.worktreePath, ['commit', '-m', 'extra unchecked commit']);
+    const rStaleRes = await fetch(`${baseUrl}/api/proposals/spec_trans004/adopt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(rStaleRes.status, 409);
+    const rStaleBody = await rStaleRes.json();
+    assert.equal(rStaleBody.code, 'CHECKS_STALE');
+    assert.equal(rStaleBody.proposal.build.holdKind, 'stale_checks');
+    assert.equal(rStaleBody.proposal.build.acceptedMaxDiffLines, null);
+    assert.equal(
+      isRiskCapNeedsAttention(rStaleBody.proposal),
+      false,
+      'must NOT show Verify anyway on a CHECKS_STALE demotion',
+    );
+  } finally {
+    await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
