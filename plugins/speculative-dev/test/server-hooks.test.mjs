@@ -4496,3 +4496,215 @@ test('POST /api/auth/refresh { verify: true } checks Vertex ADC, clears stale in
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/proposals/:id/verify broadcasts live verifyingProposalIds, reconciles 409 VERIFY_IN_PROGRESS with view, and UI exposes sticky & inline progress contract', async () => {
+  const paths = makeTempPaths();
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-verify-live-repo-'));
+  const git = (args, cwd = repoDir) =>
+    execFileSync('git', args, {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@local',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@local',
+      },
+      stdio: 'pipe',
+    });
+
+  git(['init', '-b', 'main']);
+  fs.writeFileSync(
+    path.join(repoDir, 'package.json'),
+    JSON.stringify({
+      name: 'verify-live-test',
+      version: '1.0.0',
+      scripts: { test: 'node -e "setTimeout(() => process.exit(0), 450)"' },
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const n = 1;\n', 'utf8');
+  git(['add', 'package.json', 'app.js']);
+  git(['commit', '-m', 'init']);
+
+  const st = readState(paths.statePath);
+  st.proposals.push({
+    id: 'spec_liveverify1',
+    slug: 'live-verify-feedback',
+    fingerprint: 'fp-liveverify-1',
+    title: 'Add helper export',
+    status: 'proposed',
+    repoPath: repoDir,
+    repoName: path.basename(repoDir),
+    files: ['app.js'],
+    testHint: 'npm test',
+    decisionStatus: 'scored',
+    decision: { pAdopt: 0.85, lane: 'propose_only', reviewTax: 0.4 },
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  writeState(st, paths.statePath);
+
+  const srv = createSpeculativeServer({
+    ...paths,
+    port: 0,
+    ambient: false,
+    dispatchConversation: false,
+    env: { GEMINI_API_KEY: 'key' },
+  });
+
+  const sseFrames = [];
+  let sseReq = null;
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  try {
+    // 1. Launch build so worktree exists
+    const buildRes = await fetch(`${baseUrl}/api/proposals/spec_liveverify1/build`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(buildRes.status, 200);
+    const buildBody = await buildRes.json();
+    assert.equal(buildBody.ok, true);
+    assert.ok(buildBody.worktreePath);
+
+    // 1b. Verify before any edits -> empty_diff persists lastVerifyOutcome & verifyReason for reloads
+    const emptyVerifyRes = await fetch(`${baseUrl}/api/proposals/spec_liveverify1/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyVerifyRes.status, 200);
+    const emptyVerifyBody = await emptyVerifyRes.json();
+    assert.equal(emptyVerifyBody.ok, false);
+    assert.equal(emptyVerifyBody.outcome, 'empty_diff');
+    assert.equal(emptyVerifyBody.proposal?.build?.lastVerifyOutcome, 'empty_diff');
+    assert.match(emptyVerifyBody.proposal?.build?.verifyReason || '', /No code changes/i);
+
+    // 2. Write a real edit in the worktree so verification runs the slow npm test script
+    fs.writeFileSync(path.join(buildBody.worktreePath, 'app.js'), 'export const n = 1;\nexport const m = 2;\n', 'utf8');
+
+    // 3. Record pre-verify state & ETag and subscribe to SSE
+    const beforeStateRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(beforeStateRes.status, 200);
+    const beforeEtag = (beforeStateRes.headers.get('etag') || '').replace(/"/g, '');
+    const beforeState = await beforeStateRes.json();
+    assert.deepEqual(beforeState.ambient.verifyingProposalIds, []);
+
+    await new Promise((resolve, reject) => {
+      sseReq = http.get(`${baseUrl}/api/events`, (res) => {
+        let buf = '';
+        res.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const parts = buf.split('\n\n');
+          buf = parts.pop() || '';
+          for (const frame of parts) {
+            if (frame.startsWith('data: ')) {
+              try {
+                sseFrames.push(JSON.parse(frame.slice(6)));
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (sseFrames.length >= 1) resolve();
+        });
+      });
+      sseReq.on('error', reject);
+    });
+
+    // 4. Trigger slow POST /verify without awaiting yet
+    const verifyPromise = fetch(`${baseUrl}/api/proposals/spec_liveverify1/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+
+    // Wait until /api/state reflects active verification
+    let midState = null;
+    let midEtag = '';
+    for (let i = 0; i < 30; i += 1) {
+      const r = await fetch(`${baseUrl}/api/state`);
+      midEtag = (r.headers.get('etag') || '').replace(/"/g, '');
+      midState = await r.json();
+      if (midState.ambient?.verifyingProposalIds?.includes('spec_liveverify1')) break;
+      await new Promise((rWait) => setTimeout(rWait, 25));
+    }
+    assert.ok(
+      midState.ambient?.verifyingProposalIds?.includes('spec_liveverify1'),
+      'GET /api/state should expose active verifyingProposalIds while tests run',
+    );
+    assert.notEqual(midEtag, beforeEtag, 'ETag must invalidate while verification is active');
+    assert.ok(
+      sseFrames.some((f) => f?.ambient?.verifyingProposalIds?.includes('spec_liveverify1')),
+      'SSE should broadcast verifyingProposalIds immediately when verification starts',
+    );
+
+    // 5. Concurrent POST /verify returns 409 VERIFY_IN_PROGRESS WITH reconciling view
+    const dupRes = await fetch(`${baseUrl}/api/proposals/spec_liveverify1/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(dupRes.status, 409);
+    const dupBody = await dupRes.json();
+    assert.equal(dupBody.ok, false);
+    assert.equal(dupBody.code, 'VERIFY_IN_PROGRESS');
+    assert.ok(dupBody.view?.ambient?.verifyingProposalIds?.includes('spec_liveverify1'));
+
+    // 6. First verify finishes cleanly -> ready_branch and verifyingProposalIds clears
+    const doneRes = await verifyPromise;
+    assert.equal(doneRes.status, 200);
+    const doneBody = await doneRes.json();
+    assert.equal(doneBody.ok, true);
+    assert.equal(doneBody.outcome, 'ready_branch');
+    assert.deepEqual(doneBody.view.ambient.verifyingProposalIds, []);
+
+    const afterState = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.deepEqual(afterState.ambient.verifyingProposalIds, []);
+
+    // 7. Served UI HTML contract for immediate Verify feedback, spinner, sticky banner, and inline notices
+    const uiHtml = await (await fetch(`${baseUrl}/`)).text();
+    assert.match(uiHtml, /#feedback-banner\s*\{[\s\S]*?position:\s*sticky/);
+    assert.match(uiHtml, /progress\.loading-spinner:indeterminate::-webkit-progress-bar\s*\{/);
+    assert.match(uiHtml, /progress\.loading-spinner:indeterminate::-webkit-progress-value\s*\{/);
+    assert.match(uiHtml, /progress\.loading-spinner:indeterminate::-moz-progress-bar\s*\{/);
+    assert.match(uiHtml, /progress\.loading-spinner:indeterminate::slider-fill\s*\{/);
+    assert.match(uiHtml, /progress\.loading-spinner:indeterminate\s*\{/);
+    assert.match(uiHtml, /background-clip:\s*border-area/);
+    assert.match(uiHtml, /@supports\s+not\s*\(background-clip:\s*border-area\)/);
+    assert.match(uiHtml, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+    assert.match(uiHtml, /@media\s*\(forced-colors:\s*active\)/);
+    assert.match(uiHtml, /function isProposalVerifying/);
+    assert.match(uiHtml, /function hasInFlightProposalAction/);
+    assert.match(uiHtml, /verifyingProposalIds/);
+    assert.match(uiHtml, /inFlightProposalActions/);
+    assert.match(uiHtml, /proposalInlineNotices/);
+    assert.match(uiHtml, /Verifying\.\.\./);
+    assert.match(uiHtml, /pill verifying/);
+    assert.match(uiHtml, /data-verify-status/);
+    assert.match(uiHtml, /VERIFY_IN_PROGRESS/);
+  } finally {
+    try {
+      sseReq?.destroy();
+    } catch {
+      // ignore
+    }
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
