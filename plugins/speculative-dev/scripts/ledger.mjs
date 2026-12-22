@@ -4302,8 +4302,17 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     .filter((p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos))
     .map(sanitizeProposalForView);
   const staleProposals = allStaleProposals.slice(0, 20);
+  const resolvedTimestamp = (p) => {
+    const ms = Date.parse(p?.resolvedAt || p?.build?.mergedAt || p?.updatedAt || p?.createdAt || '');
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const allCompletedProposals = state.proposals
+    .filter((p) => p && p.status === 'adopted')
+    .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
+  const completedProposals = allCompletedProposals.slice(0, 15).map(sanitizeProposalForView);
   const resolvedProposals = state.proposals
     .filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status))
+    .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a))
     .slice(0, 15)
     .map(sanitizeProposalForView);
   const linkedSessionIds = new Set();
@@ -4595,6 +4604,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       queued: orderedQueue.length,
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
       stale: allStaleProposals.length,
+      completed: allCompletedProposals.length,
       pendingFeedbackBlocks,
       pendingFeedbackItems,
       tournaments: tournaments.length,
@@ -4625,6 +4635,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     },
     activeProposals,
     staleProposals,
+    completedProposals,
     resolvedProposals,
     discardBlocks,
     recentCompletedDiscardBlocks,

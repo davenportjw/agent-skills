@@ -18,8 +18,10 @@
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
- *   verify <id> [--test-cmd "..."] [--max-diff N]  Run Silent Flush gate (diff cap + tests) & drain queue
- *   adopt <id> [--reason "..."] [--no-drain]       Adopt proposal, update calibration & drain queue
+ *   check|verify <id> [--test-cmd "..."] [--max-diff N]
+ *                                                  Run diff-cap, test & clean-to-merge checks and drain queue
+ *   merge|adopt <id> [--reason "..."] [--no-merge] [--no-drain]
+ *                                                  Merge verified branch into target branch, remove worktree/spec branch, mark complete & drain queue (use --no-merge to record completion only)
  *   discard <id> [--reason "..."] [--no-drain]     Discard proposal, remove worktree & drain queue
  *   rate <id> <up|down|clear> [--note "..."]       Rate proposal to train ideation & decision scoring
  *   prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (impact focus, avoids, repos)
@@ -552,9 +554,10 @@ function usageText() {
     '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  verify <id> [--test-cmd "..."] [--max-diff N] [--no-drain]',
-    '                                                 Run Silent Flush verification gate & drain queue',
-    '  adopt <id> [--reason "..."] [--force] [--no-drain] Adopt proposal, log calibration win & drain queue',
+    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--no-drain]',
+    '                                                 Run diff-cap, test & merge-readiness checks and drain queue',
+    '  merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]',
+    '                                                 Merge verified branch into target branch, clean up worktree & spec/* branch, mark complete & drain queue (--no-merge or --force records completion without merging)',
     '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
     '  rate <id> <up|down|clear> [--note "..."]       Rate proposal to tune ideation & decision scoring',
     '  prefs [show|set] [--focus a,b] [--avoid c,d]   Show or save setup preferences (repos, focus, avoids)',
@@ -1759,10 +1762,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     return 1;
   }
 
-  if (command === 'verify') {
+  if (command === 'verify' || command === 'check') {
     const id = args[0];
     if (!id) {
-      errOut('Missing proposal id. Usage: speculative-cli.mjs verify <id>');
+      errOut(`Missing proposal id. Usage: speculative-cli.mjs ${command} <id>`);
       return 1;
     }
     const res = flushWorktreeForProposal(id, {
@@ -1812,16 +1815,17 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     return res.ok ? 0 : 1;
   }
 
-  if (command === 'adopt') {
+  if (command === 'adopt' || command === 'merge') {
     const id = args[0];
     if (!id) {
-      errOut('Missing proposal id. Usage: speculative-cli.mjs adopt <id>');
+      errOut(`Missing proposal id. Usage: speculative-cli.mjs ${command} <id>`);
       return 1;
     }
     const res = adoptProposal(id, {
       ...runnerOpts,
       reason: flags.reason || '',
       force: Boolean(flags.force),
+      ...(flags['no-merge'] ? { merge: false } : {}),
     });
     if (!res.ok) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
@@ -1842,14 +1846,22 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           ? `\nStarted ${drainedCount} queued build${drainedCount === 1 ? '' : 's'}.`
           : '';
       const mr = res.mergeReadiness || null;
+      const shortSha = res.mergeCommit ? String(res.mergeCommit).slice(0, 7) : '';
+      const targetLabel = res.mergedIntoBranch || mr?.baseBranch || 'base branch';
       const mergeMetaLine =
-        mr?.alreadyMerged
-          ? `\nStatus: ${mr.reason || 'Already merged into base branch'}`
-          : mr?.clean && mr.headCommit
-            ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
-            : '';
+        res.alreadyMerged
+          ? `\nStatus: ${mr?.reason || `Already merged into ${targetLabel}`}`
+          : res.merged
+            ? `\nMerged into ${targetLabel}${shortSha ? ` (${shortSha})` : ''}${res.cleanedWorktree ? ' and removed temporary worktree' : ''}`
+            : mr?.clean && mr.headCommit
+              ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
+              : '';
       const mergeCmdLine = res.mergeCommand ? `\nMerge: ${res.mergeCommand}` : '';
       const mergeWarnLine = res.mergeWarning ? `\nWarning: ${res.mergeWarning}` : '';
+      const headline =
+        res.merged || res.alreadyMerged
+          ? `Merged & completed ${res.proposal.id}: ${res.proposal.title}`
+          : `Completed ${res.proposal.id}: ${res.proposal.title}`;
       out(
         flags.json
           ? JSON.stringify(
@@ -1860,7 +1872,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 worktreePath: res.worktreePath,
                 nextCommand: res.nextCommand,
                 mergeCommand: res.mergeCommand || '',
+                merged: Boolean(res.merged),
                 alreadyMerged: Boolean(res.alreadyMerged),
+                mergeCommit: res.mergeCommit || '',
+                mergedIntoBranch: res.mergedIntoBranch || '',
+                mergeMethod: res.mergeMethod || '',
+                cleanedWorktree: Boolean(res.cleanedWorktree),
                 ...(res.mergeWarning ? { mergeWarning: res.mergeWarning } : {}),
                 mergeReadiness: mr,
                 drainedCount,
@@ -1868,7 +1885,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               null,
               2,
             )
-          : `Adopted ${res.proposal.id}: ${res.proposal.title}${mergeMetaLine}${mergeCmdLine}${mergeWarnLine}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
+          : `${headline}${mergeMetaLine}${mergeCmdLine}${mergeWarnLine}${res.nextCommand ? `\nNext: ${res.nextCommand}` : ''}${drainNote}`,
       );
     }
     return 0;

@@ -2414,9 +2414,19 @@ export function createSpeculativeServer(options = {}) {
         }
 
         if (action === 'adopt') {
+          if (activeVerifications.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'VERIFY_IN_PROGRESS',
+              error: `Checks are currently running for proposal "${proposalId}". Wait for them to finish before merging.`,
+              view: getFreshView(),
+            });
+            return;
+          }
           const result = adoptProposal(proposalId, {
             ...runnerOpts,
             reason: typeof body.reason === 'string' ? body.reason : '',
+            ...(typeof body.merge === 'boolean' ? { merge: body.merge } : {}),
           });
           if (!result.ok) {
             const status =
@@ -2424,10 +2434,16 @@ export function createSpeculativeServer(options = {}) {
                 ? 404
                 : result.code === 'ALREADY_RESOLVED' ||
                     result.code === 'NOT_READY' ||
-                    result.code === 'NOT_CLEAN_TO_MERGE'
+                    result.code === 'NOT_CLEAN_TO_MERGE' ||
+                    result.code === 'CHECKS_STALE' ||
+                    result.code === 'MERGE_BLOCKED' ||
+                    result.code === 'MERGE_FAILED'
                   ? 409
                   : 400;
-            sendJson(res, status, result);
+            const errView = result.code === 'CHECKS_STALE' && result.view
+              ? broadcast(result.view)
+              : getFreshView();
+            sendJson(res, status, { ...result, view: errView });
             return;
           }
           const drain = await drainBuildQueue({
@@ -2442,7 +2458,12 @@ export function createSpeculativeServer(options = {}) {
             worktreePath: result.worktreePath,
             nextCommand: result.nextCommand,
             mergeCommand: result.mergeCommand || '',
+            merged: Boolean(result.merged),
             alreadyMerged: Boolean(result.alreadyMerged),
+            mergeCommit: result.mergeCommit || '',
+            mergedIntoBranch: result.mergedIntoBranch || '',
+            mergeMethod: result.mergeMethod || '',
+            cleanedWorktree: Boolean(result.cleanedWorktree),
             ...(result.mergeWarning ? { mergeWarning: result.mergeWarning } : {}),
             mergeReadiness: result.mergeReadiness || null,
             drainedCount: drain.launchedCount,

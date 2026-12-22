@@ -373,7 +373,7 @@ test('5. adoptProposal live merge-readiness gate blocks dirty/conflicting ready_
     assert.equal(conflictAdopt.code, 'NOT_CLEAN_TO_MERGE');
     assert.equal(conflictAdopt.mergeReadiness.mergeable, false);
 
-    // Reset main back to pre-drift commit -> live readiness is clean again and HTTP /adopt returns 200 + mergeCommand
+    // Reset main back to pre-drift commit -> live readiness is clean again and HTTP /adopt performs real merge + cleanup
     runGit(repo, ['reset', '--hard', 'HEAD~1']);
     const liveReadiness = inspectWorktreeMergeReadiness(built.worktreePath, {
       repoRoot: repo,
@@ -391,8 +391,18 @@ test('5. adoptProposal live merge-readiness gate blocks dirty/conflicting ready_
     assert.equal(httpClean.status, 200);
     const httpCleanJson = await httpClean.json();
     assert.equal(httpCleanJson.ok, true);
-    assert.match(httpCleanJson.mergeCommand, /git merge --no-ff/);
+    assert.equal(httpCleanJson.merged, true);
+    assert.equal(httpCleanJson.alreadyMerged, false);
+    assert.equal(httpCleanJson.mergedIntoBranch, 'main');
+    assert.match(httpCleanJson.mergeCommit, /^[0-9a-f]{40}$/i);
+    assert.equal(httpCleanJson.cleanedWorktree, true);
+    assert.equal(httpCleanJson.mergeCommand, '');
     assert.equal(httpCleanJson.mergeReadiness.clean, true);
+    assert.equal(fs.existsSync(built.worktreePath), false, 'Worktree should be removed after merge');
+    assert.equal(runGit(repo, ['branch', '--list', built.branch]), '', 'Merged spec/* branch should be deleted');
+    assert.match(fs.readFileSync(path.join(repo, 'index.js'), 'utf8'), /\(a \?\? 0\) \+ \(b \?\? 0\)/);
+    assert.equal(httpCleanJson.view.activeProposals.some((p) => p.id === 'spec_adopt001'), false);
+    assert.equal(httpCleanJson.view.completedProposals.some((p) => p.id === 'spec_adopt001' && p.build?.merged === true), true);
   } finally {
     await new Promise((r) => srv.server.close(r));
     fs.rmSync(repo, { recursive: true, force: true });
@@ -833,12 +843,25 @@ test('10. Flow D/E & docstring polish: dirty primary warns on adopt, already-mer
     const verD = flushWorktreeForProposal('spec_flowd001', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
     assert.equal(verD.ok, true);
 
-    // Dirty index.js in primary checkout
+    // Dirty index.js in primary checkout -> default auto-merge MUST fail closed (MERGE_BLOCKED) without touching primary or marking complete
     fs.writeFileSync(path.join(repo, 'index.js'), 'export const add = (a, b) => a + b + 2;\n');
+    const adoptDBlocked = adoptProposal('spec_flowd001', cfg);
+    assert.equal(adoptDBlocked.ok, false);
+    assert.equal(adoptDBlocked.code, 'MERGE_BLOCKED');
+    assert.match(adoptDBlocked.error || '', /uncommitted changes.*index\.js/);
+    assert.match(adoptDBlocked.mergeCommand || '', /git merge --no-ff/);
+    assert.equal(
+      readState(cfg.statePath).proposals.find((p) => p.id === 'spec_flowd001')?.status,
+      'ready_branch',
+    );
+    // Clean primary checkout -> default adopt merges cleanly into main and removes worktree
+    runGit(repo, ['checkout', '--', 'index.js']);
     const adoptD = adoptProposal('spec_flowd001', cfg);
     assert.equal(adoptD.ok, true);
-    assert.match(adoptD.mergeWarning || '', /Primary checkout has uncommitted changes.*index\.js/);
-    runGit(repo, ['checkout', '--', 'index.js']);
+    assert.equal(adoptD.merged, true);
+    assert.equal(adoptD.cleanedWorktree, true);
+    assert.match(fs.readFileSync(path.join(repo, 'index.js'), 'utf8'), /a \+ b \+ 1/);
+    assert.equal(fs.existsSync(buildD.worktreePath), false);
 
     // Flow E: user merges spec branch into main and removes worktree -> adopt recognizes alreadyMerged cleanly
     const buildE = await launchSpeculativeBuild('spec_flowe001', { ...cfg, force: true, dispatchConversation: false });
@@ -1046,6 +1069,203 @@ test('12. Real credentials added to tracked .npmrc / .env.* (G1/G2, uncommitted 
     assert.equal(vRen.verification.flushed, false);
     assert.equal(fs.existsSync(ren.worktreePath), true);
     assert.match(vRen.verification.reason, /newly added sensitive file\(s\): \.env\.production/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('13. adoptProposal auto-merge blocks staged index changes, supports off-branch plumbing merge without disturbing primary checkout, marks backlog done, and CLI merge/check aliases work', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    const st = readState(cfg.statePath);
+    st.backlog = {
+      repos: {
+        [path.resolve(repo)]: {
+          repoPath: path.resolve(repo),
+          repoName: path.basename(repo),
+          items: [{ id: 'bl_merge_1', title: 'Add off-branch util', status: 'todo', priority: 1 }],
+        },
+      },
+    };
+    st.proposals.push(
+      {
+        id: 'spec_staged01',
+        fingerprint: 'fp-staged-1',
+        slug: 'staged-block-check',
+        title: 'Add staged guard helper',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_offbr001',
+        fingerprint: 'fp-offbr-1',
+        slug: 'off-branch-plumbing-merge',
+        title: 'Add off-branch util',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        backlogItemId: 'bl_merge_1',
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_nomerge1',
+        fingerprint: 'fp-nomerge-1',
+        slug: 'cli-no-merge-optout',
+        title: 'Add opt-out helper',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+    );
+    writeState(st, cfg.statePath);
+
+    // 1. Staged index changes in primary checkout MUST block merge cleanly
+    const b1 = await launchSpeculativeBuild('spec_staged01', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(b1.worktreePath, 'staged-helper.js'), 'export const s = 1;\n');
+    const v1 = flushWorktreeForProposal('spec_staged01', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v1.ok, true);
+
+    fs.writeFileSync(path.join(repo, 'unrelated-staged.txt'), 'staged wip\n');
+    runGit(repo, ['add', 'unrelated-staged.txt']);
+    const blockedStaged = adoptProposal('spec_staged01', cfg);
+    assert.equal(blockedStaged.ok, false);
+    assert.equal(blockedStaged.code, 'MERGE_BLOCKED');
+    assert.match(blockedStaged.error || '', /staged changes/i);
+    assert.equal(fs.existsSync(b1.worktreePath), true);
+
+    // Unstage and remove untracked file -> now CLI `merge` alias performs real merge & cleanup
+    runGit(repo, ['reset', '-q', 'HEAD', '--', 'unrelated-staged.txt']);
+    fs.rmSync(path.join(repo, 'unrelated-staged.txt'));
+    const mergeOut = [];
+    const mergeCode = await runCli(
+      ['merge', 'spec_staged01', '--state', cfg.statePath, '--config', cfg.userConfigPath, '--no-drain'],
+      { stdout: (s) => mergeOut.push(s), stderr: (s) => mergeOut.push(s), notify: false },
+    );
+    assert.equal(mergeCode, 0, mergeOut.join('\n'));
+    assert.match(mergeOut.join('\n'), /Merged & completed spec_staged01/i);
+    assert.equal(fs.existsSync(path.join(repo, 'staged-helper.js')), true);
+    assert.equal(fs.existsSync(b1.worktreePath), false);
+
+    // 2. Primary checkout switches to another branch (feat/other) -> off-branch plumbing merge updates main
+    //    WITHOUT switching primary checkout, cleans up worktree, and marks linked backlog item `done`!
+    const b2 = await launchSpeculativeBuild('spec_offbr001', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(b2.worktreePath, 'offbranch.js'), 'export const off = true;\n');
+    const checkOut = [];
+    const checkCode = await runCli(
+      ['check', 'spec_offbr001', '--test-cmd', 'node -e "process.exit(0)"', '--state', cfg.statePath, '--config', cfg.userConfigPath, '--no-drain'],
+      { stdout: (s) => checkOut.push(s), stderr: (s) => checkOut.push(s), notify: false },
+    );
+    assert.equal(checkCode, 0, checkOut.join('\n'));
+
+    runGit(repo, ['checkout', '-b', 'feat/other']);
+    fs.writeFileSync(path.join(repo, 'wip-other.txt'), 'do not touch\n');
+
+    const offRes = adoptProposal('spec_offbr001', cfg);
+    assert.equal(offRes.ok, true, offRes.error);
+    assert.equal(offRes.merged, true);
+    assert.equal(offRes.mergeMethod, 'plumbing_merge');
+    assert.equal(offRes.mergedIntoBranch, 'main');
+    assert.match(offRes.mergeCommit, /^[0-9a-f]{40}$/i);
+    assert.equal(offRes.cleanedWorktree, true);
+    assert.equal(fs.existsSync(b2.worktreePath), false);
+    assert.equal(runGit(repo, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feat/other', 'Primary branch must remain untouched');
+    assert.equal(fs.readFileSync(path.join(repo, 'wip-other.txt'), 'utf8'), 'do not touch\n');
+    // Verify main ref actually contains offbranch.js
+    assert.match(runGit(repo, ['show', 'refs/heads/main:offbranch.js']), /export const off = true/);
+    // Verify linked backlog item was marked `done`
+    const savedState = readState(cfg.statePath);
+    const blItem = savedState.backlog?.repos?.[path.resolve(repo)]?.items?.find((i) => i.id === 'bl_merge_1');
+    assert.equal(blItem?.status, 'done');
+
+    // 3. CLI `--no-merge` opts out of auto-merge and returns manual merge command
+    runGit(repo, ['checkout', 'main']);
+    fs.rmSync(path.join(repo, 'wip-other.txt'));
+    const b3 = await launchSpeculativeBuild('spec_nomerge1', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(b3.worktreePath, 'nomerge.js'), 'export const nm = 1;\n');
+    const v3 = flushWorktreeForProposal('spec_nomerge1', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v3.ok, true);
+
+    const noMergeOut = [];
+    const noMergeCode = await runCli(
+      ['adopt', 'spec_nomerge1', '--no-merge', '--json', '--state', cfg.statePath, '--config', cfg.userConfigPath, '--no-drain'],
+      { stdout: (s) => noMergeOut.push(s), stderr: (s) => noMergeOut.push(s), notify: false },
+    );
+    assert.equal(noMergeCode, 0, noMergeOut.join('\n'));
+    const noMergeJson = JSON.parse(noMergeOut.join('\n'));
+    assert.equal(noMergeJson.ok, true);
+    assert.equal(noMergeJson.merged, false);
+    assert.match(noMergeJson.mergeCommand, /git merge --no-ff/);
+    assert.equal(fs.existsSync(b3.worktreePath), true);
+
+    // 4. Post-check unverified commit (CHECKS_STALE): adding a commit after checks pass MUST refuse merge,
+    //    leave main untouched, and demote the proposal back to building so the user can Run checks again!
+    const st4 = readState(cfg.statePath);
+    st4.proposals.push(
+      {
+        id: 'spec_stalechk',
+        fingerprint: 'fp-stalechk-1',
+        slug: 'post-check-unverified-commit',
+        title: 'Guard post-check commit',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+      {
+        id: 'spec_nobase01',
+        fingerprint: 'fp-nobase-1',
+        slug: 'missing-base-branch',
+        title: 'Refuse unknown target branch',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        testHint: 'node -e "process.exit(0)"',
+      },
+    );
+    writeState(st4, cfg.statePath);
+
+    const b4 = await launchSpeculativeBuild('spec_stalechk', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(b4.worktreePath, 'checked.js'), 'export const ok = true;\n');
+    const v4 = flushWorktreeForProposal('spec_stalechk', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v4.ok, true);
+    const mainHeadBeforeStale = runGit(repo, ['rev-parse', 'refs/heads/main']);
+
+    // Simulate builder adding an unverified oversized commit AFTER checks passed
+    const bigLines = Array.from({ length: 320 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(b4.worktreePath, 'unverified-huge.js'), bigLines);
+    runGit(b4.worktreePath, ['add', 'unverified-huge.js']);
+    runGit(b4.worktreePath, ['commit', '-m', 'post-check unverified commit']);
+
+    const staleMerge = adoptProposal('spec_stalechk', cfg);
+    assert.equal(staleMerge.ok, false);
+    assert.equal(staleMerge.code, 'CHECKS_STALE');
+    assert.match(staleMerge.error || '', /changed since checks passed.*Run checks again/i);
+    assert.equal(runGit(repo, ['rev-parse', 'refs/heads/main']), mainHeadBeforeStale, 'main MUST stay untouched');
+    assert.equal(fs.existsSync(path.join(repo, 'unverified-huge.js')), false);
+    const demotedProp = readState(cfg.statePath).proposals.find((p) => p.id === 'spec_stalechk');
+    assert.equal(demotedProp?.status, 'building', 'Stale ready_branch must demote back to building for Run checks');
+    assert.equal(demotedProp?.build?.autoVerifyStatus, 'needs_attention');
+
+    // 5. Empty/unknown target baseBranch fails closed with MERGE_BLOCKED instead of guessing primary HEAD
+    const b5 = await launchSpeculativeBuild('spec_nobase01', { ...cfg, force: true, dispatchConversation: false });
+    fs.writeFileSync(path.join(b5.worktreePath, 'nobase.js'), 'export const nb = 1;\n');
+    const v5 = flushWorktreeForProposal('spec_nobase01', { ...cfg, testCommand: 'node -e "process.exit(0)"' });
+    assert.equal(v5.ok, true);
+    const stNoBase = readState(cfg.statePath);
+    const p5 = stNoBase.proposals.find((p) => p.id === 'spec_nobase01');
+    p5.build.baseBranch = '';
+    if (p5.build.mergeReadiness) p5.build.mergeReadiness.baseBranch = '';
+    writeState(stNoBase, cfg.statePath);
+
+    const noBaseRes = adoptProposal('spec_nobase01', cfg);
+    assert.equal(noBaseRes.ok, false);
+    assert.equal(noBaseRes.code, 'MERGE_BLOCKED');
+    assert.match(noBaseRes.error || '', /target branch is unknown/i);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });

@@ -112,10 +112,10 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs feedback submit <blockI
 node plugins/speculative-dev/scripts/speculative-cli.mjs feedback restore <blockId> <itemId>
 node plugins/speculative-dev/scripts/speculative-cli.mjs feedback dismiss <blockId>
 
-# Build, verify (Silent Flush), adopt, discard, or manage stale proposals
+# Build, run checks (`check` / `verify`), merge & complete (`merge` / `adopt`), discard, or manage stale proposals
 node plugins/speculative-dev/scripts/speculative-cli.mjs build <id> --force
-node plugins/speculative-dev/scripts/speculative-cli.mjs verify <id> --test-cmd "npm test"
-node plugins/speculative-dev/scripts/speculative-cli.mjs adopt <id>
+node plugins/speculative-dev/scripts/speculative-cli.mjs check <id> --test-cmd "npm test"
+node plugins/speculative-dev/scripts/speculative-cli.mjs merge <id>          # merges into target branch, removes worktree & spec/* branch, marks complete (use --no-merge to skip git merge)
 node plugins/speculative-dev/scripts/speculative-cli.mjs discard <id> --reason "Already handled"
 node plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> up
 node plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> down --note "Too minor"
@@ -171,8 +171,8 @@ node plugins/speculative-dev/scripts/speculative-cli.mjs serve
 - `POST /api/auth/refresh` — Clear Keychain cache, re-check auth, and broadcast SSE
 - `POST /api/notify` — Refresh from disk & broadcast SSE
 - `POST /api/proposals/:id/build` — Create isolated worktree (+ dispatch Antigravity conversation when in an active Antigravity shell)
-- `POST /api/proposals/:id/verify` — Run Silent Flush AST blast-radius / risk-weighted diff-size + test gate
-- `POST /api/proposals/:id/adopt` — Mark adopted and record calibration win
+- `POST /api/proposals/:id/verify` — Run checks (AST blast-radius / risk-weighted diff-size cap + tests + clean-to-merge check)
+- `POST /api/proposals/:id/adopt` — Merge verified branch into its target branch (uses `git merge --no-ff` when target is checked out, or atomic `merge-tree` + `commit-tree` + `update-ref` without git hooks when target is not checked out), remove temporary worktree & `spec/*` branch, mark proposal complete & linked backlog item done, and record calibration win (fails closed with `409 CHECKS_STALE` / `MERGE_BLOCKED` if commits changed after checks or primary has conflicting edits; pass `{ "merge": false }` to skip git merge)
 - `POST /api/proposals/:id/discard` — Discard with optional `{ "reason": "..." }` and remove isolated worktree
 - `POST /api/proposals/:id/rate` — Record or clear thumbs rating (`{ "rating": "up" | "down" | null, "note"?: "..." }`) to tune ideation, Decisions scoring, and calibration
 - `POST /api/proposals/:id/restore` — Restore a `stale` proposal back to active `proposed` status (24h grace period)

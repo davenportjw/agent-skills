@@ -878,8 +878,19 @@
       margin-bottom: 3px;
     }
 
-    .stale-panel[hidden] {
+    .stale-panel[hidden],
+    .completed-panel[hidden] {
       display: none;
+    }
+
+    .completed-card {
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
     }
 
     .stale-header-row {
@@ -3113,7 +3124,7 @@
       </section>
 
       <details id="score-guide-panel" class="panel score-guide-panel" data-detail-key="score-guide">
-        <summary>Score, size &amp; rating guide · S/M/L/XL scope, P(adopt), Review tax (0–3), and feedback</summary>
+        <summary>Score, size &amp; rating guide · S/M/L/XL scope, Keep likelihood, Review tax (0–3), and feedback</summary>
         <div class="detail-body">
           <div class="score-guide-grid">
             <div class="score-guide-block">
@@ -3128,7 +3139,7 @@
               <span class="score-guide-note"><strong>L</strong> and <strong>XL</strong> ideas always stay in propose-only review (never auto-built).</span>
             </div>
             <div class="score-guide-block">
-              <span class="score-guide-title">P(adopt) &amp; lane</span>
+              <span class="score-guide-title">Keep likelihood &amp; lane</span>
               <span>Predicted chance (0–100%) you will keep the change, blended with your past outcomes.</span>
               <span class="score-guide-note"><strong>auto_build</strong> = safe to build in Auto-build mode · <strong>propose_only</strong> = needs your review first · <strong>skip</strong> = filtered out.</span>
             </div>
@@ -3185,6 +3196,13 @@
       <section id="discard-blocks-section" class="discard-blocks-section" aria-label="Auto-discarded ideas awaiting feedback" hidden>
         <div id="discard-blocks-list" class="list"></div>
       </section>
+
+      <details id="completed-section" class="panel completed-panel" data-detail-key="completed-ideas" hidden>
+        <summary id="completed-summary">Completed (0)</summary>
+        <div class="detail-body">
+          <div id="completed-list" class="list"></div>
+        </div>
+      </details>
 
       <details id="stale-section" class="panel stale-panel" data-detail-key="stale-ideas" hidden>
         <summary id="stale-summary">Stale ideas to review (0)</summary>
@@ -3477,12 +3495,12 @@
           <div class="hiw-flow-node" role="listitem">
             <span class="hiw-flow-kicker">3. Judge &amp; Reduce</span>
             <span class="hiw-flow-label">Score &amp; Trim</span>
-            <span class="hiw-flow-sub">P(adopt), EV, stale pass</span>
+            <span class="hiw-flow-sub">Keep score, EV, stale pass</span>
           </div>
           <div class="hiw-flow-node" role="listitem" data-accent="true">
             <span class="hiw-flow-kicker">4. Tier &amp; Gate</span>
             <span class="hiw-flow-label">Safe Tiers</span>
-            <span class="hiw-flow-sub">Worktrees + Silent Flush</span>
+            <span class="hiw-flow-sub">Worktrees + Auto-checks</span>
           </div>
         </div>
         <div class="hiw-flow-loop">
@@ -3490,7 +3508,7 @@
             <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
             <path d="M3 3v5h5"></path>
           </svg>
-          <span><strong>Feedback loop:</strong> thumbs up/down ratings and adopt/discard outcomes tune both ideation (Stage 2) and scoring (Stage 3).</span>
+          <span><strong>Feedback loop:</strong> thumbs up/down ratings and merge/discard outcomes tune both ideation (Stage 2) and scoring (Stage 3).</span>
         </div>
       </article>
 
@@ -3554,8 +3572,8 @@
             <span id="hiw-judge-pill" class="pill mono">0/200 decisions · Prior 50%</span>
           </div>
           <ul class="hiw-bullets">
-            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored with <code>gemini-decision-2</code> via OS Keychain API key or Google Cloud Vertex AI ADC (the only step with billed API spend, tracked under its own daily call and token cap) on three calibrated questions: <strong>P(adopt)</strong> (probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save spend.</li>
-            <li><strong>Calibration &amp; re-ranking:</strong> Raw P(adopt) blends with your Beta-Binomial empirical prior (from past Adopted/Discarded/Flushed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
+            <li><strong>Single-pass Decisions scoring:</strong> Each new candidate is scored with <code>gemini-decision-2</code> via OS Keychain API key or Google Cloud Vertex AI ADC (the only step with billed API spend, tracked under its own daily call and token cap) on three calibrated questions: <strong>Keep likelihood</strong> (<code>P(adopt)</code>, probability you keep it), <strong>Execution lane</strong> (auto_build, propose_only, or skip), and <strong>Review tax (0–3)</strong> human verification effort (<strong>0</strong> = trivial &lt;1 min, <strong>1</strong> = light 2–5 min, <strong>2</strong> = moderate 5–15 min, <strong>3</strong> = heavy 15+ min). Existing active scores are reused on ambient rescans to save spend.</li>
+            <li><strong>Calibration &amp; re-ranking:</strong> Raw Keep likelihood blends with your Beta-Binomial empirical prior (from past Completed/Discarded/Failed outcomes plus unsettled thumbs ratings at 0.25 weight, settled on resolution to avoid double-counting). Expected Value net of review tax and your thumbs up/down ratings order the inbox.</li>
             <li><strong>Reduce &amp; consolidation:</strong> Active proposals are audited against new commits, live branches, and each other. Shipped work, deleted branches, overlapping duplicates, and low re-scores move to <strong>Stale ideas to review</strong> (never silently deleted) where you can <strong>Restore</strong> (24-hour grace) or <strong>Dismiss</strong>.</li>
             <li><strong>Periodic quick validity scan:</strong> Every <span id="hiw-validity-min">10</span> minutes during active development (or on demand via <strong>Check validity</strong>), a lightweight audit checks all active Inbox proposals and watched-project backlog items against live commits and branches, auto-discarding no-longer-valid items into a grouped <strong>Discarded · No longer valid</strong> feedback block where you can <strong>Restore</strong> (24-hour grace) or tag why they weren't implemented.</li>
           </ul>
@@ -3576,17 +3594,17 @@
           <div class="hiw-tiers">
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
-                <span class="pill ready">Ready branch</span>
+                <span class="pill ready">Ready to merge</span>
                 <span id="hiw-count-ready" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Built in an isolated git worktree (<code>spec/&lt;slug&gt;</code>) and passed the <strong>Silent Flush</strong> gate (diff &le; <span id="hiw-max-diff">250</span> lines and repo tests green). Ready for 1-click <strong>Adopt</strong> or <strong>Discard</strong>.</p>
+              <p class="hiw-tier-desc">Built in an isolated git worktree (<code>spec/&lt;slug&gt;</code>) and passed all checks (diff &le; <span id="hiw-max-diff">250</span> lines and repo tests green). Click <strong>Merge</strong> to merge into the target branch, clean up the temporary branch, and mark the card complete.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
-                <span class="pill building">Building / Worktree ready</span>
+                <span class="pill building">Building / Branch ready</span>
                 <span id="hiw-count-building" class="mono hiw-muted">0 right now</span>
               </div>
-              <p class="hiw-tier-desc">Isolated worktree branched from the proposal's validated active branch without touching your primary checkout. Any failing test or oversized diff is deleted automatically by Silent Flush.</p>
+              <p class="hiw-tier-desc">Isolated worktree branched from the proposal's validated active branch without touching your primary checkout. Click <strong>Run checks</strong> anytime (or wait for auto-check when the builder finishes); failing tests or oversized diffs are cleaned up automatically.</p>
             </div>
             <div class="hiw-tier-row">
               <div class="hiw-tier-head">
@@ -3602,8 +3620,8 @@
               </div>
               <p class="hiw-tier-desc">Ideas waiting for review in the active inbox (everything stops here in <strong>Propose only</strong> mode).</p>
               <ul class="hiw-tier-rules">
-                <li><strong>Propose floor:</strong> calibrated P(adopt) &ge; <span id="hiw-min-propose">45%</span> and lane not skip.</li>
-                <li><strong>Auto-build promotion (Auto-budget mode):</strong> P(adopt) &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily AGY token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
+                <li><strong>Propose floor:</strong> calibrated Keep likelihood &ge; <span id="hiw-min-propose">45%</span> and lane not skip.</li>
+                <li><strong>Auto-build promotion (Auto-budget mode):</strong> Keep likelihood &ge; <span id="hiw-min-auto">78%</span>, review tax &le; <span id="hiw-max-tax">1.25</span>, EV &gt; +0.25, not downvoted, within your daily AGY token limit, and empirical hit rate &ge; <span id="hiw-min-hit">35%</span>.</li>
               </ul>
             </div>
             <div class="hiw-tier-row">
@@ -3630,7 +3648,7 @@
           <span id="hiw-feedback-pill" class="pill mono">0 up / 0 down · 0 resolved · 0 awaiting feedback</span>
         </div>
         <p class="hiw-intro">
-          Setup preferences, structured <strong>Discarded · No longer valid</strong> feedback ("why it wasn't implemented" reason chips and optional notes), and auto-distilled <strong>Taste memory</strong> rules (refreshed every few signals or on demand, with Pin and Forget controls) steer both ideation and <code>gemini-decision-2</code> scoring. Thumbs up/down ratings nudge your empirical prior and block downvoted proposals from auto-building, while adopting or discarding settles calibration.
+          Setup preferences, structured <strong>Discarded · No longer valid</strong> feedback ("why it wasn't implemented" reason chips and optional notes), and auto-distilled <strong>Taste memory</strong> rules (refreshed every few signals or on demand, with Pin and Forget controls) steer both ideation and <code>gemini-decision-2</code> scoring. Thumbs up/down ratings nudge your empirical prior and block downvoted proposals from auto-building, while merging or discarding settles calibration.
         </p>
         <div class="hiw-footer">
           <span id="hiw-tokens-pill" class="mono hiw-muted">AGY today: ~0/~400k · Decisions today: ~0/~200k (0/200 calls)</span>
@@ -3781,6 +3799,9 @@
     const queueBannerTitle = document.getElementById('queue-banner-title');
     const queueBannerSub = document.getElementById('queue-banner-sub');
     const btnDrainQueue = document.getElementById('btn-drain-queue');
+    const completedSection = document.getElementById('completed-section');
+    const completedSummary = document.getElementById('completed-summary');
+    const completedList = document.getElementById('completed-list');
     const staleSection = document.getElementById('stale-section');
     const staleSummary = document.getElementById('stale-summary');
     const staleList = document.getElementById('stale-list');
@@ -4216,6 +4237,12 @@
       });
     }
 
+    function clearFeedback() {
+      clearTimeout(feedbackTimer);
+      feedbackBanner.textContent = '';
+      feedbackBanner.hidden = true;
+    }
+
     function showFeedback(text, isError = false) {
       clearTimeout(feedbackTimer);
       feedbackBanner.textContent = text;
@@ -4467,15 +4494,18 @@
 
     function statusMeta(proposal, view = currentView) {
       if (proposal.status === 'ready_branch') {
-        return { label: 'Ready branch', cls: 'pill ready' };
+        if (hasInFlightProposalAction(proposal.id, 'adopt')) {
+          return { label: 'Merging', cls: 'pill verifying' };
+        }
+        return { label: 'Ready to merge', cls: 'pill ready' };
       }
       if (proposal.status === 'building') {
         if (isProposalVerifying(proposal.id, view)) {
-          return { label: 'Verifying', cls: 'pill verifying' };
+          return { label: 'Checking', cls: 'pill verifying' };
         }
         const ds = proposal.build?.dispatchStatus;
         return {
-          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
+          label: ds === 'dispatched' ? 'Building' : 'Branch ready',
           cls: 'pill building',
         };
       }
@@ -4988,7 +5018,7 @@
             }),
           ]),
           el('div', { className: 'kv-item' }, [
-            el('span', { className: 'kv-label', textContent: 'Calibrated P(adopt)' }),
+            el('span', { className: 'kv-label', textContent: 'Calibrated keep score' }),
             el('span', {
               className: 'kv-val',
               textContent: `${formatPct(g.effectivePAdopt ?? d.pAdopt)} (raw ${formatPct(d.pAdopt)})`,
@@ -5085,11 +5115,11 @@
             uncommitted_settle_grace: 'Waiting for builder to finish committing',
           };
           lines.push(
-            `Auto-verify: ${deferredLabels[proposal.build.autoVerifyDeferredReason] || 'Waiting for builder to finish'}.`,
+            `Auto-check: ${deferredLabels[proposal.build.autoVerifyDeferredReason] || 'Waiting for builder to finish'}.`,
           );
         }
         if (proposal.build.autoVerifyStatus === 'empty_diff') {
-          lines.push('Auto-verify: builder finished with no changes yet.');
+          lines.push('Auto-check: builder finished with no changes yet.');
         }
         if (proposal.build.autoVerifyStatus === 'needs_attention') {
           lines.push(`Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`);
@@ -5196,7 +5226,7 @@
       if (proposal.status === 'proposed' && proposal.gate?.droppedByTokenLimit) {
         metaItems.push('token limit reached');
       }
-      if (pVal !== null) metaItems.push(`P(adopt) ${formatPct(pVal)}`);
+      if (pVal !== null) metaItems.push(`Keep ${formatPct(pVal)}`);
       if (proposal.decision?.lane) metaItems.push(proposal.decision.lane);
       if (proposal.decision) {
         const taxBucket = formatReviewTaxBucket(proposal.decision.reviewTax);
@@ -5300,40 +5330,53 @@
               type: 'button',
               disabled: true,
               'aria-busy': 'true',
-              title: 'Running verification checks and tests in the isolated worktree',
+              title: 'Checking diff size, running tests, and verifying clean merge',
             },
-            [createInlineSpinner(), 'Verifying...'],
+            [createInlineSpinner(), 'Checking...'],
           );
           actionButtons.push(btnVerify);
         } else {
-          const btnVerify = el('button', { className: 'primary', type: 'button', textContent: 'Verify' });
+          const btnVerify = el('button', {
+            className: 'primary',
+            type: 'button',
+            textContent: 'Run checks',
+            title: 'Check diff size, run tests, and prepare branch for merge',
+          });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           actionButtons.push(btnVerify);
         }
       } else if (proposal.status === 'ready_branch') {
         const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
-        const isAdopting = isActionBusy('adopt');
-        const btnAdopt = el(
+        const isMerging = isActionBusy('adopt');
+        const targetBranchName =
+          proposal.build?.mergeRot?.baseBranch ||
+          proposal.build?.mergeReadiness?.baseBranch ||
+          proposal.build?.baseBranch ||
+          'base branch';
+        const btnMerge = el(
           'button',
           {
-            className: isConflicted ? (isAdopting ? 'is-busy' : '') : isAdopting ? 'primary is-busy' : 'primary',
+            className: isConflicted ? (isMerging ? 'is-busy' : '') : isMerging ? 'primary is-busy' : 'primary',
             type: 'button',
-            ...(isAdopting
+            ...(isMerging
               ? { disabled: true, 'aria-busy': 'true' }
               : isConflicted
                 ? {
-                    textContent: 'Adopt',
+                    textContent: 'Merge',
                     disabled: true,
-                    title: 'Resolve merge conflicts or discard this branch before adopting',
+                    title: 'Resolve merge conflicts or discard this branch before merging',
                   }
-                : { textContent: 'Adopt' }),
+                : {
+                    textContent: 'Merge',
+                    title: `Merge into ${targetBranchName}, clean up temporary branch, and mark complete`,
+                  }),
           },
-          isAdopting ? [createInlineSpinner(), 'Adopting...'] : [],
+          isMerging ? [createInlineSpinner(), 'Merging...'] : [],
         );
-        if (!isAdopting && !isConflicted) {
-          btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
+        if (!isMerging && !isConflicted) {
+          btnMerge.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnMerge));
         }
-        actionButtons.push(btnAdopt);
+        actionButtons.push(btnMerge);
       }
 
       const isPinning = isActionBusy('pin');
@@ -5392,7 +5435,7 @@
           cardChildren.push(
             el('p', {
               className: 'queue-note error',
-              textContent: `Merge conflict with ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}${files} — rebase or discard before adopting.`,
+              textContent: `Merge conflict with ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}${files} — rebase or discard before merging.`,
             }),
           );
         } else if (rot?.status === 'already_merged') {
@@ -5445,6 +5488,7 @@
           ]),
         );
       }
+      const mergingNow = proposal.status === 'ready_branch' && isActionBusy('adopt');
       if (verifyingNow) {
         cardChildren.push(
           el('p', {
@@ -5452,7 +5496,22 @@
             role: 'status',
             'aria-live': 'polite',
             'data-verify-status': 'verifying',
-            textContent: 'Verifying branch: checking diff size, running tests, and verifying clean merge...',
+            textContent: 'Running checks: verifying diff size, running tests, and checking merge readiness...',
+          }),
+        );
+      } else if (mergingNow) {
+        const mergeTarget =
+          proposal.build?.mergeRot?.baseBranch ||
+          proposal.build?.mergeReadiness?.baseBranch ||
+          proposal.build?.baseBranch ||
+          'target branch';
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note info',
+            role: 'status',
+            'aria-live': 'polite',
+            'data-merge-status': 'merging',
+            textContent: `Merging into ${mergeTarget}, cleaning up temporary branch, and marking complete...`,
           }),
         );
       } else if (proposalInlineNotices.has(proposal.id)) {
@@ -5465,6 +5524,15 @@
             textContent: inlineNotice.text,
           }),
         );
+        if (inlineNotice.command) {
+          cardChildren.push(
+            el('pre', {
+              className: 'setup-cmd-box',
+              'data-merge-fallback-cmd': 'true',
+              textContent: inlineNotice.command,
+            }),
+          );
+        }
       } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'needs_attention') {
         cardChildren.push(
           el('p', {
@@ -5496,6 +5564,49 @@
       }
       cardChildren.push(el('div', { className: 'actions' }, actionButtons), details);
       return el('article', { className: 'card', 'data-proposal-id': proposal.id, 'data-idea-size': sizeMeta.id }, cardChildren);
+    }
+
+    function renderCompletedCard(proposal) {
+      const metaItems = [];
+      if (proposal.repoName) metaItems.push(proposal.repoName);
+      const targetBranch =
+        proposal.build?.mergedIntoBranch ||
+        proposal.build?.mergeReadiness?.mergedIntoBranch ||
+        proposal.build?.mergeReadiness?.baseBranch ||
+        proposal.build?.baseBranch ||
+        '';
+      const mergeSha = String(
+        proposal.build?.mergeCommit ||
+          proposal.build?.mergeReadiness?.mergeCommit ||
+          proposal.build?.mergeReadiness?.headCommit ||
+          '',
+      )
+        .trim()
+        .slice(0, 7);
+      if (proposal.build?.merged || proposal.build?.mergeReadiness?.merged || proposal.build?.mergeReadiness?.alreadyMerged) {
+        metaItems.push(
+          `Merged into ${targetBranch || 'target branch'}${mergeSha ? ` · ${mergeSha}` : ''}`,
+        );
+      } else if (proposal.build?.branch) {
+        metaItems.push(proposal.build.branch);
+      }
+      const completedAt = proposal.resolvedAt || proposal.build?.mergedAt || proposal.updatedAt || '';
+      if (completedAt) {
+        metaItems.push(`completed ${formatRelativeTime(completedAt)}`);
+      }
+
+      const children = [
+        el('div', { className: 'card-head' }, [
+          el('h3', { className: 'card-title', textContent: proposal.title }),
+          el('div', { className: 'card-badges' }, [
+            el('span', { className: 'pill ready', textContent: 'Complete' }),
+          ]),
+        ]),
+      ];
+      if (metaItems.length > 0) {
+        children.push(el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }));
+      }
+      return el('article', { className: 'completed-card', 'data-proposal-id': proposal.id }, children);
     }
 
     function renderStaleCard(proposal) {
@@ -7003,15 +7114,29 @@
         for (const t of tournaments) {
           const rows = (t.variants || []).map((v) => {
             const vVerifying = v.status === 'building' && isProposalVerifying(v.id, view);
+            const vMerging = v.status === 'ready_branch' && hasInFlightProposalAction(v.id, 'adopt');
             let btn;
             if (v.status === 'ready_branch') {
-              const btnAdoptT = el('button', {
-                className: 'primary compact-btn',
-                type: 'button',
-                textContent: 'Adopt',
-              });
-              btnAdoptT.addEventListener('click', () => runProposalAction(v.id, 'adopt', btnAdoptT));
-              btn = btnAdoptT;
+              if (vMerging) {
+                btn = el(
+                  'button',
+                  {
+                    className: 'primary compact-btn is-busy',
+                    type: 'button',
+                    disabled: true,
+                    'aria-busy': 'true',
+                  },
+                  [createInlineSpinner(), 'Merging...'],
+                );
+              } else {
+                const btnMergeT = el('button', {
+                  className: 'primary compact-btn',
+                  type: 'button',
+                  textContent: 'Merge',
+                });
+                btnMergeT.addEventListener('click', () => runProposalAction(v.id, 'adopt', btnMergeT));
+                btn = btnMergeT;
+              }
             } else if (v.status === 'building') {
               if (vVerifying) {
                 btn = el(
@@ -7022,13 +7147,13 @@
                     disabled: true,
                     'aria-busy': 'true',
                   },
-                  [createInlineSpinner(), 'Verifying...'],
+                  [createInlineSpinner(), 'Checking...'],
                 );
               } else {
                 const btnVerifyT = el('button', {
                   className: 'compact-btn',
                   type: 'button',
-                  textContent: 'Verify',
+                  textContent: 'Run checks',
                 });
                 btnVerifyT.addEventListener('click', () => runProposalAction(v.id, 'verify', btnVerifyT));
                 btn = btnVerifyT;
@@ -7036,9 +7161,20 @@
             } else {
               btn = el('span', { className: 'mono', textContent: v.branch || v.status });
             }
+            const statusText = vVerifying
+              ? 'checking'
+              : vMerging
+                ? 'merging'
+                : v.status === 'ready_branch'
+                  ? 'ready to merge'
+                  : v.status === 'adopted'
+                    ? 'complete'
+                    : v.status === 'flushed_red'
+                      ? 'failed'
+                      : v.status;
             return el('tr', { className: t.winnerId === v.id ? 'tournament-winner' : '' }, [
               el('td', { textContent: `${v.variantLabel}${t.winnerId === v.id ? ' ★' : ''}` }),
-              el('td', { textContent: vVerifying ? 'verifying' : v.status }),
+              el('td', { textContent: statusText }),
               el('td', { className: 'mono', textContent: v.diffLines !== null ? `${v.diffLines}L` : '—' }),
               el('td', { className: 'mono', textContent: v.testPassRate === 1 ? '100%' : v.testPassRate === 0 ? '0%' : '—' }),
               el('td', { className: 'mono', textContent: v.latencyMs !== null ? `${Math.round(v.latencyMs / 1000)}s` : '—' }),
@@ -7074,13 +7210,13 @@
         const readyMatch = active.find((p) => p.id === prevId && p.status === 'ready_branch');
         if (readyMatch) {
           const nLines = Number(readyMatch.build?.diffLines ?? 0);
-          showFeedback(`Verified green: ${readyMatch.title} (${nLines} line${nLines === 1 ? '' : 's'})`);
+          showFeedback(`Checks passed: ${readyMatch.title} (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge`);
           continue;
         }
         const flushedMatch = resolved.find((p) => p.id === prevId && p.status === 'flushed_red');
         if (flushedMatch) {
           showFeedback(
-            `Verification failed: ${flushedMatch.build?.verifyReason || flushedMatch.title}`,
+            `Checks failed: ${flushedMatch.build?.verifyReason || flushedMatch.title}`,
             true,
           );
         }
@@ -7224,6 +7360,24 @@
 
       renderDiscardBlocks(view);
 
+      if (completedList && completedSection && completedSummary) {
+        const completed = Array.isArray(view.completedProposals)
+          ? view.completedProposals
+          : resolved.filter((r) => r && r.status === 'adopted');
+        const completedTotal = Math.max(completed.length, Number(view.counts?.completed ?? 0));
+        completedList.replaceChildren();
+        if (completed.length > 0) {
+          completedSection.hidden = false;
+          completedSummary.textContent = `Completed (${completedTotal})`;
+          if (openDetailsKeys.has('completed-ideas')) completedSection.open = true;
+          for (const item of completed) {
+            completedList.append(renderCompletedCard(item));
+          }
+        } else {
+          completedSection.hidden = true;
+        }
+      }
+
       staleList.replaceChildren();
       if (stale.length > 0) {
         staleSection.hidden = false;
@@ -7240,11 +7394,11 @@
       const stats = view.stats || {};
       calibrationGrid.replaceChildren(
         el('div', { className: 'kv-item' }, [
-          el('span', { className: 'kv-label', textContent: 'Adopted' }),
+          el('span', { className: 'kv-label', textContent: 'Completed' }),
           el('span', { className: 'kv-val', textContent: String(stats.adopted ?? 0) }),
         ]),
         el('div', { className: 'kv-item' }, [
-          el('span', { className: 'kv-label', textContent: 'Discarded / Flushed' }),
+          el('span', { className: 'kv-label', textContent: 'Discarded / Failed' }),
           el('span', {
             className: 'kv-val',
             textContent: `${stats.discarded ?? 0} / ${stats.flushedRed ?? 0}`,
@@ -7353,10 +7507,17 @@
             r.status === 'discarded' && r.discardedBy === 'validity_scan'
               ? r.discardBlockId || vMatch?.blockId || ''
               : '';
+          const formattedOutcome = restoreBlockId
+            ? 'auto-discarded'
+            : r.status === 'adopted'
+              ? 'complete'
+              : r.status === 'flushed_red'
+                ? 'failed'
+                : r.status.replace('_', ' ');
           const actionsChildren = [
             el('span', {
               className: 'resolved-outcome',
-              textContent: restoreBlockId ? 'auto-discarded' : r.status.replace('_', ' '),
+              textContent: formattedOutcome,
             }),
           ];
           if (restoreBlockId) {
@@ -7511,6 +7672,7 @@
       addInFlightProposalAction(proposalId, action);
       if (action !== 'pin') {
         proposalInlineNotices.delete(proposalId);
+        clearFeedback();
       }
       if (button) button.disabled = true;
       if (currentView) {
@@ -7534,6 +7696,10 @@
             text: verifyDetail,
             isError: true,
           });
+        }
+        if (action === 'adopt' && res.ok) {
+          openDetailsKeys.add('completed-ideas');
+          persistOpenDetailsKeys();
         }
         if (action === 'verify') {
           locallyReportedVerifyIds.add(proposalId);
@@ -7563,7 +7729,7 @@
             showFeedback(
               res.dispatchStatus === 'dispatched'
                 ? `Dispatched build on ${res.branch}`
-                : `Worktree ready on ${res.branch} (handoff in Details)`,
+                : `Branch ready on ${res.branch} (handoff in Details)`,
             );
           }
         } else if (action === 'promote') {
@@ -7577,17 +7743,19 @@
               : '';
           if (res.ok) {
             const nLines = Number(res.verification?.diffLines ?? 0);
-            showFeedback(`Verified green (${nLines} line${nLines === 1 ? '' : 's'})${drainSuffix}`);
+            showFeedback(`Checks passed (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
             if (!cardVisible) {
-              showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before verifying.', true);
+              showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
+            } else {
+              clearFeedback();
             }
           } else {
             showFeedback(
-              `Verification failed: ${res.verification?.reason || 'verification failed'}${drainSuffix}`,
+              `Checks failed: ${res.verification?.reason || 'checks failed'}${drainSuffix}`,
               true,
             );
           }
@@ -7596,11 +7764,23 @@
             res.drainedCount > 0
               ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
               : '';
+          const targetBranch =
+            res.mergedIntoBranch ||
+            res.mergeReadiness?.mergedIntoBranch ||
+            res.mergeReadiness?.baseBranch ||
+            'target branch';
+          const shortSha = res.mergeCommit ? String(res.mergeCommit).slice(0, 7) : '';
           const mergeHint = res.mergeCommand ? ` · Merge: ${res.mergeCommand}` : '';
           const warnHint = res.mergeWarning ? ` · ${res.mergeWarning}` : '';
-          showFeedback(
-            `${res.branch ? `Adopted ${res.branch}` : 'Proposal marked adopted'}${mergeHint}${warnHint}${drainSuffix}`,
-          );
+          if (res.alreadyMerged) {
+            showFeedback(`Already merged into ${targetBranch} — marked complete${drainSuffix}`);
+          } else if (res.merged) {
+            showFeedback(
+              `Merged into ${targetBranch}${shortSha ? ` (${shortSha})` : ''} — marked complete${drainSuffix}`,
+            );
+          } else {
+            showFeedback(`Marked complete${mergeHint}${warnHint}${drainSuffix}`);
+          }
         } else if (action === 'restore') {
           showFeedback('Restored proposal to active inbox');
         } else if (action === 'pin') {
@@ -7619,7 +7799,7 @@
       } catch (err) {
         removeInFlightProposalAction(proposalId, action);
         if (err?.code === 'VERIFY_IN_PROGRESS') {
-          const busyMsg = 'Verification is already running — waiting for tests to finish...';
+          const busyMsg = 'Checks are already running — waiting for tests to finish...';
           if (err.view) {
             renderView(err.view);
           } else {
@@ -7629,11 +7809,17 @@
           showFeedback(busyMsg);
         } else {
           const errMsg = err.message || `Failed to ${action} proposal`;
-          const curStatus = currentView?.activeProposals?.find((p) => p.id === proposalId)?.status || '';
-          if (curStatus) {
+          const fallbackCmd = typeof err?.data?.mergeCommand === 'string' ? err.data.mergeCommand.trim() : '';
+          const nextView = err.view || currentView;
+          const nextStatus =
+            nextView?.activeProposals?.find((p) => p.id === proposalId)?.status ||
+            currentView?.activeProposals?.find((p) => p.id === proposalId)?.status ||
+            '';
+          if (nextStatus) {
             proposalInlineNotices.set(proposalId, {
-              status: curStatus,
+              status: nextStatus,
               text: errMsg,
+              command: fallbackCmd,
               isError: true,
             });
           }
@@ -7642,8 +7828,10 @@
           const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
             (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
           );
-          if (!curStatus || !cardVisible) {
+          if (!nextStatus || !cardVisible) {
             showFeedback(errMsg, true);
+          } else {
+            clearFeedback();
           }
         }
       } finally {
@@ -8364,7 +8552,7 @@
         syncLabel.textContent = 'Checking validity';
       } else if (isVerifying) {
         syncDot.dataset.state = 'scanning';
-        syncLabel.textContent = 'Verifying';
+        syncLabel.textContent = 'Checking';
       } else if (ambient.listening && view?.decisionsConfigured) {
         syncDot.dataset.state = 'synced';
         syncLabel.textContent = cooldownMin > 0 ? `Listening · ${cooldownMin}m` : 'Listening';
