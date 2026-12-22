@@ -17,6 +17,7 @@ import {
   VALID_IDEA_SIZES,
   computeEmpiricalPrior,
   inferIdeaSize,
+  isAdcReauthError,
   normalizeIdeaSize,
   resolveDecisionsAuth,
 } from './decisions-client.mjs';
@@ -958,6 +959,7 @@ export function emptyState(now = new Date()) {
     lastRotSweepAt: null,
     lastRotSweepSummary: '',
     lastScanSessionsCount: 0,
+    decisionsNeedsReauth: false,
     proposalsClearedAt: null,
     onboardingNotifiedAt: null,
     sessions: [],
@@ -1033,19 +1035,54 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     mergedStats.lifetimeAgyTokensUsed = Math.max(agyToday, Math.max(0, rawLife - decisionToday));
   }
   const rawProposals = Array.isArray(parsed.proposals) ? parsed.proposals : [];
-  const proposals = rolledOver
+  const authErrorProposal = rawProposals.find((p) => p && p.decisionStatus === 'auth_error');
+  const hasAuthErrorEvidence = Boolean(authErrorProposal) || isAdcReauthError(parsed.lastScanError || '');
+  const rawDecisionCalls = Math.max(0, Number(usage.decisionCalls || 0));
+  const rawDecisionTokens = Math.max(0, Number(usage.decisionTokensUsed || 0));
+  let reconciledBogusDecisionCalls = 0;
+  if (!rolledOver && rawDecisionCalls > 0 && rawDecisionTokens === 0 && hasAuthErrorEvidence) {
+    // Reconcile pre-fix runs where auth_error retries burned dailyDecisionCalls with 0 tokens billed.
+    reconciledBogusDecisionCalls = rawDecisionCalls;
+    usage.decisionCalls = 0;
+    mergedStats.decisionCallsTotal = Math.max(
+      0,
+      Number(mergedStats.decisionCallsTotal || 0) - reconciledBogusDecisionCalls,
+    );
+  }
+  const baseProposals = rolledOver
     ? rawProposals.map((p) =>
         p && p.status === 'queued' && p.queue?.forNextDay
           ? { ...p, queue: { ...p.queue, forNextDay: false } }
           : p,
       )
     : rawProposals;
+  const proposals =
+    reconciledBogusDecisionCalls > 0
+      ? baseProposals.map((p) =>
+          p &&
+          p.status === 'proposed' &&
+          p.decisionStatus === 'budget_exhausted' &&
+          !p.decision &&
+          /Daily Gemini Decisions API call cap reached/i.test(String(p.decisionError || ''))
+            ? { ...p, decisionStatus: 'unscored', decisionError: '' }
+            : p,
+        )
+      : baseProposals;
+  let lastScanError = typeof parsed.lastScanError === 'string' ? parsed.lastScanError : '';
+  if (
+    reconciledBogusDecisionCalls > 0 &&
+    /Daily Gemini Decisions API call cap reached/i.test(lastScanError)
+  ) {
+    lastScanError = authErrorProposal?.decisionError || '';
+  }
   const ratings = Array.isArray(parsed.ratings) ? parsed.ratings.slice(-100) : [];
   const history = Array.isArray(parsed.history) ? parsed.history.slice(-100) : [];
   const fallbackSignals = ratings.length + history.length;
   return {
     ...base,
     ...parsed,
+    lastScanError,
+    decisionsNeedsReauth: Boolean(parsed.decisionsNeedsReauth),
     mode: parsed.mode === 'auto-budget' ? 'auto-budget' : 'propose',
     lastScanByWorkspace: pruneLastScanByWorkspace(parsed.lastScanByWorkspace),
     onboardingNotifiedAt:
@@ -4447,6 +4484,24 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const pendingFeedbackBlocks = discardBlocks.length;
   const pendingFeedbackItems = discardBlocks.reduce((sum, blk) => sum + blk.pendingCount, 0);
   const tournaments = buildTournamentMatrices(state.proposals);
+  const adcAuthErrorProposal = activeProposals.find(
+    (p) => p.decisionStatus === 'auth_error' && isAdcReauthError(p.decisionError),
+  );
+  const decisionsReauthError =
+    auth.source === 'vertex-adc'
+      ? isAdcReauthError(state.lastScanError)
+        ? state.lastScanError
+        : state.decisionsNeedsReauth && state.lastScanError
+          ? state.lastScanError
+          : adcAuthErrorProposal?.decisionError || ''
+      : '';
+  const decisionsNeedsReauth =
+    auth.source === 'vertex-adc' && (Boolean(state.decisionsNeedsReauth) || Boolean(decisionsReauthError));
+  const decisionsReauthKind = decisionsNeedsReauth
+    ? /not found/i.test(decisionsReauthError)
+      ? 'missing_adc'
+      : 'expired_session'
+    : '';
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
@@ -4457,6 +4512,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     decisionsConfigured: Boolean(auth.configured),
     decisionsAuthSource: auth.source,
     decisionsKeychainService: auth.keychainService,
+    decisionsNeedsReauth,
+    ...(decisionsReauthKind ? { decisionsReauthKind } : {}),
+    ...(decisionsReauthError ? { decisionsReauthError } : {}),
     ...(auth.vertexProject
       ? { decisionsVertexProject: auth.vertexProject, decisionsVertexLocation: auth.vertexLocation }
       : {}),

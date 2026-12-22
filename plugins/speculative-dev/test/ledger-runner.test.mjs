@@ -3171,6 +3171,73 @@ test('Vertex ADC auth_error (invalid_rapt) never charges dailyDecisionCalls, sho
     assert.equal(s3.state.lastScanError, '');
     assert.equal(s3.state.proposals.find((p) => p.fingerprint === cand2.fingerprint)?.decisionStatus, 'scored');
     assert.equal(s3.state.proposals.find((p) => p.fingerprint === cand4.fingerprint)?.decisionStatus, 'scored');
+
+    // 4. Even when legitimately at the daily call cap (tokens > 0), an expired Vertex ADC session
+    //    is still detected via cheap local ADC check instead of being masked by the call-cap error.
+    saveUserConfig(
+      {
+        decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' },
+        budget: { dailyDecisionCalls: 4 },
+      },
+      cfg.userConfigPath,
+    );
+    adcHealthy = false;
+    adcCalls = 0;
+    const cand5 = makeCandidate({ title: 'Fifth task at cap during rapt', repoPath: repo, repoName: path.basename(repo) });
+    const s4 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand5],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(adcCalls, 1, 'At-cap scan on vertex-adc must perform one cheap local ADC check');
+    assert.equal(apiCalls, 4, 'At-cap ADC pre-check must make zero Decisions API calls');
+    assert.equal(s4.state.decisionsNeedsReauth, true);
+    assert.equal(s4.view.decisionsNeedsReauth, true);
+    assert.match(s4.state.lastScanError, /gcloud auth application-default login/);
+
+    // 5. Legacy pre-fix state reconciliation: 200 decisionCalls with 0 decisionTokensUsed + auth_error
+    //    auto-reconciles to 0 calls, clears bogus call-cap message, resets budget_exhausted, and sets decisionsNeedsReauth.
+    const legacyState = readState(cfg.statePath);
+    legacyState.dailyUsage.decisionCalls = 200;
+    legacyState.dailyUsage.decisionTokensUsed = 0;
+    legacyState.stats.decisionCallsTotal = 200;
+    legacyState.decisionsNeedsReauth = false;
+    legacyState.lastScanError = 'Daily Gemini Decisions API call cap reached (200/200); Raise Decision calls';
+    legacyState.proposals.push(
+      {
+        id: 'spec_legacy_auth',
+        fingerprint: 'fp_legacy_auth',
+        title: 'Legacy auth error proposal',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt)',
+      },
+      {
+        id: 'spec_legacy_cap',
+        fingerprint: 'fp_legacy_cap',
+        title: 'Legacy bogus cap proposal',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        decision: null,
+        decisionStatus: 'budget_exhausted',
+        decisionError: 'Daily Gemini Decisions API call cap reached (200/200); new candidate held.',
+      },
+    );
+    fs.writeFileSync(cfg.statePath, JSON.stringify(legacyState));
+    const reconciled = readState(cfg.statePath);
+    assert.equal(reconciled.dailyUsage.decisionCalls, 0);
+    assert.equal(reconciled.stats.decisionCallsTotal, 0);
+    assert.match(reconciled.lastScanError, /invalid_rapt/);
+    assert.equal(reconciled.proposals.find((p) => p.id === 'spec_legacy_cap')?.decisionStatus, 'unscored');
+    const recView = buildViewPayload(reconciled, loadConfig({ userConfigPath: cfg.userConfigPath }), {});
+    assert.equal(recView.decisionsNeedsReauth, true);
+    assert.equal(recView.decisionsReauthKind, 'expired_session');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });

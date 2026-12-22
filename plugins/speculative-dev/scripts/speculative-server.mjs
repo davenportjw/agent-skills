@@ -592,6 +592,7 @@ export function createSpeculativeServer(options = {}) {
     brainDirs: options.brainDirs,
     readConversationTokens: options.readConversationTokens,
     readKeychainImpl: options.readKeychainImpl,
+    resolveAdcTokenImpl: options.resolveAdcTokenImpl,
     execFileSyncImpl: options.execFileSyncImpl,
     platform: options.platform,
   };
@@ -1501,15 +1502,44 @@ export function createSpeculativeServer(options = {}) {
             if (adcRes?.ok && adcRes.accessToken) {
               verified = true;
               const curState = readState(statePath);
-              if (
+              const clearErr =
                 curState.lastScanError &&
-                (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError))
-              ) {
+                (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError));
+              const hasAuthErrorProposals = (curState.proposals || []).some(
+                (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision,
+              );
+              const hadBogusZeroTokenCalls =
+                Number(curState.dailyUsage?.decisionCalls || 0) > 0 &&
+                Number(curState.dailyUsage?.decisionTokensUsed || 0) === 0 &&
+                (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAuthErrorProposals);
+              if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
+                const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
+                const nextProposals = hasAuthErrorProposals
+                  ? (curState.proposals || []).map((p) =>
+                      p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision
+                        ? { ...p, decisionStatus: 'unscored', decisionError: '' }
+                        : p,
+                    )
+                  : curState.proposals;
                 writeState(
                   {
                     ...curState,
-                    lastScanStatus: curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
-                    lastScanError: '',
+                    decisionsNeedsReauth: false,
+                    lastScanStatus: clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
+                    lastScanError: clearErr ? '' : curState.lastScanError,
+                    proposals: nextProposals,
+                    ...(refunded > 0
+                      ? {
+                          dailyUsage: { ...curState.dailyUsage, decisionCalls: 0 },
+                          stats: {
+                            ...curState.stats,
+                            decisionCallsTotal: Math.max(
+                              0,
+                              Number(curState.stats?.decisionCallsTotal || 0) - refunded,
+                            ),
+                          },
+                        }
+                      : {}),
                   },
                   statePath,
                 );
@@ -1519,10 +1549,11 @@ export function createSpeculativeServer(options = {}) {
               authError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
               needsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authError));
               const curState = readState(statePath);
-              if (curState.lastScanError !== authError) {
+              if (curState.lastScanError !== authError || curState.decisionsNeedsReauth !== needsReauth) {
                 writeState(
                   {
                     ...curState,
+                    decisionsNeedsReauth: needsReauth,
                     lastScanStatus: 'error',
                     lastScanError: authError,
                   },
@@ -1898,6 +1929,21 @@ export function createSpeculativeServer(options = {}) {
           }
           workspaceRoot = gitRoot;
         }
+        const scoreOnly = body.scoreOnly === true;
+        let scoreOnlyCandidates;
+        if (scoreOnly) {
+          const cfgNow = loadConfig({ userConfigPath, defaultsPath });
+          const prefsNow = normalizePreferences(cfgNow.preferences || {});
+          const stNow = readState(statePath);
+          scoreOnlyCandidates = (stNow.proposals || []).filter(
+            (p) =>
+              p &&
+              p.status === 'proposed' &&
+              !p.decision &&
+              p.decisionStatus !== 'api_error' &&
+              !isRepoIgnored(p, prefsNow.ignoreRepos),
+          );
+        }
         const scanKey = `manual-${++nextScanSeq}`;
         activeOpKeys.add(scanKey);
         ambientState.scanning = true;
@@ -1908,7 +1954,9 @@ export function createSpeculativeServer(options = {}) {
             ...runnerOpts,
             workspaceRoot,
             brainDir: options.brainDir,
-            forceIdeate: true,
+            ...(scoreOnly
+              ? { candidates: scoreOnlyCandidates, forceIdeate: false, ideator: false }
+              : { forceIdeate: true }),
             reuseExistingScores: body.rescoreExisting === true ? false : true,
             autoBuild: body.autoBuild,
             dispatchConversation: body.dispatchConversation,

@@ -4367,16 +4367,48 @@ test('POST /api/auth/refresh { verify: true } checks Vertex ADC, clears stale in
       ...st0,
       lastScanStatus: 'error',
       lastScanError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt)',
+      proposals: [
+        {
+          id: 'spec_rapt_pending',
+          fingerprint: 'fp_rapt_pending',
+          title: 'Pending proposal held on invalid_rapt',
+          repoPath: paths.dir,
+          repoName: 'demo',
+          status: 'proposed',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt)',
+        },
+      ],
     },
     paths.statePath,
   );
 
   let adcHealthy = false;
+  let scoreApiCalls = 0;
   const secretToken = 'ya29.SuperSecretVertexTokenShouldNotLeak';
   const srv = createSpeculativeServer({
     ...paths,
     port: 0,
     env: {},
+    fetchImpl: async () => {
+      scoreApiCalls += 1;
+      const body = {
+        model: 'gemini-decision-2',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.6, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 95, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    },
     resolveAdcTokenImpl: async () =>
       adcHealthy
         ? { ok: true, accessToken: secretToken, source: 'adc-authorized-user' }
@@ -4392,11 +4424,12 @@ test('POST /api/auth/refresh { verify: true } checks Vertex ADC, clears stale in
   const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
 
   try {
-    // 1. UI HTML includes dedicated Vertex ADC re-auth recovery card
+    // 1. UI HTML includes dedicated Vertex ADC re-auth recovery card and scoreOnly scan trigger
     const html = await fetch(`${baseUrl}/`).then((r) => r.text());
     assert.ok(html.includes('id="adc-reauth-card"'));
     assert.ok(html.includes('gcloud auth application-default login'));
     assert.ok(html.includes('id="btn-check-adc-auth"'));
+    assert.ok(html.includes('scoreOnly: true'));
 
     // 2. Verify while ADC is still expired -> verified=false, needsReauth=true, actionable error saved
     const failRes = await fetch(`${baseUrl}/api/auth/refresh`, {
@@ -4412,10 +4445,11 @@ test('POST /api/auth/refresh { verify: true } checks Vertex ADC, clears stale in
     assert.equal(failBody.ok, true);
     assert.equal(failBody.verified, false);
     assert.equal(failBody.needsReauth, true);
+    assert.equal(failBody.view.decisionsNeedsReauth, true);
     assert.match(failBody.authError, /gcloud auth application-default login/);
     assert.match(failBody.view.lastScanError, /gcloud auth application-default login/);
 
-    // 3. Re-authenticate externally, then POST /api/auth/refresh { verify: true } -> clears error, never leaks token
+    // 3. Re-authenticate externally, then POST /api/auth/refresh { verify: true } -> clears error & auth_error proposals, never leaks token
     adcHealthy = true;
     const okRes = await fetch(`${baseUrl}/api/auth/refresh`, {
       method: 'POST',
@@ -4432,8 +4466,29 @@ test('POST /api/auth/refresh { verify: true } checks Vertex ADC, clears stale in
     assert.equal(okBody.ok, true);
     assert.equal(okBody.verified, true);
     assert.equal(okBody.authError, '');
+    assert.equal(okBody.view.decisionsNeedsReauth, false);
     assert.equal(okBody.view.lastScanError, '');
     assert.equal(okBody.view.lastScanStatus, 'ok');
+    assert.equal(okBody.view.activeProposals[0].decisionStatus, 'unscored');
+
+    // 4. POST /api/scan { scoreOnly: true } scores pending proposals without spending AGY ideation tokens
+    const scoreOnlyRes = await fetch(`${baseUrl}/api/scan`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ scoreOnly: true }),
+    });
+    assert.equal(scoreOnlyRes.status, 200);
+    const scoreOnlyBody = await scoreOnlyRes.json();
+    assert.equal(scoreOnlyBody.ok, true);
+    assert.equal(scoreOnlyBody.ideatorCount, 0);
+    assert.equal(scoreOnlyBody.scoredCount, 1);
+    assert.equal(scoreApiCalls, 1);
+    assert.equal(scoreOnlyBody.view.budget.ideatorCallsUsed, 0);
+    assert.equal(scoreOnlyBody.view.budget.agyTokensUsed, 0);
+    assert.equal(scoreOnlyBody.view.activeProposals[0].decisionStatus, 'scored');
   } finally {
     clearKeychainCache();
     clearAdcTokenCache();
