@@ -279,6 +279,12 @@ function resolveDefaultAdcFilePath(env = process.env, platform = process.platfor
  *   3. Cloud Run / GCE metadata server (`metadata.google.internal`) when `K_SERVICE` / `GCE_METADATA_HOST` is set
  *   4. `gcloud auth application-default print-access-token` CLI fallback
  */
+export function isAdcReauthError(text) {
+  return /\b(?:invalid_rapt|invalid_grant|rapt_required|reauth)\b|token has been expired or revoked|application-default login/i.test(
+    String(text || ''),
+  );
+}
+
 export async function resolveVertexAdcToken({
   env = process.env,
   fetchImpl = globalThis.fetch,
@@ -297,13 +303,24 @@ export async function resolveVertexAdcToken({
 
   const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
   const adcPath = resolveDefaultAdcFilePath(e, platform);
-  const cacheKey = `adc:${adcPath}`;
+  let adcMtimeMs = 0;
+  if (adcPath) {
+    try {
+      if (typeof fsImpl.statSync === 'function' && fsImpl.existsSync(adcPath)) {
+        adcMtimeMs = Number(fsImpl.statSync(adcPath)?.mtimeMs || 0);
+      }
+    } catch {
+      adcMtimeMs = 0;
+    }
+  }
+  const cacheKey = `adc:${adcPath}:${adcMtimeMs}`;
   const cached = adcTokenCache.get(cacheKey);
   if (cached && now < cached.expiresAt && cached.accessToken) {
     return { ok: true, accessToken: cached.accessToken, source: cached.source };
   }
 
   const errors = [];
+  let needsReauth = false;
 
   if (adcPath && typeof fetchImpl === 'function') {
     let rawJson = '';
@@ -357,7 +374,13 @@ export async function resolveVertexAdcToken({
             redactSecret(parsed?.error_description || parsed?.error || `HTTP ${res.status}`, String(cred.refresh_token)),
             String(cred.client_secret),
           );
-          errors.push(`ADC OAuth refresh failed: ${safeMsg}`);
+          const reauth = isAdcReauthError(parsed?.error) || isAdcReauthError(safeMsg);
+          if (reauth) needsReauth = true;
+          errors.push(
+            reauth
+              ? `ADC OAuth refresh failed: ${safeMsg}. Run "gcloud auth application-default login" to re-authenticate.`
+              : `ADC OAuth refresh failed: ${safeMsg}`,
+          );
         } catch (err) {
           const safeMsg = redactSecret(
             redactSecret(err?.message || String(err), String(cred.refresh_token)),
@@ -460,7 +483,11 @@ export async function resolveVertexAdcToken({
       });
       return { ok: true, accessToken: tok, source: 'adc-gcloud' };
     }
-  } catch {
+  } catch (err) {
+    const gcloudErr = extractExecErrorText(err);
+    if (isAdcReauthError(gcloudErr)) {
+      needsReauth = true;
+    }
     // fallback exhausted
   }
 
@@ -468,6 +495,7 @@ export async function resolveVertexAdcToken({
     ok: false,
     accessToken: '',
     source: 'none',
+    needsReauth,
     error:
       errors[0] ||
       'Google Cloud Application Default Credentials not found. Run "gcloud auth application-default login" or configure an API key via "speculative-cli.mjs auth set --verify".',
@@ -1298,6 +1326,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
     return {
       ok: false,
       status: 'unconfigured',
+      apiCallAttempted: false,
       error: auth.error || formatUnconfiguredDecisionsError(keychainService),
     };
   }
@@ -1325,6 +1354,8 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
       return {
         ok: false,
         status: 'auth_error',
+        apiCallAttempted: false,
+        needsReauth: Boolean(adcRes?.needsReauth),
         error: adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.',
       };
     }
@@ -1365,6 +1396,7 @@ export async function scoreCandidateWithDecisions(candidate, options = {}) {
       return {
         ok: false,
         status: res.status === 401 || res.status === 403 ? 'auth_error' : 'api_error',
+        apiCallAttempted: true,
         httpStatus: res.status,
         error: `Gemini Decisions API failed (${res.status}): ${msg}`,
       };
@@ -1471,6 +1503,7 @@ export async function verifyDecisionsConnection(options = {}) {
         vertexProject,
         vertexLocation,
         latencyMs: 0,
+        needsReauth: Boolean(adcRes?.needsReauth),
         error: adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.',
       };
     }

@@ -6835,6 +6835,8 @@ export async function runSpeculativeScan(options = {}) {
   let unconfiguredCount = 0;
   let errorCount = 0;
   let firstError = '';
+  let authAbortStatus = '';
+  let authAbortError = '';
   let deltaDecisionCalls = 0;
 
   const lawsCacheByRepo = new Map();
@@ -6910,6 +6912,21 @@ export async function runSpeculativeScan(options = {}) {
       decision = existing.decision;
       decisionStatus = 'scored';
       reusedScoreCount += 1;
+    } else if (authAbortStatus) {
+      if (existing && existing.decision && existing.decisionStatus === 'scored') {
+        decision = existing.decision;
+        decisionStatus = 'scored';
+        reusedScoreCount += 1;
+      } else {
+        decision = null;
+        decisionStatus = authAbortStatus;
+        decisionError = authAbortError;
+        if (authAbortStatus === 'unconfigured') {
+          unconfiguredCount += 1;
+        } else {
+          errorCount += 1;
+        }
+      }
     } else if (decisionTokensRemaining <= 0) {
       if (existing && existing.decision && existing.decisionStatus === 'scored') {
         decision = existing.decision;
@@ -6971,10 +6988,18 @@ export async function runSpeculativeScan(options = {}) {
         if (!firstError) firstError = decisionError;
         if (decisionStatus === 'unconfigured') {
           unconfiguredCount += 1;
+          authAbortStatus = 'unconfigured';
+          authAbortError = decisionError;
+        } else if (decisionStatus === 'auth_error') {
+          errorCount += 1;
+          authAbortStatus = 'auth_error';
+          authAbortError = decisionError;
         } else {
           errorCount += 1;
-          decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
-          deltaDecisionCalls += 1;
+          if (res.apiCallAttempted !== false) {
+            decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
+            deltaDecisionCalls += 1;
+          }
         }
       }
     }

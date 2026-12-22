@@ -25,7 +25,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { clearKeychainCache, resolveDecisionsAuth } from './decisions-client.mjs';
+import {
+  clearAdcTokenCache,
+  clearKeychainCache,
+  isAdcReauthError,
+  resolveDecisionsAuth,
+  resolveVertexAdcToken,
+} from './decisions-client.mjs';
 import { findGitRootFast, hasUserTurnFast, scanBrainActivity } from './harvester.mjs';
 import {
   DEFAULT_STATE_PATH,
@@ -44,6 +50,7 @@ import {
   resolveProposalExpiryAnchorMs,
   todayKey,
   tryClaimSpawnInflight,
+  writeState,
 } from './ledger.mjs';
 import {
   addBacklogItem,
@@ -1471,13 +1478,68 @@ export function createSpeculativeServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/auth/refresh') {
-        await readJsonBody(req);
+        const body = await readJsonBody(req);
         clearKeychainCache();
+        clearAdcTokenCache();
+        let verified = null;
+        let authError = '';
+        let needsReauth = false;
+        if (body.verify === true) {
+          const config = loadConfig({ userConfigPath, defaultsPath });
+          const auth = resolveDecisionsAuth(config.decisions, env, hasAuthOpts ? authOpts : {});
+          if (auth.configured && auth.authType === 'vertex') {
+            const resolveAdc =
+              typeof options.resolveAdcTokenImpl === 'function'
+                ? options.resolveAdcTokenImpl
+                : resolveVertexAdcToken;
+            const adcRes = await resolveAdc({
+              env,
+              fetchImpl: options.fetchImpl,
+              execFileSyncImpl: options.execFileSyncImpl,
+              platform: options.platform,
+            });
+            if (adcRes?.ok && adcRes.accessToken) {
+              verified = true;
+              const curState = readState(statePath);
+              if (curState.lastScanError && isAdcReauthError(curState.lastScanError)) {
+                writeState(
+                  {
+                    ...curState,
+                    lastScanStatus: curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
+                    lastScanError: '',
+                  },
+                  statePath,
+                );
+              }
+            } else {
+              verified = false;
+              authError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
+              needsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authError));
+              const curState = readState(statePath);
+              if (curState.lastScanError !== authError) {
+                writeState(
+                  {
+                    ...curState,
+                    lastScanStatus: 'error',
+                    lastScanError: authError,
+                  },
+                  statePath,
+                );
+              }
+            }
+          } else if (auth.configured) {
+            verified = true;
+          } else {
+            verified = false;
+            authError = auth.error || '';
+          }
+        }
         const view = broadcast(getFreshView());
         sendJson(res, 200, {
           ok: true,
           decisionsConfigured: view.decisionsConfigured,
           decisionsAuthSource: view.decisionsAuthSource,
+          ...(verified !== null ? { verified, authError, needsReauth } : {}),
           view,
         });
         return;

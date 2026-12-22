@@ -14,6 +14,7 @@ import {
   deleteKeychainSecret,
   evaluateBranchPrediction,
   inferIdeaSize,
+  isAdcReauthError,
   isSupportedVertexDecisionsLocation,
   parseDecisionResponse,
   readKeychainSecret,
@@ -1316,6 +1317,93 @@ test('Vertex region guard, invalid SPECULATIVE_DEV_VERTEX_PROJECT reporting, and
     assert.match(wSet, /environment variable GOOGLE_API_KEY currently overrides OS Keychain/);
     assert.equal(wSet.includes('GEMINI_API_KEY'), false);
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Vertex ADC invalid_rapt returns actionable reauth guidance, does not hit Decisions API, and invalidates cache on file mtime change', async () => {
+  clearAdcTokenCache();
+  assert.equal(isAdcReauthError('reauth related error (invalid_rapt)'), true);
+  assert.equal(isAdcReauthError('invalid_grant'), true);
+  assert.equal(isAdcReauthError('HTTP 500 internal error'), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-adc-rapt-'));
+  const adcFile = path.join(tmpDir, 'adc.json');
+  let decisionsHits = 0;
+  let oauthCalls = 0;
+  let tokenBehavior = 'rapt';
+
+  const mock = await startMockDecisionsServer((req, res) => {
+    if (req.url === '/token') {
+      oauthCalls += 1;
+      if (tokenBehavior === 'rapt') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'reauth related error (invalid_rapt)' }));
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ access_token: `ya29.FreshToken_${oauthCalls}`, expires_in: 3600 }));
+      }
+      return;
+    }
+    decisionsHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ answers: {} }));
+  });
+
+  try {
+    const tokenEndpoint = mock.url.replace('/v1beta/decisions', '/token');
+    fs.writeFileSync(
+      adcFile,
+      JSON.stringify({
+        type: 'authorized_user',
+        client_id: 'cid-rapt',
+        client_secret: 'csec-secret-rapt-999',
+        refresh_token: '1//rtok-secret-rapt-999',
+        token_uri: tokenEndpoint,
+      }),
+    );
+
+    const scoreFail = await scoreCandidateWithDecisions(SAMPLE_CANDIDATE, {
+      config: { useVertex: true, vertexProject: 'demo-proj' },
+      env: {
+        GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+        SPECULATIVE_DEV_DECISIONS_URL: mock.url,
+      },
+      execFileSyncImpl: () => {
+        throw new Error('Please run: gcloud auth application-default login');
+      },
+    });
+    assert.equal(scoreFail.ok, false);
+    assert.equal(scoreFail.status, 'auth_error');
+    assert.equal(scoreFail.apiCallAttempted, false);
+    assert.equal(scoreFail.needsReauth, true);
+    assert.match(scoreFail.error, /invalid_rapt/);
+    assert.match(scoreFail.error, /gcloud auth application-default login/);
+    assert.equal(scoreFail.error.includes('csec-secret-rapt-999'), false);
+    assert.equal(scoreFail.error.includes('1//rtok-secret-rapt-999'), false);
+    assert.equal(decisionsHits, 0, 'Local ADC OAuth failure must never hit Decisions API endpoint');
+
+    // Now simulate re-login writing updated credentials to disk -> cache tracks file mtime
+    tokenBehavior = 'ok';
+    const tokA = await resolveVertexAdcToken({
+      env: { GOOGLE_APPLICATION_CREDENTIALS: adcFile },
+      nowMs: 2_000_000,
+    });
+    assert.equal(tokA.ok, true);
+    assert.equal(tokA.accessToken, 'ya29.FreshToken_2');
+
+    // Rewrite file with bumped mtime -> cache invalidates automatically without manual clear
+    const nextTime = new Date(Date.now() + 5000);
+    fs.utimesSync(adcFile, nextTime, nextTime);
+    const tokB = await resolveVertexAdcToken({
+      env: { GOOGLE_APPLICATION_CREDENTIALS: adcFile },
+      nowMs: 2_001_000,
+    });
+    assert.equal(tokB.ok, true);
+    assert.equal(tokB.accessToken, 'ya29.FreshToken_3');
+  } finally {
+    clearAdcTokenCache();
+    await mock.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

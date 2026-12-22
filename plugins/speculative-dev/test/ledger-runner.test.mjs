@@ -3062,3 +3062,117 @@ test('Deterministic speculative replay simulator verifies multi-turn transcript 
     sim.cleanup();
   }
 });
+
+test('Vertex ADC auth_error (invalid_rapt) never charges dailyDecisionCalls, short-circuits batch, preserves scored proposals, and backfills on recovery', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig(
+      {
+        decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' },
+        budget: { dailyDecisionCalls: 5 },
+      },
+      cfg.userConfigPath,
+    );
+
+    let adcCalls = 0;
+    let apiCalls = 0;
+    let adcHealthy = true;
+
+    const resolveAdcTokenImpl = async () => {
+      adcCalls += 1;
+      if (!adcHealthy) {
+        return {
+          ok: false,
+          accessToken: '',
+          source: 'none',
+          needsReauth: true,
+          error: 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.',
+        };
+      }
+      return { ok: true, accessToken: 'ya29.ValidTestToken', source: 'adc-authorized-user' };
+    };
+
+    const decisionsFetch = async () => {
+      apiCalls += 1;
+      const body = {
+        model: 'gemini-decision-2',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 110, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    const cand1 = makeCandidate({ title: 'First already scored task', repoPath: repo, repoName: path.basename(repo) });
+    const cand2 = makeCandidate({ title: 'Second task during rapt outage', repoPath: repo, repoName: path.basename(repo) });
+    const cand3 = makeCandidate({ title: 'Third task during rapt outage', repoPath: repo, repoName: path.basename(repo) });
+    const cand4 = makeCandidate({ title: 'Fourth task during rapt outage', repoPath: repo, repoName: path.basename(repo) });
+
+    // 1. Score cand1 while ADC is healthy (consumes 1 call)
+    const s1 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand1],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 1);
+    assert.equal(s1.state.dailyUsage.decisionCalls, 1);
+
+    // 2. ADC expires with invalid_rapt; scan with 3 new unscored candidates + 1 scored candidate
+    adcHealthy = false;
+    adcCalls = 0;
+    const s2 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand2, cand3, cand4, cand1],
+      reuseExistingScores: false,
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(adcCalls, 1, 'Scoring loop must short-circuit on first auth_error instead of retrying ADC for every candidate');
+    assert.equal(apiCalls, 1, 'Decisions API must not be called when ADC fails');
+    assert.equal(s2.state.dailyUsage.decisionCalls, 1, 'auth_error must NEVER increment dailyDecisionCalls');
+    assert.equal(s2.state.stats.decisionCallsTotal, 1);
+    assert.equal(s2.state.lastScanStatus, 'partial');
+    assert.match(s2.state.lastScanError, /gcloud auth application-default login/);
+
+    // Existing scored proposal preserved; new candidates held as auth_error
+    const p1AfterOutage = s2.state.proposals.find((p) => p.fingerprint === cand1.fingerprint);
+    const p2AfterOutage = s2.state.proposals.find((p) => p.fingerprint === cand2.fingerprint);
+    const p3AfterOutage = s2.state.proposals.find((p) => p.fingerprint === cand3.fingerprint);
+    assert.equal(p1AfterOutage.decisionStatus, 'scored');
+    assert.ok(p1AfterOutage.decision);
+    assert.equal(p2AfterOutage.decisionStatus, 'auth_error');
+    assert.equal(p3AfterOutage.decisionStatus, 'auth_error');
+
+    // 3. ADC recovers -> next scan scores all 3 held proposals cleanly within the remaining 4 calls
+    adcHealthy = true;
+    const s3 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [cand2, cand3, cand4],
+      reuseExistingScores: true,
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(apiCalls, 4);
+    assert.equal(s3.state.dailyUsage.decisionCalls, 4);
+    assert.equal(s3.state.lastScanStatus, 'ok');
+    assert.equal(s3.state.lastScanError, '');
+    assert.equal(s3.state.proposals.find((p) => p.fingerprint === cand2.fingerprint)?.decisionStatus, 'scored');
+    assert.equal(s3.state.proposals.find((p) => p.fingerprint === cand4.fingerprint)?.decisionStatus, 'scored');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
