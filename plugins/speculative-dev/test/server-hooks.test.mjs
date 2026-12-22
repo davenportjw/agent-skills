@@ -4676,7 +4676,7 @@ test('POST /api/proposals/:id/verify broadcasts live verifyingProposalIds, recon
     const afterState = await (await fetch(`${baseUrl}/api/state`)).json();
     assert.deepEqual(afterState.ambient.verifyingProposalIds, []);
 
-    // 7. Served UI HTML contract for immediate Verify feedback, spinner, sticky banner, and inline notices
+    // 7. Served UI HTML contract for plain-English Run checks / Merge labels, spinner, sticky banner, Completed section, and inline notices
     const uiHtml = await (await fetch(`${baseUrl}/`)).text();
     assert.match(uiHtml, /#feedback-banner\s*\{[\s\S]*?position:\s*sticky/);
     assert.match(uiHtml, /progress\.loading-spinner:indeterminate::-webkit-progress-bar\s*\{/);
@@ -4690,12 +4690,21 @@ test('POST /api/proposals/:id/verify broadcasts live verifyingProposalIds, recon
     assert.match(uiHtml, /@media\s*\(forced-colors:\s*active\)/);
     assert.match(uiHtml, /function isProposalVerifying/);
     assert.match(uiHtml, /function hasInFlightProposalAction/);
+    assert.match(uiHtml, /function renderCompletedCard/);
     assert.match(uiHtml, /verifyingProposalIds/);
     assert.match(uiHtml, /inFlightProposalActions/);
     assert.match(uiHtml, /proposalInlineNotices/);
-    assert.match(uiHtml, /Verifying\.\.\./);
+    assert.match(uiHtml, /Run checks/);
+    assert.match(uiHtml, /Checking\.\.\./);
+    assert.match(uiHtml, /Ready to merge/);
+    assert.match(uiHtml, /Merging\.\.\./);
+    assert.match(uiHtml, /id="completed-section"/);
+    assert.match(uiHtml, /Discarded \/ Failed/);
     assert.match(uiHtml, /pill verifying/);
     assert.match(uiHtml, /data-verify-status/);
+    assert.match(uiHtml, /data-merge-status/);
+    assert.match(uiHtml, /data-merge-fallback-cmd/);
+    assert.match(uiHtml, /function clearFeedback/);
     assert.match(uiHtml, /VERIFY_IN_PROGRESS/);
   } finally {
     try {

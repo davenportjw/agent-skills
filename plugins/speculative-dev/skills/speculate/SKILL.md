@@ -50,15 +50,15 @@ Include this pill when presenting inbox results so the user can open the Right A
 3. **Review active and stale proposals with `ask_question`**:
    Present the top ranked candidates (leading with each proposal's ~50-word plain-English `impactSummary`, then `technicalNotes`, `P(adopt)`, `execution_lane`, and `review_tax`, plus any `staleProposals` flagged by the reduce pass) using `ask_question` so the user can pick one of:
    - Build an isolated worktree branch (`build <id>`)
-   - Adopt an existing ready branch (`adopt <id>`)
+   - Merge a ready branch into its target branch, remove the temporary worktree/`spec/*` branch, and mark it complete (`merge <id>` / `adopt <id>`; pass `--no-merge` to record completion without running git merge)
    - Discard noise with a short reason (`discard <id> --reason "..."`)
    - Rate helpfulness with thumbs up/down (`rate <id> up|down|clear`) to train future ideation and `gemini-decision-2` scoring
    - Restore or clear stale proposals (`restore <id>` or `dismiss-stale`)
    - Run a quick validity check (`validity-check --force`) or answer/restore items in any grouped **Discarded · No longer valid** feedback block (`feedback list|submit|restore|dismiss`) so structured "why it wasn't implemented" reasons feed Taste Memory and `gemini-decision-2`
    - Toggle mode (`mode auto-budget` or `mode propose`)
 
-4. **Build, Queue & Silent-Flush clean-to-merge verify**:
-   `maxConcurrentBuilds` (default `2`) caps parallel worktree builds while two separate daily token limits isolate subscription burn from billed API spend: **AGY (subscription)** (`dailyTokenEstimateCap`, default `400000`, synced from headless ideation/checks + real uncached builder transcript `input_tokens + output_tokens`) gates AGY ideation, validity checks, and new builds, while **Decisions API (billed spend)** (`dailyDecisionTokenCap`, default `200000`, + `dailyDecisionCalls`, default `200`) independently gates `gemini-decision-2` scoring and background scan spawns. When the AGY daily token limit is hit, in-flight builds always finish and auto-verify; overflow follows `tokenLimitOverflow` (`drop` default drops auto-queued overflow back to inbox while preserving manual queue items, or `queue_next_day` queues eligible auto-builds for tomorrow's reset; manual approvals can still explicitly queue for tomorrow). Silent Flush restores test-only side-effects, cleanly commits scoped edits onto `spec/*` (never committing `.speculative-brief.md`), and checks conflict-free merge readiness via `git merge-tree` (re-verified on `adopt`). The daemon checks builder transcripts and git locks before auto-verifying so active background tasks are never flushed prematurely, then drains queued builds automatically as slots open or the local date rolls over.
+4. **Build, Queue & Clean-to-Merge Checks (`check` / `verify`)**:
+   `maxConcurrentBuilds` (default `2`) caps parallel worktree builds while two separate daily token limits isolate subscription burn from billed API spend: **AGY (subscription)** (`dailyTokenEstimateCap`, default `400000`, synced from headless ideation/checks + real uncached builder transcript `input_tokens + output_tokens`) gates AGY ideation, validity checks, and new builds, while **Decisions API (billed spend)** (`dailyDecisionTokenCap`, default `200000`, + `dailyDecisionCalls`, default `200`) independently gates `gemini-decision-2` scoring and background scan spawns. When the AGY daily token limit is hit, in-flight builds always finish and auto-check; overflow follows `tokenLimitOverflow` (`drop` default drops auto-queued overflow back to inbox while preserving manual queue items, or `queue_next_day` queues eligible auto-builds for tomorrow's reset; manual approvals can still explicitly queue for tomorrow). Checks restore test-only side-effects, cleanly commit scoped edits onto `spec/*` (never committing `.speculative-brief.md`), and confirm conflict-free merge readiness via `git merge-tree` (re-checked on `merge`/`adopt`, which refuses to merge with `CHECKS_STALE` if new commits landed after checks passed). The daemon checks builder transcripts and git locks before auto-checking so active background tasks are never flushed prematurely, then drains queued builds automatically as slots open or the local date rolls over.
    ```bash
    # Create isolated worktree (<repo>/.worktrees/spec-<slug>) or enqueue if slots are full
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs build <id>
@@ -70,13 +70,15 @@ Include this pill when presenting inbox results so the user can open the Right A
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs queue remove <id>
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs queue drain
 
-   # Run diff-size cap + test verification (removes worktree & branch if red or oversized, then drains queue)
-   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs verify <id> --test-cmd "<cmd>"
+   # Run diff-size cap + test & merge-readiness checks (`check` or `verify`; removes worktree & branch if red or oversized, then drains queue)
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs check <id> --test-cmd "<cmd>"
    ```
 
-5. **Resolve outcome or stale reviews (feeds Beta-Binomial calibration)**:
+5. **Merge or resolve outcome (feeds Beta-Binomial calibration)**:
    ```bash
-   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs adopt <id>
+   # Merge verified branch into target branch, remove worktree/spec/* branch, and mark complete (`merge` or `adopt`; add `--no-merge` to skip git merge)
+   # Note: when the target branch is not checked out in any worktree, an atomic plumbing merge updates the ref without switching branches (skipping working-tree git hooks).
+   node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge <id>
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs discard <id> --reason "Already handled"
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> up
    node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs rate <id> down --note "Not relevant"

@@ -6647,10 +6647,314 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
   );
 }
 
+function canonicalPath(targetPath) {
+  if (!targetPath) return '';
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function findBranchWorktreePath(repoRoot, branchName) {
+  const cleanBranch = String(branchName || '').trim().replace(/^refs\/heads\//, '');
+  if (!repoRoot || !cleanBranch) return '';
+  const wtRes = runGitSpawn(repoRoot, ['worktree', 'list', '--porcelain']);
+  if (wtRes.status !== 0 || !wtRes.stdout) return '';
+  const targetRef = `refs/heads/${cleanBranch}`;
+  let currentPath = '';
+  for (const rawLine of String(wtRes.stdout).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentPath = '';
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      currentPath = line.slice('worktree '.length).trim();
+    } else if (line.startsWith('branch ') && currentPath) {
+      const ref = line.slice('branch '.length).trim();
+      if (ref === targetRef) return currentPath;
+    }
+  }
+  return '';
+}
+
 /**
- * Marks a verified ready branch as adopted in the calibration ledger and returns handoff details.
- * Refuses to adopt unbuilt proposals (unless `options.force === true`), already-resolved proposals,
- * or branches whose live worktree is no longer clean to merge.
+ * Merges a verified `spec/*` branch into `targetBranch`.
+ * - When `targetBranch` is checked out in `repoRoot`, runs a real `git merge --no-ff` after
+ *   verifying no staged changes or overlapping dirty edits exist (aborting on failure).
+ * - When `targetBranch` is not checked out in any worktree, performs an atomic plumbing merge
+ *   (`git merge-tree --write-tree` + `commit-tree` + CAS `update-ref`) without disturbing the
+ *   primary checkout (note: plumbing merges bypass working-tree git hooks).
+ * - Refuses to merge if `expectedHead` no longer matches `refs/heads/<branch>` (`CHECKS_STALE`)
+ *   or if `targetBranch` is missing/unknown (`MERGE_BLOCKED`).
+ */
+function mergeSpeculativeBranchIntoTarget(repoRoot, branch, targetBranch, options = {}) {
+  const cleanBranch = String(branch || '').trim().replace(/^refs\/heads\//, '');
+  if (!repoRoot || !fs.existsSync(repoRoot)) {
+    return {
+      ok: false,
+      code: 'MERGE_BLOCKED',
+      error: `Repository path does not exist: ${repoRoot || '(empty)'}`,
+    };
+  }
+  const cleanTarget = String(targetBranch || '').trim().replace(/^refs\/heads\//, '');
+  if (!cleanTarget || cleanTarget === 'HEAD') {
+    return {
+      ok: false,
+      code: 'MERGE_BLOCKED',
+      error: 'Cannot merge automatically: target branch is unknown. Re-run checks or merge manually.',
+    };
+  }
+  if (!branchExists(repoRoot, cleanTarget)) {
+    return {
+      ok: false,
+      code: 'MERGE_BLOCKED',
+      error: `Target branch "${cleanTarget}" does not exist in this repository.`,
+    };
+  }
+
+  const targetRef = `refs/heads/${cleanTarget}`;
+  const hasSpecBranch = Boolean(cleanBranch) && branchExists(repoRoot, cleanBranch);
+  const recordedHead = String(options.recordedHead || '').trim();
+  const expectedHead = String(options.expectedHead || '').trim();
+  if (!hasSpecBranch) {
+    if (recordedHead) {
+      const anc = runGitSpawn(repoRoot, ['merge-base', '--is-ancestor', recordedHead, targetRef]);
+      if (anc.status === 0) {
+        const tipRes = runGitSpawn(repoRoot, ['rev-parse', targetRef]);
+        return {
+          ok: true,
+          merged: true,
+          alreadyMerged: true,
+          mergeMethod: 'already_merged',
+          targetBranch: cleanTarget,
+          mergeCommit: tipRes.status === 0 ? String(tipRes.stdout || '').trim() : recordedHead,
+        };
+      }
+    }
+    return {
+      ok: false,
+      code: 'MERGE_BLOCKED',
+      error: `Speculative branch "${cleanBranch || '(missing)'}" no longer exists in this repository.`,
+    };
+  }
+
+  const branchRef = `refs/heads/${cleanBranch}`;
+  const liveBranchTipRes = runGitSpawn(repoRoot, ['rev-parse', branchRef]);
+  const liveBranchTip = liveBranchTipRes.status === 0 ? String(liveBranchTipRes.stdout || '').trim() : '';
+  if (expectedHead && liveBranchTip && liveBranchTip !== expectedHead) {
+    return {
+      ok: false,
+      code: 'CHECKS_STALE',
+      error: `Branch changed since checks passed (${expectedHead.slice(0, 7)} → ${liveBranchTip.slice(0, 7)}). Run checks again before merging.`,
+    };
+  }
+  const alreadyAnc = runGitSpawn(repoRoot, ['merge-base', '--is-ancestor', branchRef, targetRef]);
+  if (alreadyAnc.status === 0) {
+    const tipRes = runGitSpawn(repoRoot, ['rev-parse', targetRef]);
+    return {
+      ok: true,
+      merged: true,
+      alreadyMerged: true,
+      mergeMethod: 'already_merged',
+      targetBranch: cleanTarget,
+      mergeCommit: tipRes.status === 0 ? String(tipRes.stdout || '').trim() : '',
+    };
+  }
+
+  const inProgress = detectInProgressGitOp(repoRoot);
+  if (inProgress) {
+    return {
+      ok: false,
+      code: 'MERGE_BLOCKED',
+      error: `Cannot merge right now: repository has an in-progress git ${inProgress}.`,
+    };
+  }
+
+  const cleanTitle = String(options.commitTitle || cleanBranch)
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  const mergeMessage = `Merge ${cleanBranch}: ${cleanTitle}`;
+  const checkedOutAt = findBranchWorktreePath(repoRoot, cleanTarget);
+
+  if (checkedOutAt && canonicalPath(checkedOutAt) === canonicalPath(repoRoot)) {
+    const primarySnap = snapshotWorktreeDirtyState(repoRoot);
+    if (!primarySnap.ok) {
+      return {
+        ok: false,
+        code: 'MERGE_BLOCKED',
+        error: 'Cannot merge automatically: unable to inspect primary repository status.',
+      };
+    }
+    if (primarySnap.unmergedPaths.size > 0) {
+      return {
+        ok: false,
+        code: 'MERGE_BLOCKED',
+        error: 'Cannot merge right now: primary checkout has unresolved merge conflicts.',
+      };
+    }
+    const stagedEntries = primarySnap.allEntries.filter(
+      (e) => e.status !== '??' && e.status[0] && e.status[0] !== ' ',
+    );
+    if (stagedEntries.length > 0) {
+      const sample = stagedEntries.slice(0, 4).map((e) => e.path).filter(Boolean).join(', ');
+      return {
+        ok: false,
+        code: 'MERGE_BLOCKED',
+        error: `Cannot merge right now: primary checkout has staged changes (${sample || stagedEntries.length}). Commit or unstage them, then try again.`,
+      };
+    }
+    if (primarySnap.allEntries.length > 0) {
+      const primaryDirty = new Set(
+        primarySnap.allEntries.map((e) => normalizeRelRepoPath(e.path)).filter(Boolean),
+      );
+      const branchDiff = runGitSpawn(repoRoot, ['diff', '--name-only', '-z', `${targetRef}...${branchRef}`]);
+      if (branchDiff.status === 0 && branchDiff.stdout) {
+        const overlapping = String(branchDiff.stdout)
+          .split('\0')
+          .map((p) => normalizeRelRepoPath(p))
+          .filter((p) => p && primaryDirty.has(p));
+        if (overlapping.length > 0) {
+          return {
+            ok: false,
+            code: 'MERGE_BLOCKED',
+            error: `Cannot merge right now: primary checkout has uncommitted changes in overlapping file(s): ${overlapping.slice(0, 4).join(', ')}. Commit or stash them, then try again.`,
+          };
+        }
+      }
+    }
+
+    const mergeArgs = ['-c', 'commit.gpgsign=false'];
+    if (!hasGitConfigValue(repoRoot, 'user.name')) {
+      mergeArgs.push('-c', 'user.name=Speculative Dev');
+    }
+    if (!hasGitConfigValue(repoRoot, 'user.email')) {
+      mergeArgs.push('-c', 'user.email=speculative-dev@local');
+    }
+    const mergeRef = expectedHead || cleanBranch;
+    mergeArgs.push('merge', '--no-ff', '-m', mergeMessage, mergeRef);
+    const mergeRes = runGitSpawn(repoRoot, mergeArgs, { timeout: 30_000 });
+    if (mergeRes.status !== 0) {
+      const gitDir = resolveGitDir(repoRoot);
+      if (gitDir && fs.existsSync(path.join(gitDir, 'MERGE_HEAD'))) {
+        runGitSpawn(repoRoot, ['merge', '--abort']);
+      }
+      const errDetail = `${mergeRes.stderr || ''}\n${mergeRes.stdout || ''}`.trim().slice(0, 240);
+      return {
+        ok: false,
+        code: 'MERGE_FAILED',
+        error: `Merge into ${cleanTarget} failed${errDetail ? ` (${errDetail})` : ''}; working tree left unchanged.`,
+      };
+    }
+    const headRes = runGitSpawn(repoRoot, ['rev-parse', 'HEAD']);
+    return {
+      ok: true,
+      merged: true,
+      alreadyMerged: false,
+      mergeMethod: 'worktree_merge',
+      targetBranch: cleanTarget,
+      mergeCommit: headRes.status === 0 ? String(headRes.stdout || '').trim() : '',
+    };
+  }
+
+  if (checkedOutAt) {
+    return {
+      ok: false,
+      code: 'MERGE_BLOCKED',
+      error: `Cannot merge automatically: branch "${cleanTarget}" is checked out in another worktree (${checkedOutAt}). Merge it there or switch branches first.`,
+    };
+  }
+
+  // Target branch is not checked out in any worktree (e.g., user is working on another branch).
+  // Merge directly into refs/heads/<target> via git merge-tree + commit-tree + atomic update-ref
+  // without switching or disturbing the user's primary checkout.
+  const targetTipRes = runGitSpawn(repoRoot, ['rev-parse', targetRef]);
+  const branchTipRes = runGitSpawn(repoRoot, ['rev-parse', branchRef]);
+  if (targetTipRes.status !== 0 || branchTipRes.status !== 0) {
+    return {
+      ok: false,
+      code: 'MERGE_FAILED',
+      error: `Unable to resolve commits for "${cleanTarget}" or "${cleanBranch}".`,
+    };
+  }
+  const targetTip = String(targetTipRes.stdout || '').trim();
+  const branchTip = expectedHead || String(branchTipRes.stdout || '').trim();
+  const mt = runGitSpawn(repoRoot, ['merge-tree', '--write-tree', targetTip, branchTip], {
+    timeout: 20_000,
+  });
+  if (mt.status !== 0) {
+    const detail = `${mt.stdout || ''}\n${mt.stderr || ''}`.trim().slice(0, 200);
+    return {
+      ok: false,
+      code: 'NOT_CLEAN_TO_MERGE',
+      error: `Branch has merge conflicts with ${cleanTarget}${detail ? ` (${detail})` : ''}.`,
+    };
+  }
+  const treeOid = String(mt.stdout || '').trim().split(/\r?\n/)[0].trim();
+  if (!/^[0-9a-f]{40,64}$/i.test(treeOid)) {
+    return {
+      ok: false,
+      code: 'MERGE_FAILED',
+      error: `Unable to compute merge tree for "${cleanTarget}".`,
+    };
+  }
+  const commitEnv = { ...(options.env || process.env) };
+  if (!hasGitConfigValue(repoRoot, 'user.name')) {
+    commitEnv.GIT_AUTHOR_NAME = commitEnv.GIT_AUTHOR_NAME || 'Speculative Dev';
+    commitEnv.GIT_COMMITTER_NAME = commitEnv.GIT_COMMITTER_NAME || 'Speculative Dev';
+  }
+  if (!hasGitConfigValue(repoRoot, 'user.email')) {
+    commitEnv.GIT_AUTHOR_EMAIL = commitEnv.GIT_AUTHOR_EMAIL || 'speculative-dev@local';
+    commitEnv.GIT_COMMITTER_EMAIL = commitEnv.GIT_COMMITTER_EMAIL || 'speculative-dev@local';
+  }
+  const ct = runGitSpawn(
+    repoRoot,
+    ['-c', 'commit.gpgsign=false', 'commit-tree', treeOid, '-p', targetTip, '-p', branchTip, '-m', mergeMessage],
+    { timeout: 15_000, env: commitEnv },
+  );
+  if (ct.status !== 0) {
+    const detail = `${ct.stderr || ''}\n${ct.stdout || ''}`.trim().slice(0, 200);
+    return {
+      ok: false,
+      code: 'MERGE_FAILED',
+      error: `Failed to create merge commit on ${cleanTarget}${detail ? ` (${detail})` : ''}.`,
+    };
+  }
+  const mergeCommit = String(ct.stdout || '').trim();
+  const upd = runGitSpawn(repoRoot, [
+    'update-ref',
+    '-m',
+    `speculative-dev: merge ${cleanBranch} into ${cleanTarget}`,
+    targetRef,
+    mergeCommit,
+    targetTip,
+  ]);
+  if (upd.status !== 0) {
+    const detail = `${upd.stderr || ''}\n${upd.stdout || ''}`.trim().slice(0, 200);
+    return {
+      ok: false,
+      code: 'MERGE_FAILED',
+      error: `Target branch "${cleanTarget}" changed while merging${detail ? ` (${detail})` : ''}; please try again.`,
+    };
+  }
+  return {
+    ok: true,
+    merged: true,
+    alreadyMerged: false,
+    mergeMethod: 'plumbing_merge',
+    targetBranch: cleanTarget,
+    mergeCommit,
+  };
+}
+
+/**
+ * Merges a verified ready branch into its target branch (unless `options.merge === false`),
+ * removes the temporary speculative worktree and `spec/*` branch, marks the proposal complete
+ * (`adopted`) in the calibration ledger, and marks any linked backlog item `done`.
+ * Refuses to merge unbuilt proposals (unless `options.force === true`), already-resolved proposals,
+ * or branches whose live worktree or target repository is not clean to merge.
  */
 export function adoptProposal(proposalId, options = {}) {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
@@ -6669,41 +6973,103 @@ export function adoptProposal(proposalId, options = {}) {
     return {
       ok: false,
       code: 'NOT_READY',
-      error: `Proposal "${proposalId}" must be built and verified as a ready branch before adopting.`,
+      error: `Proposal "${proposalId}" must pass checks before merging.`,
     };
   }
 
   let liveMergeReadiness = existing.build?.mergeReadiness || null;
   let alreadyMerged = false;
+  let merged = false;
+  let mergeCommit = '';
+  let mergedIntoBranch = String(
+    existing.build?.mergeReadiness?.baseBranch || existing.build?.baseBranch || '',
+  )
+    .trim()
+    .replace(/^refs\/heads\//, '');
+  let mergeMethod = '';
   let mergeWarning = '';
+  let cleanedWorktree = false;
   const adoptRepoRoot = existing.build?.repoRoot || existing.repoPath || '';
+  const shouldAutoMerge =
+    options.merge !== false &&
+    options.force !== true &&
+    Boolean(adoptRepoRoot && existing.build?.branch);
+  const fallbackMergeCmd =
+    adoptRepoRoot && existing.build?.branch
+      ? `cd ${shellQuote(adoptRepoRoot)} && git merge --no-ff ${shellQuote(existing.build.branch)}`
+      : '';
+
+  const checkedHead = String(existing.build?.mergeReadiness?.headCommit || '').trim();
+  const effectiveMaxDiffLines =
+    existing.build?.structuralRisk?.effectiveMaxDiffLines !== undefined
+      ? normalizeMaxDiffLines(existing.build.structuralRisk.effectiveMaxDiffLines, config.budget?.maxDiffLines ?? 250)
+      : normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+  const demoteStaleChecks = (reason, readiness) => {
+    const nowDemote = (options.now instanceof Date ? options.now : new Date()).toISOString();
+    const demotedProposals = state.proposals.map((p) =>
+      p.id === proposalId
+        ? {
+            ...p,
+            status: 'building',
+            updatedAt: nowDemote,
+            build: {
+              ...(p.build || {}),
+              autoVerifyStatus: 'needs_attention',
+              autoVerifyDeferredReason: '',
+              lastVerifyOutcome: 'needs_attention',
+              lastVerifyAt: nowDemote,
+              verifyReason: reason,
+              ...(readiness ? { mergeReadiness: readiness } : {}),
+            },
+          }
+        : p,
+    );
+    const savedDemoted = writeState({ ...state, proposals: demotedProposals }, statePath);
+    const updatedProp = savedDemoted.proposals.find((p) => p.id === proposalId) || existing;
+    return {
+      ok: false,
+      code: 'CHECKS_STALE',
+      error: reason,
+      mergeReadiness: readiness || liveMergeReadiness,
+      proposal: updatedProp,
+      state: savedDemoted,
+      view: buildViewPayload(savedDemoted, config, options.env, authOpts(options)),
+    };
+  };
+
   if (
     options.force !== true &&
     existing.build?.worktreePath &&
     isSpeculativeWorktreePath(existing.build.worktreePath)
   ) {
+    const recordedHead = checkedHead;
+    const baseRefName = String(existing.build?.baseBranch || '').trim().replace(/^refs\/heads\//, '');
+    const targetRef =
+      baseRefName && adoptRepoRoot && branchExists(adoptRepoRoot, baseRefName)
+        ? `refs/heads/${baseRefName}`
+        : 'HEAD';
+    const candidateRef =
+      (existing.build?.branch && adoptRepoRoot && branchExists(adoptRepoRoot, existing.build.branch)
+        ? `refs/heads/${existing.build.branch}`
+        : '') || recordedHead;
+
     if (!fs.existsSync(existing.build.worktreePath)) {
       // If the user already merged the branch and deleted the worktree, treat the commit
       // being an ancestor of the base branch in repoRoot as cleanly merged rather than blocking.
-      const recordedHead = String(existing.build?.mergeReadiness?.headCommit || '').trim();
-      const baseRefName = String(existing.build?.baseBranch || '').trim().replace(/^refs\/heads\//, '');
-      const targetRef =
-        baseRefName && adoptRepoRoot && branchExists(adoptRepoRoot, baseRefName)
-          ? `refs/heads/${baseRefName}`
-          : 'HEAD';
-      const candidateRef =
-        recordedHead ||
-        (existing.build?.branch && adoptRepoRoot && branchExists(adoptRepoRoot, existing.build.branch)
-          ? `refs/heads/${existing.build.branch}`
-          : '');
       if (adoptRepoRoot && fs.existsSync(adoptRepoRoot) && candidateRef) {
         const anc = runGitSpawn(adoptRepoRoot, ['merge-base', '--is-ancestor', candidateRef, targetRef]);
         if (anc.status === 0) {
           alreadyMerged = true;
+          merged = true;
+          mergeMethod = 'already_merged';
+          if (baseRefName) mergedIntoBranch = baseRefName;
+          const tipRes = runGitSpawn(adoptRepoRoot, ['rev-parse', targetRef]);
+          if (tipRes.status === 0) mergeCommit = String(tipRes.stdout || '').trim();
           liveMergeReadiness = {
             ...(liveMergeReadiness || {}),
             clean: true,
             alreadyMerged: true,
+            merged: true,
             workingTreeClean: true,
             mergeable: true,
             reason: `Already merged into ${baseRefName || 'current branch'}`,
@@ -6717,7 +7083,18 @@ export function adoptProposal(proposalId, options = {}) {
         branch: existing.build.branch,
         baseBranch: existing.build.baseBranch,
         baseCommit: existing.build.baseCommit,
+        maxDiffLines: effectiveMaxDiffLines,
       });
+      if (
+        checkedHead &&
+        liveMergeReadiness.headCommit &&
+        liveMergeReadiness.headCommit !== checkedHead
+      ) {
+        return demoteStaleChecks(
+          `Branch changed since checks passed (${checkedHead.slice(0, 7)} → ${liveMergeReadiness.headCommit.slice(0, 7)}). Run checks again before merging.`,
+          liveMergeReadiness,
+        );
+      }
       if (!liveMergeReadiness.clean) {
         return {
           ok: false,
@@ -6726,17 +7103,63 @@ export function adoptProposal(proposalId, options = {}) {
           mergeReadiness: liveMergeReadiness,
         };
       }
+      if (!mergedIntoBranch && liveMergeReadiness.baseBranch) {
+        mergedIntoBranch = String(liveMergeReadiness.baseBranch).trim().replace(/^refs\/heads\//, '');
+      }
     }
   }
 
-  // Warn (non-blocking) if primary checkout has uncommitted edits overlapping the branch's files.
-  if (
+  if (shouldAutoMerge && !alreadyMerged) {
+    const mergeRes = mergeSpeculativeBranchIntoTarget(
+      adoptRepoRoot,
+      existing.build.branch,
+      mergedIntoBranch || existing.build.baseBranch || '',
+      {
+        commitTitle: existing.title,
+        recordedHead: checkedHead || liveMergeReadiness?.headCommit || '',
+        expectedHead: checkedHead || liveMergeReadiness?.headCommit || '',
+        env: options.env,
+      },
+    );
+    if (!mergeRes.ok) {
+      if (mergeRes.code === 'CHECKS_STALE') {
+        return demoteStaleChecks(mergeRes.error, liveMergeReadiness);
+      }
+      return {
+        ok: false,
+        code: mergeRes.code || 'MERGE_FAILED',
+        error: mergeRes.error || `Failed to merge branch "${existing.build.branch}".`,
+        mergeCommand: fallbackMergeCmd,
+        mergeReadiness: liveMergeReadiness,
+      };
+    }
+    merged = true;
+    alreadyMerged = Boolean(mergeRes.alreadyMerged);
+    mergeCommit = mergeRes.mergeCommit || '';
+    mergedIntoBranch = mergeRes.targetBranch || mergedIntoBranch;
+    mergeMethod = mergeRes.mergeMethod || '';
+    const shortSha = mergeCommit ? mergeCommit.slice(0, 7) : '';
+    liveMergeReadiness = {
+      ...(liveMergeReadiness || {}),
+      clean: true,
+      merged: true,
+      alreadyMerged,
+      mergeCommit,
+      mergedIntoBranch,
+      workingTreeClean: true,
+      mergeable: true,
+      reason: alreadyMerged
+        ? `Already merged into ${mergedIntoBranch || 'base branch'}`
+        : `Merged into ${mergedIntoBranch || 'base branch'}${shortSha ? ` (${shortSha})` : ''}`,
+    };
+  } else if (
     !alreadyMerged &&
     adoptRepoRoot &&
     fs.existsSync(adoptRepoRoot) &&
     existing.build?.baseCommit &&
     liveMergeReadiness?.headCommit
   ) {
+    // Non-merge (`merge: false`) path: warn if primary checkout has overlapping dirty files.
     const primarySnap = snapshotWorktreeDirtyState(adoptRepoRoot);
     if (primarySnap.ok && primarySnap.allEntries.length > 0) {
       const primaryDirty = new Set(primarySnap.allEntries.map((e) => normalizeRelRepoPath(e.path)).filter(Boolean));
@@ -6758,17 +7181,43 @@ export function adoptProposal(proposalId, options = {}) {
     }
   }
 
+  // After a confirmed merge (or already-merged branch), clean up the temporary speculative worktree + spec/* branch.
+  if (
+    (merged || alreadyMerged) &&
+    existing.build?.worktreePath &&
+    isSpeculativeWorktreePath(existing.build.worktreePath)
+  ) {
+    const rmRes = removeSpeculativeWorktree(
+      adoptRepoRoot,
+      existing.build.worktreePath,
+      existing.build.branch,
+    );
+    cleanedWorktree = Boolean(rmRes.removed);
+  }
+
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
   const synced = syncBuildTranscriptTokens(state, proposalId, options);
   let { state: nextState, proposal } = resolveProposalOutcome(synced.state, proposalId, 'adopted', {
     reason: options.reason || '',
     tokensUsed: options.tokensUsed,
+    now: options.now,
   });
-  if (liveMergeReadiness && proposal?.build) {
+  if (proposal?.build) {
     proposal = {
       ...proposal,
       build: {
         ...proposal.build,
-        mergeReadiness: liveMergeReadiness,
+        ...(liveMergeReadiness ? { mergeReadiness: liveMergeReadiness } : {}),
+        ...(merged || alreadyMerged
+          ? {
+              merged: true,
+              mergedAt: nowIso,
+              mergedIntoBranch,
+              mergeCommit,
+              mergeMethod,
+              cleanedWorktree,
+            }
+          : {}),
       },
     };
     nextState = {
@@ -6778,7 +7227,7 @@ export function adoptProposal(proposalId, options = {}) {
   }
   if (proposal?.backlogItemId && proposal?.repoPath) {
     const upd = updateBacklogItemInState(nextState, proposal.repoPath, proposal.backlogItemId, {
-      status: 'in_progress',
+      status: merged || alreadyMerged ? 'done' : 'in_progress',
     });
     if (upd.code === 'OK') nextState = upd.state;
   }
@@ -6787,11 +7236,13 @@ export function adoptProposal(proposalId, options = {}) {
   const branch = proposal.build?.branch || '';
   const worktreePath = proposal.build?.worktreePath || '';
   const mergeCommand =
-    !alreadyMerged && repoRoot && branch
+    !merged && !alreadyMerged && repoRoot && branch
       ? `cd ${shellQuote(repoRoot)} && git merge --no-ff ${shellQuote(branch)}`
       : '';
   let nextCommand = '';
-  if (!alreadyMerged && worktreePath && branch) {
+  if ((merged || alreadyMerged) && repoRoot) {
+    nextCommand = `cd ${shellQuote(repoRoot)} && git status`;
+  } else if (!alreadyMerged && worktreePath && branch) {
     nextCommand = `cd ${shellQuote(worktreePath)} && git status`;
   } else if (proposal.repoPath) {
     nextCommand = `cd ${shellQuote(proposal.repoPath)}`;
@@ -6803,7 +7254,12 @@ export function adoptProposal(proposalId, options = {}) {
     worktreePath,
     nextCommand,
     mergeCommand,
+    merged,
     alreadyMerged,
+    mergeCommit,
+    mergedIntoBranch,
+    mergeMethod,
+    cleanedWorktree,
     ...(mergeWarning ? { mergeWarning } : {}),
     mergeReadiness: liveMergeReadiness,
     state: saved,
