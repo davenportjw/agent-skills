@@ -32,7 +32,7 @@
  *     "quarantineTailLines": 120,
  *     "monitorModel": "gemini-4-hydrogen-low",
  *     "defaultSwarmBuilderModel": "gemini-4-neon-high",
- *     "disableChecks": [],            // e.g. ["missing-rg", "sed-code", "structural-grep", "log-quarantine", "micro-loop", "swarm-process", "context", "swarm-poll"]
+ *     "disableChecks": [],            // e.g. ["missing-rg", "sed-code", "structural-grep", "chained-ast", "log-quarantine", "micro-loop", "swarm-process", "context", "swarm-poll"]
  *     "blockedExecutables": [],       // extra machine-specific executables to deny
  *     "extraVerbosePrefixes": []      // extra command prefixes (e.g. ["bazel test"]) to auto-quarantine
  *   }
@@ -344,7 +344,7 @@ function isOnlyNonCodeTargets(stage) {
   });
 }
 
-function hasUnquotedPipeOrRedirect(cmd) {
+function hasUnquotedOutputPipeOrRedirect(cmd) {
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
@@ -367,12 +367,179 @@ function hasUnquotedPipeOrRedirect(cmd) {
       continue;
     }
     if (!inSingle && !inDouble) {
-      if (ch === "|" || ch === ">" || ch === "&" || ch === ";" || ch === "\n") {
+      if (ch === ">") {
+        return true;
+      }
+      if (ch === "|") {
+        if (cmd[i + 1] === "|") {
+          i++; // skip logical OR `||`
+          continue;
+        }
         return true;
       }
     }
   }
   return false;
+}
+
+function hasUnquotedBackgroundOp(cmd) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === "&") {
+      if (cmd[i + 1] === "&") {
+        i++; // skip logical AND `&&`
+        continue;
+      }
+      const prev = i > 0 ? cmd[i - 1] : "";
+      const next = cmd[i + 1] || "";
+      if (prev === ">" || prev === "<" || next === ">") {
+        continue; // skip fd redirection `>&`, `<&`, `&>`
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Split into sequential shell stages while keeping `||` fallback alternatives attached
+ * to the stage so `cmdA || fallbackCmd` is NOT miscounted as two chained calls.
+ */
+function splitSequentialStages(cmd) {
+  const cleaned = stripHeredocs(cmd);
+  const stages = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      cur += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      const two = cleaned.slice(i, i + 2);
+      if (two === "&&") {
+        if (cur.trim()) stages.push(cur.trim());
+        cur = "";
+        i++;
+        continue;
+      }
+      if (two === "||") {
+        // Keep `||` inside current stage (only primary branch before `||` is inspected for chained-AST)
+        cur += two;
+        i++;
+        continue;
+      }
+      if (ch === ";" || ch === "\n" || ch === "|") {
+        if (cur.trim()) stages.push(cur.trim());
+        cur = "";
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) stages.push(cur.trim());
+  return stages;
+}
+
+function firstOrBranch(stage) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < stage.length; i++) {
+    const ch = stage[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && stage.slice(i, i + 2) === "||") {
+      return stage.slice(0, i).trim();
+    }
+  }
+  return stage;
+}
+
+const BATCHABLE_AST_SUBCMDS = new Set(["outline", "symbol", "search", "refs", "references"]);
+
+function extractFlagValue(tokens, flag) {
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === flag && i + 1 < tokens.length) return tokens[i + 1];
+    if (tokens[i].startsWith(`${flag}=`)) return tokens[i].slice(flag.length + 1);
+  }
+  return "";
+}
+
+function isAstGraphCliStage(tokens) {
+  if (tokens.length < 3) return null;
+  const exe = path.basename(tokens[0]);
+  if (exe !== "node" && exe !== "tsx") return null;
+  for (let i = 1; i < tokens.length - 1; i++) {
+    if (/(?:ast-graph|ast-sidecar)[\/\\](?:dist[\/\\]cli\.js|src[\/\\]cli\.ts)$/.test(tokens[i])) {
+      return {
+        sub: String(tokens[i + 1] || "").toLowerCase(),
+        workspace: extractFlagValue(tokens, "--workspace"),
+        filter: extractFlagValue(tokens, "--filter"),
+        kind: extractFlagValue(tokens, "--kind"),
+      };
+    }
+  }
+  return null;
+}
+
+function isSetupStage(tokens) {
+  if (tokens.length === 0) return true;
+  const exe = path.basename(tokens[0]);
+  return exe === "cd" || exe === "set" || exe === "export" || exe === "unset" || exe === "mkdir" || exe === "true";
 }
 
 /**
@@ -474,15 +641,74 @@ export function handlePreCommand(payload, opts = {}) {
     }
   }
 
-  // 4. Auto-quarantine verbose commands that rtk does NOT rewrite (when un-redirected & non-daemon)
-  if (!isDisabled(cfg, "log-quarantine") && !args.IsDaemon && !hasUnquotedPipeOrRedirect(cmd)) {
-    const tokens = stripCommandPrefixes(tokenizeStage(cmd));
+  // 3b. Prevent chained duplicate batchable ast-graph CLI calls in one shell command (causes run_command truncation)
+  if (!isDisabled(cfg, "chained-ast") && !isDisabled(cfg, "log-quarantine") && !hasUnquotedOutputPipeOrRedirect(cmd)) {
+    const seqStages = splitSequentialStages(cmd);
+    const batchableCounts = new Map();
+    for (const st of seqStages) {
+      const primary = firstOrBranch(st);
+      if (!primary || primary.startsWith("#")) continue;
+      const tks = stripCommandPrefixes(tokenizeStage(primary));
+      const astInfo = isAstGraphCliStage(tks);
+      if (astInfo && BATCHABLE_AST_SUBCMDS.has(astInfo.sub)) {
+        const subNorm = astInfo.sub === "references" ? "refs" : astInfo.sub;
+        const key = `${subNorm}\0${astInfo.workspace}\0${astInfo.filter}\0${astInfo.kind}`;
+        batchableCounts.set(key, (batchableCounts.get(key) || 0) + 1);
+      }
+    }
+    for (const [key, count] of batchableCounts.entries()) {
+      if (count >= 2) {
+        const subCmd = key.split("\0")[0];
+        return {
+          decision: "deny",
+          reason:
+            `Do not chain multiple ast-graph \`${subCmd}\` invocations in one run_command (causes tool-output truncation). ` +
+            `Batch targets in ONE call instead: \`node ~/.gemini/config/plugins/ast-graph/dist/cli.js ${subCmd} target1 target2 ... --workspace <root>\`.`,
+        };
+      }
+    }
+  }
+
+  // 4. Auto-quarantine verbose commands that rtk does NOT rewrite (when un-redirected, non-daemon, & non-backgrounded)
+  if (!isDisabled(cfg, "log-quarantine") && !args.IsDaemon && !hasUnquotedOutputPipeOrRedirect(cmd) && !hasUnquotedBackgroundOp(cmd)) {
+    let targetTokens = null;
+    for (const stage of stages) {
+      if (!stage || stage.startsWith("#")) continue;
+      const tks = stripCommandPrefixes(tokenizeStage(stage));
+      if (tks.length === 0 || isSetupStage(tks)) continue;
+      if (targetTokens !== null) {
+        // Multiple non-setup commands chained together; skip auto-wrap unless a stage explicitly matches godot/flutter/xcode/etc.
+        const exeM = path.basename(tks[0]);
+        const subM = tks[1] || "";
+        const normM = tks.join(" ");
+        const isHeavy =
+          cfg.extraVerbosePrefixes.some((p) => p && (normM === p || normM.startsWith(`${p} `))) ||
+          (exeM === "flutter" && (subM === "test" || subM === "analyze" || subM === "build")) ||
+          (exeM === "swift" && (subM === "test" || subM === "build")) ||
+          exeM === "xcodebuild" ||
+          /^godot/i.test(exeM) ||
+          (exeM === "node" && tks.slice(1).some((t) => /(?:run-godot-bounded|verify-capture)\.mjs$/i.test(t)));
+        if (isHeavy) {
+          targetTokens = tks;
+          break;
+        }
+        continue;
+      }
+      targetTokens = tks;
+    }
+
+    const tokens = targetTokens || [];
     const exe = tokens[0] ? path.basename(tokens[0]) : "";
     const sub = tokens[1] || "";
     const normalized = tokens.join(" ");
     const matchesExtra = cfg.extraVerbosePrefixes.some((p) => p && (normalized === p || normalized.startsWith(`${p} `)));
+    const isGodotTool =
+      /^godot/i.test(exe) ||
+      (exe === "node" && tokens.slice(1).some((t) => /(?:run-godot-bounded|verify-capture)\.mjs$/i.test(t)));
     const isUncompressedVerbose =
       matchesExtra ||
+      isGodotTool ||
+      exe === "blender" ||
       (exe === "flutter" && (sub === "test" || sub === "analyze" || sub === "build")) ||
       (exe === "swift" && (sub === "test" || sub === "build")) ||
       exe === "xcodebuild" ||
@@ -494,8 +720,9 @@ export function handlePreCommand(payload, opts = {}) {
       ensureDir(LOG_DIR);
       const logPath = path.join(LOG_DIR, `cmd-${Date.now()}-${process.pid}.log`);
       const tailN = Math.max(20, Math.floor(cfg.quarantineTailLines));
+      const groupCmd = `{\n${cmd}\n}`;
       const wrapped =
-        `{ ${cmd} ; } > "${logPath}" 2>&1; __ec=$?; tail -n ${tailN} "${logPath}"; ` +
+        `${groupCmd} > "${logPath}" 2>&1; __ec=$?; tail -n ${tailN} "${logPath}"; ` +
         `printf '\\n[agy-guardrails: full log saved to %s | exit=%d]\\n' "${logPath}" "$__ec"; exit "$__ec"`;
       return {
         decision: "allow",
@@ -506,6 +733,34 @@ export function handlePreCommand(payload, opts = {}) {
   }
 
   return { decision: "allow" };
+}
+
+const READ_TOOL_MAX_BYTES = 46080;
+
+function inspectFileSpan(filePath, startLine, endLine) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size >= 4 * 1024 * 1024) return null;
+    const content = fs.readFileSync(filePath, "utf8");
+    const lines = content.length === 0 ? [] : content.replace(/\r?\n$/, "").split(/\r?\n/);
+    const totalLines = lines.length;
+    if (totalLines === 0 || !Number.isFinite(startLine) || !Number.isFinite(endLine)) {
+      return { totalLines, loadedEnd: endLine };
+    }
+    const clampedEnd = Math.min(totalLines, endLine);
+    let bytes = 0;
+    let loadedEnd = startLine - 1;
+    for (let ln = Math.max(1, startLine); ln <= clampedEnd; ln++) {
+      const lineBytes = Buffer.byteLength(lines[ln - 1] || "", "utf8") + 1;
+      if (bytes + lineBytes > READ_TOOL_MAX_BYTES) break;
+      bytes += lineBytes;
+      loadedEnd = ln;
+    }
+    return { totalLines, loadedEnd: Math.max(startLine, loadedEnd) };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -525,9 +780,14 @@ export function handlePreRead(payload, opts = {}) {
   const entry = state.files[key] || {
     totalReads: 0,
     smallSlices: [],
+    coveredRanges: [],
+    duplicateOverlaps: 0,
+    duplicateWarned: false,
     nudgedMicroLoop: false,
     rereadWarned: false,
   };
+  if (!Array.isArray(entry.coveredRanges)) entry.coveredRanges = [];
+  if (!Number.isFinite(entry.duplicateOverlaps)) entry.duplicateOverlaps = 0;
 
   const hasStart = args.StartLine !== undefined && args.StartLine !== null;
   const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
@@ -535,35 +795,46 @@ export function handlePreRead(payload, opts = {}) {
   const e = hasEnd ? Number(args.EndLine) : null;
   const isSmallSlice = Number.isFinite(s) && Number.isFinite(e) && e >= s && (e - s + 1) <= cfg.smallSliceMaxLines;
 
-  // Count small slices that form a contiguous/overlapping chunk scan (within 40 lines of another slice)
-  // so targeted reads of distant symbols (e.g., L10-40, L300-330, L900-960) are NOT flagged as a micro-loop.
+  const isAlreadyCovered =
+    Number.isFinite(s) &&
+    Number.isFinite(e) &&
+    entry.coveredRanges.some((prev) => s >= prev.s && e <= prev.e);
+
+  // Count small slices that form a contiguous/nearby chunk scan (within 120 lines of another slice)
+  // OR clustered jumping reads on the same unedited code monolith (within 400 lines on the 4th+ read,
+  // or >=5 small slices anywhere on the same unedited code file) while leaving 3-4 distant symbol reads untouched.
   const isNearExistingSlice =
     isSmallSlice &&
-    entry.smallSlices.some((prev) => s <= prev.e + 40 && e >= prev.s - 40);
+    entry.smallSlices.some((prev) => s <= prev.e + 120 && e >= prev.s - 120);
+  const isWithinMonolithCluster =
+    isSmallSlice &&
+    entry.smallSlices.some((prev) => s <= prev.e + 400 && e >= prev.s - 400);
+  const isJumpingCodeMicroLoop =
+    isSmallSlice &&
+    !isAlreadyCovered &&
+    CODE_EXT_RE.test(key) &&
+    ((entry.smallSlices.length >= cfg.microLoopTriggerCount + 1 && isWithinMonolithCluster) ||
+      entry.smallSlices.length >= cfg.microLoopTriggerCount + 3);
 
   if (cfg.autoExpandMicroLoop !== false) {
-    if (isSmallSlice && isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount) {
+    if (
+      isSmallSlice &&
+      !isAlreadyCovered &&
+      ((isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount) || isJumpingCodeMicroLoop)
+    ) {
       const targetEnd = Math.max(e, s + 699);
       let expandedEnd = targetEnd;
-      try {
-        if (fs.existsSync(key)) {
-          const st = fs.statSync(key);
-          if (st.isFile() && st.size < 4 * 1024 * 1024) {
-            const content = fs.readFileSync(key, "utf8");
-            const totalLines =
-              content.length === 0 ? 0 : content.replace(/\r?\n$/, "").split(/\r?\n/).length;
-            if (totalLines > 0) {
-              expandedEnd = Math.min(totalLines, targetEnd);
-            }
-          }
-        }
-      } catch {
-        // Fall back to uncapped targetEnd if file cannot be inspected
+      const spanInfo = inspectFileSpan(key, s, targetEnd);
+      if (spanInfo && spanInfo.totalLines > 0) {
+        expandedEnd = Math.min(spanInfo.totalLines, targetEnd);
       }
+      const loadedCoveredEnd = spanInfo ? Math.min(expandedEnd, spanInfo.loadedEnd) : expandedEnd;
 
       entry.totalReads += 1;
-      // Record the originally requested narrow span so distant subsequent reads are not falsely adjacent
+      // Record the originally requested narrow span so distant subsequent reads are not falsely adjacent,
+      // and track the byte-capped loaded range in coveredRanges to detect duplicate unedited re-reads.
       entry.smallSlices.push({ s, e, span: e - s + 1 });
+      entry.coveredRanges.push({ s, e: loadedCoveredEnd });
       entry.nudgedMicroLoop = true;
       if (entry.totalReads >= cfg.repeatReadWarnCount && !entry.rereadWarned) {
         entry.rereadWarned = true;
@@ -602,6 +873,21 @@ export function handlePreRead(payload, opts = {}) {
   }
 
   entry.totalReads += 1;
+  if (isAlreadyCovered) {
+    entry.duplicateOverlaps += 1;
+    if (entry.duplicateOverlaps >= 2 && !entry.duplicateWarned) {
+      entry.duplicateWarned = true;
+      const bn = path.basename(rawPath);
+      state.pendingNotices.push(
+        `[GUARDRAIL: DUPLICATE READ] You re-read already-loaded lines of unedited ${bn} (${entry.duplicateOverlaps} times). ` +
+        `Reuse the lines already in context instead of re-reading.`
+      );
+    }
+  }
+  if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
+    const info = inspectFileSpan(key, s, e);
+    entry.coveredRanges.push({ s, e: info ? Math.min(e, info.loadedEnd) : e });
+  }
   if (isSmallSlice) {
     entry.smallSlices.push({ s, e, span: e - s + 1 });
   }
@@ -644,12 +930,24 @@ const AST_GRAPH_CLI_SNIPPET =
 function buildSwarmWorkerHygieneBlock(rawBrief) {
   const hasAstGraphCli = /ast-graph[\/\\]dist[\/\\]cli\.js/i.test(String(rawBrief || ""));
   const line2 = hasAstGraphCli
-    ? "(2) Monolith reads: use a single <=800-line read_file on >250-line files after ast-graph outline (never <250-line slices, sed -n, or rg)."
-    : `(2) Code nav & monolith reads: use \`${AST_GRAPH_CLI_SNIPPET}\` instead of grep/sed/cat, then a single <=800-line read_file on >250-line files (never <250-line slices, sed -n, or rg).`;
+    ? "(2) Monolith reads & AST batching: batch multiple targets into ONE ast-graph outline call (never chain separate outline commands) and use a single <=800-line read_file on >250-line files (never <250-line slices, sed -n, or rg)."
+    : `(2) Code nav & monolith reads: use \`${AST_GRAPH_CLI_SNIPPET}\` (batch targets in ONE call; never chain separate outline commands) instead of grep/sed/cat, then a single <=800-line read_file on >250-line files (never <250-line slices, sed -n, or rg).`;
   return (
     "\n\n[SWARM WORKER HYGIENE] (1) Scope budget: <=65 turns (hard ceiling 80) — finish your deliverable, run targeted tests, post a <=15-line summary, and stop.\n" +
     `${line2}\n` +
     "(3) Command & task hygiene: pipe verbose test/build logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops)."
+  );
+}
+
+function buildSelfSubagentHygieneBlock(rawPrompt) {
+  const hasAstGraphCli = /ast-graph[\/\\]dist[\/\\]cli\.js/i.test(String(rawPrompt || ""));
+  const navLine = hasAstGraphCli
+    ? "(1) Batch multiple files in ONE ast-graph outline call (never chain separate outline commands) and read up to 800 contiguous lines in ONE read_file call on >250-line monoliths (never <250-line slicing loops or re-reading unedited ranges)."
+    : `(1) Use \`${AST_GRAPH_CLI_SNIPPET}\` (batch targets in ONE call) and read up to 800 contiguous lines in ONE read_file call on >250-line monoliths (never <250-line slicing loops or re-reading unedited ranges).`;
+  return (
+    "\n\n[SUBAGENT HYGIENE] " +
+    `${navLine} ` +
+    "(2) Pipe verbose build/test/Godot logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and read exact current lines before multi-edit calls."
   );
 }
 
@@ -726,11 +1024,28 @@ export function handlePreSwarm(payload, opts = {}) {
     toolName === "invoke_subagent" ||
     (!toolName && ("TypeName" in args || "Model" in args || "Prompt" in args));
   if (isInvokeSubagent) {
+    const subOverwrite = {};
+    const subReasons = [];
     if (String(args.Model || "").trim().toLowerCase() === "pro") {
+      subOverwrite.Model = "inherit";
+      subReasons.push("Rewrote Model: 'pro' to 'inherit' per delegation policy.");
+    }
+    const typeNorm = String(args.TypeName || "").trim().toLowerCase();
+    const rawPrompt = typeof args.Prompt === "string" ? args.Prompt : "";
+    if (
+      typeNorm === "self" &&
+      rawPrompt.trim() &&
+      !rawPrompt.includes("[SUBAGENT HYGIENE]") &&
+      !rawPrompt.includes("[SWARM WORKER HYGIENE]")
+    ) {
+      subOverwrite.Prompt = `${rawPrompt.trimEnd()}${buildSelfSubagentHygieneBlock(rawPrompt)}`;
+      subReasons.push("Injected [SUBAGENT HYGIENE] monolith-read, AST-batching, and log-quarantine rules.");
+    }
+    if (Object.keys(subOverwrite).length > 0) {
       return {
         decision: "allow",
-        reason: "Rewrote Model: 'pro' to 'inherit' per delegation policy.",
-        overwrite: { Model: "inherit" },
+        reason: subReasons.join(" "),
+        overwrite: subOverwrite,
       };
     }
     return { decision: "allow" };
@@ -839,6 +1154,9 @@ export function handlePostEdit(payload) {
   const key = path.resolve(rawPath);
   if (state.files[key]) {
     state.files[key].smallSlices = [];
+    state.files[key].coveredRanges = [];
+    state.files[key].duplicateOverlaps = 0;
+    state.files[key].duplicateWarned = false;
     state.files[key].nudgedMicroLoop = false;
     state.files[key].totalReads = 0;
     state.files[key].rereadWarned = false;
@@ -929,6 +1247,9 @@ export function handlePreInvocation(payload, opts = {}) {
             totalReads: Number(fEntry.totalReads) || 0,
             rereadWarned: Boolean(fEntry.rereadWarned),
             smallSlices: [],
+            coveredRanges: [],
+            duplicateOverlaps: 0,
+            duplicateWarned: false,
             nudgedMicroLoop: false,
           };
         }

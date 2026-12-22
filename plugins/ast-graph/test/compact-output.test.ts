@@ -133,6 +133,72 @@ describe('compact output budget (efficacy review: inline spill avoidance)', () =
     expect(out).toContain('createApp spans 3310 lines');
   });
 
+  it('recommends full contiguous read up to 800 lines on coupled monolith symbols and caps >800 lines at 800', () => {
+    const out500 = formatCompactCliOutput(
+      'symbol',
+      {
+        symbol: {
+          name: '_build_stadium',
+          kind: 'Function',
+          exported: false,
+          filePath: 'games/soccer/stage.gd',
+          packageName: 'bay-godot',
+          startLine: 100,
+          endLine: 600,
+          signature: 'func _build_stadium()',
+        },
+        callers: [],
+        callees: [],
+        coveringTests: [],
+      },
+      '_build_stadium',
+      { tee: false },
+    );
+    expect(out500).toContain('StartLine=100, EndLine=600');
+
+    const out1200 = formatCompactCliOutput(
+      'symbol',
+      {
+        symbol: {
+          name: '_giant_builder',
+          kind: 'Function',
+          exported: false,
+          filePath: 'games/soccer/stage.gd',
+          packageName: 'bay-godot',
+          startLine: 100,
+          endLine: 1300,
+          signature: 'func _giant_builder()',
+        },
+        callers: [],
+        callees: [],
+        coveringTests: [],
+      },
+      '_giant_builder',
+      { tee: false },
+    );
+    expect(out1200).toContain('StartLine=100, EndLine=899');
+  });
+
+  it('compacts signatures on >25-symbol monolith outlines so more functions fit inline', () => {
+    const symbols = Array.from({ length: 50 }, (_, i) => ({
+      name: `_helper_stage_fn_${i}`,
+      kind: 'Function',
+      exported: false,
+      startLine: i * 30 + 1,
+      endLine: i * 30 + 25,
+      signature: `func _helper_stage_fn_${i}(alpha_param: Vector3, beta_param: float, gamma_param: Dictionary) -> void`,
+    }));
+    const out = formatCompactCliOutput(
+      'outline',
+      { filePath: 'games/soccer/stage.gd', symbols, totalSymbolsInFile: 50, matchedSymbolsCount: 50, lineCount: 1600 },
+      'games/soccer/stage.gd',
+      { tee: false },
+    );
+    expect(Buffer.byteLength(out)).toBeLessThanOrEqual(INLINE_BYTE_BUDGET);
+    const renderedDetailLines = out.split('\n').filter((l) => /^  L\d+-L\d+ /.test(l));
+    expect(renderedDetailLines.length).toBeGreaterThanOrEqual(30);
+  });
+
   it('tees the untruncated output to <repo>/.ast-graph/last and references it in the footer', () => {
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ast-graph-tee-'));
     tempDirs.push(repo);

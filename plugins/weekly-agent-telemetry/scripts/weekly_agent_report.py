@@ -275,7 +275,21 @@ AST_SUBCMDS = {
 }
 NAV_SUBCMDS = {"outline", "symbol", "search", "refs", "blast", "tests", "lineage", "shortest_path"}
 NON_CODE_EXTS = (".css", ".scss", ".html", ".md", ".txt", ".json", ".yml", ".yaml", ".toml", ".svg", ".xml", ".csv", ".env", ".log")
-CODE_EXT_RE = re.compile(r"\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|cs|rb|ex|exs|php|c|cpp|cc|h|hpp|swift|zig|sql|tf|hcl|proto|graphql|dart|vue|svelte|templ)\b")
+CODE_EXT_RE = re.compile(r"\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|cs|rb|ex|exs|php|c|cpp|cc|h|hpp|swift|zig|sql|tf|hcl|proto|graphql|dart|vue|svelte|templ|gd|gdshader|gdshaderinc)\b", re.I)
+CROSS_REVIEW_CMD_RE = re.compile(r"\bcross-review\.mjs\b\s+run\b")
+
+
+GENERIC_PARENT_DIRS = frozenset({"src", "scripts", "lib", "app", "tests", "test", "dist", "last"})
+
+
+def hot_file_label(fp):
+    norm = os.path.normpath(fp).replace("\\", "/")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if len(parts) >= 3 and parts[-2].lower() in GENERIC_PARENT_DIRS:
+        return f"{parts[-3]}/{parts[-2]}/{parts[-1]}"
+    if len(parts) >= 2:
+        return f"{parts[-2]}/{parts[-1]}"
+    return parts[-1] if parts else fp
 
 
 def unquote(val):
@@ -424,10 +438,11 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
         "ast_errs": 0, "hook_kills": 0,
         "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0,
         "code_reads": 0, "code_edits": 0, "rereads": 0,
-        "micro_loops": [], "file_reads": Counter(),
+        "micro_loops": [], "file_reads": Counter(), "file_rereads": Counter(),
         "edits": 0, "edit_fails": 0, "cmds": 0, "cmd_fails": 0, "rtk_or_pipe_cmds": 0,
         "rg_not_found": 0, "cargo_path_errs": 0, "zsh_glob_errs": 0,
         "truncated_cmd": 0, "truncated_board": 0,
+        "cross_review_runs": 0,
         "auto_compacts": 0, "manual_compacts": 0,
         "last_in_window_utc": None,
     }
@@ -460,7 +475,16 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
 
     prev_ctx = 0
     file_ranges = defaultdict(list)
+    seen_file_paths = Counter()
     last_seen_dt = None
+    first_known_model = None
+    for rec_scan in lines:
+        if rec_scan.get("type") != "CHECKPOINT":
+            m_scan = sanitize_tsv(rec_scan.get("model") or "")
+            if m_scan and m_scan.lower() != "unknown":
+                first_known_model = m_scan
+                break
+    last_known_model = None
 
     for i, d in enumerate(lines):
         ts_raw = parse_ts(d.get("created_at"))
@@ -492,6 +516,9 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
             except (TypeError, ValueError):
                 fi, ci, ot = 0, 0, 0
             ctx = fi + ci
+            raw_mdl = sanitize_tsv(d.get("model") or "")
+            if d.get("type") != "CHECKPOINT" and raw_mdl and raw_mdl.lower() != "unknown":
+                last_known_model = raw_mdl
             if in_window:
                 if line_dt is not None and (r["last_in_window_utc"] is None or line_dt > r["last_in_window_utc"]):
                     r["last_in_window_utc"] = line_dt
@@ -509,7 +536,10 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                     if ctx >= 400_000:
                         r["turns_gt400k"] += 1
                         r["planner_turns_gt400k"] += 1
-                mdl = sanitize_tsv(d.get("model") or "unknown") or "unknown"
+                if d.get("type") == "CHECKPOINT" and (not raw_mdl or raw_mdl.lower() == "unknown"):
+                    mdl = last_known_model or first_known_model or "unknown"
+                else:
+                    mdl = raw_mdl or "unknown"
                 r["models"][mdl] += 1
                 turn_cost, priced = estimate_turn_cost(mdl, fi, ci, ot)
                 r["cost_usd"] += turn_cost
@@ -604,6 +634,27 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 if failed:
                     r["cmd_fails"] += 1
                 cmd = unquote(args.get("CommandLine", ""))
+                if CROSS_REVIEW_CMD_RE.search(cmd):
+                    m_tid = re.search(r"task id:\s*(\S+)", rc, re.I)
+                    if m_tid:
+                        tid = m_tid.group(1).rstrip(".,;:")
+                        for later in lines[i + 1:]:
+                            if later.get("type") == "SYSTEM_MESSAGE":
+                                lc = str(later.get("content") or "")
+                                if tid in lc and (
+                                    "=== CROSS-FAMILY REVIEW COMPLETE ===" in lc
+                                    or "VERDICT:" in lc
+                                    or "Verdict:" in lc
+                                ):
+                                    r["cross_review_runs"] += 1
+                                    break
+                    elif (
+                        not failed
+                        or "VERDICT:" in rc
+                        or "review_id" in rc
+                        or "=== CROSS-FAMILY REVIEW COMPLETE ===" in rc
+                    ):
+                        r["cross_review_runs"] += 1
                 if is_rtk_or_log_piped(cmd):
                     r["rtk_or_pipe_cmds"] += 1
                 hits = parse_ast_cli(cmd)
@@ -636,13 +687,16 @@ def analyze_tx(tx_path, start_utc=None, end_utc=None, fallback_dt_utc=None):
                 if CODE_EXT_RE.search(fp):
                     r["code_reads"] += 1
                 if fp:
-                    bn = os.path.basename(fp)
-                    r["file_reads"][bn] += 1
-                    if r["file_reads"][bn] > 1:
+                    norm_fp = os.path.normpath(fp)
+                    label = hot_file_label(norm_fp)
+                    r["file_reads"][label] += 1
+                    seen_file_paths[norm_fp] += 1
+                    if seen_file_paths[norm_fp] > 1:
                         r["rereads"] += 1
+                        r["file_rereads"][label] += 1
                     if args.get("StartLine") is not None and args.get("EndLine") is not None:
                         try:
-                            file_ranges[bn].append((int(args["StartLine"]), int(args["EndLine"])))
+                            file_ranges[norm_fp].append((int(args["StartLine"]), int(args["EndLine"])))
                         except Exception:
                             pass
                 if "StartLine" in args or "EndLine" in args:
@@ -732,7 +786,7 @@ def aggregate_window(sessions):
                   "sw_reads", "sw_rereads", "sw_auto_compacts",
                   "sw_mon_count", "sw_mon_turns", "sw_mon_known_turns", "sw_mon_frontier_turns", "sw_mon_cost_usd"):
             w[k] += s.get(k, 0)
-        w["hot_files"].update(s["file_reads"])
+        w["hot_files"].update(s["file_rereads"] if "file_rereads" in s else s["file_reads"])
         _merge_model_usage(w["by_model"], s["model_usage"], add_session=True)
         _merge_model_usage(w["by_ws_model"][s["ws"]], s["model_usage"], add_session=True)
 
@@ -759,7 +813,9 @@ def aggregate_window(sessions):
     g_reads = round(max(0, min(100, 0.55 * scoped_pct + 0.45 * max(0, 100 - reread_pct * 1.4)))) if reads else None
 
     poll_pct = (100.0 * w["swarm_poll_in"] / w["in"]) if w["in"] else 0.0
-    trunc_pen = min(40, (w["truncated_cmd"] + w["truncated_board"]) * 1.5)
+    trunc_cmd_rate = (100.0 * w["truncated_cmd"] / cmds) if w["cmds"] else 0.0
+    trunc_board_per_root = (w["truncated_board"] / roots) if w["roots"] else 0.0
+    trunc_pen = min(40.0, trunc_cmd_rate * 8.0 + trunc_board_per_root * 12.0)
     g_hygiene = round(max(0, min(100, 100 - poll_pct * 3.5 - trunc_pen))) if w["turns"] else None
 
     edit_err_pct = (100.0 * w["edit_fails"] / w["edits"]) if w["edits"] else 0.0
@@ -953,6 +1009,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "code_legacy": 0, "read_scoped": 0, "read_unscoped": 0, "code_reads": 0, "code_edits": 0,
             "rereads": 0, "micro_loops": 0, "edits": 0, "edit_fails": 0,
             "cmds": 0, "cmd_fails": 0, "truncated_cmd": 0, "truncated_board": 0,
+            "cross_review_runs": 0,
             "root_turns": direct["planner_turns"], "root_turns_gt200k": direct["planner_turns_gt200k"],
             "root_turns_gt400k": direct["planner_turns_gt400k"],
             "root_auto_compacts": direct["auto_compacts"], "root_manual_compacts": direct["manual_compacts"],
@@ -961,23 +1018,25 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
             "sw_cmds": 0, "sw_rtk_or_pipe_cmds": 0, "sw_truncated_cmd": 0, "sw_code_legacy": 0,
             "sw_reads": 0, "sw_rereads": 0, "sw_auto_compacts": 0,
             "sw_mon_count": 0, "sw_mon_turns": 0, "sw_mon_known_turns": 0, "sw_mon_frontier_turns": 0, "sw_mon_cost_usd": 0.0,
-            "ast_subcmds": Counter(), "models": Counter(), "model_usage": {}, "file_reads": Counter(),
+            "ast_subcmds": Counter(), "models": Counter(), "model_usage": {}, "file_reads": Counter(), "file_rereads": Counter(),
         }
         for idx_p, (src_cid, p) in enumerate([(cid, direct)] + kid_pairs):
             for k in ("in", "fresh", "cache", "out", "turns", "planner_turns", "turns_gt200k", "turns_gt400k",
                       "cost_usd", "unpriced_turns",
                       "cache_busts", "cache_bust_fresh", "swarm_poll_turns", "swarm_poll_in",
-                      "flash_turns", "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
+                      "ast_cli", "ast_mcp", "ast_nav", "ast_tests", "ast_errs",
                       "hook_kills", "rg_not_found", "cargo_path_errs", "zsh_glob_errs",
                       "code_legacy", "read_scoped", "read_unscoped", "code_reads", "code_edits",
                       "rereads", "edits", "edit_fails", "cmds", "cmd_fails",
-                      "truncated_cmd", "truncated_board"):
+                      "truncated_cmd", "truncated_board", "cross_review_runs"):
                 agg[k] += p[k]
+            agg["flash_turns"] += p["lightweight_turns"] if idx_p > 0 else p["flash_turns"]
             agg["micro_loops"] += len(p["micro_loops"])
             agg["ast_subcmds"].update(p["ast_subcmds"])
             agg["models"].update(p["models"])
             _merge_model_usage(agg["model_usage"], p["model_usage"], add_session=False)
             agg["file_reads"].update(p["file_reads"])
+            agg["file_rereads"].update(p["file_rereads"])
             if idx_p > 0:
                 k_ast = p["ast_cli"] + p["ast_mcp"]
                 k_code = p["code_reads"] + p["code_edits"] + p["code_legacy"] + k_ast
@@ -1017,7 +1076,7 @@ def build_sessions(start_dt, end_dt, exclude_ids=None, filter_turns=True):
         agg["ast_total"] = agg["ast_cli"] + agg["ast_mcp"]
         agg["is_code"] = (agg["ast_total"] > 0) or (agg["code_edits"] > 0) or (agg["code_reads"] >= 2) or (agg["code_legacy"] >= 2)
         fams = {("claude" if "claude" in m else "gemini") for m in agg["models"] if "claude" in m or "gemini" in m}
-        agg["cross_family"] = ("claude" in fams and "gemini" in fams)
+        agg["cross_family"] = ("claude" in fams and "gemini" in fams) or (agg["cross_review_runs"] > 0)
 
         reads = agg["read_scoped"] + agg["read_unscoped"]
         if agg["ast_total"] == 0:
@@ -1070,7 +1129,7 @@ def evaluate_change_lineage(now_local):
         ch_ts = parse_ts(ts_raw)
         if not isinstance(change_id, str) or not change_id or not ch_ts:
             continue
-        title = re.sub(r"[\t\r\n]+", " ", str(ch.get("title") or "(untitled)")).strip() or "(untitled)"
+        title = re.sub(r"[\t\r\n]+", " ", str(ch.get("title") or ch.get("summary") or "(untitled)")).strip() or "(untitled)"
         try:
             ch_utc = ch_ts.astimezone(timezone.utc)
             age_days = (now_utc - ch_utc).total_seconds() / 86400.0

@@ -115,10 +115,105 @@ test("blocks structural regex grep on code (including GDScript declarations), al
   );
 });
 
-test("auto-quarantines un-redirected flutter test, skips rtk-covered commands and redirected commands", () => {
+test("auto-quarantines un-redirected flutter/godot commands (including after cd &&), blocks chained ast-graph outlines, skips rtk-covered and redirected commands", () => {
   const res = handlePreCommand({ toolCall: { args: { CommandLine: "flutter test" } } });
   assert.equal(res.decision, "allow");
   assert.match(res.overwrite?.CommandLine || "", /tail -n 120/);
+
+  const cdGodot = handlePreCommand({
+    toolCall: { args: { CommandLine: "cd /repo/.worktrees/foo && node tools/run-godot-bounded.mjs --timeout 60 -- --headless -s test.gd" } },
+  });
+  assert.equal(cdGodot.decision, "allow");
+  assert.match(cdGodot.overwrite?.CommandLine || "", /tail -n 120/);
+
+  const multilineComment = handlePreCommand({
+    toolCall: { args: { CommandLine: "cd /repo\ngodot --headless --quit # smoke check" } },
+  });
+  assert.equal(multilineComment.decision, "allow");
+  assert.match(multilineComment.overwrite?.CommandLine || "", /# smoke check\n\}/);
+
+  // Backgrounded `&` commands must NOT be wrapped (would break bash syntax or trap background job)
+  const bgGodot = handlePreCommand({
+    toolCall: { args: { CommandLine: "cd /repo && godot --headless --path . &" } },
+  });
+  assert.equal(bgGodot.decision, "allow");
+  assert.equal(bgGodot.overwrite, undefined);
+
+  const pipedGodot = handlePreCommand({
+    toolCall: { args: { CommandLine: "cd /repo && node tools/run-godot-bounded.mjs --timeout 60 -- -s test.gd | tail -n 40" } },
+  });
+  assert.equal(pipedGodot.decision, "allow");
+  assert.equal(pipedGodot.overwrite, undefined);
+
+  const chainedOutlines = handlePreCommand({
+    toolCall: {
+      args: {
+        CommandLine:
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline a.gd --workspace /repo && " +
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline b.gd --workspace /repo",
+      },
+    },
+  });
+  assert.equal(chainedOutlines.decision, "deny");
+  assert.match(chainedOutlines.reason, /Batch targets in ONE call/);
+
+  // Different ast-graph subcommands (symbol && refs && tests) and `||` CLI path fallbacks must be allowed
+  const distinctSubcmds = handlePreCommand({
+    toolCall: {
+      args: {
+        CommandLine:
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js symbol foo --workspace /repo && " +
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js refs foo --workspace /repo && " +
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js tests foo --workspace /repo",
+      },
+    },
+  });
+  assert.equal(distinctSubcmds.decision, "allow");
+
+  const fallbackOr = handlePreCommand({
+    toolCall: {
+      args: {
+        CommandLine:
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline a.gd --workspace /repo || " +
+          "node ./plugins/ast-graph/dist/cli.js outline a.gd --workspace /repo",
+      },
+    },
+  });
+  assert.equal(fallbackOr.decision, "allow");
+
+  const disabledChained = handlePreCommand(
+    {
+      toolCall: {
+        args: {
+          CommandLine:
+            "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline a.gd --workspace /repo && " +
+            "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline b.gd --workspace /repo",
+        },
+      },
+    },
+    { config: { ...loadConfig(), disableChecks: ["chained-ast"] } }
+  );
+  assert.equal(disabledChained.decision, "allow");
+
+  const batchedOutline = handlePreCommand({
+    toolCall: {
+      args: {
+        CommandLine: "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline a.gd b.gd --workspace /repo",
+      },
+    },
+  });
+  assert.equal(batchedOutline.decision, "allow");
+
+  const distinctFilterOutlines = handlePreCommand({
+    toolCall: {
+      args: {
+        CommandLine:
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline a.gd --filter foo --workspace /repo && " +
+          "node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline b.gd --filter bar --workspace /repo",
+      },
+    },
+  });
+  assert.equal(distinctFilterOutlines.decision, "allow");
 
   const redir = handlePreCommand({ toolCall: { args: { CommandLine: "flutter test > /tmp/ft.log 2>&1" } } });
   assert.equal(redir.decision, "allow");
@@ -172,6 +267,39 @@ test("read_file micro-loop allows 2 nearby slices untouched, auto-expands 3rd ne
   const distantFourth = handlePreRead({ conversationId: cidDistantAfterExpand, toolCall: { args: { Path: virtualLongFile, StartLine: 300, EndLine: 320 } } });
   assert.equal(distantFourth.decision, "allow");
   assert.equal(distantFourth.overwrite, undefined);
+
+  // (c) Jumping 4th small read on an unedited code monolith auto-expands to 700 lines, and repeated reads of already-covered spans emit DUPLICATE READ notice
+  const cidJump = "conv-jumping-code-monolith";
+  const gdFile = "/tmp/fake/monolith_stage.gd";
+  assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 1, EndLine: 100 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 300, EndLine: 400 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 600, EndLine: 700 } } }).overwrite, undefined);
+  const jumpFourth = handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 900, EndLine: 1000 } } });
+  assert.deepEqual(jumpFourth.overwrite, { StartLine: 900, EndLine: 1599 });
+  // Two duplicate reads of already-covered spans (L10-50 and L950-990) trigger DUPLICATE READ advisory on PreInvocation
+  assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 10, EndLine: 50 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 950, EndLine: 990 } } }).overwrite, undefined);
+  const dupNotice = handlePreInvocation({ conversationId: cidJump, invocationNum: 5, transcriptPath: "" });
+  assert.match(dupNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "", /DUPLICATE READ/);
+
+  // (d) 46KB byte-cap awareness: reading lines past the 46KB truncation point of an earlier read must NOT trigger DUPLICATE READ
+  const cidCap = "conv-byte-cap";
+  const bigLineFile = path.join(tmpRoot, "wide_lines.ts");
+  fs.writeFileSync(bigLineFile, Array.from({ length: 120 }, (_, i) => `const l${i} = "${"x".repeat(900)}";`).join("\n") + "\n", "utf8");
+  assert.equal(handlePreRead({ conversationId: cidCap, toolCall: { args: { Path: bigLineFile, StartLine: 1, EndLine: 120 } } }).overwrite, undefined);
+  // Lines 80-100 were past the 46KB cutoff (~50 lines), so reading them twice must NOT fire DUPLICATE READ on the 1st read
+  assert.equal(handlePreRead({ conversationId: cidCap, toolCall: { args: { Path: bigLineFile, StartLine: 80, EndLine: 100 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidCap, toolCall: { args: { Path: bigLineFile, StartLine: 101, EndLine: 120 } } }).overwrite, undefined);
+  const capNotice = handlePreInvocation({ conversationId: cidCap, invocationNum: 3, transcriptPath: "" });
+  assert.doesNotMatch(capNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "", /DUPLICATE READ/);
+
+  // (e) 4 genuinely distant symbol lookups (>400 lines apart) remain untouched
+  const cidFar4 = "conv-far-4-symbols";
+  const farFile = "/tmp/fake/far_symbols.gd";
+  assert.equal(handlePreRead({ conversationId: cidFar4, toolCall: { args: { Path: farFile, StartLine: 10, EndLine: 40 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidFar4, toolCall: { args: { Path: farFile, StartLine: 600, EndLine: 630 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidFar4, toolCall: { args: { Path: farFile, StartLine: 1200, EndLine: 1230 } } }).overwrite, undefined);
+  assert.equal(handlePreRead({ conversationId: cidFar4, toolCall: { args: { Path: farFile, StartLine: 1800, EndLine: 1830 } } }).overwrite, undefined);
 
   // Legacy deny mode remains available when autoExpandMicroLoop: false
   const denyCfg = { ...loadConfig(), autoExpandMicroLoop: false };
@@ -525,7 +653,7 @@ test("CHECKPOINT isolates log-quarantine and swarm-polling scans from pre-compac
   assert.equal(res.injectSteps, undefined);
 });
 
-test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit' and passes valid models", () => {
+test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit', injects [SUBAGENT HYGIENE] for self subagents, and leaves research untouched", () => {
   const rewritten = handlePreSwarm({
     toolCall: {
       name: "invoke_subagent",
@@ -533,8 +661,20 @@ test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit' and passes va
     },
   });
   assert.equal(rewritten.decision, "allow");
-  assert.equal(rewritten.reason, "Rewrote Model: 'pro' to 'inherit' per delegation policy.");
-  assert.deepEqual(rewritten.overwrite, { Model: "inherit" });
+  assert.match(rewritten.reason, /Rewrote Model: 'pro' to 'inherit'/);
+  assert.equal(rewritten.overwrite?.Model, "inherit");
+  assert.match(rewritten.overwrite?.Prompt || "", /\[SUBAGENT HYGIENE\]/);
+  assert.match(rewritten.overwrite?.Prompt || "", /<=800 contiguous lines|800 contiguous lines/);
+
+  // Idempotent when [SUBAGENT HYGIENE] already present
+  const idempotent = handlePreSwarm({
+    toolCall: {
+      name: "invoke_subagent",
+      args: { TypeName: "self", Role: "Backend Fixer", Model: "inherit", Prompt: rewritten.overwrite.Prompt },
+    },
+  });
+  assert.equal(idempotent.decision, "allow");
+  assert.equal(idempotent.overwrite, undefined);
 
   const allowed = handlePreSwarm({
     toolCall: {

@@ -698,6 +698,162 @@ class WeeklyAgentReportTests(unittest.TestCase):
         self.assertIn("swarm_monitor_frontier_pct\t0.0%\t100.0%\t-100.0pp", proc.stdout)
         self.assertIn("swarm_worker_rtk_or_pipe_pct\t100.0%\t0.0%\t+100.0pp", proc.stdout)
 
+    def test_path_keyed_rereads_checkpoint_model_inheritance_hydrogen_flash_and_cross_review(self):
+        t0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        # Session with 4 distinct games/*/stage.gd files (must NOT be counted as rereads or micro-loops),
+        # plus 4 narrow reads on the SAME file (must be counted as 3 rereads + 1 micro-loop),
+        # plus CHECKPOINT inheriting gemini-4-carbon-high, hydrogen lightweight turns, and cross-review.mjs run.
+        write_session(
+            self.data_dir,
+            self.conn,
+            "godot-root",
+            t0,
+            "turflight",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-carbon-high",
+                    "input_tokens": 100_000,
+                    "cache_read_tokens": 500_000,
+                    "output_tokens": 10_000,
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/alpha/stage.gd", "StartLine": 1, "EndLine": 90}},
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/beta/stage.gd", "StartLine": 1, "EndLine": 90}},
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/gamma/stage.gd", "StartLine": 1, "EndLine": 90}},
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/delta/stage.gd", "StartLine": 1, "EndLine": 90}},
+                        # True micro-loop on alpha/stage.gd (3 extra reads = 4 total)
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/alpha/stage.gd", "StartLine": 91, "EndLine": 180}},
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/alpha/stage.gd", "StartLine": 181, "EndLine": 270}},
+                        {"name": "read_file", "args": {"Path": "/tmp/turflight/games/alpha/stage.gd", "StartLine": 271, "EndLine": 360}},
+                        {"name": "run_command", "args": {"CommandLine": "node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs run --repo /tmp/turflight --author-family gemini --tier cli"}},
+                    ],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "VERDICT: APPROVED\nreview_id: rev-123", "exit_code": 0},
+                # CHECKPOINT without model key should inherit gemini-4-carbon-high
+                {
+                    "type": "CHECKPOINT",
+                    "content": "# Resuming from a compaction\nsummary",
+                    "input_tokens": 50_000,
+                    "cache_read_tokens": 500_000,
+                    "output_tokens": 5_000,
+                },
+            ],
+        )
+        write_session(
+            self.data_dir,
+            self.conn,
+            "godot-child",
+            t0 + timedelta(minutes=2),
+            "turflight",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-hydrogen-tiered-high",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 20_000,
+                    "output_tokens": 500,
+                }
+            ],
+            parent="godot-root",
+        )
+        self.conn.commit()
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        sessions = mod.build_sessions(t0 - timedelta(hours=1), t0 + timedelta(hours=1))
+        self.assertEqual(len(sessions), 1)
+        s = sessions[0]
+        # 7 total reads across 4 distinct stage.gd files -> only 3 true rereads (alpha/stage.gd) and 1 micro-loop
+        self.assertEqual(s["code_reads"], 7)
+        self.assertEqual(s["rereads"], 3)
+        self.assertEqual(s["micro_loops"], 1)
+        self.assertEqual(s["file_rereads"]["alpha/stage.gd"], 3)
+        self.assertNotIn("beta/stage.gd", s["file_rereads"])
+        # CHECKPOINT inherited gemini-4-carbon-high -> 0 unpriced turns
+        self.assertEqual(s["unpriced_turns"], 0)
+        self.assertIn("gemini-4-carbon-high", s["model_usage"])
+        self.assertEqual(s["model_usage"]["gemini-4-carbon-high"]["turns"], 2)
+        # Hydrogen child turn counted as lightweight/flash quarantine turn
+        self.assertEqual(s["flash_turns"], 1)
+        # cross-review.mjs run recognized as cross-family verification
+        self.assertTrue(s["cross_family"])
+        agg = mod.aggregate_window(sessions)
+        self.assertEqual(agg["cross_family_roots"], 1)
+        self.assertEqual(agg["hot_files"].most_common(1), [("alpha/stage.gd", 3)])
+
+    def test_hot_files_excludes_never_reread_and_async_cross_review_and_root_hydrogen(self):
+        t0 = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        # 3 sessions reading x/never_reread.ts once each -> MUST NOT appear in hot_files (empty file_rereads must not fall back to file_reads)
+        for idx in range(3):
+            write_session(
+                self.data_dir,
+                self.conn,
+                f"once-{idx}",
+                t0 + timedelta(minutes=idx),
+                "proj",
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-hydrogen-tiered-high",
+                        "input_tokens": 5000,
+                        "cache_read_tokens": 10000,
+                        "output_tokens": 200,
+                        "tool_calls": [
+                            {"name": "read_file", "args": {"Path": "/tmp/proj-a/src/never_reread.ts", "StartLine": 1, "EndLine": 50}},
+                            # Backgrounded cross-review that crashes (no completion message) must NOT count
+                            {"name": "run_command", "args": {"CommandLine": "node cross-review.mjs run --repo /tmp/proj --author-family gemini"}},
+                        ],
+                    },
+                    {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                    {"type": "TOOL_RESPONSE", "content": "Tool is running as a background task with task id: conv/task-fail", "exit_code": 0},
+                    {"type": "SYSTEM_MESSAGE", "content": "Task id \"conv/task-fail\" finished with result:\nCommand exited with code 1."},
+                ],
+            )
+        # 1 session with 2 rereads of repo-b/src/index.ts AND a completed async cross-review
+        write_session(
+            self.data_dir,
+            self.conn,
+            "hot-and-async",
+            t0 + timedelta(minutes=10),
+            "proj",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 10000,
+                    "output_tokens": 200,
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "/tmp/repo-b/src/index.ts", "StartLine": 1, "EndLine": 50}},
+                        {"name": "read_file", "args": {"Path": "/tmp/repo-b/src/index.ts", "StartLine": 51, "EndLine": 100}},
+                        {"name": "read_file", "args": {"Path": "/tmp/repo-b/src/index.ts", "StartLine": 101, "EndLine": 150}},
+                        {"name": "run_command", "args": {"CommandLine": "node cross-review.mjs run --repo /tmp/proj --author-family gemini"}},
+                    ],
+                },
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "ok", "exit_code": 0},
+                {"type": "TOOL_RESPONSE", "content": "Tool is running as a background task with task id: conv/task-ok", "exit_code": 0},
+                {"type": "SYSTEM_MESSAGE", "content": "Task id \"conv/task-ok\" finished with result:\n=== CROSS-FAMILY REVIEW COMPLETE ===\nVerdict: APPROVED"},
+            ],
+        )
+        self.conn.commit()
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        sessions = mod.build_sessions(t0 - timedelta(hours=1), t0 + timedelta(hours=1))
+        agg = mod.aggregate_window(sessions)
+        # Never-reread file must NOT appear; generic 'src' parent keeps repo segment
+        self.assertEqual(agg["hot_files"].most_common(), [("repo-b/src/index.ts", 2)])
+        # Root hydrogen sessions must NOT inflate flash_quarantine_turns
+        self.assertEqual(agg["flash_turns"], 0)
+        # Only the completed async cross-review counts (not the crashed background task)
+        self.assertEqual(agg["cross_family_roots"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
