@@ -15,6 +15,15 @@
     "minAutoConfidence": 0.78,
     "maxAutoReviewTax": 1.25
   },
+  "autoship": {
+    "autoBuildMaxSize": "S",
+    "autoMergeMaxSize": "off",
+    "autoMergeMinConfidence": 0.85,
+    "autoMergeMaxReviewTax": 0.85,
+    "autoMergeMaxDiffLines": 100,
+    "requireCleanPrimaryTree": true,
+    "requireTestsPassed": true
+  },
   "ideator": {
     "enabled": true,
     "runtime": "agy",

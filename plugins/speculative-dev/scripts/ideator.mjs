@@ -100,9 +100,9 @@ export const IDEATOR_RESPONSE_SCHEMA = {
           },
           ideaSize: {
             type: 'string',
-            enum: ['S', 'M', 'L', 'XL'],
+            enum: ['XS', 'S', 'M', 'L', 'XL'],
             description:
-              'Rough scope rating: S (<150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature/subsystem), XL (multi-branch architectural shift or orthogonal product bet).',
+              'Rough scope rating: XS (<50 lines, 1 file tiny win), S (~50-150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature/subsystem), XL (multi-branch architectural shift or orthogonal product bet).',
           },
           challengeNote: {
             type: 'string',
@@ -1134,7 +1134,7 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
     options.historySummary?.sizePreferences && typeof options.historySummary.sizePreferences === 'object'
       ? Object.entries(options.historySummary.sizePreferences)
           .filter(([, counts]) => (counts?.up || 0) + (counts?.down || 0) > 0)
-          .slice(0, 4)
+          .slice(0, 5)
       : [];
   if (recentUpvoted.length > 0 || recentDownvoted.length > 0 || anglePrefs.length > 0 || sizePrefs.length > 0) {
     const tasteLines = [];
@@ -1232,7 +1232,7 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
   const sizeGuideLines = IDEA_SIZE_CATALOG.map((s) => `     - \`${s.id}\` (${s.label}, ${s.scope}): ${s.detail}`);
   const ambitionMandate = avoidSpeculativeFeatures
     ? '   - Note: the developer opted out of unrequested new features, so focus larger (`M`/`L`) ideas on architectural challenges, blind spots, or cross-session consolidation grounded in their active work.'
-    : `   - THINK BIGGER AND CHALLENGE TUNNEL VISION: Do NOT fill the inbox with tiny "Add unit/parity tests for X" or "Validate manifest Y" chores. At least HALF of the returned ideas (minimum 1–2 per scan) MUST be \`L\` or \`XL\` (\`bold_feature\` or \`adversarial_challenge\`)—genuinely interesting net-new features, orthogonal product capabilities, workflow inversions, or architectural challenges the developer has not considered yet. Only \`S\` ideas need to fit <= ${maxDiffLines} lines for auto-build; \`M\`/\`L\`/\`XL\` ideas are explicitly meant for propose-only review and are NOT capped at ${maxDiffLines} lines!`;
+    : `   - THINK BIGGER AND CHALLENGE TUNNEL VISION: Do NOT fill the inbox with tiny "Add unit/parity tests for X" or "Validate manifest Y" chores. At least HALF of the returned ideas (minimum 1–2 per scan) MUST be \`L\` or \`XL\` (\`bold_feature\` or \`adversarial_challenge\`)—genuinely interesting net-new features, orthogonal product capabilities, workflow inversions, or architectural challenges the developer has not considered yet. Only \`XS\`/\`S\` ideas need to fit <= ${maxDiffLines} lines for auto-build; \`M\`/\`L\`/\`XL\` ideas are explicitly meant for propose-only review and are NOT capped at ${maxDiffLines} lines!`;
 
   sections.push(
     [
@@ -1952,9 +1952,9 @@ export const BACKLOG_EXTRACT_SCHEMA = {
           },
           ideaSize: {
             type: 'string',
-            enum: ['S', 'M', 'L', 'XL'],
+            enum: ['XS', 'S', 'M', 'L', 'XL'],
             description:
-              'Rough scope rating: S (<150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature), XL (multi-branch epic/architectural shift).',
+              'Rough scope rating: XS (<50 lines, 1 file tiny win), S (~50-150 lines quick win), M (~150-400 lines focused slice), L (~400-1k+ lines substantial feature), XL (multi-branch epic/architectural shift).',
           },
           status: {
             type: 'string',
