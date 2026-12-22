@@ -72,6 +72,8 @@ func Run(args []string) error {
 		return runPush(ctx, rest)
 	case "bootstrap":
 		return runBootstrap(ctx, rest)
+	case "pack":
+		return runPack(ctx, rest)
 	case "config":
 		return runConfig(rest)
 	default:
@@ -99,6 +101,7 @@ Coordinator commands:
   cleanup      Remove a finished job's remote worktree, branch, and metadata
   push         Ask a worker (with origin git auth) to push a job branch to origin
   bootstrap    Cross-compile & install agy-fleet worker on a Tailscale SSH host
+  pack         Manage & apply declarative environment packs across workers (list|show|init|status|apply)
   config       Initialize or inspect ~/.agy-fleet/config.json (init|show|add-worker|remove-worker)
 
 Daemon & integration commands:
@@ -136,6 +139,8 @@ func runWorker(ctx context.Context, args []string) error {
 	case "status":
 		fmt.Println(worker.ServiceStatus())
 		return nil
+	case "apply-pack":
+		return runWorkerApplyPack(ctx, args[1:])
 	default:
 		return fmt.Errorf("unknown worker subcommand %q", args[0])
 	}
@@ -281,7 +286,7 @@ func runListWorkers(ctx context.Context, args []string) error {
 	}
 	var shadowed []string
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSOURCE\tTRUST\tSTATE\tOS/ARCH\tJOBS\tGPU\tTAGS\tORIGIN_GIT\tURL")
+	fmt.Fprintln(tw, "NAME\tSOURCE\tTRUST\tSTATE\tOS/ARCH\tJOBS\tPACK\tGPU\tTAGS\tORIGIN_GIT\tURL")
 	for _, w := range workers {
 		source := w.Source
 		if source == "" {
@@ -299,7 +304,7 @@ func runListWorkers(ctx context.Context, args []string) error {
 			if !w.Online {
 				state = "offline"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\t%s (%s)\n", w.Name, source, trust, state, w.URL, w.Error)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s (%s)\n", w.Name, source, trust, state, w.URL, w.Error)
 			continue
 		}
 		h := w.Health
@@ -317,19 +322,31 @@ func runListWorkers(ctx context.Context, args []string) error {
 		if h.MaxConcurrentJobs > 0 {
 			jobsCol = fmt.Sprintf("%d/%d", h.ActiveJobs, h.MaxConcurrentJobs)
 		}
+		packCol := "-"
+		if h.Pack != nil && h.Pack.Name != "" {
+			shortDig := strings.TrimPrefix(h.Pack.Digest, "sha256:")
+			if len(shortDig) > 8 {
+				shortDig = shortDig[:8]
+			}
+			if shortDig != "" {
+				packCol = h.Pack.Name + "@" + shortDig
+			} else {
+				packCol = h.Pack.Name
+			}
+		}
 		gpu := h.GPU
 		if gpu == "" && h.Metal {
 			gpu = "Metal"
 		} else if gpu == "" {
 			gpu = "-"
 		}
-		allTags := append(append([]string(nil), h.Tags...), h.Toolchains...)
+		allTags := dedupeLowerStrings(append(append([]string(nil), h.Tags...), h.Toolchains...))
 		tags := strings.Join(allTags, ",")
 		if tags == "" {
 			tags = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%v\t%s\n",
-			w.Name, source, trust, state, osArch, jobsCol, gpu, tags, h.OriginGitAuth, w.URL)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%v\t%s\n",
+			w.Name, source, trust, state, osArch, jobsCol, packCol, gpu, tags, h.OriginGitAuth, w.URL)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -347,6 +364,7 @@ func runDispatch(ctx context.Context, args []string) error {
 	}
 	fs := flag.NewFlagSet("dispatch", flag.ContinueOnError)
 	workerName := fs.String("worker", "auto", "Worker name, URL, or 'auto'")
+	reqPack := fs.String("pack", "", "Required applied environment pack name")
 	tagsCSV := fs.String("tags", "", "Required capability tags (comma-separated)")
 	reqOS := fs.String("os", "", "Required worker OS (linux|darwin)")
 	reqGPU := fs.Bool("gpu", false, "Require GPU or Metal acceleration")
@@ -399,6 +417,7 @@ func runDispatch(ctx context.Context, args []string) error {
 	cl := client.New(cfg)
 	w, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{
 		Name:        *workerName,
+		Pack:        *reqPack,
 		Tags:        splitCSV(*tagsCSV),
 		OS:          *reqOS,
 		RequireGPU:  *reqGPU,
@@ -1224,6 +1243,21 @@ func splitCSV(s string) []string {
 		if t := strings.TrimSpace(p); t != "" {
 			out = append(out, t)
 		}
+	}
+	return out
+}
+
+func dedupeLowerStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		t := strings.TrimSpace(raw)
+		k := strings.ToLower(t)
+		if t == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, t)
 	}
 	return out
 }

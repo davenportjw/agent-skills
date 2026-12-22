@@ -442,6 +442,9 @@ func (c *Client) SelectWorkerWithSelector(ctx context.Context, sel types.WorkerS
 		}
 	}
 	if best == nil {
+		if sel.Pack != "" {
+			return nil, fmt.Errorf("no reachable trusted worker with free capacity matches --pack %q", sel.Pack)
+		}
 		return nil, errors.New("no reachable worker with free capacity matches the requested constraints")
 	}
 	return best, nil
@@ -453,6 +456,15 @@ func matchesSelector(w *types.WorkerInfo, sel types.WorkerSelector) error {
 	}
 	if sel.OS != "" && !strings.EqualFold(w.Health.OS, sel.OS) {
 		return fmt.Errorf("worker %q OS %q does not match --os %q", w.Name, w.Health.OS, sel.OS)
+	}
+	if sel.Pack != "" {
+		if w.Health.Pack == nil || !strings.EqualFold(w.Health.Pack.Name, sel.Pack) {
+			got := "none"
+			if w.Health.Pack != nil && w.Health.Pack.Name != "" {
+				got = w.Health.Pack.Name
+			}
+			return fmt.Errorf("worker %q pack %q does not match --pack %q", w.Name, got, sel.Pack)
+		}
 	}
 	if sel.RequireGPU && w.Health.GPU == "" && !w.Health.Metal {
 		return fmt.Errorf("worker %q does not satisfy --gpu", w.Name)
@@ -491,6 +503,15 @@ func hasAllTags(w *types.WorkerInfo, req []string) bool {
 		for _, t := range list {
 			have[strings.ToLower(strings.TrimSpace(t))] = true
 		}
+	}
+	if h.Pack != nil && strings.TrimSpace(h.Pack.Name) != "" {
+		have["pack:"+strings.ToLower(strings.TrimSpace(h.Pack.Name))] = true
+	}
+	if have["cargo"] {
+		have["rust"] = true
+	}
+	if have["rust"] {
+		have["cargo"] = true
 	}
 	for _, r := range req {
 		r = strings.ToLower(strings.TrimSpace(r))

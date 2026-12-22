@@ -92,6 +92,7 @@
   "executor": {
     "mode": "local",
     "fleetBin": "~/.gemini/config/plugins/agy-fleet/bin/agy-fleet",
+    "fleetPack": "",
     "fleetTags": [],
     "fleetOS": "linux",
     "syncMode": "auto",
@@ -102,6 +103,7 @@
       ".gd",
       ".gdshader",
       ".gdshaderinc",
+      ".godot",
       ".tscn",
       ".tres",
       ".xcodeproj",
@@ -109,6 +111,11 @@
       ".swift",
       ".metal",
       ".storyboard"
+    ],
+    "localOnlyPathSegments": [
+      "godot",
+      "xcodeproj",
+      "xcworkspace"
     ],
     "fallbackToLocal": true
   }

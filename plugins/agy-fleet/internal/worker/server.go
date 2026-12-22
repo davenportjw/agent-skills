@@ -21,6 +21,7 @@ import (
 
 	"agy-fleet/internal/config"
 	"agy-fleet/internal/gitops"
+	"agy-fleet/internal/pack"
 	"agy-fleet/internal/types"
 )
 
@@ -154,6 +155,34 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
 	diskFreeGB := diskFree(s.cfg.DataDir)
 
+	var livePack *types.PackState
+	if s.cfg.Pack != nil {
+		cp := *s.cfg.Pack
+		// Verify that every provisioned binary still exists in pack-bin.
+		if s.cfg.DataDir != "" && (len(cp.Bins) > 0 || len(cp.Tools) > 0) {
+			packBin := pack.PackBinDir(s.cfg.DataDir)
+			allPresent := cp.Verified == nil || *cp.Verified
+			expectedBins := cp.Bins
+			if len(expectedBins) == 0 {
+				for toolName := range cp.Tools {
+					binName := toolName
+					if toolName == "rust" {
+						binName = "rustc"
+					}
+					expectedBins = append(expectedBins, binName)
+				}
+			}
+			for _, binName := range expectedBins {
+				if _, serr := os.Stat(packBin + string(os.PathSeparator) + binName); serr != nil {
+					allPresent = false
+					break
+				}
+			}
+			cp.Verified = config.BoolPtr(allPresent)
+		}
+		livePack = &cp
+	}
+
 	resp := types.HealthResponse{
 		Status:            "ok",
 		Name:              s.cfg.Name,
@@ -167,6 +196,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Metal:             metal,
 		Tags:              s.cfg.Tags,
 		Toolchains:        toolchains,
+		Pack:              livePack,
+		MaxBundleMB:       s.cfg.MaxBundleMB,
 		AgyVersion:        agyVer,
 		AgyAvailable:      agyOK,
 		OriginGitAuth:     gitAuth,
@@ -214,19 +245,30 @@ func (s *Server) cachedProbe(ctx context.Context) (string, bool, bool, string, b
 	// Detect GPU (NVIDIA or Apple Silicon), Metal support, and available toolchains.
 	s.probe.gpu = detectGPU(cctx)
 	s.probe.metal = (runtime.GOOS == "darwin" && runtime.GOARCH == "arm64") || strings.Contains(strings.ToLower(s.probe.gpu), "metal")
-	s.probe.toolchains = detectToolchains(cctx)
+	s.probe.toolchains = detectToolchains(cctx, s.cfg.DataDir)
 	s.probe.memMB = detectMemoryMB(cctx)
 	s.probe.checkedAt = time.Now()
 	return s.probe.agyVersion, s.probe.agyAvailable, s.probe.originGitAuth, s.probe.gpu, s.probe.metal, s.probe.toolchains, s.probe.memMB
 }
 
-func detectToolchains(ctx context.Context) []string {
+func detectToolchains(ctx context.Context, dataDir string) []string {
 	hasCLT := runtime.GOOS != "darwin" || exec.CommandContext(ctx, "xcode-select", "-p").Run() == nil
+	packBin := ""
+	if dataDir != "" {
+		packBin = pack.PackBinDir(dataDir)
+	}
 	var found []string
 	for _, tc := range []struct{ bin, tag string }{
-		{"go", "go"}, {"node", "node"}, {"python3", "python"}, {"cargo", "cargo"},
-		{"docker", "docker"}, {"godot", "godot"}, {"playwright", "playwright"}, {"ffmpeg", "ffmpeg"},
+		{"go", "go"}, {"node", "node"}, {"python3", "python"}, {"uv", "uv"},
+		{"cargo", "cargo"}, {"rustc", "rust"}, {"docker", "docker"},
+		{"godot", "godot"}, {"playwright", "playwright"}, {"ffmpeg", "ffmpeg"},
 	} {
+		if packBin != "" {
+			if st, err := os.Stat(packBin + string(os.PathSeparator) + tc.bin); err == nil && !st.IsDir() {
+				found = append(found, tc.tag)
+				continue
+			}
+		}
 		if p, err := exec.LookPath(tc.bin); err == nil {
 			if runtime.GOOS == "darwin" && strings.HasPrefix(p, "/usr/bin/") && !hasCLT {
 				continue

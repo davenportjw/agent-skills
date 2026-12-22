@@ -33,30 +33,42 @@ func (s JobStatus) IsTerminal() bool {
 	return s == JobStatusDone || s == JobStatusFailed || s == JobStatusCancelled
 }
 
+// PackState records the declarative environment pack applied to a worker.
+type PackState struct {
+	Name      string            `json:"name"`
+	Digest    string            `json:"digest"`
+	AppliedAt time.Time         `json:"applied_at,omitzero"`
+	Tools     map[string]string `json:"tools,omitempty"`
+	Bins      []string          `json:"bins,omitempty"`
+	Verified  *bool             `json:"verified,omitempty"`
+}
+
 // HealthResponse is returned by GET /health on each worker daemon.
 type HealthResponse struct {
-	Status            string    `json:"status"`
-	Name              string    `json:"name"`
-	Hostname          string    `json:"hostname,omitempty"`
-	OS                string    `json:"os,omitempty"`
-	Arch              string    `json:"arch,omitempty"`
-	CPUs              int       `json:"cpus,omitempty"`
-	MemoryMB          int64     `json:"memory_mb,omitempty"`
-	DiskFreeGB        int64     `json:"disk_free_gb,omitempty"`
-	GPU               string    `json:"gpu,omitempty"`
-	Metal             bool      `json:"metal,omitempty"`
-	Tags              []string  `json:"tags,omitempty"`
-	Toolchains        []string  `json:"toolchains,omitempty"`
-	AgyVersion        string    `json:"agy_version,omitempty"`
-	AgyAvailable      bool      `json:"agy_available,omitempty"`
-	OriginGitAuth     bool      `json:"origin_git_auth,omitempty"`
-	AllowSetupScripts bool      `json:"allow_setup_scripts,omitempty"`
-	MaxConcurrentJobs int       `json:"max_concurrent_jobs,omitempty"`
-	ActiveJobs        int       `json:"active_jobs,omitempty"`
-	CachedRepos       []string  `json:"cached_repos,omitempty"`
-	AuthRequired      bool      `json:"auth_required,omitempty"`
-	StartedAt         time.Time `json:"started_at,omitzero"`
-	Version           string    `json:"version,omitempty"`
+	Status            string     `json:"status"`
+	Name              string     `json:"name"`
+	Hostname          string     `json:"hostname,omitempty"`
+	OS                string     `json:"os,omitempty"`
+	Arch              string     `json:"arch,omitempty"`
+	CPUs              int        `json:"cpus,omitempty"`
+	MemoryMB          int64      `json:"memory_mb,omitempty"`
+	DiskFreeGB        int64      `json:"disk_free_gb,omitempty"`
+	GPU               string     `json:"gpu,omitempty"`
+	Metal             bool       `json:"metal,omitempty"`
+	Tags              []string   `json:"tags,omitempty"`
+	Toolchains        []string   `json:"toolchains,omitempty"`
+	Pack              *PackState `json:"pack,omitempty"`
+	MaxBundleMB       int64      `json:"max_bundle_mb,omitempty"`
+	AgyVersion        string     `json:"agy_version,omitempty"`
+	AgyAvailable      bool       `json:"agy_available,omitempty"`
+	OriginGitAuth     bool       `json:"origin_git_auth,omitempty"`
+	AllowSetupScripts bool       `json:"allow_setup_scripts,omitempty"`
+	MaxConcurrentJobs int        `json:"max_concurrent_jobs,omitempty"`
+	ActiveJobs        int        `json:"active_jobs,omitempty"`
+	CachedRepos       []string   `json:"cached_repos,omitempty"`
+	AuthRequired      bool       `json:"auth_required,omitempty"`
+	StartedAt         time.Time  `json:"started_at,omitzero"`
+	Version           string     `json:"version,omitempty"`
 }
 
 // RepoRefsResponse is returned by GET /repos/{key}/refs.
@@ -180,6 +192,7 @@ type ErrorResponse struct {
 // WorkerSelector specifies capability constraints when routing a job.
 type WorkerSelector struct {
 	Name        string   `json:"name,omitempty"`
+	Pack        string   `json:"pack,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
 	OS          string   `json:"os,omitempty"`
 	RequireGPU  bool     `json:"require_gpu,omitempty"`
@@ -193,6 +206,7 @@ type FanoutTask struct {
 	RepoPath                   string   `json:"repo_path,omitempty"`
 	Branch                     string   `json:"branch,omitempty"`
 	Worker                     string   `json:"worker,omitempty"`
+	Pack                       string   `json:"pack,omitempty"`
 	Tags                       []string `json:"tags,omitempty"`
 	OS                         string   `json:"os,omitempty"`
 	GPU                        bool     `json:"gpu,omitempty"`

@@ -223,6 +223,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "fleet_dispatch":
 		var args struct {
 			Worker                     string   `json:"worker"`
+			Pack                       string   `json:"pack"`
 			Tags                       []string `json:"tags"`
 			OS                         string   `json:"os"`
 			GPU                        bool     `json:"gpu"`
@@ -257,6 +258,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		w, err := cl.SelectWorkerWithSelector(ctx, types.WorkerSelector{
 			Name:        args.Worker,
+			Pack:        args.Pack,
 			Tags:        args.Tags,
 			OS:          args.OS,
 			RequireGPU:  args.GPU,
@@ -306,6 +308,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			BatchID                    string             `json:"batch_id"`
 			Tasks                      []types.FanoutTask `json:"tasks"`
 			RepoPath                   string             `json:"repo_path"`
+			Pack                       string             `json:"pack"`
 			Tags                       []string           `json:"tags"`
 			OS                         string             `json:"os"`
 			GPU                        bool               `json:"gpu"`
@@ -349,6 +352,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		summary, err := cl.Fanout(ctx, args.Tasks, client.FanoutOptions{
 			BatchID:               args.BatchID,
 			DefaultRepoPath:       args.RepoPath,
+			DefaultPack:           args.Pack,
 			DefaultTags:           args.Tags,
 			DefaultOS:             args.OS,
 			DefaultGPU:            args.GPU,
@@ -525,6 +529,7 @@ func toolDefs() []toolDefinition {
 					"prompt":                       map[string]any{"type": "string", "description": "Self-contained task brief for the remote agy worker."},
 					"repo_path":                    map[string]any{"type": "string", "description": "Path to the local git repo (defaults to current working directory)."},
 					"worker":                       map[string]any{"type": "string", "description": "Worker name, URL, or 'auto' (default)."},
+					"pack":                         map[string]any{"type": "string", "description": "Required applied environment pack name (e.g. 'dev-standard')."},
 					"tags":                         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Required worker capability tags (e.g. ['linux', 'gpu', 'metal', 'godot'])."},
 					"os":                           map[string]any{"type": "string", "description": "Required worker OS ('linux' or 'darwin')."},
 					"gpu":                          map[string]any{"type": "boolean", "description": "Require a worker with GPU or Apple Metal acceleration."},
@@ -552,6 +557,7 @@ func toolDefs() []toolDefinition {
 				"properties": map[string]any{
 					"batch_id":                     map[string]any{"type": "string", "description": "Optional batch name used in fleet/<batch_id>/<task_id> branch names."},
 					"repo_path":                    map[string]any{"type": "string", "description": "Default local git repo path for all tasks."},
+					"pack":                         map[string]any{"type": "string", "description": "Default required applied environment pack name."},
 					"tags":                         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Default required capability tags."},
 					"os":                           map[string]any{"type": "string", "description": "Default required worker OS ('linux' or 'darwin')."},
 					"gpu":                          map[string]any{"type": "boolean", "description": "Default GPU/Metal requirement."},

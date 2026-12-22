@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   classifyProposalForFleet,
   normalizeExecutorConfig,
+  resolveRepoKeyHint,
   selectFleetWorkerForProposal,
 } from '../scripts/fleet-executor.mjs';
 import { writeState, emptyState, saveUserConfig } from '../scripts/ledger.mjs';
@@ -101,6 +102,56 @@ test('classifyProposalForFleet routes Linux toolchains to fleet and keeps Godot/
   );
   assert.equal(repoPatternProp.eligible, false);
   assert.match(repoPatternProp.reason, /localOnlyRepoPatterns/);
+
+  // Directory-only Godot path without file extension must stay local.
+  const godotDirProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['apps/bay-godot/scripts/', 'apps/ml-forge/src/views/evalDeployView.ts'],
+      testHint: 'npm test',
+    },
+    '/tmp/turflight',
+    cfg,
+  );
+  assert.equal(godotDirProp.eligible, false);
+  assert.match(godotDirProp.reason, /bay-godot/);
+
+  // Root Godot project manifest (project.godot) must stay local.
+  const godotProjectProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['project.godot'],
+    },
+    '/tmp/turflight',
+    cfg,
+  );
+  assert.equal(godotProjectProp.eligible, false);
+  assert.match(godotProjectProp.reason, /\.godot/);
+
+  // Non-Godot directory files whose filename happens to contain "godot" stay fleet-eligible.
+  const godotBridgeProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['src/godotBridge.ts', 'tools/export_godot_assets.py'],
+      testHint: 'npm test',
+    },
+    '/tmp/turflight',
+    cfg,
+  );
+  assert.equal(godotBridgeProp.eligible, true);
+  assert.deepEqual(godotBridgeProp.requiredTags, ['node', 'python']);
+
+  // Directory-only Rust crate path must infer rust toolchain, and fleetPack appends pack:<name>.
+  const rustDirProp = classifyProposalForFleet(
+    {
+      repoPath: '/tmp/turflight',
+      files: ['crates/sim-core/src/', 'apps/dev-studio/src/index.ts'],
+    },
+    '/tmp/turflight',
+    normalizeExecutorConfig({ mode: 'hybrid', fleetOS: 'linux', fleetPack: 'dev-standard' }),
+  );
+  assert.equal(rustDirProp.eligible, true);
+  assert.deepEqual(rustDirProp.requiredTags, ['pack:dev-standard', 'rust', 'node']);
 });
 
 test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU preservation', () => {
@@ -169,6 +220,65 @@ test('selectFleetWorkerForProposal respects OS, toolchains, free slots, and GPU 
   const rustPick = selectFleetWorkerForProposal(workers, { requiredOS: 'linux', requiredTags: ['rust'] });
   assert.equal(rustPick.worker, null);
   assert.match(rustPick.reason, /No healthy trusted/);
+
+  // Worker advertising pack + cargo matches pack:<name> and rust alias.
+  workers[1].health.active_jobs = 0;
+  workers[1].health.pack = { name: 'systems', digest: 'sha256:111122223333' };
+  workers[1].health.toolchains.push('cargo');
+  const packPick = selectFleetWorkerForProposal(
+    workers,
+    { requiredOS: 'linux', requiredTags: ['pack:systems', 'rust'] },
+  );
+  assert.equal(packPick.worker?.name, 'nuc-gm1-debian');
+
+  // Isolated cached-repo affinity: two otherwise identical workers (equal CPUs, slots, toolchains)
+  // must break ties toward whichever worker already caches the repo mirror.
+  const twinWorkers = [
+    {
+      name: 'worker-a',
+      trusted: true,
+      reachable: true,
+      health: {
+        os: 'linux',
+        arch: 'amd64',
+        cpus: 8,
+        agy_available: true,
+        max_concurrent_jobs: 2,
+        active_jobs: 0,
+        toolchains: ['node'],
+        cached_repos: [],
+      },
+    },
+    {
+      name: 'worker-b',
+      trusted: true,
+      reachable: true,
+      health: {
+        os: 'linux',
+        arch: 'amd64',
+        cpus: 8,
+        agy_available: true,
+        max_concurrent_jobs: 2,
+        active_jobs: 0,
+        toolchains: ['node'],
+        cached_repos: ['the-davenport/turflight'],
+      },
+    },
+  ];
+  assert.equal(
+    selectFleetWorkerForProposal(twinWorkers, { requiredOS: 'linux', requiredTags: ['node'] }, 'the-davenport/turflight').worker?.name,
+    'worker-b',
+  );
+  twinWorkers[0].health.cached_repos = ['the-davenport/turflight'];
+  twinWorkers[1].health.cached_repos = [];
+  assert.equal(
+    selectFleetWorkerForProposal(twinWorkers, { requiredOS: 'linux', requiredTags: ['node'] }, 'the-davenport/turflight').worker?.name,
+    'worker-a',
+  );
+
+  // resolveRepoKeyHint must sanitize non-alphanumeric characters like Go NormalizeRepoKey.
+  const weirdRepo = makeTempDir('My Weird Repo! ');
+  assert.match(resolveRepoKeyHint(weirdRepo), /^local\/My-Weird-Repo/);
 });
 
 test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, collects into worktree, and auto-verifies', async () => {
@@ -392,10 +502,14 @@ test('hybrid executor keeps local-only Godot proposals local and CLI executor co
   assert.equal(res.executor, 'local');
   assert.match(res.fleetRoutingReason, /\.gd/);
 
-  // Test updateSpeculativeBudget rejects invalid executorMode.
+  // Test updateSpeculativeBudget rejects invalid executorMode and invalid fleetPack.
   assert.throws(
     () => updateSpeculativeBudget({ executorMode: 'warp-drive' }, { statePath, userConfigPath }),
     /Invalid executorMode/,
+  );
+  assert.throws(
+    () => updateSpeculativeBudget({ fleetPack: '../evil/pack' }, { statePath, userConfigPath }),
+    /Invalid fleetPack/,
   );
 
   // Clean up created worktree via discardProposal.

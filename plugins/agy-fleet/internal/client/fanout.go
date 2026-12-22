@@ -21,6 +21,7 @@ import (
 type FanoutOptions struct {
 	BatchID               string
 	DefaultRepoPath       string
+	DefaultPack           string
 	DefaultTags           []string
 	DefaultOS             string
 	DefaultGPU            bool
@@ -236,6 +237,10 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 		if selOS == "" {
 			selOS = strings.TrimSpace(opts.DefaultOS)
 		}
+		selPack := strings.TrimSpace(t.Pack)
+		if selPack == "" {
+			selPack = strings.TrimSpace(opts.DefaultPack)
+		}
 		minMem := t.MinMemoryMB
 		if minMem == 0 {
 			minMem = opts.DefaultMinMemoryMB
@@ -316,6 +321,7 @@ func (c *Client) Fanout(ctx context.Context, tasks []types.FanoutTask, opts Fano
 			raw:   t,
 			selector: types.WorkerSelector{
 				Name:        strings.TrimSpace(t.Worker),
+				Pack:        selPack,
 				Tags:        selTags,
 				OS:          selOS,
 				RequireGPU:  opts.DefaultGPU || t.GPU,

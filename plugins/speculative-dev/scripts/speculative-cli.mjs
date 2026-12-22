@@ -541,7 +541,7 @@ function usageText() {
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
     '                                                 Review auto-discarded blocks, explain why, or restore',
     '  mode [propose|auto-budget]                     Show or switch operating mode',
-    '  executor [local|hybrid|fleet] [--os linux] [--tags a,b] [--no-fallback]',
+    '  executor [local|hybrid|fleet] [--os linux] [--pack name] [--tags a,b] [--no-fallback]',
     '                                                 Show or configure local vs agy-fleet build executor',
     '  budget [--tokens N] [--decision-tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
     '         [--executor local|hybrid|fleet] [--decisions N] [--ideator N] [--max-diff N] [--interval M] [--validity-interval M]',
@@ -1116,6 +1116,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const patch = {};
     if (target) patch.executorMode = target;
     if (flags.os !== undefined) patch.fleetOS = flags.os;
+    if (flags.pack !== undefined) patch.fleetPack = flags.pack;
     if (flags.tags !== undefined) patch.fleetTags = flags.tags;
     if (flags.model !== undefined) patch.fleetModel = flags.model;
     if (flags.bin !== undefined) patch.fleetBin = flags.bin;
@@ -1129,7 +1130,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(ex, null, 2)
-            : `Executor: ${ex.mode} (os=${ex.fleetOS || 'any'}, tags=${(ex.fleetTags || []).join(',') || 'auto'}, fallbackToLocal=${ex.fallbackToLocal !== false}, bin=${ex.fleetBin})`,
+            : `Executor: ${ex.mode} (os=${ex.fleetOS || 'any'}, pack=${ex.fleetPack || 'any'}, tags=${(ex.fleetTags || []).join(',') || 'auto'}, fallbackToLocal=${ex.fallbackToLocal !== false}, bin=${ex.fleetBin})`,
         );
       }
       return 0;
@@ -1142,7 +1143,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, executor: ex, view: res.view }, null, 2)
-            : `Executor updated: mode=${ex.mode}, os=${ex.fleetOS || 'any'}, tags=${(ex.fleetTags || []).join(',') || 'auto'}, fallbackToLocal=${ex.fallbackToLocal !== false}.`,
+            : `Executor updated: mode=${ex.mode}, os=${ex.fleetOS || 'any'}, pack=${ex.fleetPack || 'any'}, tags=${(ex.fleetTags || []).join(',') || 'auto'}, fallbackToLocal=${ex.fallbackToLocal !== false}.`,
         );
       }
       return 0;
