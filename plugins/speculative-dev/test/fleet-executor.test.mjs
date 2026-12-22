@@ -13,6 +13,7 @@ import {
 import { writeState, emptyState, saveUserConfig } from '../scripts/ledger.mjs';
 import {
   discardProposal,
+  flushWorktreeForProposalAsync,
   launchSpeculativeBuild,
   pollActiveBuildsAndDrain,
   updateSpeculativeBudget,
@@ -657,4 +658,229 @@ test('fleet collect retries transient errors, flushes red when retries exhaust, 
   assert.equal(pEmpty.verified[0].outcome, 'flushed_red');
   assert.equal(pEmpty.state.proposals[0].status, 'flushed_red');
   assert.equal(fs.existsSync(emptyLaunch.worktreePath), false);
+});
+
+test('manual flushWorktreeForProposalAsync handles remote fleet builds (running, done with commits, done empty, and failed)', async () => {
+  const dir = makeTempDir();
+  const repoDir = makeTempRepo();
+  const statePath = path.join(dir, 'state.json');
+  const userConfigPath = path.join(dir, 'config.json');
+
+  let remoteStatus = 'running';
+  let statusError = '';
+  let collectHasCommits = true;
+  let collectError = '';
+  let jobCounter = 0;
+
+  const fleetExecImpl = async (_bin, args) => {
+    const sub = args[0];
+    if (sub === 'workers') {
+      return {
+        stdout: JSON.stringify([
+          {
+            name: 'nuc-gm1-debian',
+            trusted: true,
+            reachable: true,
+            health: {
+              os: 'linux',
+              arch: 'amd64',
+              cpus: 8,
+              agy_available: true,
+              max_concurrent_jobs: 2,
+              active_jobs: 0,
+              toolchains: ['node', 'python'],
+            },
+          },
+        ]),
+        stderr: '',
+      };
+    }
+    if (sub === 'dispatch') {
+      jobCounter += 1;
+      const jobId = `job-manual-${jobCounter}`;
+      return {
+        stdout: JSON.stringify({
+          worker: 'nuc-gm1-debian',
+          sync_mode: 'bundle',
+          job: {
+            job_id: jobId,
+            branch: `fleet/${jobId}`,
+            status: 'running',
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'status') {
+      if (statusError) {
+        throw new Error(statusError);
+      }
+      return {
+        stdout: JSON.stringify({
+          job_id: args[1],
+          worker_name: 'nuc-gm1-debian',
+          status: remoteStatus,
+          error: remoteStatus === 'failed' ? 'remote build crashed' : '',
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'collect') {
+      if (collectError) {
+        throw new Error(collectError);
+      }
+      const branchIdx = args.indexOf('--branch');
+      const tempBranch = args[branchIdx + 1];
+      if (!collectHasCommits) {
+        return {
+          stdout: JSON.stringify({ branch: tempBranch, has_commits: false }),
+          stderr: '',
+        };
+      }
+      const tempWt = makeTempDir('spec-fleet-manual-sim-');
+      execFileSync('git', ['worktree', 'add', '-b', tempBranch, tempWt, 'HEAD'], { cwd: repoDir, stdio: 'pipe' });
+      fs.writeFileSync(path.join(tempWt, 'index.mjs'), 'export const value = 1;\nexport const manual = true;\n', 'utf8');
+      execFileSync('git', ['add', 'index.mjs'], { cwd: tempWt, stdio: 'pipe' });
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fleet', '-c', 'user.email=fleet@local', 'commit', '-m', 'feat: manual fleet verify'],
+        { cwd: tempWt, stdio: 'pipe' },
+      );
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tempWt, encoding: 'utf8' }).trim();
+      execFileSync('git', ['worktree', 'remove', '--force', tempWt], { cwd: repoDir, stdio: 'pipe' });
+      return {
+        stdout: JSON.stringify({
+          branch: tempBranch,
+          head_sha: headSha,
+          has_commits: true,
+          commit_log: `${headSha.slice(0, 7)} feat: manual fleet verify`,
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'cleanup' || sub === 'cancel') {
+      return { stdout: 'ok\n', stderr: '' };
+    }
+    throw new Error(`Unexpected fleet args: ${args.join(' ')}`);
+  };
+
+  const opts = {
+    statePath,
+    userConfigPath,
+    fleetExecImpl,
+    existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    now: new Date('2026-12-22T12:10:00Z'),
+  };
+
+  try {
+    // 1. Running remote fleet job -> informative empty_diff (worktree preserved)
+    seedProposalState(
+      statePath,
+      userConfigPath,
+      {
+        id: 'spec_fleet_manual_1',
+        slug: 'fleet-manual-1',
+        title: 'Manual fleet verify green',
+        status: 'proposed',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        createdAt: '2026-12-22T12:00:00Z',
+        updatedAt: '2026-12-22T12:00:00Z',
+      },
+      { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+    );
+    const launch1 = await launchSpeculativeBuild('spec_fleet_manual_1', opts);
+    assert.equal(launch1.ok, true);
+
+    const vRunning = await flushWorktreeForProposalAsync('spec_fleet_manual_1', { ...opts, testCommand: '' });
+    assert.equal(vRunning.ok, false);
+    assert.equal(vRunning.outcome, 'empty_diff');
+    assert.match(vRunning.verification.reason, /job-manual-1.*nuc-gm1-debian.*still running/i);
+    assert.equal(fs.existsSync(launch1.worktreePath), true);
+
+    // 1b. Transient remote status check error -> needs_attention (preserves worktree for retry)
+    statusError = 'tailscale peer unreachable';
+    const vStatusErr = await flushWorktreeForProposalAsync('spec_fleet_manual_1', { ...opts, testCommand: '' });
+    assert.equal(vStatusErr.ok, false);
+    assert.equal(vStatusErr.outcome, 'needs_attention');
+    assert.match(vStatusErr.verification.reason, /Could not check remote fleet build.*tailscale peer unreachable/i);
+    assert.equal(fs.existsSync(launch1.worktreePath), true);
+    statusError = '';
+
+    // 1c. Remote job done but collect fails -> needs_attention (preserves worktree for retry)
+    remoteStatus = 'done';
+    collectError = 'bundle download timeout';
+    const vCollectErr = await flushWorktreeForProposalAsync('spec_fleet_manual_1', { ...opts, testCommand: '' });
+    assert.equal(vCollectErr.ok, false);
+    assert.equal(vCollectErr.outcome, 'needs_attention');
+    assert.match(vCollectErr.verification.reason, /Failed to collect remote fleet build.*bundle download timeout/i);
+    assert.equal(fs.existsSync(launch1.worktreePath), true);
+    collectError = '';
+
+    // 2. Remote fleet job finishes with commits -> manual Verify collects & promotes to ready_branch
+    remoteStatus = 'done';
+    collectHasCommits = true;
+    const vDone = await flushWorktreeForProposalAsync('spec_fleet_manual_1', { ...opts, testCommand: '' });
+    assert.equal(vDone.ok, true);
+    assert.equal(vDone.outcome, 'ready_branch');
+    assert.equal(vDone.proposal.status, 'ready_branch');
+    assert.ok(vDone.proposal.build.fleetCollectedAt);
+
+    // 3. Remote fleet job finishes with 0 commits -> manual Verify flushes red so slot is freed
+    remoteStatus = 'done';
+    collectHasCommits = false;
+    seedProposalState(
+      statePath,
+      userConfigPath,
+      {
+        id: 'spec_fleet_manual_empty',
+        slug: 'fleet-manual-empty',
+        title: 'Manual fleet verify empty',
+        status: 'proposed',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        createdAt: '2026-12-22T12:00:00Z',
+        updatedAt: '2026-12-22T12:00:00Z',
+      },
+      { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+    );
+    const launchEmpty = await launchSpeculativeBuild('spec_fleet_manual_empty', opts);
+    assert.equal(launchEmpty.ok, true);
+    const vEmpty = await flushWorktreeForProposalAsync('spec_fleet_manual_empty', { ...opts, testCommand: '' });
+    assert.equal(vEmpty.ok, false);
+    assert.equal(vEmpty.outcome, 'flushed_red');
+    assert.match(vEmpty.verification.reason, /finished with no code changes/i);
+    assert.equal(fs.existsSync(launchEmpty.worktreePath), false);
+
+    // 4. Remote fleet job failed -> manual Verify cleans up & flushes red
+    remoteStatus = 'failed';
+    seedProposalState(
+      statePath,
+      userConfigPath,
+      {
+        id: 'spec_fleet_manual_fail',
+        slug: 'fleet-manual-fail',
+        title: 'Manual fleet verify failed',
+        status: 'proposed',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        createdAt: '2026-12-22T12:00:00Z',
+        updatedAt: '2026-12-22T12:00:00Z',
+      },
+      { mode: 'fleet', fleetOS: 'linux', fleetBin: '/fake/agy-fleet', fallbackToLocal: false },
+    );
+    const launchFail = await launchSpeculativeBuild('spec_fleet_manual_fail', opts);
+    assert.equal(launchFail.ok, true);
+    const vFail = await flushWorktreeForProposalAsync('spec_fleet_manual_fail', { ...opts, testCommand: '' });
+    assert.equal(vFail.ok, false);
+    assert.equal(vFail.outcome, 'flushed_red');
+    assert.match(vFail.verification.reason, /remote build crashed/i);
+    assert.equal(fs.existsSync(launchFail.worktreePath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 });

@@ -371,6 +371,131 @@
       color: var(--ui-err);
     }
 
+    button.is-busy {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    @property --arc-start {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
+
+    @property --arc-end {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
+
+    @property --progress-dash-animation {
+      syntax: "*";
+      inherits: false;
+      initial-value: , progress-dash 3s ease-in-out infinite;
+    }
+
+    progress.loading-spinner:indeterminate::-webkit-progress-bar {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate::-webkit-progress-value {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate::-moz-progress-bar {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate::slider-fill {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate {
+      --_from: calc(90deg + var(--arc-start, 0deg));
+      --_to: calc(90deg + var(--arc-end, 158deg));
+      --size: 13px;
+      --thickness: 2px;
+      --spinner-color: currentColor;
+      --track-color: color-mix(in srgb, currentColor 28%, transparent);
+      --spinner-duration: 1.1s;
+      --_used-spinner-duration: var(--spinner-duration);
+
+      position: relative;
+      display: inline-block;
+      flex-shrink: 0;
+      width: var(--size);
+      height: var(--size);
+      border-radius: 50%;
+      appearance: none;
+      border: 0;
+      background: conic-gradient(
+          from var(--_from),
+          var(--spinner-color) calc(var(--_to) - var(--_from)),
+          transparent 0
+        )
+        var(--track-color);
+
+      @supports (background-clip: border-area) {
+        background-clip: border-area;
+        border: var(--thickness) solid transparent;
+        background-origin: border-box;
+      }
+
+      @supports not (background-clip: border-area) {
+        --clip-boundary: calc(100% - var(--thickness));
+        mask-image: radial-gradient(
+          farthest-side,
+          transparent var(--clip-boundary),
+          black var(--clip-boundary)
+        );
+      }
+
+      @media (forced-colors: active) {
+        forced-color-adjust: none;
+        --spinner-color: CanvasText;
+        --track-color: Canvas;
+      }
+
+      animation:
+        progress-spin var(--_used-spinner-duration) linear infinite
+        var(--progress-dash-animation, );
+    }
+
+    @keyframes progress-spin {
+      to {
+        rotate: 1turn;
+      }
+    }
+
+    @keyframes progress-dash {
+      from {
+        --arc-start: 0deg;
+        --arc-end: 3deg;
+      }
+      50% {
+        --arc-start: 100deg;
+        --arc-end: 358deg;
+      }
+      to {
+        --arc-start: 360deg;
+        --arc-end: 363deg;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      progress.loading-spinner:indeterminate {
+        --_used-spinner-duration: 6s;
+        --progress-dash-animation: ;
+        --arc-end: 158deg;
+      }
+    }
+
     .summary-bar {
       display: flex;
       flex-wrap: wrap;
@@ -408,6 +533,13 @@
     .card[hidden],
     section[hidden] {
       display: none;
+    }
+
+    #feedback-banner {
+      position: sticky;
+      top: 8px;
+      z-index: 25;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
     }
 
     .ui-update-banner {
@@ -653,6 +785,11 @@
     .pill.building {
       background: var(--ui-warn-bg);
       color: var(--ui-warn);
+    }
+
+    .pill.verifying {
+      background: color-mix(in srgb, var(--ui-accent) 14%, var(--ui-card));
+      color: var(--ui-accent);
     }
 
     .pill.queued {
@@ -1610,6 +1747,10 @@
 
     .queue-note.error {
       color: var(--ui-err);
+    }
+
+    .queue-note.info {
+      color: var(--ui-accent);
     }
 
     .taste-panel-body {
@@ -3672,6 +3813,10 @@
     let lastEtag = '';
     let pendingDiscardId = '';
     let feedbackTimer = null;
+    const inFlightProposalActions = new Map();
+    const proposalInlineNotices = new Map();
+    const observedVerifyingIds = new Set();
+    const locallyReportedVerifyIds = new Set();
     let budgetDirty = false;
     let prefsDirty = false;
     let loadedUiHash = (document.documentElement.dataset.uiHash || '').trim();
@@ -4078,7 +4223,7 @@
       feedbackBanner.hidden = false;
       feedbackTimer = setTimeout(() => {
         feedbackBanner.hidden = true;
-      }, 6500);
+      }, isError ? 8500 : 6500);
     }
 
     function showUiUpdateBanner(text, { showReloadButton = false } = {}) {
@@ -4274,11 +4419,60 @@
       return 'configured';
     }
 
-    function statusMeta(proposal) {
+    function addInFlightProposalAction(proposalId, action) {
+      if (!proposalId || !action) return;
+      let actions = inFlightProposalActions.get(proposalId);
+      if (!actions) {
+        actions = new Set();
+        inFlightProposalActions.set(proposalId, actions);
+      }
+      actions.add(action);
+    }
+
+    function removeInFlightProposalAction(proposalId, action) {
+      if (!proposalId || !action) return;
+      const actions = inFlightProposalActions.get(proposalId);
+      if (!actions) return;
+      actions.delete(action);
+      if (actions.size === 0) {
+        inFlightProposalActions.delete(proposalId);
+      }
+    }
+
+    function hasInFlightProposalAction(proposalId, action) {
+      return Boolean(proposalId && action && inFlightProposalActions.get(proposalId)?.has(action));
+    }
+
+    function isProposalVerifying(proposalId, view = currentView) {
+      if (!proposalId) return false;
+      if (hasInFlightProposalAction(proposalId, 'verify')) return true;
+      const serverList = view?.ambient?.verifyingProposalIds;
+      return Array.isArray(serverList) && serverList.includes(proposalId);
+    }
+
+    function hasAnyVerifyingProposal(view = currentView) {
+      for (const actions of inFlightProposalActions.values()) {
+        if (actions?.has('verify')) return true;
+      }
+      const serverList = view?.ambient?.verifyingProposalIds;
+      return Array.isArray(serverList) && serverList.length > 0;
+    }
+
+    function createInlineSpinner() {
+      return el('progress', {
+        className: 'loading-spinner',
+        'aria-hidden': 'true',
+      });
+    }
+
+    function statusMeta(proposal, view = currentView) {
       if (proposal.status === 'ready_branch') {
         return { label: 'Ready branch', cls: 'pill ready' };
       }
       if (proposal.status === 'building') {
+        if (isProposalVerifying(proposal.id, view)) {
+          return { label: 'Verifying', cls: 'pill verifying' };
+        }
         const ds = proposal.build?.dispatchStatus;
         return {
           label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
@@ -4979,7 +5173,9 @@
     }
 
     function renderProposalCard(proposal, view = currentView) {
-      const badge = statusMeta(proposal);
+      const badge = statusMeta(proposal, view);
+      const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
+      const isActionBusy = (act) => hasInFlightProposalAction(proposal.id, act);
       const pVal = proposal.gate?.effectivePAdopt ?? proposal.decision?.pAdopt ?? null;
       const metaItems = [];
       if (proposal.repoName) metaItems.push(proposal.repoName);
@@ -5032,53 +5228,124 @@
 
       const actionButtons = [];
       if (proposal.status === 'proposed') {
-        const btnBuild = el('button', {
-          className: 'primary',
-          type: 'button',
-          textContent: tokenLimitReached ? 'Queue for tomorrow' : willQueue ? 'Queue build' : 'Build branch',
-        });
-        btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
+        const isBuildingStart = isActionBusy('build');
+        const btnBuild = el(
+          'button',
+          {
+            className: isBuildingStart ? 'primary is-busy' : 'primary',
+            type: 'button',
+            ...(isBuildingStart ? { disabled: true, 'aria-busy': 'true' } : {}),
+            ...(isBuildingStart
+              ? {}
+              : {
+                  textContent: tokenLimitReached
+                    ? 'Queue for tomorrow'
+                    : willQueue
+                      ? 'Queue build'
+                      : 'Build branch',
+                }),
+          },
+          isBuildingStart ? [createInlineSpinner(), 'Starting...'] : [],
+        );
+        if (!isBuildingStart) {
+          btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
+        }
         actionButtons.push(btnBuild);
         if (!proposal.tournament) {
-          const btnRace = el('button', { type: 'button', textContent: 'Compare 2', title: 'Build and compare 2 competing approaches in parallel worktrees' });
-          btnRace.addEventListener('click', () => runProposalAction(proposal.id, 'tournament', btnRace));
+          const isRacing = isActionBusy('tournament');
+          const btnRace = el(
+            'button',
+            {
+              className: isRacing ? 'is-busy' : '',
+              type: 'button',
+              title: 'Build and compare 2 competing approaches in parallel worktrees',
+              ...(isRacing ? { disabled: true, 'aria-busy': 'true' } : { textContent: 'Compare 2' }),
+            },
+            isRacing ? [createInlineSpinner(), 'Starting...'] : [],
+          );
+          if (!isRacing) {
+            btnRace.addEventListener('click', () => runProposalAction(proposal.id, 'tournament', btnRace));
+          }
           actionButtons.push(btnRace);
         }
       } else if (proposal.status === 'queued') {
         if (Number(proposal.queuePosition ?? 1) > 1) {
+          const isPromoting = isActionBusy('promote');
           const btnPromote = el('button', {
             type: 'button',
-            textContent: 'Move to front',
+            textContent: isPromoting ? 'Moving...' : 'Move to front',
+            ...(isPromoting ? { disabled: true, 'aria-busy': 'true' } : {}),
           });
-          btnPromote.addEventListener('click', () => runProposalAction(proposal.id, 'promote', btnPromote));
+          if (!isPromoting) {
+            btnPromote.addEventListener('click', () => runProposalAction(proposal.id, 'promote', btnPromote));
+          }
           actionButtons.push(btnPromote);
         }
+        const isUnqueuing = isActionBusy('unqueue');
         const btnUnqueue = el('button', {
           type: 'button',
-          textContent: 'Unqueue',
+          textContent: isUnqueuing ? 'Removing...' : 'Unqueue',
+          ...(isUnqueuing ? { disabled: true, 'aria-busy': 'true' } : {}),
         });
-        btnUnqueue.addEventListener('click', () => runProposalAction(proposal.id, 'unqueue', btnUnqueue));
+        if (!isUnqueuing) {
+          btnUnqueue.addEventListener('click', () => runProposalAction(proposal.id, 'unqueue', btnUnqueue));
+        }
         actionButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
-        const btnVerify = el('button', { className: 'primary', type: 'button', textContent: 'Verify' });
-        btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
-        actionButtons.push(btnVerify);
+        if (verifyingNow) {
+          const btnVerify = el(
+            'button',
+            {
+              className: 'primary is-busy',
+              type: 'button',
+              disabled: true,
+              'aria-busy': 'true',
+              title: 'Running verification checks and tests in the isolated worktree',
+            },
+            [createInlineSpinner(), 'Verifying...'],
+          );
+          actionButtons.push(btnVerify);
+        } else {
+          const btnVerify = el('button', { className: 'primary', type: 'button', textContent: 'Verify' });
+          btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
+          actionButtons.push(btnVerify);
+        }
       } else if (proposal.status === 'ready_branch') {
         const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
-        const btnAdopt = el('button', {
-          ...(isConflicted ? {} : { className: 'primary' }),
-          type: 'button',
-          textContent: 'Adopt',
-          ...(isConflicted
-            ? { disabled: true, title: 'Resolve merge conflicts or discard this branch before adopting' }
-            : {}),
-        });
-        btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
+        const isAdopting = isActionBusy('adopt');
+        const btnAdopt = el(
+          'button',
+          {
+            className: isConflicted ? (isAdopting ? 'is-busy' : '') : isAdopting ? 'primary is-busy' : 'primary',
+            type: 'button',
+            ...(isAdopting
+              ? { disabled: true, 'aria-busy': 'true' }
+              : isConflicted
+                ? {
+                    textContent: 'Adopt',
+                    disabled: true,
+                    title: 'Resolve merge conflicts or discard this branch before adopting',
+                  }
+                : { textContent: 'Adopt' }),
+          },
+          isAdopting ? [createInlineSpinner(), 'Adopting...'] : [],
+        );
+        if (!isAdopting && !isConflicted) {
+          btnAdopt.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnAdopt));
+        }
         actionButtons.push(btnAdopt);
       }
 
-      const btnPin = el('button', { type: 'button', 'aria-pressed': String(Boolean(proposal.pinned)), textContent: proposal.pinned ? 'Pinned' : 'Pin' });
-      btnPin.addEventListener('click', () => runProposalAction(proposal.id, 'pin', btnPin));
+      const isPinning = isActionBusy('pin');
+      const btnPin = el('button', {
+        type: 'button',
+        'aria-pressed': String(Boolean(proposal.pinned)),
+        textContent: proposal.pinned ? 'Pinned' : 'Pin',
+        ...(isPinning ? { disabled: true, 'aria-busy': 'true' } : {}),
+      });
+      if (!isPinning) {
+        btnPin.addEventListener('click', () => runProposalAction(proposal.id, 'pin', btnPin));
+      }
       const btnDiscard = el('button', { className: 'danger', type: 'button', textContent: 'Discard' });
       btnDiscard.addEventListener('click', () => openDiscardDialog(proposal));
       actionButtons.push(btnPin, btnDiscard);
@@ -5178,8 +5445,57 @@
           ]),
         );
       }
+      if (verifyingNow) {
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note info',
+            role: 'status',
+            'aria-live': 'polite',
+            'data-verify-status': 'verifying',
+            textContent: 'Verifying branch: checking diff size, running tests, and verifying clean merge...',
+          }),
+        );
+      } else if (proposalInlineNotices.has(proposal.id)) {
+        const inlineNotice = proposalInlineNotices.get(proposal.id);
+        cardChildren.push(
+          el('p', {
+            className: inlineNotice.isError ? 'queue-note error' : 'queue-note info',
+            role: inlineNotice.isError ? 'alert' : 'status',
+            'data-inline-notice': 'true',
+            textContent: inlineNotice.text,
+          }),
+        );
+      } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'needs_attention') {
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note error',
+            role: 'status',
+            textContent: `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`,
+          }),
+        );
+      } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note',
+            textContent: 'Builder finished with no code changes yet. Wait for edits or discard.',
+          }),
+        );
+      } else if (
+        proposal.status === 'building' &&
+        proposal.build?.lastVerifyOutcome === 'empty_diff' &&
+        proposal.build?.verifyReason
+      ) {
+        cardChildren.push(
+          el('p', {
+            className: 'queue-note error',
+            role: 'status',
+            'data-inline-notice': 'true',
+            textContent: proposal.build.verifyReason,
+          }),
+        );
+      }
       cardChildren.push(el('div', { className: 'actions' }, actionButtons), details);
-      return el('article', { className: 'card', 'data-idea-size': sizeMeta.id }, cardChildren);
+      return el('article', { className: 'card', 'data-proposal-id': proposal.id, 'data-idea-size': sizeMeta.id }, cardChildren);
     }
 
     function renderStaleCard(proposal) {
@@ -6686,14 +7002,43 @@
         tournamentsList.hidden = tournaments.length === 0;
         for (const t of tournaments) {
           const rows = (t.variants || []).map((v) => {
-            const btn = v.status === 'ready_branch'
-              ? el('button', { className: 'primary compact-btn', type: 'button', textContent: 'Adopt', onclick: () => runProposalAction(v.id, 'adopt') })
-              : v.status === 'building'
-                ? el('button', { className: 'compact-btn', type: 'button', textContent: 'Verify', onclick: () => runProposalAction(v.id, 'verify') })
-                : el('span', { className: 'mono', textContent: v.branch || v.status });
+            const vVerifying = v.status === 'building' && isProposalVerifying(v.id, view);
+            let btn;
+            if (v.status === 'ready_branch') {
+              const btnAdoptT = el('button', {
+                className: 'primary compact-btn',
+                type: 'button',
+                textContent: 'Adopt',
+              });
+              btnAdoptT.addEventListener('click', () => runProposalAction(v.id, 'adopt', btnAdoptT));
+              btn = btnAdoptT;
+            } else if (v.status === 'building') {
+              if (vVerifying) {
+                btn = el(
+                  'button',
+                  {
+                    className: 'compact-btn is-busy',
+                    type: 'button',
+                    disabled: true,
+                    'aria-busy': 'true',
+                  },
+                  [createInlineSpinner(), 'Verifying...'],
+                );
+              } else {
+                const btnVerifyT = el('button', {
+                  className: 'compact-btn',
+                  type: 'button',
+                  textContent: 'Verify',
+                });
+                btnVerifyT.addEventListener('click', () => runProposalAction(v.id, 'verify', btnVerifyT));
+                btn = btnVerifyT;
+              }
+            } else {
+              btn = el('span', { className: 'mono', textContent: v.branch || v.status });
+            }
             return el('tr', { className: t.winnerId === v.id ? 'tournament-winner' : '' }, [
               el('td', { textContent: `${v.variantLabel}${t.winnerId === v.id ? ' ★' : ''}` }),
-              el('td', { textContent: v.status }),
+              el('td', { textContent: vVerifying ? 'verifying' : v.status }),
               el('td', { className: 'mono', textContent: v.diffLines !== null ? `${v.diffLines}L` : '—' }),
               el('td', { className: 'mono', textContent: v.testPassRate === 1 ? '100%' : v.testPassRate === 0 ? '0%' : '—' }),
               el('td', { className: 'mono', textContent: v.latencyMs !== null ? `${Math.round(v.latencyMs / 1000)}s` : '—' }),
@@ -6708,9 +7053,40 @@
       }
       proposalsList.replaceChildren();
       const active = Array.isArray(view.activeProposals) ? view.activeProposals : [];
+      const activeStatusById = new Map(active.map((p) => [p.id, p.status]));
+      for (const [id, notice] of proposalInlineNotices.entries()) {
+        const curStatus = activeStatusById.get(id);
+        if (!curStatus || (notice?.status && curStatus !== notice.status)) {
+          proposalInlineNotices.delete(id);
+        }
+      }
       const stale = Array.isArray(view.staleProposals) ? view.staleProposals : [];
       const staleTotal = Math.max(stale.length, Number(view.counts?.stale ?? 0));
       const resolved = Array.isArray(view.resolvedProposals) ? view.resolvedProposals : [];
+      const nextVerifyingIds = new Set(
+        Array.isArray(view.ambient?.verifyingProposalIds) ? view.ambient.verifyingProposalIds : [],
+      );
+      for (const [id, actions] of inFlightProposalActions.entries()) {
+        if (actions?.has('verify')) nextVerifyingIds.add(id);
+      }
+      for (const prevId of observedVerifyingIds) {
+        if (nextVerifyingIds.has(prevId) || locallyReportedVerifyIds.has(prevId)) continue;
+        const readyMatch = active.find((p) => p.id === prevId && p.status === 'ready_branch');
+        if (readyMatch) {
+          const nLines = Number(readyMatch.build?.diffLines ?? 0);
+          showFeedback(`Verified green: ${readyMatch.title} (${nLines} line${nLines === 1 ? '' : 's'})`);
+          continue;
+        }
+        const flushedMatch = resolved.find((p) => p.id === prevId && p.status === 'flushed_red');
+        if (flushedMatch) {
+          showFeedback(
+            `Verification failed: ${flushedMatch.build?.verifyReason || flushedMatch.title}`,
+            true,
+          );
+        }
+      }
+      observedVerifyingIds.clear();
+      for (const id of nextVerifyingIds) observedVerifyingIds.add(id);
       const droppedRemembered = Number(view.droppedRemembered ?? 0);
       const totalTrackedProposals = active.length + staleTotal + resolved.length;
       const canClear = totalTrackedProposals > 0 || droppedRemembered > 0;
@@ -7129,10 +7505,45 @@
     }
 
     async function runProposalAction(proposalId, action, button) {
+      if (hasInFlightProposalAction(proposalId, action)) {
+        return;
+      }
+      addInFlightProposalAction(proposalId, action);
+      if (action !== 'pin') {
+        proposalInlineNotices.delete(proposalId);
+      }
       if (button) button.disabled = true;
+      if (currentView) {
+        renderView(currentView);
+      }
       try {
         const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, {});
-        if (res.view) renderView(res.view);
+        removeInFlightProposalAction(proposalId, action);
+        let verifyDetail = '';
+        if (action === 'verify' && !res.ok && (res.outcome === 'empty_diff' || res.outcome === 'needs_attention')) {
+          verifyDetail = res.verification?.reason || 'Branch needs review before verifying.';
+          if (
+            res.outcome === 'empty_diff' &&
+            res.proposal?.build?.builderRunState === 'RUN_STATE_RUNNING' &&
+            !/still running/i.test(verifyDetail)
+          ) {
+            verifyDetail = `${verifyDetail} (Builder is still running.)`;
+          }
+          proposalInlineNotices.set(proposalId, {
+            status: res.proposal?.status || 'building',
+            text: verifyDetail,
+            isError: true,
+          });
+        }
+        if (action === 'verify') {
+          locallyReportedVerifyIds.add(proposalId);
+        }
+        try {
+          if (res.view) renderView(res.view);
+          else if (currentView) renderView(currentView);
+        } finally {
+          locallyReportedVerifyIds.delete(proposalId);
+        }
         if (action === 'build') {
           if (res.queued) {
             if (res.forNextDay) {
@@ -7165,15 +7576,18 @@
               ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
               : '';
           if (res.ok) {
-            showFeedback(`Verified green (${res.verification?.diffLines ?? 0} lines)${drainSuffix}`);
+            const nLines = Number(res.verification?.diffLines ?? 0);
+            showFeedback(`Verified green (${nLines} line${nLines === 1 ? '' : 's'})${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
-            showFeedback(
-              res.verification?.reason || 'Branch needs review before verifying.',
-              true,
+            const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
+              (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
+            if (!cardVisible) {
+              showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before verifying.', true);
+            }
           } else {
             showFeedback(
-              `Flushed red: ${res.verification?.reason || 'verification failed'}${drainSuffix}`,
+              `Verification failed: ${res.verification?.reason || 'verification failed'}${drainSuffix}`,
               true,
             );
           }
@@ -7203,9 +7617,38 @@
           );
         }
       } catch (err) {
-        showFeedback(err.message || `Failed to ${action} proposal`, true);
+        removeInFlightProposalAction(proposalId, action);
+        if (err?.code === 'VERIFY_IN_PROGRESS') {
+          const busyMsg = 'Verification is already running — waiting for tests to finish...';
+          if (err.view) {
+            renderView(err.view);
+          } else {
+            if (currentView) renderView(currentView);
+            void pollState({ background: false, force: true });
+          }
+          showFeedback(busyMsg);
+        } else {
+          const errMsg = err.message || `Failed to ${action} proposal`;
+          const curStatus = currentView?.activeProposals?.find((p) => p.id === proposalId)?.status || '';
+          if (curStatus) {
+            proposalInlineNotices.set(proposalId, {
+              status: curStatus,
+              text: errMsg,
+              isError: true,
+            });
+          }
+          if (err.view) renderView(err.view);
+          else if (currentView) renderView(currentView);
+          const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
+            (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
+          );
+          if (!curStatus || !cardVisible) {
+            showFeedback(errMsg, true);
+          }
+        }
       } finally {
-        if (button) button.disabled = false;
+        removeInFlightProposalAction(proposalId, action);
+        if (button && button.isConnected) button.disabled = false;
       }
     }
 
@@ -7912,12 +8355,16 @@
       const isValidityChecking = Boolean(
         view?.validityCheck?.checking || ambient.validityChecking || validityCheckInFlight,
       );
+      const isVerifying = hasAnyVerifyingProposal(view);
       if (ambient.scanning || btnScan.disabled) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Scanning';
       } else if (isValidityChecking) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Checking validity';
+      } else if (isVerifying) {
+        syncDot.dataset.state = 'scanning';
+        syncLabel.textContent = 'Verifying';
       } else if (ambient.listening && view?.decisionsConfigured) {
         syncDot.dataset.state = 'synced';
         syncLabel.textContent = cooldownMin > 0 ? `Listening · ${cooldownMin}m` : 'Listening';
@@ -7978,6 +8425,7 @@
         currentView?.ambient?.scanning ||
         currentView?.validityCheck?.checking ||
         currentView?.ambient?.validityChecking ||
+        hasAnyVerifyingProposal(currentView) ||
         btnScan.disabled ||
         validityCheckInFlight
       ) {

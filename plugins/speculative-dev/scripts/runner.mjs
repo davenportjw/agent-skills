@@ -5139,6 +5139,16 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         ? 0
         : 120_000;
   const activeVerifications = options.activeVerifications instanceof Set ? options.activeVerifications : null;
+  const notifyVerificationChange =
+    typeof options.onVerificationChange === 'function'
+      ? () => {
+          try {
+            options.onVerificationChange();
+          } catch {
+            // best-effort observer notification
+          }
+        }
+      : null;
 
   let checkedCount = 0;
   let changed = false;
@@ -5267,6 +5277,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
 
     if (fleetStatus.status === 'done') {
       activeVerifications?.add(prop.id);
+      notifyVerificationChange?.();
       let verRes = null;
       let flushedReason = '';
       try {
@@ -5394,6 +5405,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         }
       } finally {
         activeVerifications?.delete(prop.id);
+        notifyVerificationChange?.();
       }
 
       if (verRes && (verRes.outcome === 'ready_branch' || verRes.outcome === 'flushed_red')) {
@@ -5407,6 +5419,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       }
     } else if (fleetStatus.status === 'failed' || fleetStatus.status === 'cancelled') {
       activeVerifications?.add(prop.id);
+      notifyVerificationChange?.();
       try {
         await cleanupFleetBuild(prop.build, config.executor, options);
         await withStateMutationLock(statePath, () => {
@@ -5437,6 +5450,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         });
       } finally {
         activeVerifications?.delete(prop.id);
+        notifyVerificationChange?.();
       }
     }
   }
@@ -5526,6 +5540,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       }
 
       activeVerifications?.add(prop.id);
+      notifyVerificationChange?.();
       let verRes;
       try {
         verRes = await flushWorktreeForProposalAsync(prop.id, {
@@ -5536,6 +5551,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         });
       } finally {
         activeVerifications?.delete(prop.id);
+        notifyVerificationChange?.();
       }
 
       if (verRes.outcome === 'ready_branch' || verRes.outcome === 'flushed_red') {
@@ -5889,13 +5905,27 @@ export async function pollActiveBuildsAndDrain(options = {}) {
 
 function finalizeProposalVerification(state, config, statePath, proposalId, idx, proposal, build, verification, options) {
   if (verification.outcome === 'empty_diff') {
+    const nowIso = (options.now || new Date()).toISOString();
+    const updated = {
+      ...proposal,
+      updatedAt: nowIso,
+      build: {
+        ...build,
+        lastVerifyOutcome: 'empty_diff',
+        lastVerifyAt: nowIso,
+        verifyReason: verification.reason || '',
+      },
+    };
+    const nextProposals = [...state.proposals];
+    nextProposals[idx] = updated;
+    const saved = writeState({ ...state, proposals: nextProposals }, statePath);
     return {
       ok: false,
       outcome: 'empty_diff',
       verification,
-      proposal,
-      state,
-      view: buildViewPayload(state, config, options.env, authOpts(options)),
+      proposal: updated,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
     };
   }
   if (verification.outcome === 'needs_attention') {
@@ -5907,6 +5937,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         ...build,
         autoVerifyStatus: 'needs_attention',
         autoVerifyDeferredReason: '',
+        lastVerifyOutcome: 'needs_attention',
+        lastVerifyAt: nowIso,
         verifyReason: verification.reason,
         ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
       },
@@ -5937,6 +5969,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         diffLines: verification.diffLines,
         testExitCode: verification.testExitCode,
         ...(latencyMs !== null ? { latencyMs } : {}),
+        lastVerifyOutcome: 'ready_branch',
+        lastVerifyAt: nowIso,
         verifyReason: verification.reason,
         autoVerifyDeferredReason: '',
         ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
@@ -5968,6 +6002,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
             ...(p.build || {}),
             flushedAt: (options.now || new Date()).toISOString(),
             diffLines: verification.diffLines,
+            lastVerifyOutcome: 'flushed_red',
+            lastVerifyAt: (options.now || new Date()).toISOString(),
             verifyReason: verification.reason,
             autoVerifyDeferredReason: '',
             ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
@@ -6100,7 +6136,151 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     };
   }
 
-  const worktreeChangedFiles = listWorktreeChangedFiles(build.worktreePath, build.baseCommit || '');
+  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
+  let activeBuild = build;
+  let collectedRemoteNow = false;
+  if (
+    activeBuild.executor === 'fleet' &&
+    activeBuild.fleetJobId &&
+    !activeBuild.fleetCollectedAt
+  ) {
+    const now = options.now instanceof Date ? options.now : new Date();
+    const fleetStatus = await pollFleetBuildStatus(activeBuild, config.executor, options);
+    const workerSuffix = activeBuild.fleetWorker ? ` on ${activeBuild.fleetWorker}` : '';
+    if (!fleetStatus.ok) {
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        verification: {
+          ok: false,
+          outcome: 'needs_attention',
+          reason: `Could not check remote fleet build ${activeBuild.fleetJobId}${workerSuffix}: ${fleetStatus.error || 'status check failed'}.`,
+          diffLines: 0,
+          maxDiffLines,
+          flushed: false,
+        },
+        proposal,
+        state,
+        view: buildViewPayload(state, config, options.env, authOpts(options)),
+      };
+    }
+    if (fleetStatus.status === 'failed' || fleetStatus.status === 'cancelled') {
+      await cleanupFleetBuild(activeBuild, config.executor, options);
+      const reason =
+        fleetStatus.error ||
+        `Remote fleet job ${activeBuild.fleetJobId} ended with status ${fleetStatus.status}.`;
+      let savedState = state;
+      await withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+        if (curIdx === -1 || TERMINAL_STATUSES.has(fresh.state.proposals[curIdx].status)) {
+          savedState = fresh.state;
+          return;
+        }
+        const resolved = resolveProposalOutcome(fresh.state, proposalId, 'flushed_red', {
+          reason,
+          now,
+        });
+        const flushedProposals = resolved.state.proposals.map((p) =>
+          p.id === proposalId
+            ? {
+                ...p,
+                build: {
+                  ...(p.build || {}),
+                  flushedAt: now.toISOString(),
+                  builderRunState: `FLEET_${String(fleetStatus.status).toUpperCase()}`,
+                  verifyReason: reason,
+                  autoVerifyDeferredReason: '',
+                },
+              }
+            : p,
+        );
+        savedState = writeState({ ...resolved.state, proposals: flushedProposals }, statePath);
+      });
+      if (isSpeculativeWorktreePath(activeBuild.worktreePath)) {
+        removeSpeculativeWorktree(
+          activeBuild.repoRoot || proposal.repoPath,
+          activeBuild.worktreePath,
+          activeBuild.branch,
+        );
+      }
+      const updatedProp = savedState.proposals.find((p) => p.id === proposalId) || proposal;
+      return {
+        ok: false,
+        outcome: 'flushed_red',
+        verification: {
+          ok: false,
+          outcome: 'flushed_red',
+          reason,
+          diffLines: 0,
+          maxDiffLines,
+          flushed: true,
+        },
+        proposal: updatedProp,
+        state: savedState,
+        view: buildViewPayload(savedState, config, options.env, authOpts(options)),
+      };
+    }
+    if (fleetStatus.status !== 'done') {
+      return {
+        ok: false,
+        outcome: 'empty_diff',
+        verification: {
+          ok: false,
+          outcome: 'empty_diff',
+          reason: `Remote fleet build ${activeBuild.fleetJobId}${workerSuffix} is still ${fleetStatus.status || 'running'}. Wait for it to finish before verifying.`,
+          diffLines: 0,
+          maxDiffLines,
+          flushed: false,
+        },
+        proposal,
+        state,
+        view: buildViewPayload(state, config, options.env, authOpts(options)),
+      };
+    }
+    const colRes = await collectFleetBuildIntoWorktree(activeBuild, config.executor, options);
+    if (!colRes.ok) {
+      const reason = `Failed to collect remote fleet build ${activeBuild.fleetJobId}${workerSuffix}: ${colRes.error || 'collect failed'}.`;
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        verification: {
+          ok: false,
+          outcome: 'needs_attention',
+          reason,
+          diffLines: 0,
+          maxDiffLines,
+          flushed: false,
+        },
+        proposal,
+        state,
+        view: buildViewPayload(state, config, options.env, authOpts(options)),
+      };
+    }
+    await withStateMutationLock(statePath, () => {
+      const fresh = loadSyncedStateAndConfig(options);
+      const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId && p.status === 'building');
+      if (curIdx === -1) return;
+      const nextProposals = [...fresh.state.proposals];
+      nextProposals[curIdx] = {
+        ...nextProposals[curIdx],
+        build: {
+          ...(nextProposals[curIdx].build || {}),
+          fleetCollectedAt: now.toISOString(),
+          builderRunState: 'FLEET_DONE',
+        },
+      };
+      writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+    });
+    activeBuild = {
+      ...activeBuild,
+      fleetCollectedAt: now.toISOString(),
+      builderRunState: 'FLEET_DONE',
+    };
+    collectedRemoteNow = true;
+  }
+
+  const worktreeChangedFiles = listWorktreeChangedFiles(activeBuild.worktreePath, activeBuild.baseCommit || '');
   const effectiveTargetFiles = Array.from(
     new Set([...(Array.isArray(proposal.files) ? proposal.files : []), ...worktreeChangedFiles]),
   );
@@ -6111,22 +6291,21 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
           uncoveredTestFiles: [],
         }
       : resolveVerificationPlan(
-          build.repoRoot || proposal.repoPath,
+          activeBuild.repoRoot || proposal.repoPath,
           proposal.testHint,
           proposal.targetedTestCommand,
           effectiveTargetFiles,
-          build.worktreePath,
+          activeBuild.worktreePath,
           worktreeChangedFiles,
         );
-  const maxDiffLines = normalizeMaxDiffLines(options.maxDiffLines, config.budget?.maxDiffLines ?? 250);
-  const verification = await verifyAndGateWorktreeAsync(build.worktreePath, {
+  const verification = await verifyAndGateWorktreeAsync(activeBuild.worktreePath, {
     maxDiffLines,
     testCommands: plan.commands,
     uncoveredTestFiles: plan.uncoveredTestFiles,
-    baseCommit: build.baseCommit,
-    baseBranch: build.baseBranch,
-    repoRoot: build.repoRoot || proposal.repoPath,
-    branch: build.branch,
+    baseCommit: activeBuild.baseCommit,
+    baseBranch: activeBuild.baseBranch,
+    repoRoot: activeBuild.repoRoot || proposal.repoPath,
+    branch: activeBuild.branch,
     commitTitle: proposal.title,
     targetFiles: Array.isArray(proposal.files) ? proposal.files : [],
     autoCommit: options.autoCommit,
@@ -6153,8 +6332,26 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
   const synced = syncBuildTranscriptTokens(fresh.state, proposalId, options);
   const syncedState = synced.state;
   const syncedProp = synced.proposal || freshProp;
-  const syncedBuild = syncedProp.build || build;
-  if (verification.outcome === 'empty_diff' && synced.changed) {
+  const syncedBuild = syncedProp.build || activeBuild;
+  let effectiveVerification = verification;
+  if (collectedRemoteNow && verification.outcome === 'empty_diff') {
+    const remoteEmptyReason = `Remote fleet job ${activeBuild.fleetJobId} finished with no code changes; flushed worktree.`;
+    if (isSpeculativeWorktreePath(activeBuild.worktreePath)) {
+      removeSpeculativeWorktree(
+        activeBuild.repoRoot || proposal.repoPath,
+        activeBuild.worktreePath,
+        activeBuild.branch,
+      );
+    }
+    effectiveVerification = {
+      ...verification,
+      ok: false,
+      outcome: 'flushed_red',
+      reason: remoteEmptyReason,
+      flushed: true,
+    };
+  }
+  if (effectiveVerification.outcome === 'empty_diff' && synced.changed) {
     writeState(syncedState, fresh.statePath);
   }
   return finalizeProposalVerification(
@@ -6165,7 +6362,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     freshIdx,
     syncedProp,
     syncedBuild,
-    verification,
+    effectiveVerification,
     options,
   );
 }

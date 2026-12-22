@@ -406,6 +406,7 @@ export function createSpeculativeServer(options = {}) {
         : null;
     return {
       ...ambientState,
+      verifyingProposalIds: Array.from(activeVerifications),
       scanCooldownMinutes: cooldownMin,
       nextScanEligibleAt,
       validityCheckMinutes: validityIntervalMin,
@@ -1137,6 +1138,11 @@ export function createSpeculativeServer(options = {}) {
         ...runnerOpts,
         ...(pollNow ? { now: pollNow } : {}),
         activeVerifications,
+        onVerificationChange: () => {
+          if (!closed && sseClients.size > 0) {
+            broadcast(getFreshView());
+          }
+        },
         dispatchConversation: options.dispatchConversation,
         minAgeMs: options.buildPollMinAgeMs,
       });
@@ -2345,28 +2351,42 @@ export function createSpeculativeServer(options = {}) {
               ok: false,
               code: 'VERIFY_IN_PROGRESS',
               error: `Verification is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
             });
             return;
           }
           activeVerifications.add(proposalId);
+          if (!closed && sseClients.size > 0) {
+            broadcast(getFreshView());
+          }
           let result;
+          let verificationThrew = false;
           try {
             result = await flushWorktreeForProposalAsync(proposalId, {
               ...runnerOpts,
             });
+          } catch (err) {
+            verificationThrew = true;
+            throw err;
           } finally {
             activeVerifications.delete(proposalId);
+            if (verificationThrew && !closed && sseClients.size > 0) {
+              broadcast(getFreshView());
+            }
           }
           if (result.code === 'NOT_FOUND') {
-            sendJson(res, 404, result);
+            const view = broadcast(getFreshView());
+            sendJson(res, 404, { ...result, view });
             return;
           }
           if (result.code === 'ALREADY_RESOLVED') {
-            sendJson(res, 409, result);
+            const view = broadcast(getFreshView());
+            sendJson(res, 409, { ...result, view });
             return;
           }
           if (result.code === 'NO_WORKTREE') {
-            sendJson(res, 400, result);
+            const view = broadcast(getFreshView());
+            sendJson(res, 400, { ...result, view });
             return;
           }
           let drainedCount = 0;
