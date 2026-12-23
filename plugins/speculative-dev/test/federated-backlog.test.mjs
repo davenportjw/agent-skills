@@ -790,3 +790,206 @@ test('9. Regression: mixed ROADMAP+FIXME items do not close while FIXME stays in
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('10. Regression: large checklist docs (>12/file) and checklist docs past LLM char budget are fully harvested while artifacts/ checklists are skipped', () => {
+  const { base, repoDir } = makeTempGitRepo('large-checklist-repo');
+  try {
+    fs.mkdirSync(path.join(repoDir, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'artifacts', 'ratings', '20261213-run'), { recursive: true });
+
+    // 6 long narrative docs with 0 checkboxes that exhaust the 24KB LLM excerpt budget
+    const filler = 'Narrative architecture overview without checkboxes. '.repeat(140);
+    for (const name of ['STATUS.md', 'SWARM_PLAN.md', 'ROADMAP.md', 'HANDOFF.md', 'PLAN.md', 'TODO.md']) {
+      fs.writeFileSync(path.join(repoDir, 'docs', name), `# ${name}\n\n${filler}\n`);
+    }
+
+    // Large launch checklist (30 distinct open items, exceeding old 12/file cap, including backticked secret names)
+    const launchTopics = [
+      '**`turflight-jwt-secret`** (`TURFLIGHT_JWT_SECRET`): Generate fresh random hex signing token',
+      '**`turflight-auth-bridge-secret`** (`TURFLIGHT_AUTH_BRIDGE_SECRET`): Generate isolated bridge HMAC secret',
+      '**`turflight-bar-claim-secret`** (`TURFLIGHT_BAR_CLAIM_SECRET`): Generate bar claim verification secret',
+      '**Verify Strictly 1-Level Subdomains (`*.turflight.com`):** Confirm only 1-level hosts',
+      '**Sign in with Apple (`apple.com`):** Configure Services ID and key rotation',
+    ];
+    const launchLines = [
+      '# Production Launch Checklist',
+      '',
+      '## 1. Core Secrets (`turflight-cloud`, [guide](docs/guide.md))',
+      ...launchTopics.map((t) => `- [ ] ${t}`),
+    ];
+    for (let i = 6; i <= 30; i += 1) {
+      launchLines.push(`- [ ] Launch gate cluster step item_${String(i).padStart(3, '0')} verifying subsystem_${String(i).padStart(3, '0')}`);
+    }
+    fs.writeFileSync(path.join(repoDir, 'docs', 'PRODUCTION_LAUNCH_CHECKLIST.md'), launchLines.join('\n') + '\n');
+
+    // Second checklist file ranked past the first 6 narrative docs
+    const secLines = ['# Pre-Production Device Security', ''];
+    for (let i = 1; i <= 8; i += 1) {
+      secLines.push(`- [ ] Rotate hardware signing credential stage_${String(i).padStart(3, '0')} on enclave_${String(i).padStart(3, '0')}`);
+    }
+    fs.writeFileSync(path.join(repoDir, 'docs', 'PRE_PRODUCTION_DEVICE_SECURITY.md'), secLines.join('\n') + '\n');
+
+    // Master backlog doc should also receive priority 2 (not buried at priority 3)
+    const backlogLines = ['# Master Backlog', ''];
+    for (let i = 1; i <= 15; i += 1) {
+      backlogLines.push(`- [ ] Ship gameplay polish milestone_${String(i).padStart(3, '0')} in arena_${String(i).padStart(3, '0')}`);
+    }
+    fs.writeFileSync(path.join(repoDir, 'docs', 'BACKLOG.md'), backlogLines.join('\n') + '\n');
+
+    // Ephemeral rating artifact checklist must NOT pollute the live backlog
+    fs.writeFileSync(
+      path.join(repoDir, 'artifacts', 'ratings', '20261213-run', 'council_grader_bar.md'),
+      '# Council Rubric\n- [ ] Historical snapshot grader check that must stay excluded\n',
+    );
+
+    commitAll(repoDir, 'chore: seed large checklist docs');
+
+    const config = {
+      backlog: { enabled: true, registeredRepos: [{ path: repoDir, name: 'large-checklist-repo' }] },
+      ambientContext: { smartDocs: true, reviewDebt: false, astGraph: false },
+    };
+
+    const wg = buildFederatedWorkGraph({ state: emptyState(), config, includeTodos: false, includeAstFootprints: false });
+    assert.equal(wg.counts.total, 53, `expected all 30 + 8 + 15 = 53 doc checklists, got ${wg.counts.total}`);
+    assert.equal(wg.nodes.length, 53);
+    assert.equal(wg.counts.returned, 53);
+    assert.equal(wg.counts.truncated, 0);
+
+    // Leading bold+backtick checklist titles and bold spans containing `*` must stay clean
+    const jwtNode = wg.nodes.find((n) => /turflight-jwt-secret/i.test(n.title));
+    assert.ok(jwtNode, 'expected turflight-jwt-secret node');
+    assert.match(jwtNode.title, /Generate fresh random hex signing token/i);
+    assert.doesNotMatch(jwtNode.title, /`/);
+    assert.doesNotMatch(jwtNode.summary, /`|\[guide\]\(/, 'heading summary must strip raw markdown links and backticks');
+    assert.ok(wg.nodes.some((n) => /turflight-auth-bridge-secret/i.test(n.title)), 'distinct secret lines must not falsely merge');
+    const subdomainNode = wg.nodes.find((n) => /Verify Strictly 1-Level Subdomains/i.test(n.title));
+    assert.ok(subdomainNode);
+    assert.doesNotMatch(subdomainNode.title, /\*\*/, 'bold markers wrapping wildcard asterisks must be stripped');
+    assert.ok(wg.nodes.some((n) => /Sign in with Apple/i.test(n.title)));
+
+    // Every item from all 3 docs is present and none from artifacts/
+    assert.equal(wg.nodes.filter((n) => n.sources.some((s) => s.file === 'docs/PRODUCTION_LAUNCH_CHECKLIST.md')).length, 30);
+    assert.equal(wg.nodes.filter((n) => n.sources.some((s) => s.file === 'docs/PRE_PRODUCTION_DEVICE_SECURITY.md')).length, 8);
+    assert.equal(wg.nodes.filter((n) => n.sources.some((s) => s.file === 'docs/BACKLOG.md')).length, 15);
+    assert.equal(
+      wg.nodes.some((n) => /Historical snapshot grader check/i.test(n.title)),
+      false,
+      'artifacts/ checklists must not pollute the federated backlog',
+    );
+
+    // docs/BACKLOG.md items receive priority 2
+    const backlogSample = wg.nodes.find((n) => n.sources.some((s) => s.file === 'docs/BACKLOG.md'));
+    assert.equal(backlogSample?.priority, 2);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('11. Regression: multi-repo graphs >80 nodes return all nodes without starving any repo, fair round-robin when capped, and promote/close/API work past index 80', async () => {
+  const { base: baseA, repoDir: repoA } = makeTempGitRepo('alpha-big');
+  const { base: baseB, repoDir: repoB } = makeTempGitRepo('turflight-sim');
+  const tmpCfg = makeTempDir('spec-wg-big-');
+  const statePath = path.join(tmpCfg, 'state.json');
+  const userConfigPath = path.join(tmpCfg, 'config.json');
+  let close;
+  try {
+    // Repo A: 60 distinct checklist items
+    const linesA = ['# Roadmap A', ''];
+    for (let i = 1; i <= 60; i += 1) {
+      linesA.push(`- [ ] Alpha pipeline module_${String(i).padStart(3, '0')} ingestion handler_${String(i).padStart(3, '0')}`);
+    }
+    fs.writeFileSync(path.join(repoA, 'ROADMAP.md'), linesA.join('\n') + '\n');
+    commitAll(repoA, 'chore: seed alpha-big');
+
+    // Repo B: 60 distinct checklist items (total 120 > legacy 80 cap)
+    const linesB = ['# Backlog B', ''];
+    for (let i = 1; i <= 60; i += 1) {
+      linesB.push(`- [ ] Turflight arena scene_${String(i).padStart(3, '0')} lighting pass_${String(i).padStart(3, '0')}`);
+    }
+    fs.writeFileSync(path.join(repoB, 'BACKLOG.md'), linesB.join('\n') + '\n');
+    commitAll(repoB, 'chore: seed turflight-sim');
+
+    const config = {
+      backlog: {
+        enabled: true,
+        autoCloseMarkdown: true,
+        registeredRepos: [
+          { path: repoA, name: 'alpha-big' },
+          { path: repoB, name: 'turflight-sim' },
+        ],
+      },
+      ambientContext: { smartDocs: true, reviewDebt: false, astGraph: false },
+    };
+    saveUserConfig(config, userConfigPath);
+    writeState(emptyState(), statePath);
+
+    // 1. Default build returns all 120 nodes (zero truncation!)
+    const wgAll = buildFederatedWorkGraph({ state: emptyState(), config, includeTodos: false, includeAstFootprints: false });
+    assert.equal(wgAll.counts.total, 120);
+    assert.equal(wgAll.counts.returned, 120);
+    assert.equal(wgAll.counts.truncated, 0);
+    assert.equal(wgAll.nodes.length, 120);
+    assert.equal(wgAll.nodes.filter((n) => n.repoName === 'turflight-sim').length, 60);
+
+    // 2. Explicit small cap (maxNodes=20) selects fairly round-robin (10 per repo, never starving repoB)
+    const wgCapped = buildFederatedWorkGraph({
+      state: emptyState(),
+      config,
+      includeTodos: false,
+      includeAstFootprints: false,
+      maxNodes: 20,
+    });
+    assert.equal(wgCapped.counts.total, 120);
+    assert.equal(wgCapped.counts.returned, 20);
+    assert.equal(wgCapped.counts.truncated, 100);
+    assert.equal(wgCapped.nodes.length, 20);
+    assert.equal(wgCapped.nodes.filter((n) => n.repoName === 'alpha-big').length, 10);
+    assert.equal(wgCapped.nodes.filter((n) => n.repoName === 'turflight-sim').length, 10);
+
+    // 3. HTTP GET /api/work-graph?repo=turflight-sim returns all 60 nodes for that repo
+    const created = createSpeculativeServer({
+      statePath,
+      userConfigPath,
+      csrfToken: 'csrf-big',
+      ambient: false,
+      reconcileOnStartup: false,
+      includeDirtyGit: false,
+      includeWorkGraphTodos: false,
+      includeWorkGraphAstFootprints: false,
+    });
+    close = created.close;
+    const baseUrl = await listenEphemeral(created.server);
+    const res = await fetch(`${baseUrl}/api/work-graph?repo=turflight-sim`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.nodes.length, 60);
+    assert.ok(body.nodes.every((n) => n.repoName === 'turflight-sim'));
+
+    // 4. Promote and close succeed even on the 120th node (past legacy index 80)
+    const lastNode = wgAll.nodes[wgAll.nodes.length - 1];
+    const promoted = promoteWorkNodeToProposalInState({ state: emptyState(), config, nodeId: lastNode.id });
+    assert.equal(promoted.ok, true);
+    assert.equal(promoted.proposal.workNodeId, lastNode.id);
+
+    const closed = closeWorkNodeInState({ state: promoted.state, config, nodeId: lastNode.id });
+    assert.equal(closed.ok, true);
+    assert.equal(closed.markdownCheckedOff.length, 1);
+  } finally {
+    if (close) await close();
+    fs.rmSync(baseA, { recursive: true, force: true });
+    fs.rmSync(baseB, { recursive: true, force: true });
+    fs.rmSync(tmpCfg, { recursive: true, force: true });
+  }
+});
+
+test('12. Regression: UI Backlog tab computes repo-scoped source filter counts, resets pagination on filter switch, and uses content-visibility safely', () => {
+  const htmlPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'ui', 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.match(html, /const WG_DEFAULT_VISIBLE_LIMIT = 100;/);
+  assert.match(html, /const repoScopedNodes = activeWgRepoFilter/);
+  assert.match(html, /all: repoScopedNodes\.length/);
+  assert.match(html, /doc: repoScopedNodes\.filter\(\(n\) => matchesWgSourceFilter\(n, 'doc'\)\)\.length/);
+  assert.match(html, /\.wg-node-card-deferred\s*\{[\s\S]*?content-visibility:\s*auto;[\s\S]*?contain-intrinsic-size:/);
+  assert.match(html, /Show all \(\$\{filtered\.length\}\)/);
+  assert.doesNotMatch(html, /\.innerHTML\s*=/);
+});

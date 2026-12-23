@@ -5565,6 +5565,20 @@
       background: var(--ui-card);
     }
 
+    .wg-node-card-deferred {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 96px;
+    }
+
+    .wg-more-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-top: 4px;
+    }
+
     .wg-node-top {
       display: flex;
       align-items: flex-start;
@@ -6961,7 +6975,8 @@
     }
 
     const expandedBoardColumns = new Set();
-    let wgVisibleLimit = 15;
+    const WG_DEFAULT_VISIBLE_LIMIT = 100;
+    let wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
 
     function resolveProposalDriver(proposal = {}) {
       const sk = String(proposal?.sourceKind || proposal?.source || '').trim().toLowerCase();
@@ -14726,6 +14741,7 @@
         const btn = ev.target.closest('[data-wg-source]');
         if (!btn) return;
         activeWgSourceFilter = btn.getAttribute('data-wg-source') || 'all';
+        wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
         if (currentView) renderFederatedBacklog(currentView);
       });
     }
@@ -14735,6 +14751,7 @@
         if (!btn) return;
         const chosen = btn.getAttribute('data-wg-repo') || '';
         activeWgRepoFilter = chosen && chosen === activeWgRepoFilter ? '' : chosen;
+        wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
         if (currentView) renderFederatedBacklog(currentView);
       });
     }
@@ -14742,8 +14759,28 @@
     function renderFederatedBacklog(view = currentView) {
       const wg = view?.workGraph;
       const allNodes = Array.isArray(wg?.nodes) ? wg.nodes : [];
-      const recentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
-      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: recentClosed.length };
+      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
+      const allRecentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
+      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: allRecentClosed.length };
+
+      if (
+        activeWgRepoFilter &&
+        repos.length > 0 &&
+        !repos.some((r) => r.repoName === activeWgRepoFilter) &&
+        !allNodes.some((n) => n.repoName === activeWgRepoFilter)
+      ) {
+        activeWgRepoFilter = '';
+      }
+
+      const repoScopedNodes = activeWgRepoFilter
+        ? allNodes.filter((n) => n.repoName === activeWgRepoFilter)
+        : allNodes;
+      const activeRepoSummary = activeWgRepoFilter
+        ? repos.find((r) => r.repoName === activeWgRepoFilter) || null
+        : null;
+      const recentClosed = activeWgRepoFilter
+        ? allRecentClosed.filter((rec) => rec.repoName === activeWgRepoFilter)
+        : allRecentClosed;
 
       if (tabBacklogCount) {
         const actionableOpen = Number(counts.open || 0) + Number(counts.blocked || 0);
@@ -14752,11 +14789,41 @@
       }
 
       if (wgHeaderSub) {
-        const summaryParts = [
-          `${counts.open || 0} open`,
-          `${counts.inInbox || 0} in Inbox`,
-          `${counts.closed || 0} closed`,
-        ];
+        let summaryParts;
+        if (activeWgRepoFilter) {
+          const openCount = activeRepoSummary
+            ? Number(activeRepoSummary.openCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'open').length;
+          const blockedCount = activeRepoSummary
+            ? Number(activeRepoSummary.blockedCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'blocked').length;
+          const inInboxCount = activeRepoSummary
+            ? Number(activeRepoSummary.inInboxCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'in_inbox').length;
+          const closedCount = activeRepoSummary
+            ? Number(activeRepoSummary.closedCount || 0)
+            : recentClosed.length;
+          summaryParts = [
+            `${activeWgRepoFilter}: ${openCount} open`,
+            ...(blockedCount > 0 ? [`${blockedCount} blocked`] : []),
+            `${inInboxCount} in Inbox`,
+            `${closedCount} closed`,
+          ];
+          const repoTotalActive = Number(activeRepoSummary?.totalActive || 0);
+          if (repoTotalActive > repoScopedNodes.length) {
+            summaryParts.push(`showing ${repoScopedNodes.length} of ${repoTotalActive}`);
+          }
+        } else {
+          summaryParts = [
+            `${counts.open || 0} open`,
+            ...(Number(counts.blocked || 0) > 0 ? [`${counts.blocked} blocked`] : []),
+            `${counts.inInbox || 0} in Inbox`,
+            `${counts.closed || 0} closed`,
+          ];
+          if (Number(counts.truncated || 0) > 0 && Number(counts.total || 0) > allNodes.length) {
+            summaryParts.push(`showing ${allNodes.length} of ${counts.total}`);
+          }
+        }
         if (wg?.lastReconcileSummary) {
           summaryParts.push(wg.lastReconcileSummary);
         }
@@ -14764,14 +14831,13 @@
       }
 
       if (wgSourceFilters) {
-        const bySrc = counts.bySource || {};
         const filterCounts = {
-          all: allNodes.length,
-          doc: bySrc.doc || 0,
-          review: bySrc.review || 0,
-          ast_intent: (bySrc.ast || 0) + (bySrc.intent || 0),
-          backlog: (bySrc.backlog || 0) + (bySrc.manifest || 0),
-          todo: bySrc.todo || 0,
+          all: repoScopedNodes.length,
+          doc: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'doc')).length,
+          review: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'review')).length,
+          ast_intent: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'ast_intent')).length,
+          backlog: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'backlog')).length,
+          todo: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'todo')).length,
         };
         const baseLabels = {
           all: 'All',
@@ -14789,7 +14855,6 @@
         }
       }
 
-      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
       if (wgRepoFilters) {
         if (repos.length > 1) {
           wgRepoFilters.hidden = false;
@@ -14820,10 +14885,7 @@
         }
       }
 
-      const filtered = allNodes.filter((n) => {
-        if (activeWgRepoFilter && n.repoName !== activeWgRepoFilter) return false;
-        return matchesWgSourceFilter(n, activeWgSourceFilter);
-      });
+      const filtered = repoScopedNodes.filter((n) => matchesWgSourceFilter(n, activeWgSourceFilter));
 
       if (wgNodeList && wgEmptyState) {
         if (filtered.length === 0) {
@@ -14832,7 +14894,7 @@
         } else {
           wgEmptyState.hidden = true;
           const visibleNodes = filtered.slice(0, wgVisibleLimit);
-          const rows = visibleNodes.map((node) => {
+          const rows = visibleNodes.map((node, idx) => {
             const metaPills = [
               el('span', { className: 'pill mono', textContent: node.repoName || 'repo' }),
             ];
@@ -14964,29 +15026,50 @@
               actionBtns.push(doneBtn);
             }
 
-            return el('li', { className: 'wg-node-card', 'data-work-node-id': node.id }, [
-              el('div', { className: 'wg-node-top' }, [
-                el('div', { className: 'wg-node-title-wrap' }, [
-                  el('h3', { className: 'wg-node-title', textContent: node.title }),
-                  ...(node.summary ? [el('p', { className: 'wg-node-summary', textContent: node.summary })] : []),
+            return el(
+              'li',
+              {
+                className: idx >= 12 ? 'wg-node-card wg-node-card-deferred' : 'wg-node-card',
+                'data-work-node-id': node.id,
+              },
+              [
+                el('div', { className: 'wg-node-top' }, [
+                  el('div', { className: 'wg-node-title-wrap' }, [
+                    el('h3', { className: 'wg-node-title', textContent: node.title }),
+                    ...(node.summary ? [el('p', { className: 'wg-node-summary', textContent: node.summary })] : []),
+                  ]),
+                  el('div', { className: 'wg-node-actions' }, actionBtns),
                 ]),
-                el('div', { className: 'wg-node-actions' }, actionBtns),
-              ]),
-              el('div', { className: 'wg-node-meta' }, metaPills),
-            ]);
+                el('div', { className: 'wg-node-meta' }, metaPills),
+              ],
+            );
           });
           if (filtered.length > visibleNodes.length) {
             const remaining = filtered.length - visibleNodes.length;
+            const step = Math.min(50, remaining);
             const moreWgBtn = el('button', {
               type: 'button',
               className: 'compact-btn col-fold-btn',
-              textContent: `Show ${Math.min(25, remaining)} more (${remaining} remaining)`,
+              textContent: `Show ${step} more (${remaining} remaining)`,
             });
             moreWgBtn.addEventListener('click', () => {
-              wgVisibleLimit += 25;
+              wgVisibleLimit += 50;
               if (currentView) renderFederatedBacklog(currentView);
             });
-            rows.push(el('li', { className: 'wg-more-row' }, [moreWgBtn]));
+            const moreBtns = [moreWgBtn];
+            if (remaining > step) {
+              const showAllWgBtn = el('button', {
+                type: 'button',
+                className: 'ghost-btn compact-btn',
+                textContent: `Show all (${filtered.length})`,
+              });
+              showAllWgBtn.addEventListener('click', () => {
+                wgVisibleLimit = filtered.length;
+                if (currentView) renderFederatedBacklog(currentView);
+              });
+              moreBtns.push(showAllWgBtn);
+            }
+            rows.push(el('li', { className: 'wg-more-row' }, moreBtns));
           }
           wgNodeList.replaceChildren(...rows);
         }

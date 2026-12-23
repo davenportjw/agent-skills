@@ -2841,7 +2841,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const config = loadConfig({ userConfigPath });
     const state = readState(statePath);
     if (sub === 'list') {
-      const wg = buildFederatedWorkGraph({ state, config });
+      const wg = buildFederatedWorkGraph({ state, config, maxNodes: Infinity });
       let nodes = wg.nodes || [];
       if (flags.repo) {
         const rf = String(flags.repo).trim().toLowerCase();
@@ -2851,7 +2851,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       }
       if (flags.source && String(flags.source).toLowerCase() !== 'all') {
         const sf = String(flags.source).trim().toLowerCase();
-        nodes = nodes.filter((n) => Array.isArray(n.sourceKinds) && n.sourceKinds.includes(sf));
+        nodes = nodes.filter((n) => {
+          const kinds = Array.isArray(n.sourceKinds) ? n.sourceKinds : [];
+          if (sf === 'ast_intent') return kinds.includes('ast') || kinds.includes('intent');
+          if (sf === 'backlog') return kinds.includes('backlog') || kinds.includes('manifest');
+          return kinds.includes(sf);
+        });
       }
       if (flags.json) {
         out(JSON.stringify({ ok: true, ...wg, nodes }, null, 2));
