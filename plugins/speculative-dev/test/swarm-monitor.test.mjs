@@ -17,6 +17,7 @@ import {
   buildMonitorSnapshot,
   createMonitorRegistry,
   detectStreamCollisions,
+  detectSubagentWorkspaceMeta,
   extractTouchedFilesFromToolPayload,
 } from '../scripts/swarm-monitor.mjs';
 
@@ -744,4 +745,167 @@ test('Flow Board UI includes Unified Live Monitor & AST Collision Radar markup a
   assert.match(html, /\/api\/monitor\/handoff/);
   assert.match(html, /\/api\/monitor\/takeover/);
   assert.match(html, /\/api\/monitor\/hold-collision/);
+  assert.match(html, /\/api\/monitor\/steer/);
+  assert.match(html, /id="needs-you-strip"/);
+  assert.match(html, /id="driver-filter-bar"/);
+  assert.match(html, /id="btn-density-toggle"/);
+  assert.match(html, /'data-lane': 'human'/);
+  assert.match(html, /'data-lane': 'ai'/);
+  assert.match(html, /function renderNeedsYouStrip\(/);
+  assert.match(html, /function resolveProposalDriver\(/);
+  assert.match(html, /function handleMonitorSteer\(/);
+  assert.match(html, /COL_DEFAULT_CAP/);
+});
+
+test('Mission Control: subagent worktree detection resolves real repo & wave title, separates live vs queued collisions, and supports POST /api/monitor/steer', async () => {
+  const tmpDir = makeTempDir('spec-mc-');
+  let srv = null;
+  try {
+    const repoDir = path.join(tmpDir, 'turflight');
+    const externalWtParent = path.join(tmpDir, 'antigravity-worktrees');
+    const subagentDir = path.join(
+      externalWtParent,
+      'subagent-Wave-125-Baseball-Stadium-Polish-self-47f63454',
+    );
+    const specWtDir = path.join(repoDir, '.worktrees', 'spec-stadium-build');
+    fs.mkdirSync(path.join(repoDir, '.git', 'worktrees', 'subagent-wave125'), { recursive: true });
+    fs.mkdirSync(subagentDir, { recursive: true });
+    fs.mkdirSync(specWtDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(subagentDir, '.git'),
+      `gitdir: ${path.join(repoDir, '.git', 'worktrees', 'subagent-wave125')}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(path.join(specWtDir, '.speculative-brief.md'), '# Brief\n', 'utf8');
+
+    // 1. Subagent workspace metadata parsing & parent repo recovery
+    const meta = detectSubagentWorkspaceMeta(subagentDir);
+    assert.equal(meta.isSubagentWorkspace, true);
+    assert.equal(meta.taskTitle, 'Wave 125 · Baseball Stadium Polish');
+    assert.equal(meta.waveGroup, 'Wave 125');
+    assert.equal(fs.realpathSync(meta.parentRepoRoot), fs.realpathSync(repoDir));
+
+    // 2. buildMonitorSnapshot classifies subagent as swarm_worker (driver: ai), NOT human_chat
+    const now = new Date();
+    const state = readState(path.join(tmpDir, 'empty-state.json'));
+    state.sessions = [
+      {
+        conversationId: '6ae7c4cd-1111-2222-3333-444444444444',
+        workspaceRoot: subagentDir,
+        status: 'active',
+        lastActivityAt: now.toISOString(),
+      },
+      {
+        conversationId: 'human-live-1',
+        workspaceRoot: repoDir,
+        status: 'active',
+        lastUserInput: 'finish sunbreakers gates',
+        lastActivityAt: now.toISOString(),
+      },
+    ];
+    state.proposals = [
+      {
+        id: 'prop-running-1',
+        title: 'Defender Mode Build',
+        repoPath: repoDir,
+        repoName: 'turflight',
+        status: 'building',
+        files: ['src/sim.rs'],
+        build: {
+          repoRoot: repoDir,
+          worktreePath: specWtDir,
+          branch: 'spec/stadium-build',
+          baseBranch: 'main',
+          startedAt: now.toISOString(),
+        },
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      },
+      {
+        id: 'prop-queued-1',
+        title: 'Queued Overlapping Drill',
+        repoPath: repoDir,
+        repoName: 'turflight',
+        status: 'queued',
+        files: ['src/sim.rs'],
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      },
+    ];
+
+    const snap = buildMonitorSnapshot({ state, config: {}, now, includeDirtyGit: false });
+    const subStream = snap.streams.find((s) => s.conversationId === '6ae7c4cd-1111-2222-3333-444444444444');
+    assert.ok(subStream, 'Expected subagent stream');
+    assert.equal(subStream.kind, 'swarm_worker');
+    assert.equal(subStream.driver, 'ai');
+    assert.equal(subStream.title, 'Wave 125 · Baseball Stadium Polish');
+    assert.equal(subStream.swarmName, 'Wave 125');
+    assert.equal(subStream.repoName, 'turflight');
+
+    const humanStream = snap.streams.find((s) => s.conversationId === 'human-live-1');
+    assert.ok(humanStream);
+    assert.equal(humanStream.kind, 'human_chat');
+    assert.equal(humanStream.driver, 'human');
+    assert.equal(humanStream.isLive, true);
+
+    // Live human stream MUST sort ahead of queued stream
+    const humanIdx = snap.streams.findIndex((s) => s.conversationId === 'human-live-1');
+    const queuedIdx = snap.streams.findIndex((s) => s.proposalId === 'prop-queued-1');
+    assert.ok(humanIdx >= 0 && queuedIdx >= 0 && humanIdx < queuedIdx, 'Live streams must sort ahead of queued streams');
+
+    // Queued-vs-building overlap is marked isLive: false (auto-deferred), not a live-vs-live conflict
+    assert.equal(snap.summary.liveCollisionCount, 0);
+    assert.equal(snap.summary.queuedCollisionCount, 1);
+    assert.equal(snap.summary.liveHumanCount, 1);
+    assert.equal(snap.summary.liveAiCount, 2); // 1 subagent + 1 running spec_build
+    assert.ok(snap.summary.activeRepos.some((r) => r.repoName === 'turflight' && r.humanCount === 1 && r.aiCount === 2));
+
+    // 3. Live HTTP server POST /api/monitor/steer
+    const statePath = path.join(tmpDir, 'state.json');
+    const configPath = path.join(tmpDir, 'config.json');
+    writeState(state, statePath);
+    srv = createSpeculativeServer({
+      statePath,
+      userConfigPath: configPath,
+      ambient: false,
+      reconcileOnStartup: false,
+    });
+    await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+    const port = srv.server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // CSRF 403 without token
+    const noCsrf = await fetch(`${baseUrl}/api/monitor/steer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proposalId: 'prop-running-1', note: 'Keep diff small' }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // Empty note -> 400
+    const badNote = await fetch(`${baseUrl}/api/monitor/steer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: JSON.stringify({ proposalId: 'prop-running-1', note: '   ' }),
+    });
+    assert.equal(badNote.status, 400);
+
+    // Valid steer -> persists note + updates .speculative-brief.md + surfaces on monitor stream
+    const steerRes = await fetch(`${baseUrl}/api/monitor/steer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: JSON.stringify({ proposalId: 'prop-running-1', note: 'Focus only on physics loop, skip HUD' }),
+    });
+    assert.equal(steerRes.status, 200);
+    const steerBody = await steerRes.json();
+    assert.equal(steerBody.ok, true);
+    assert.equal(steerBody.briefUpdated, true);
+    assert.equal(steerBody.proposal.build.steeringNotes.length, 1);
+    assert.match(fs.readFileSync(path.join(specWtDir, '.speculative-brief.md'), 'utf8'), /Focus only on physics loop, skip HUD/);
+    const steeredStream = steerBody.view.monitor.streams.find((s) => s.proposalId === 'prop-running-1');
+    assert.equal(steeredStream.lastSteeringNote, 'Focus only on physics loop, skip HUD');
+  } finally {
+    if (srv) await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

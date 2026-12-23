@@ -81,6 +81,7 @@ import {
   buildMergeTrainSnapshot,
   healReadyBranch,
   inspectReadyBranchTrainState,
+  isSpecWorktreePath,
   runMergeTrain,
   runProposalCrossAudit,
 } from './merge-train.mjs';
@@ -2753,6 +2754,96 @@ export function createSpeculativeServer(options = {}) {
         cachedMonitorKey = '';
         const view = broadcast(getFreshView());
         sendJson(res, 200, { ok: true, proposal: updatedProposal, view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/monitor/steer') {
+        const body = await readJsonBody(req);
+        if (typeof body.proposalId !== 'string' || !body.proposalId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROPOSAL_ID', error: 'proposalId must be a non-empty string.' });
+          return;
+        }
+        if (typeof body.note !== 'string' || !body.note.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_NOTE', error: 'Steering note must be a non-empty string.' });
+          return;
+        }
+        const proposalId = body.proposalId.trim();
+        const noteText = body.note.trim().replace(/\s+/g, ' ').slice(0, 500);
+        const nowIso = new Date().toISOString();
+        const steerResult = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const curState = readState(statePath);
+            const target = (curState.proposals || []).find((p) => p && p.id === proposalId);
+            if (!target) {
+              return { ok: false, status: 404, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+            }
+            if (!['building', 'queued', 'ready_branch', 'proposed'].includes(target.status)) {
+              return {
+                ok: false,
+                status: 409,
+                code: 'ALREADY_RESOLVED',
+                error: `Cannot steer proposal "${proposalId}" in status "${target.status}".`,
+              };
+            }
+            const steeringEntry = { text: noteText, createdAt: nowIso };
+            const prevNotes = Array.isArray(target.build?.steeringNotes) ? target.build.steeringNotes : [];
+            const nextNotes = [...prevNotes, steeringEntry].slice(-12);
+            let briefUpdated = false;
+            const wtPath = String(target.build?.worktreePath || '').trim();
+            if (wtPath && isSpecWorktreePath(wtPath) && fs.existsSync(wtPath)) {
+              try {
+                const briefPath = path.join(wtPath, '.speculative-brief.md');
+                const addendum = `\n\n## Live Steering Update (${nowIso})\n${noteText}\n`;
+                fs.appendFileSync(briefPath, addendum, 'utf8');
+                briefUpdated = true;
+              } catch {
+                briefUpdated = false;
+              }
+            }
+            let updatedProposal = null;
+            const nextProposals = (curState.proposals || []).map((p) => {
+              if (!p || p.id !== proposalId) return p;
+              updatedProposal = {
+                ...p,
+                updatedAt: nowIso,
+                build: {
+                  ...(p.build || {}),
+                  steeringNotes: nextNotes,
+                  lastSteeringAt: nowIso,
+                },
+              };
+              return updatedProposal;
+            });
+            writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
+            return {
+              ok: true,
+              proposal: updatedProposal,
+              steeringNote: steeringEntry,
+              briefUpdated,
+              chatUrl: updatedProposal?.build?.conversationId
+                ? `conversation://${updatedProposal.build.conversationId}`
+                : '',
+            };
+          }),
+        );
+        if (!steerResult.ok) {
+          sendJson(res, steerResult.status || 400, {
+            ok: false,
+            code: steerResult.code,
+            error: steerResult.error,
+          });
+          return;
+        }
+        cachedMonitorKey = '';
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          proposal: steerResult.proposal,
+          steeringNote: steerResult.steeringNote,
+          briefUpdated: steerResult.briefUpdated,
+          chatUrl: steerResult.chatUrl,
+          view,
+        });
         return;
       }
 
