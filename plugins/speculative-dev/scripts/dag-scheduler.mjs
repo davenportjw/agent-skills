@@ -61,14 +61,6 @@ function formatShortFileList(files = [], max = 2) {
   return files.length > max ? `${shown.join(', ')} +${files.length - max}` : shown.join(', ');
 }
 
-function isDirectoryTargetPath(p = '') {
-  const raw = String(p || '').trim();
-  if (!raw) return false;
-  if (raw.endsWith('/')) return true;
-  const base = raw.split('/').pop() || '';
-  return Boolean(base) && !base.includes('.');
-}
-
 function findDirectoryContainmentOverlaps(aFiles = [], bFiles = []) {
   if (!Array.isArray(aFiles) || !Array.isArray(bFiles) || aFiles.length === 0 || bFiles.length === 0) {
     return [];
@@ -78,17 +70,17 @@ function findDirectoryContainmentOverlaps(aFiles = [], bFiles = []) {
   for (const rawA of aFiles) {
     const cleanA = String(rawA || '').replace(/\/+$/, '');
     if (!cleanA) continue;
-    const aIsDir = isDirectoryTargetPath(rawA);
     for (const rawB of bFiles) {
       const cleanB = String(rawB || '').replace(/\/+$/, '');
       if (!cleanB || cleanA === cleanB) continue;
-      const bIsDir = isDirectoryTargetPath(rawB);
-      if (aIsDir && cleanB.startsWith(`${cleanA}/`)) {
+      // In repo paths, if `cleanB` begins with `cleanA/`, `cleanA` is strictly a parent directory
+      // of `cleanB` (works even for dotted directory names like `apps/my.app`).
+      if (cleanB.startsWith(`${cleanA}/`)) {
         if (!seen.has(cleanB)) {
           seen.add(cleanB);
           overlaps.push(cleanB);
         }
-      } else if (bIsDir && cleanA.startsWith(`${cleanB}/`)) {
+      } else if (cleanA.startsWith(`${cleanB}/`)) {
         if (!seen.has(cleanA)) {
           seen.add(cleanA);
           overlaps.push(cleanA);
@@ -864,8 +856,12 @@ export function buildDagSchedule({
             );
           }
         }
-        if (waitReasons.length === 0 && Array.isArray(c._prevDeferredReasons) && c._prevDeferredReasons.length > 0) {
-          waitReasons.push(...c._prevDeferredReasons);
+        if (Array.isArray(c._prevDeferredReasons) && c._prevDeferredReasons.length > 0) {
+          for (const prevReason of c._prevDeferredReasons) {
+            if (!waitReasons.includes(prevReason)) {
+              waitReasons.push(prevReason);
+            }
+          }
         }
       }
 
@@ -892,7 +888,9 @@ export function buildDagSchedule({
         ? 'Wave 1 · Ready next (daily AGY limit reached)'
         : slotsFree <= 0
           ? 'Wave 1 · Next up when a build slot frees'
-          : 'Wave 1 · Safe to run now';
+          : launchableCount < waveItems.length
+            ? `Wave 1 · ${launchableCount} of ${waveItems.length} can start now`
+            : 'Wave 1 · Safe to run now';
       waves.push({
         id: `wave-${waveIndex}`,
         index: waveIndex,

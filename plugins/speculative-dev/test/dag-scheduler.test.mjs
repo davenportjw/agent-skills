@@ -784,6 +784,40 @@ test('Regression: directory-contains-file overlap serializes waves with clear pa
       astFootprintImpl: () => null,
     });
     assert.match(schedSlash.waves[1].items[0].waitReasons.join(' '), /crates\/sim-core\/src\//);
+
+    // Also verify dotted directory names (`apps/my.app`) still catch containment overlap
+    const pDottedDir = makeProposal({
+      id: 'prop_dotted_dir',
+      title: 'Dotted dir',
+      repoPath: repo,
+      files: ['apps/my.app'],
+    });
+    const pDottedChild = makeProposal({
+      id: 'prop_dotted_child',
+      title: 'Dotted child',
+      repoPath: repo,
+      files: ['apps/my.app/main.ts'],
+    });
+    const schedDotted = buildDagSchedule({
+      state: { proposals: [pDottedDir, pDottedChild] },
+      config: { budget: { maxConcurrentBuilds: 2 } },
+      monitor: { streams: [] },
+      workGraph: { nodes: [], recentClosed: [] },
+      astFootprintImpl: () => null,
+    });
+    assert.equal(schedDotted.waves.length, 2, 'Dotted directory path must still serialize against nested file');
+
+    // Verify partial slot availability (1 free of 2) shows "1 of 2 can start now"
+    const pPart1 = makeProposal({ id: 'prop_part_1', title: 'Part 1', repoPath: repo, files: ['src/auth.mjs'] });
+    const pPart2 = makeProposal({ id: 'prop_part_2', title: 'Part 2', repoPath: repo, files: ['src/billing.mjs'] });
+    const schedPartial = buildDagSchedule({
+      state: { proposals: [pRunning, pPart1, pPart2] },
+      config: { budget: { maxConcurrentBuilds: 2 } },
+      monitor: { streams: [] },
+      workGraph: { nodes: [], recentClosed: [] },
+      astFootprintImpl: () => null,
+    });
+    assert.equal(schedPartial.waves[0].label, 'Wave 1 · 1 of 2 can start now');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

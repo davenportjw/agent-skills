@@ -5814,6 +5814,9 @@ export async function launchExecutionWave(options = {}) {
       launched: [],
       queued: [],
       skipped: [],
+      reason:
+        scheduler.availabilityReason ||
+        (planned.length === 0 ? 'No conflict-free Wave 1 items are runnable right now.' : ''),
       scheduler,
       state: initial.state,
       config: initial.config,

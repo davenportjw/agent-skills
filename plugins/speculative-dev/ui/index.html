@@ -13238,6 +13238,8 @@
           summaryParts.push(`Wave 1: ${wave1.items.length} ready (daily limit reached)`);
         } else if (Number(sched?.slotsAvailable || 0) <= 0) {
           summaryParts.push(`Wave 1: ${wave1.items.length} queued next (${sched.runningBuilds}/${sched.maxConcurrentBuilds} slots running)`);
+        } else if (wave1Launchable < wave1.items.length) {
+          summaryParts.push(`Wave 1: ${wave1Launchable} of ${wave1.items.length} can start now`);
         } else {
           summaryParts.push(`Wave 1: ${wave1.items.length} parallel safe`);
         }
