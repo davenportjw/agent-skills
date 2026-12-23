@@ -1896,7 +1896,7 @@ export function queryAstFootprint(repoPath, targetFiles = [], options = {}) {
 
     const fileLabel = `${cleanFiles.length} file${cleanFiles.length === 1 ? '' : 's'}`;
     const callerLabel =
-      callers > 0 ? `${callers} caller${callers === 1 ? '' : 's'}` : 'isolated';
+      callers > 0 ? `${callers} caller${callers === 1 ? '' : 's'}` : '0 external callers';
     const summary = `${fileLabel} · ${callerLabel}`;
 
     const value = {

@@ -133,6 +133,7 @@ test('queryAstFootprint computes upstream callers, downstream callees, and overl
     assert.ok(consumerFp?.available);
     assert.deepEqual(consumerFp.upstreamCallerFiles, []);
     assert.deepEqual(consumerFp.downstreamCalleeFiles, ['src/core.js']);
+    assert.match(consumerFp.summary, /0 external callers/, 'Must say 0 external callers rather than contradictory "isolated"');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -206,7 +207,8 @@ test('detectStreamCollisions spots direct file, semantic AST caller/callee, and 
           status: 'queued',
           repoPath: repoDir,
           repoName: path.basename(repoDir),
-          targetFiles: ['src/consumer.js'],
+          // Real canonical proposal schema uses `files` (not only `targetFiles`)
+          files: ['src/consumer.js'],
           updatedAt: now.toISOString(),
         },
         {
@@ -298,6 +300,62 @@ test('detectStreamCollisions spots direct file, semantic AST caller/callee, and 
       { id: 'b', repoKey: '/repo-b', activeFiles: ['src/a.js'], phase: 'building', title: 'B', kind: 'spec_build', initiator: 'speculative' },
     ]);
     assert.equal(crossRepo.collisions.length, 0);
+
+    // Stale 18h-old "active" session must be pruned, and checkout dirty files must NOT create
+    // false collisions between two sibling human chats in the same repo.
+    const isoAgo = (ms) => new Date(now.getTime() - ms).toISOString();
+    const hygieneSnap = buildMonitorSnapshot({
+      state: {
+        sessions: [
+          {
+            conversationId: 'stale-conv-18h',
+            workspaceRoot: repoDir,
+            label: 'Old forgotten chat',
+            status: 'active',
+            lastActivityAt: isoAgo(18 * 3600_000),
+          },
+          {
+            conversationId: 'session_1700000000',
+            workspaceRoot: repoDir,
+            status: 'active',
+            lastActivityAt: isoAgo(5_000),
+          },
+          {
+            conversationId: 'chat-human-a',
+            workspaceRoot: repoDir,
+            label: 'Chat A active',
+            status: 'active',
+            lastActivityAt: isoAgo(1_000),
+          },
+          {
+            conversationId: 'chat-human-b',
+            workspaceRoot: repoDir,
+            label: 'Chat B active',
+            status: 'active',
+            lastActivityAt: isoAgo(2_000),
+          },
+        ],
+      },
+      config: {},
+      includeDirtyGit: true,
+      readDirtyFilesImpl: () => ['src/core.js'],
+      now,
+    });
+    assert.equal(
+      hygieneSnap.streams.some((s) => s.conversationId === 'stale-conv-18h'),
+      false,
+      '18h-old stale active session must not appear as live',
+    );
+    assert.equal(
+      hygieneSnap.streams.some((s) => s.conversationId === 'session_1700000000'),
+      false,
+      'Unlabeled synthetic session_<ts> fallback must not appear on live strip',
+    );
+    assert.equal(
+      hygieneSnap.collisions.length,
+      0,
+      'Checkout-wide dirty files must not create false collisions across two sibling human chats',
+    );
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -346,7 +404,7 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
       status: 'queued',
       repoPath: repoDir,
       repoName: path.basename(repoDir),
-      targetFiles: ['src/consumer.js'],
+      files: ['src/consumer.js'],
       queue: { priority: 'auto', queuedAt: nowIso },
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -418,6 +476,8 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
 
   try {
     // 1. Send fast monitor-only PreToolUse pulse from hook-handler for human chat + swarm worker
+    // Pass isolated env: {} so test remains deterministic even when run inside AGY_HEADLESS=1
+    const cleanHookEnv = {};
     const hookRes = await handleHookEvent(
       'pre-tool-use',
       JSON.stringify({
@@ -426,7 +486,7 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
         toolName: 'edit_file',
         toolInput: { Path: path.join(repoDir, 'src', 'core.js') },
       }),
-      { port, notify: true, statePath, userConfigPath: configPath },
+      { port, notify: true, env: cleanHookEnv, statePath, userConfigPath: configPath },
     );
     assert.equal(hookRes.spawnedScan, false);
     assert.equal(hookRes.monitorNotified, true);
@@ -440,7 +500,7 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
         workspacePaths: [repoDir],
         toolName: 'run_command',
       }),
-      { port, notify: true, statePath, userConfigPath: configPath },
+      { port, notify: true, env: cleanHookEnv, statePath, userConfigPath: configPath },
     );
 
     // 2. Verify GET /api/monitor returns unified human, swarm, spec, fleet streams + AST collision
@@ -450,7 +510,8 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
     assert.equal(monData.ok, true);
     assert.equal(monData.monitor.summary.humanChats, 1);
     assert.equal(monData.monitor.summary.swarmWorkers, 1);
-    assert.equal(monData.monitor.summary.specBuilds, 2);
+    assert.equal(monData.monitor.summary.specBuilds, 1);
+    assert.equal(monData.monitor.summary.queuedBuilds, 1);
     assert.equal(monData.monitor.summary.fleetJobs, 1);
     assert.ok(monData.monitor.collisions.some((c) => c.kind === 'ast_caller' && c.holdableProposalId === 'prop_collide_q'));
 
@@ -468,7 +529,7 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
         workspacePaths: [repoDir],
         toolName: 'edit_file',
       }),
-      { port, notify: true, statePath, userConfigPath: configPath },
+      { port, notify: true, env: cleanHookEnv, statePath, userConfigPath: configPath },
     );
     const st3 = await fetch(`${baseUrl}/api/state`, { headers: { 'If-None-Match': etag1 } });
     assert.equal(st3.status, 200, 'New hook pulse must invalidate ETag');
@@ -505,6 +566,7 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
     assert.equal(handoffRes.status, 200);
     const handoffBody = await handoffRes.json();
     assert.equal(handoffBody.proposal.sourceKind, 'human_handoff');
+    assert.deepEqual(handoffBody.proposal.files, ['src/core.js']);
     assert.deepEqual(handoffBody.proposal.targetFiles, ['src/core.js']);
     assert.deepEqual(handoffBody.proposal.linkedSessionIds, ['conv-human-live']);
 

@@ -8491,6 +8491,7 @@
       if (phase === 'verifying') return { label: 'Checking', tone: 'ok' };
       if (phase === 'ready') return { label: 'Ready', tone: 'ok' };
       if (phase === 'queued') return { label: 'Queued', tone: 'muted' };
+      if (phase === 'recent') return { label: 'Recent', tone: 'muted' };
       return { label: 'Idle', tone: 'muted' };
     }
 
@@ -8763,21 +8764,40 @@
           btnInspect.addEventListener('click', () => openProposalDrawer(stream.proposalId));
           actionNodes.push(btnInspect);
         }
-        if (stream.canTakeOver && stream.proposalId) {
+        if (stream.canTakeOver && stream.proposalId && !stream.chatUrl) {
           const btnTakeOver = el('button', {
             type: 'button',
-            className: 'ghost-btn compact-btn',
+            className: 'compact-btn',
             textContent: 'Take over',
+            title: 'Open a takeover chat directly inside this worktree',
             'aria-label': `Take over ${stream.title} in chat`,
           });
           btnTakeOver.addEventListener('click', () => handleMonitorTakeOver(stream, btnTakeOver));
           actionNodes.push(btnTakeOver);
         }
+        if (stream.proposalId && stream.status === 'queued' && streamCols.length > 0) {
+          const holdCol = {
+            id: streamCols[0].id || '',
+            holdableProposalId: stream.proposalId,
+            summary: streamCols[0].summary || 'Active overlap',
+            recommendation: 'Held due to active stream overlap.',
+          };
+          const btnHoldStream = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Hold build',
+            title: 'Move this colliding queued build back to Inbox',
+            'aria-label': `Hold colliding build ${stream.title}`,
+          });
+          btnHoldStream.addEventListener('click', () => handleHoldCollision(holdCol, btnHoldStream));
+          actionNodes.push(btnHoldStream);
+        }
         if (stream.canHandOff) {
           const btnHandOff = el('button', {
             type: 'button',
-            className: 'ghost-btn compact-btn',
+            className: 'compact-btn',
             textContent: 'Hand off',
+            title: 'Create a tracked background inbox item from this chat',
             'aria-label': `Hand off ${stream.title} to background inbox`,
           });
           btnHandOff.addEventListener('click', () => handleMonitorHandOff(stream, btnHandOff));
@@ -9147,15 +9167,34 @@
             );
           }
           for (const col of drawerCollisions) {
-            overlapNodes.push(
-              el('div', { className: 'collision-row-line' }, [
-                el('span', {
-                  className: col.severity === 'high' ? 'pill collision-high' : 'pill collision-medium',
-                  textContent: col.kind === 'direct_file' ? 'Direct file' : col.kind === 'ast_caller' ? 'AST caller' : 'Feature',
-                }),
-                el('span', { textContent: col.summary }),
-              ]),
-            );
+            const counterpartTitle =
+              (Array.isArray(col.streamTitles) ? col.streamTitles : []).find(
+                (t) => t && t !== proposal.title,
+              ) || '';
+            const rowNodes = [
+              el('span', {
+                className: col.severity === 'high' ? 'pill collision-high' : 'pill collision-medium',
+                textContent: col.kind === 'direct_file' ? 'Direct file' : col.kind === 'ast_caller' ? 'AST caller' : 'Feature',
+              }),
+              el('span', {
+                textContent: counterpartTitle ? `${col.summary} · with ${counterpartTitle}` : col.summary,
+              }),
+            ];
+            if (col.holdableProposalId) {
+              const holdProp = findProposalById(col.holdableProposalId, view);
+              if (holdProp && (holdProp.status === 'queued' || holdProp.status === 'proposed')) {
+                const btnHoldDrawer = el('button', {
+                  type: 'button',
+                  className: 'compact-btn',
+                  textContent: 'Hold build',
+                  title: 'Move colliding queued build back to Inbox',
+                  'aria-label': `Hold colliding build ${holdProp.title || col.holdableProposalId}`,
+                });
+                btnHoldDrawer.addEventListener('click', () => handleHoldCollision(col, btnHoldDrawer));
+                rowNodes.push(btnHoldDrawer);
+              }
+            }
+            overlapNodes.push(el('div', { className: 'collision-row-line' }, rowNodes));
             if (col.recommendation) {
               overlapNodes.push(el('span', { className: 'collision-row-sub', textContent: col.recommendation }));
             }

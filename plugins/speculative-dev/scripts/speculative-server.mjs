@@ -1971,9 +1971,16 @@ export function createSpeculativeServer(options = {}) {
         const nowIso = new Date().toISOString();
         const repoName = path.basename(canonicalRepo);
         const branchContext = String(body.branch || stream?.branch || '').trim();
-        const targetFiles = Array.isArray(body.targetFiles) && body.targetFiles.length > 0
-          ? body.targetFiles.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 12)
-          : (stream?.activeFiles || []).slice(0, 12);
+        const rawFilesInput =
+          Array.isArray(body.files) && body.files.length > 0
+            ? body.files
+            : Array.isArray(body.targetFiles) && body.targetFiles.length > 0
+              ? body.targetFiles
+              : stream?.activeFiles || [];
+        const targetFiles = rawFilesInput
+          .map((f) => String(f || '').trim())
+          .filter(Boolean)
+          .slice(0, 12);
         const notes = String(body.notes || '').trim().slice(0, 800);
         const proposalId = `prop_handoff_${crypto.randomBytes(4).toString('hex')}`;
         const newProposal = {
@@ -1993,6 +2000,7 @@ export function createSpeculativeServer(options = {}) {
           repoPath: canonicalRepo,
           repoName,
           branchContext,
+          files: targetFiles,
           targetFiles,
           sourceSessionIds: convId ? [convId] : [],
           linkedSessionIds: convId ? [convId] : [],

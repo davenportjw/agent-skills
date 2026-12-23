@@ -28,6 +28,7 @@ import {
 } from './fast-utils.mjs';
 
 const DEFAULT_ACTIVE_WINDOW_MS = 20 * 60_000;
+const DEFAULT_LIVE_THINKING_WINDOW_MS = 3 * 60_000;
 const DEFAULT_PULSE_TTL_MS = 45 * 60_000;
 const DEFAULT_MAX_PULSES = 80;
 const MAX_TOUCHED_FILES_PER_STREAM = 24;
@@ -454,7 +455,7 @@ export function readBranchChangedFilesFast(worktreePath, baseBranch = '', cache 
 function isCollisionEligibleStream(stream) {
   if (!stream || typeof stream !== 'object') return false;
   if (!stream.repoKey) return false;
-  if (stream.phase === 'idle') return false;
+  if (stream.phase === 'idle' || stream.phase === 'recent') return false;
   const hasFiles = Array.isArray(stream.activeFiles) && stream.activeFiles.length > 0;
   const hasFeatures = Array.isArray(stream.astFootprint?.intentFeatures) && stream.astFootprint.intentFeatures.length > 0;
   return hasFiles || hasFeatures;
@@ -683,8 +684,10 @@ function phaseSortWeight(phase = '') {
       return 6;
     case 'queued':
       return 7;
-    default:
+    case 'recent':
       return 8;
+    default:
+      return 9;
   }
 }
 
@@ -780,9 +783,12 @@ export function buildMonitorSnapshot({
     }
 
     const fileSet = new Set();
-    for (const f of Array.isArray(p.targetFiles) ? p.targetFiles : []) {
-      const clean = normalizeRepoRelativeFile(f, repoPath);
-      if (clean) fileSet.add(clean);
+    // Canonical proposal schema stores file paths in `proposal.files`; also support `targetFiles`
+    for (const rawList of [p.files, p.targetFiles]) {
+      for (const f of Array.isArray(rawList) ? rawList : []) {
+        const clean = normalizeRepoRelativeFile(f, repoPath);
+        if (clean) fileSet.add(clean);
+      }
     }
     if (linkedPulse?.touchedFiles) {
       for (const f of linkedPulse.touchedFiles) fileSet.add(f);
@@ -815,7 +821,7 @@ export function buildMonitorSnapshot({
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
       updatedAt: linkedPulse?.updatedAt || p.updatedAt || p.build?.startedAt || nowDate.toISOString(),
       startedAt: p.build?.startedAt || p.createdAt || nowDate.toISOString(),
-      canTakeOver: Boolean(worktreePath || bConv),
+      canTakeOver: Boolean(worktreePath && !bConv),
       canHandOff: false,
     });
   }
@@ -834,7 +840,14 @@ export function buildMonitorSnapshot({
     ...pulseByConv.keys(),
     ...lsByConv.keys(),
   ]);
+  const liveThinkingWindowMs = Math.max(
+    30_000,
+    Number(config?.monitor?.liveThinkingWindowMinutes ?? 3) * 60_000 || DEFAULT_LIVE_THINKING_WINDOW_MS,
+  );
 
+  // Track the single most-recently-active human chat per repo so checkout-wide dirty files
+  // are never falsely duplicated onto every historical chat in that repo.
+  const humanCandidates = [];
   for (const convId of allConvIds) {
     if (proposalByBuilderConv.has(convId)) continue; // already merged onto its spec_build stream
     if (seenConvs.has(convId)) continue;
@@ -856,14 +869,15 @@ export function buildMonitorSnapshot({
       Number.isFinite(pulseUpdatedMs) ? pulseUpdatedMs : 0,
     );
 
-    const isRecent = latestMs > 0 && nowMs - latestMs <= activeWindowMs;
-    const isActiveStatus =
-      lsRunning ||
-      pulse?.phase === 'thinking' ||
-      pulse?.phase === 'tool_running' ||
-      pulse?.phase === 'needs_you' ||
-      sess?.status === 'active';
-    if (!isActiveStatus && !isRecent) continue;
+    const ageMs = latestMs > 0 ? Math.max(0, nowMs - latestMs) : Infinity;
+    const isRecent = ageMs <= activeWindowMs;
+    const isFreshPulse = pulseUpdatedMs > 0 && nowMs - pulseUpdatedMs <= liveThinkingWindowMs;
+    const isFreshSessionActive =
+      sess?.status === 'active' && sessUpdatedMs > 0 && nowMs - sessUpdatedMs <= liveThinkingWindowMs;
+
+    // Never display stale hours-old sessions as "live" even if their disk status stayed `active`
+    // after a crash or closed tab without a Stop hook.
+    if (!lsRunning && !isFreshPulse && !isRecent) continue;
 
     const parentConversationId =
       pulse?.parentConversationId ||
@@ -874,24 +888,40 @@ export function buildMonitorSnapshot({
       Boolean(pulse?.swarmName) ||
       (Array.isArray(ls?.metadata?.tags) && ls.metadata.tags.includes('swarm'));
 
-    let phase = 'idle';
+    // Skip synthetic unlabeled fallback IDs (`session_<ts>`) that carry no real prompt or pulse
+    const hasHumanTitle = Boolean(
+      (ls?.annotations?.title || '').trim() ||
+        (ls?.state?.summary || '').trim() ||
+        (pulse?.label || '').trim() ||
+        (sess?.label || '').trim() ||
+        (sess?.lastUserInput || '').trim(),
+    );
+    if (!isSwarmOrSubagent && convId.startsWith('session_') && !hasHumanTitle && !pulse) {
+      continue;
+    }
+
+    let phase = 'recent';
     let needsYouReason = '';
-    if (pulse && pulseUpdatedMs >= sessUpdatedMs - 500) {
+    if (pulse && isFreshPulse && pulseUpdatedMs >= sessUpdatedMs - 500) {
       phase = pulse.phase;
       needsYouReason = pulse.needsYouReason || '';
       if (lsRunning && (phase === 'idle' || phase === 'needs_you')) {
         phase = 'thinking';
         needsYouReason = '';
       }
-    } else if (lsRunning || sess?.status === 'active') {
+    } else if (lsRunning || isFreshSessionActive) {
       phase = 'thinking';
-    } else if (isRecent && !isSwarmOrSubagent) {
+    } else if (!isSwarmOrSubagent && sess?.status === 'idle' && ageMs <= liveThinkingWindowMs) {
       phase = 'needs_you';
       needsYouReason = 'Turn complete · ready for reply';
+    } else if (!isSwarmOrSubagent && isRecent) {
+      phase = 'recent';
+    } else {
+      phase = 'idle';
     }
 
     // Drop stale idle subagents so the strip stays crisp
-    if (isSwarmOrSubagent && phase === 'idle') continue;
+    if (isSwarmOrSubagent && (phase === 'idle' || phase === 'recent')) continue;
 
     const workspaceRoot = pulse?.workspaceRoot || sess?.workspaceRoot || '';
     const repoKey = resolveRepoCanonicalKey(workspaceRoot);
@@ -911,40 +941,74 @@ export function buildMonitorSnapshot({
         .replace(/\s+/g, ' ')
         .slice(0, 120);
 
-    const fileSet = new Set(pulse?.touchedFiles || []);
-    // Include live git dirty files for active human/swarm workspaces when no explicit tool files
-    // were captured yet (or alongside them) so AST Collision Radar catches manual/shell edits too.
-    if (includeDirtyGit && workspaceRoot && phase !== 'idle') {
-      for (const f of readDirtyFilesImpl(workspaceRoot, gitCache, nowMs, 4000)) {
+    humanCandidates.push({
+      convId,
+      parentConversationId,
+      isSwarmOrSubagent,
+      phase,
+      needsYouReason,
+      workspaceRoot,
+      repoKey,
+      repoName,
+      branch,
+      title,
+      pulse,
+      sess,
+      latestMs,
+      ageMs,
+    });
+  }
+
+  // Pick at most ONE active human chat per repoKey to inherit fallback git-dirty files when no
+  // explicit PreToolUse touchedFiles exist (preventing false collisions across sibling chats).
+  const dirtyOwnerByRepo = new Map();
+  for (const cand of humanCandidates) {
+    if (cand.isSwarmOrSubagent || !cand.repoKey || !cand.workspaceRoot) continue;
+    if (cand.phase !== 'thinking' && cand.phase !== 'tool_running') continue;
+    if (cand.pulse?.touchedFiles?.length > 0) continue;
+    const prevOwner = dirtyOwnerByRepo.get(cand.repoKey);
+    if (!prevOwner || cand.latestMs > prevOwner.latestMs) {
+      dirtyOwnerByRepo.set(cand.repoKey, cand);
+    }
+  }
+
+  for (const cand of humanCandidates) {
+    const fileSet = new Set(cand.pulse?.touchedFiles || []);
+    const ownsDirtyFallback =
+      !cand.isSwarmOrSubagent &&
+      cand.repoKey &&
+      dirtyOwnerByRepo.get(cand.repoKey)?.convId === cand.convId;
+    if (includeDirtyGit && cand.workspaceRoot && ownsDirtyFallback) {
+      for (const f of readDirtyFilesImpl(cand.workspaceRoot, gitCache, nowMs, 4000)) {
         fileSet.add(f);
       }
     }
 
     streams.push({
-      id: `session:${convId}`,
-      kind: isSwarmOrSubagent ? 'swarm_worker' : 'human_chat',
-      initiator: isSwarmOrSubagent ? 'swarm' : 'human',
-      status: phase === 'idle' ? 'idle' : 'active',
-      phase,
-      toolName: pulse?.toolName || '',
-      needsYouReason,
-      title,
-      repoPath: workspaceRoot,
-      repoKey,
-      repoName,
-      branch,
-      worktreePath: workspaceRoot,
-      conversationId: convId,
-      parentConversationId,
-      swarmName: pulse?.swarmName || '',
-      workerName: pulse?.workerName || '',
-      chatUrl: `conversation://${convId}`,
+      id: `session:${cand.convId}`,
+      kind: cand.isSwarmOrSubagent ? 'swarm_worker' : 'human_chat',
+      initiator: cand.isSwarmOrSubagent ? 'swarm' : 'human',
+      status: cand.phase === 'idle' || cand.phase === 'recent' ? 'idle' : 'active',
+      phase: cand.phase,
+      toolName: cand.pulse?.toolName || '',
+      needsYouReason: cand.needsYouReason,
+      title: cand.title,
+      repoPath: cand.workspaceRoot,
+      repoKey: cand.repoKey,
+      repoName: cand.repoName,
+      branch: cand.branch,
+      worktreePath: cand.workspaceRoot,
+      conversationId: cand.convId,
+      parentConversationId: cand.parentConversationId,
+      swarmName: cand.pulse?.swarmName || '',
+      workerName: cand.pulse?.workerName || '',
+      chatUrl: `conversation://${cand.convId}`,
       proposalId: '',
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
-      updatedAt: latestMs > 0 ? new Date(latestMs).toISOString() : nowDate.toISOString(),
-      startedAt: sess?.startedAt || pulse?.startedAt || nowDate.toISOString(),
+      updatedAt: cand.latestMs > 0 ? new Date(cand.latestMs).toISOString() : nowDate.toISOString(),
+      startedAt: cand.sess?.startedAt || cand.pulse?.startedAt || nowDate.toISOString(),
       canTakeOver: false,
-      canHandOff: !isSwarmOrSubagent && Boolean(repoKey),
+      canHandOff: !cand.isSwarmOrSubagent && Boolean(cand.repoKey),
     });
   }
 
@@ -1053,12 +1117,19 @@ export function buildMonitorSnapshot({
     return Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
   });
 
-  const liveStreams = streams.slice(0, 40);
+  // Filter non-colliding queued proposals out of the Live Streams list so the live strip stays
+  // focused on actually active streams + any queued builds that are actively colliding.
+  const visibleStreams = streams.filter(
+    (s) => s.status !== 'queued' || (Array.isArray(s.collisions) && s.collisions.length > 0),
+  );
+  const queuedCount = streams.filter((s) => s.status === 'queued').length;
+  const liveStreams = visibleStreams.slice(0, 40);
   const summary = {
     totalLive: liveStreams.length,
     humanChats: liveStreams.filter((s) => s.kind === 'human_chat').length,
     swarmWorkers: liveStreams.filter((s) => s.kind === 'swarm_worker').length,
-    specBuilds: liveStreams.filter((s) => s.kind === 'spec_build').length,
+    specBuilds: liveStreams.filter((s) => s.kind === 'spec_build' && s.status !== 'queued').length,
+    queuedBuilds: queuedCount,
     fleetJobs: liveStreams.filter((s) => s.kind === 'fleet_job').length,
     needsYou: liveStreams.filter((s) => s.phase === 'needs_you' || s.phase === 'interrupted').length,
     activeCount: liveStreams.filter((s) =>
