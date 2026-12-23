@@ -860,3 +860,260 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   assert.equal(partialBreakdown.textContent.includes('Worktree: undefined'), false, 'Missing worktreePath must be omitted');
   assert.equal(partialBreakdown.textContent.includes('Code only'), false, 'History-recovered entries without sessions must not fabricate Code only origin');
 });
+
+test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface status notices at top, and route modal feedback inside <dialog>', () => {
+  assert.match(html, /<div\s+id="drawer-feedback"\s+class="notice drawer-feedback"/);
+
+  const script = extractInlineScript(html);
+  const { document, FakeNode } = createFakeDom();
+  const fns = [
+    'el',
+    'safeDomId',
+    'formatPct',
+    'formatTokensCompact',
+    'formatReviewTaxBucket',
+    'formatReviewTimeShort',
+    'formatElapsedDuration',
+    'getRepoColorHue',
+    'isBuildInterruptedOnRestart',
+    'resolveBuilderChatUrl',
+    'resolveDiscussionChatUrl',
+    'persistGuidanceDrafts',
+    'hydrateGuidanceDraft',
+    'getProposalGuidanceDraft',
+    'ensureProposalGuidanceDraft',
+    'buildProposalGuidanceSection',
+    'isRiskCapNeedsAttention',
+    'isDiffCapNeedsAttention',
+    'isProposalReviewing',
+    'isCrossReviewNeedsAttention',
+    'isCrossReviewReworkNeedsAttention',
+    'needsCrossReviewBeforeMerge',
+    'formatShortVerifierName',
+    'resolveIdeaSize',
+    'resolveProposalRepo',
+    'formatOriginLabel',
+    'statusMeta',
+    'describeDoneProposalMeta',
+    'buildLiveBuildStrip',
+    'buildProposalActions',
+    'buildProposalStatusNotices',
+    'renderProposalCard',
+    'renderProposalDrawer',
+    'clearFeedback',
+    'showFeedback',
+    'closeProposalDrawer',
+  ].map((name) => extractFunctionSource(script, name));
+
+  const actionCalls = [];
+  const drawerHeaderMeta = new FakeNode('div');
+  const drawerTitle = new FakeNode('h2');
+  const drawerBody = new FakeNode('div');
+  const drawerFooter = new FakeNode('div');
+  const drawerFeedback = new FakeNode('div');
+  drawerFeedback.hidden = true;
+  const feedbackBanner = new FakeNode('div');
+  feedbackBanner.hidden = true;
+  const proposalDrawer = new FakeNode('dialog');
+  proposalDrawer.close = () => {
+    proposalDrawer.open = false;
+  };
+
+  let timerHandle = null;
+  const sandbox = {
+    document,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Boolean,
+    Object,
+    Set,
+    Map,
+    feedbackTimer: null,
+    clearTimeout: () => {
+      timerHandle = null;
+    },
+    setTimeout: (fn) => {
+      timerHandle = fn;
+      return 1;
+    },
+    SAFE_UI_CONVERSATION_ID_RE: /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/,
+    IDEA_SIZE_META: {
+      XS: { id: 'XS', label: 'Tiny win', scope: '<50 lines · 1 file', cls: 'pill size-pill size-xs' },
+      S: { id: 'S', label: 'Quick win', scope: '~50–150 lines · 1–2 files', cls: 'pill size-pill size-s' },
+      M: { id: 'M', label: 'Focused slice', scope: '~150–400 lines · multi-file', cls: 'pill size-pill size-m' },
+      L: { id: 'L', label: 'Feature / subsystem', scope: '~400–1k+ lines · new capability', cls: 'pill size-pill size-l' },
+      XL: { id: 'XL', label: 'Big bet / epic', scope: 'Multi-branch', cls: 'pill size-pill size-xl' },
+    },
+    currentView: { budget: { maxConcurrentBuilds: 2, runningBuilds: 1, tokensRemaining: 100000 } },
+    proposalInlineNotices: new Map(),
+    PROPOSAL_GUIDANCE_MAX_LEN: 2000,
+    GUIDANCE_DRAFTS_STORAGE_KEY: 'speculative_dev_guidance_drafts_v1',
+    proposalGuidanceState: new Map(),
+    openDrawerProposalId: '',
+    proposalDrawer,
+    drawerHeaderMeta,
+    drawerTitle,
+    drawerBody,
+    drawerFooter,
+    drawerFeedback,
+    feedbackBanner,
+    hasInFlightProposalAction: () => false,
+    isProposalVerifying: () => false,
+    createInlineSpinner: () => new FakeNode('progress'),
+    buildExpandableTitle: (tag, text) => {
+      const h = new FakeNode(tag);
+      h.className = 'card-title';
+      h.textContent = text;
+      return h;
+    },
+    buildRatingControls: () => new FakeNode('div'),
+    buildRatingFeedbackSection: () => null,
+    buildCardProvenanceRow: () => null,
+    buildDecisionBreakdown: (p) => {
+      const d = new FakeNode('div');
+      d.textContent = `Tech breakdown for ${p.id}`;
+      return d;
+    },
+    openProposalDrawer: () => {},
+    openDiscardDialog: () => {},
+    formatRelativeTime: () => '1m ago',
+    runProposalAction: (id, action, _btn, payload) => {
+      actionCalls.push({ id, action, payload });
+    },
+  };
+
+  vm.runInNewContext(fns.join('\n'), sandbox);
+
+  const riskHeldProposal = {
+    id: 'spec_risk_cap_1',
+    status: 'building',
+    title: 'Live Repo-Snapshot Provenance Cards',
+    repoName: 'davenporter-site',
+    ideaSize: 'L',
+    impactSummary: 'Turns static essays into verifiable engineering case studies.',
+    build: {
+      branch: 'spec/live-repo-provenance',
+      worktreePath: '/tmp/wt/live-repo-provenance',
+      autoVerifyStatus: 'needs_attention',
+      holdKind: 'ast_risk_cap',
+      lastVerifyOutcome: 'needs_attention',
+      diffLines: 1620,
+      verifyReason:
+        'Tests passed, and diff size (1620 lines) is within L cap (2500) but exceeded AST risk-weighted cap (1500, risk=medium); worktree preserved for review. Trim the diff or click Verify anyway.',
+    },
+  };
+
+  // 1. Card promotes Verify anyway as the first primary CTA and keeps Run checks secondary
+  const card = sandbox.renderProposalCard(riskHeldProposal);
+  const cardPrimaryRow = card.querySelector('.card-primary-actions');
+  assert.ok(cardPrimaryRow, 'Expected .card-primary-actions on card');
+  assert.equal(cardPrimaryRow.children[0].textContent, 'Verify anyway');
+  assert.equal(cardPrimaryRow.children[0].classList.contains('primary'), true);
+  assert.equal(cardPrimaryRow.children[0].getAttribute('data-action'), 'verify-ignore-ast-risk');
+  assert.equal(cardPrimaryRow.children[0].getAttribute('aria-describedby'), 'proposal-notice-spec_risk_cap_1');
+  assert.equal(cardPrimaryRow.children[1].textContent, 'Run checks');
+  assert.equal(cardPrimaryRow.children[1].classList.contains('primary'), false);
+  assert.equal(cardPrimaryRow.children[1].getAttribute('data-action'), 'recheck-cap');
+
+  // 2. Detail Drawer renders status notice BEFORE Impact summary with unique drawer-scoped ID and matching Needs review header pill
+  sandbox.renderProposalDrawer(riskHeldProposal);
+  assert.match(drawerHeaderMeta.textContent, /Needs review/);
+  assert.equal(drawerHeaderMeta.textContent.includes('Worktree ready'), false);
+  const drawerNoticeIdx = drawerBody.children.findIndex(
+    (node) => node.getAttribute('id') === 'drawer-proposal-notice-spec_risk_cap_1',
+  );
+  const impactIdx = drawerBody.children.findIndex((node) =>
+    node.textContent.includes('Impact summary'),
+  );
+  assert.ok(drawerNoticeIdx >= 0, 'Drawer must render status notice with unique drawer-scoped id');
+  assert.ok(impactIdx >= 0, 'Drawer must render Impact summary');
+  assert.ok(
+    drawerNoticeIdx < impactIdx,
+    `Status notice (index ${drawerNoticeIdx}) must appear above Impact summary (index ${impactIdx})`,
+  );
+
+  // Drawer footer buttons match primary Verify anyway -> { ignoreAstRisk: true } and secondary Run checks -> {}
+  const drawerVerifyAnyway = drawerFooter.children[0];
+  const drawerRecheck = drawerFooter.children[1];
+  assert.equal(drawerVerifyAnyway.textContent, 'Verify anyway');
+  assert.equal(drawerVerifyAnyway.classList.contains('primary'), true);
+  assert.equal(
+    drawerVerifyAnyway.getAttribute('aria-describedby'),
+    'drawer-proposal-notice-spec_risk_cap_1',
+  );
+  assert.equal(drawerRecheck.textContent, 'Run checks');
+  assert.equal(drawerRecheck.classList.contains('primary'), false);
+
+  drawerVerifyAnyway.listeners.get('click')[0]();
+  assert.deepEqual(JSON.parse(JSON.stringify(actionCalls.at(-1))), {
+    id: 'spec_risk_cap_1',
+    action: 'verify',
+    payload: { ignoreAstRisk: true },
+  });
+
+  // 3. Diff-cap hold also promotes Verify anyway with { ignoreDiffCap: true }
+  const diffHeldProposal = {
+    ...riskHeldProposal,
+    id: 'spec_diff_cap_1',
+    build: {
+      ...riskHeldProposal.build,
+      holdKind: 'diff_cap',
+    },
+  };
+  sandbox.renderProposalDrawer(diffHeldProposal);
+  assert.equal(drawerFooter.children[0].textContent, 'Verify anyway');
+  assert.equal(drawerFooter.children[0].classList.contains('primary'), true);
+  assert.equal(drawerFooter.children[0].getAttribute('data-action'), 'verify-ignore-diff-cap');
+  drawerFooter.children[0].listeners.get('click')[0]();
+  assert.deepEqual(JSON.parse(JSON.stringify(actionCalls.at(-1))), {
+    id: 'spec_diff_cap_1',
+    action: 'verify',
+    payload: { ignoreDiffCap: true },
+  });
+
+  // 4. Sensitive hold keeps Run checks as primary and never shows Verify anyway
+  sandbox.renderProposalDrawer({
+    ...riskHeldProposal,
+    id: 'spec_sens_1',
+    build: {
+      ...riskHeldProposal.build,
+      holdKind: 'sensitive',
+    },
+  });
+  assert.equal(drawerFooter.children[0].textContent, 'Run checks');
+  assert.equal(drawerFooter.children[0].classList.contains('primary'), true);
+  assert.equal(drawerFooter.querySelector('[data-action="verify-ignore-ast-risk"]'), null);
+  assert.equal(drawerFooter.querySelector('[data-action="verify-ignore-diff-cap"]'), null);
+
+  // 5. showFeedback routes announcements into #drawer-feedback when modal is open (never inert #feedback-banner)
+  proposalDrawer.open = true;
+  sandbox.showFeedback('Diff still exceeds the cap — click Verify anyway.', 'warn');
+  assert.equal(drawerFeedback.hidden, false);
+  assert.equal(drawerFeedback.classList.contains('error'), false, 'Warn tone must use calm amber notice styling, not red error');
+  assert.equal(drawerFeedback.classList.contains('info'), false);
+  assert.equal(drawerFeedback.getAttribute('role'), 'status');
+  assert.equal(drawerFeedback.getAttribute('aria-live'), 'polite');
+  assert.equal(feedbackBanner.hidden, true, 'Background inert feedback banner must stay hidden while modal is open');
+
+  sandbox.showFeedback('Hard check failure.', true);
+  assert.equal(drawerFeedback.classList.contains('error'), true);
+  assert.equal(drawerFeedback.getAttribute('role'), 'alert');
+  assert.equal(drawerFeedback.getAttribute('aria-live'), 'assertive');
+  assert.equal(feedbackBanner.hidden, true);
+
+  // Closing the drawer clears drawerFeedback
+  sandbox.closeProposalDrawer();
+  assert.equal(proposalDrawer.open, false);
+  assert.equal(drawerFeedback.hidden, true);
+  assert.equal(drawerFeedback.textContent, '');
+
+  // When modal is closed, showFeedback targets #feedback-banner
+  sandbox.showFeedback('Checks passed — ready to merge', false);
+  assert.equal(feedbackBanner.hidden, false);
+  assert.equal(feedbackBanner.textContent, 'Checks passed — ready to merge');
+  assert.equal(drawerFeedback.hidden, true);
+  assert.ok(typeof timerHandle === 'function');
+});
