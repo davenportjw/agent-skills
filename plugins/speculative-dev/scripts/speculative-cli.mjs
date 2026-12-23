@@ -3704,7 +3704,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   }
 
   if (command === 'chat-card') {
-    const rawView = String(flags.view || args[0] || 'overview').trim();
+    if (flags.view === true) {
+      const msg = `Missing value for --view. Expected one of: ${VALID_CHAT_VIEWS.join(', ')}.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_VIEW', error: msg, validViews: VALID_CHAT_VIEWS }) : msg);
+      return 1;
+    }
+    const rawView = String(typeof flags.view === 'string' ? flags.view : args[0] || 'overview').trim();
     const view = normalizeChatView(rawView, { strict: true });
     if (!view) {
       const msg = `Invalid chat-card view "${rawView}". Expected one of: ${VALID_CHAT_VIEWS.join(', ')}.`;

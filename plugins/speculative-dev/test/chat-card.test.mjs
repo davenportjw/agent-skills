@@ -11,9 +11,11 @@ import {
   normalizeChatView,
   renderChatCardHtml,
   renderMissionControlCardHtml,
+  sanitizeOptionText,
   writeChatCard,
   writeMissionControlCard,
 } from '../scripts/chat-card.mjs';
+import { buildFederatedWorkGraph } from '../scripts/federated-backlog.mjs';
 import { readState, saveUserConfig, writeState } from '../scripts/ledger.mjs';
 import { buildResumeSpeculativePrompt } from '../scripts/runner.mjs';
 import { runCli } from '../scripts/speculative-cli.mjs';
@@ -330,6 +332,38 @@ test('CLI monitor, note, handoff, and chat-card commands work end-to-end with ze
     );
     assert.equal(badViewCode, 1);
     assert.equal(JSON.parse(badViewErr.join('\n')).code, 'INVALID_VIEW');
+
+    // Bare --view returns clear missing-value error (not "true")
+    const bareViewErr = [];
+    const bareViewCode = await runCli(
+      ['chat-card', '--view', '--json', '--state', statePath, '--config', configPath],
+      { stdout: () => {}, stderr: (s) => bareViewErr.push(s), notify: false },
+    );
+    assert.equal(bareViewCode, 1);
+    const bareViewJson = JSON.parse(bareViewErr.join('\n'));
+    assert.equal(bareViewJson.code, 'INVALID_VIEW');
+    assert.match(bareViewJson.error, /Missing value for --view/);
+    assert.doesNotMatch(bareViewJson.error, /"true"/);
+
+    // Real federated-backlog workGraph -> backlog chat-card renders real source & file (never "Item")
+    fs.writeFileSync(path.join(repoDir, 'ROADMAP.md'), '# Roadmap\n\n- [ ] Build telemetry dashboard for mobile cards\n', 'utf8');
+    const liveWg = buildFederatedWorkGraph({
+      state: { ...readState(statePath), projects: [{ repoPath: repoDir, repoName: 'demo-repo' }] },
+      config: {},
+      includeTodos: false,
+    });
+    const wgCard = writeChatCard({
+      view: 'backlog',
+      state: readState(statePath),
+      config: {},
+      workGraph: liveWg,
+    });
+    assert.ok(wgCard.summary.backlog.items.length >= 1);
+    assert.equal(wgCard.summary.backlog.items[0].source, 'Checklist');
+    assert.match(wgCard.summary.backlog.items[0].file, /ROADMAP\.md/);
+    assert.ok(wgCard.html.includes('Checklist'));
+    assert.ok(wgCard.html.includes('ROADMAP.md'));
+    assert.doesNotMatch(wgCard.html, />Item</);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -435,8 +469,40 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
     },
     workGraph: {
       nodes: [
-        { id: 'wn_1', title: `Checklist Task ${xss}`, repoName: 'turflight', source: 'markdown_checklist', status: 'open', filePath: 'ROADMAP.md' },
-        { id: 'wn_2', title: 'Untested AST Hub', repoName: 'turflight', source: 'ast_hub', status: 'open', filePath: 'src/core.ts' },
+        {
+          id: 'wn_1',
+          title: `Add unit tests for high-fan-in hub executeRemoteBuild ${xss}`,
+          repoName: 'turflight',
+          primarySource: 'ast',
+          sourceKinds: ['ast'],
+          sources: [{ kind: 'ast', file: 'src/runner.mjs', label: 'AST Hub' }],
+          files: ['src/runner.mjs'],
+          symbols: ['executeRemoteBuild'],
+          astHub: { symbol: 'executeRemoteBuild', file: 'src/runner.mjs', fanIn: 9, riskScore: 22 },
+          status: 'open',
+        },
+        {
+          id: 'wn_2',
+          title: 'Add unit tests for high-fan-in hub mergeTrainApply',
+          repoName: 'turflight',
+          primarySource: 'ast',
+          sourceKinds: ['ast'],
+          sources: [{ kind: 'ast', file: 'src/merge-train.mjs', label: 'AST Hub' }],
+          files: ['src/merge-train.mjs'],
+          symbols: ['mergeTrainApply'],
+          astHub: { symbol: 'mergeTrainApply', file: 'src/merge-train.mjs', fanIn: 7, riskScore: 18 },
+          status: 'open',
+        },
+        {
+          id: 'wn_3',
+          title: 'Update mobile layout checklist item',
+          repoName: 'turflight',
+          primarySource: 'doc',
+          sourceKinds: ['doc'],
+          sources: [{ kind: 'doc', file: 'ROADMAP.md' }],
+          files: ['ROADMAP.md'],
+          status: 'open',
+        },
       ],
     },
   };
@@ -455,8 +521,14 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
     assert.doesNotMatch(html, /:root\s*\{/);
     assert.doesNotMatch(html, /<script>alert/i);
     assert.match(html, /aria-current="page"/);
-    assert.match(html, /border-b-2 border-\[var\(--primary\)\]/);
+    assert.match(html, /border-b-2 border-b-\[var\(--primary\)\]/);
     assert.ok(Array.isArray(res.askQuestionFlow.questions) && res.askQuestionFlow.questions.length >= 1);
+    // Ensure no raw angle brackets leak into ask_question option strings
+    for (const q of res.askQuestionFlow.questions) {
+      for (const opt of q.options) {
+        assert.doesNotMatch(opt, /[<>]/, `option must not contain raw angle brackets: ${opt}`);
+      }
+    }
   }
 
   // Screen-specific interactive input flow checks
@@ -464,14 +536,20 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
   assert.equal(inboxRes.askQuestionFlow.questions.length, 2);
   assert.equal(inboxRes.askQuestionFlow.questions[0].is_multi_select, true);
   assert.ok(inboxRes.askQuestionFlow.questions[0].options.some((o) => o.includes('None')));
+  assert.ok(Object.values(inboxRes.askQuestionFlow.optionMappings.items).includes('p_in1'));
   assert.match(inboxRes.html, /<details\b/);
   assert.ok(inboxRes.html.includes('91%'));
 
   const boardRes = writeChatCard({ view: 'board', ...fixture });
   assert.equal(boardRes.askQuestionFlow.questions.length, 2);
+  assert.ok(boardRes.askQuestionFlow.questions[0].options[0].startsWith('Verify '));
   assert.ok(boardRes.askQuestionFlow.questions[1].options[0].includes('No note'));
   assert.ok(boardRes.html.includes('Needs review'));
   assert.ok(boardRes.html.includes('Deferred'));
+
+  // Empty Board offers useful navigation instead of dead-end
+  const emptyBoard = writeChatCard({ view: 'board', state: { proposals: [] }, monitor: { streams: [], collisions: [] } });
+  assert.ok(emptyBoard.askQuestionFlow.questions[0].options.length >= 3);
 
   const trainRes = writeChatCard({ view: 'train', ...fixture });
   assert.ok(trainRes.askQuestionFlow.questions[0].options[0].includes('Run merge train'));
@@ -480,13 +558,41 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
 
   const backlogRes = writeChatCard({ view: 'backlog', ...fixture });
   assert.equal(backlogRes.askQuestionFlow.questions.length, 2);
-  assert.equal(backlogRes.askQuestionFlow.questions[1].is_multi_select, true);
-  assert.ok(backlogRes.askQuestionFlow.questions[1].options.some((o) => o.includes('None')));
+  // Backlog matches Inbox order: Q1 multi-select items, Q2 action
+  assert.equal(backlogRes.askQuestionFlow.questions[0].is_multi_select, true);
+  assert.ok(backlogRes.askQuestionFlow.questions[0].options.some((o) => o.includes('None')));
+  // Distinguishable option labels surface symbols/files instead of identical prefixes
+  assert.ok(backlogRes.askQuestionFlow.questions[0].options[0].includes('executeRemoteBuild'));
+  assert.ok(backlogRes.askQuestionFlow.questions[0].options[1].includes('mergeTrainApply'));
+  assert.ok(backlogRes.askQuestionFlow.questions[0].options[0].includes('[AST Hub · turflight]'));
+  assert.ok(backlogRes.askQuestionFlow.questions[0].options[2].includes('[Checklist · turflight]'));
+  assert.equal(backlogRes.askQuestionFlow.optionMappings.items[backlogRes.askQuestionFlow.questions[0].options[0]], 'wn_1');
   assert.ok(backlogRes.html.includes('Wave 1'));
-  assert.ok(backlogRes.html.includes('Checklist'));
+  assert.ok(backlogRes.html.includes('AST Hub'));
+  assert.ok(backlogRes.html.includes('src/runner.mjs'));
+  assert.doesNotMatch(backlogRes.html, />Item</);
+
+  // Wave 1 slots-full footer consistency (never says "Wave 1: clear" when slots are full)
+  const fullSlotsBacklog = writeChatCard({
+    view: 'backlog',
+    state: {
+      proposals: [
+        { id: 'b1', status: 'building', title: 'B1', repoName: 'turflight' },
+        { id: 'b2', status: 'building', title: 'B2', repoName: 'turflight' },
+      ],
+    },
+    config: { budget: { maxConcurrentBuilds: 2 } },
+    scheduler: { canLaunchWave1: false, availabilityReason: 'All 2 build slots currently running', waves: [] },
+  });
+  assert.ok(fullSlotsBacklog.html.includes('Wave 1:</strong> slots full'));
+  assert.doesNotMatch(fullSlotsBacklog.html, /Wave 1:<\/strong> clear/);
+
+  // Option text sanitizer strips tags like <agent-embed>
+  assert.equal(sanitizeOptionText('Fix <agent-embed src="file:///etc/passwd"> bug'), 'Fix agent-embed src="file:///etc/passwd" bug');
 
   const settingsRes = writeChatCard({ view: 'settings', ...fixture });
   assert.equal(settingsRes.askQuestionFlow.questions.length, 4);
+  assert.equal(settingsRes.askQuestionFlow.optionMappings.fields.length, 4);
   assert.match(settingsRes.html, /<progress\b[^>]*id="meter-agy"/);
   assert.match(settingsRes.html, /<progress\b[^>]*id="meter-dec"/);
   assert.match(settingsRes.html, /::-webkit-progress-value/);
