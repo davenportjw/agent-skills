@@ -12,6 +12,7 @@ import {
 import { probeFleetJobs } from '../scripts/fleet-executor.mjs';
 import { handleHookEvent } from '../scripts/hook-handler.mjs';
 import { readState, writeState } from '../scripts/ledger.mjs';
+import { buildResumeSpeculativePrompt, resumeSpeculativeBuild } from '../scripts/runner.mjs';
 import { createSpeculativeServer } from '../scripts/speculative-server.mjs';
 import {
   buildMonitorSnapshot,
@@ -927,6 +928,26 @@ test('Mission Control: subagent worktree detection resolves real repo & wave tit
     assert.match(fs.readFileSync(path.join(specWtDir, '.speculative-brief.md'), 'utf8'), /Focus only on physics loop, skip HUD/);
     const steeredStream = steerBody.view.monitor.streams.find((s) => s.proposalId === 'prop-running-1');
     assert.equal(steeredStream.lastSteeringNote, 'Focus only on physics loop, skip HUD');
+
+    // 4. Regression: resumeSpeculativeBuild & buildResumeSpeculativePrompt MUST preserve guidance notes!
+    const resumePrompt = buildResumeSpeculativePrompt(
+      steerBody.proposal,
+      { worktreePath: specWtDir, branch: 'spec/stadium-build', baseBranch: 'main' },
+      {},
+      {},
+    );
+    assert.match(resumePrompt, /Focus only on physics loop, skip HUD/);
+
+    const resumeRes = await resumeSpeculativeBuild('prop-running-1', {
+      statePath,
+      userConfigPath: configPath,
+      dispatchConversation: false,
+      force: true,
+    });
+    assert.equal(resumeRes.ok, true, resumeRes.error);
+    const briefAfterResume = fs.readFileSync(path.join(specWtDir, '.speculative-brief.md'), 'utf8');
+    assert.match(briefAfterResume, /## Guidance Notes/);
+    assert.match(briefAfterResume, /Focus only on physics loop, skip HUD/);
   } finally {
     if (srv) await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

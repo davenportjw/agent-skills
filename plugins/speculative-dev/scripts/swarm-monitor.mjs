@@ -1266,18 +1266,21 @@ export function buildMonitorSnapshot({
     stream.collisions = byStreamId.get(stream.id) || [];
   }
 
-  // Sort: genuinely live streams (`isLive: true`) ALWAYS come ahead of queued & recent idle rows
-  // so 10 queued ideas can never bury an active human chat or live subagent!
+  // Sort: genuinely live streams (`isLive: true`) ALWAYS come ahead of queued & recent idle rows.
+  // Use stable tie-breakers (`startedAt`, then `id`) instead of volatile `updatedAt` so sibling
+  // subagent/chat cards never swap places under the user's cursor on live hook pulses!
   streams.sort((a, b) => {
     const aLive = a.isLive ? 0 : 1;
     const bLive = b.isLive ? 0 : 1;
     if (aLive !== bLive) return aLive - bLive;
-    const aHasLiveHigh = a.collisions.some((c) => c.severity === 'high' && a.status !== 'queued') ? 0 : 1;
-    const bHasLiveHigh = b.collisions.some((c) => c.severity === 'high' && b.status !== 'queued') ? 0 : 1;
+    const aHasLiveHigh = a.collisions.some((c) => c.severity === 'high' && c.isLive === true) ? 0 : 1;
+    const bHasLiveHigh = b.collisions.some((c) => c.severity === 'high' && c.isLive === true) ? 0 : 1;
     if (aHasLiveHigh !== bHasLiveHigh) return aHasLiveHigh - bHasLiveHigh;
     const pw = phaseSortWeight(a.phase) - phaseSortWeight(b.phase);
     if (pw !== 0) return pw;
-    return Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
+    const startDiff = (Date.parse(a.startedAt || '') || 0) - (Date.parse(b.startedAt || '') || 0);
+    if (startDiff !== 0) return startDiff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
   });
 
   // Filter non-colliding queued proposals out of `streams` (keeping backwards-compatible collision links),

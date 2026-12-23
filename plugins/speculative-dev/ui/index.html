@@ -4965,12 +4965,13 @@
     .monitor-steer-form {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 6px;
       margin-top: 4px;
     }
 
     .monitor-steer-input {
-      flex: 1 1 auto;
+      flex: 1 1 160px;
       min-width: 0;
       padding: 4px 8px;
       font-size: 11.5px;
@@ -10707,12 +10708,19 @@
 
       const maxShown = collisionRadarShowAll ? visibleList.length : 2;
       for (const col of visibleList.slice(0, maxShown)) {
-        const sevLabel =
-          col.kind === 'direct_file'
+        const isQueuedCol = col.isLive === false;
+        const sevLabel = isQueuedCol
+          ? 'Auto-deferred'
+          : col.kind === 'direct_file'
             ? 'Direct file'
             : col.kind === 'ast_caller'
               ? 'AST caller'
               : 'Feature';
+        const pillCls = isQueuedCol
+          ? 'pill unscored'
+          : col.severity === 'high'
+            ? 'pill collision-high'
+            : 'pill collision-medium';
         const titles = Array.isArray(col.streamTitles) ? col.streamTitles.filter(Boolean) : [];
         const pairText = titles.length >= 2 ? `${titles[0]} ↔ ${titles[1]}` : titles[0] || '';
         const actionNodes = [];
@@ -10746,7 +10754,7 @@
             el('div', { className: 'collision-row-main' }, [
               el('div', { className: 'collision-row-line' }, [
                 el('span', {
-                  className: col.severity === 'high' ? 'pill collision-high' : 'pill collision-medium',
+                  className: pillCls,
                   textContent: sevLabel,
                 }),
                 el('strong', { textContent: col.summary || 'Active overlap' }),
