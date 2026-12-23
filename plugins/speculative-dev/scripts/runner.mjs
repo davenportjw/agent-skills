@@ -31,9 +31,7 @@ import {
   inferBuildAuthorModel,
   inspectWorktreeCrossReview,
   isCrossReviewHoldKind,
-  isFrontierVerifierModel,
   normalizeCrossReviewConfig,
-  oppositeCrossReviewFamily,
   runWorktreeCrossReviewAsync,
   shouldEnforceCrossReviewGate,
 } from './cross-review-gate.mjs';
@@ -10550,29 +10548,10 @@ export function adoptProposal(proposalId, options = {}) {
         })
       : null;
 
-    // Disk .cross-reviews/ is authoritative whenever any record exists; fall back to a
-    // runner-recorded state crossReview ONLY when disk has zero records, source === 'runner',
-    // opposite-family frontier verifier is confirmed, and the commit matches.
-    const storedCr = existing.build?.crossReview;
-    const expectedOpp = oppositeCrossReviewFamily(authorFamily);
-    const storedValid = Boolean(
-      (!diskReview || diskReview.totalReviews === 0) &&
-        storedCr &&
-        storedCr.source === 'runner' &&
-        storedCr.reviewId &&
-        storedCr.ok === true &&
-        String(storedCr.verdict || '').toUpperCase() === 'APPROVED' &&
-        storedCr.sameFamilyViolation !== true &&
-        storedCr.repoMutated !== true &&
-        (!expectedOpp || isFrontierVerifierModel(storedCr.verifierModel, expectedOpp)) &&
-        (!crCfg.requireProductProof || storedCr.productProofWarning !== true) &&
-        (!liveHead || (storedCr.headCommit && storedCr.headCommit === liveHead)),
-    );
-
+    // Require a live, verified disk bundle + global ledger corroboration covering the exact branch tip
+    // (never allow a state.json-only crossReview record to bypass missing disk proof).
     if (diskReview?.ok) {
       verifiedCrossReview = diskReview;
-    } else if (storedValid) {
-      verifiedCrossReview = storedCr;
     } else {
       const failureReview = diskReview || {
         ok: false,

@@ -5859,15 +5859,15 @@
                 <input id="gate-merge-tests" name="requireTestsPassed" type="checkbox" checked>
                 Require passing automated tests
               </label>
-              <label for="gate-merge-cross-review">
+              <label for="gate-merge-cross-review" title="All branches require opposite-family cross-model review before Merge; this keeps Stage-2 auto-merge aligned.">
                 <input id="gate-merge-cross-review" name="requireCrossReview" type="checkbox" checked>
-                Require opposite-family cross-model review
+                Require cross-model review for auto-merge
               </label>
             </div>
             <div class="budget-actions-row">
               <button id="btn-save-autoship" type="submit">Save gates</button>
               <span id="autoship-save-status" class="token-meter-breakdown" role="status" aria-live="polite"></span>
-              <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready to Merge for 1-click Merge.</span>
+              <span class="token-meter-breakdown">Branches that miss auto-merge gates wait in Ready to Merge; branches without an approved cross-model review stay in Building.</span>
             </div>
           </form>
         </div>
@@ -7434,6 +7434,9 @@
         if (isProposalVerifying(proposal.id, view)) {
           return { label: 'Checking', cls: 'pill verifying' };
         }
+        if (isCrossReviewNeedsAttention(proposal)) {
+          return { label: 'Cross-review needed', cls: 'pill building' };
+        }
         const ds = proposal.build?.dispatchStatus;
         return {
           label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
@@ -8857,9 +8860,14 @@
         ]);
       }
       if (needsAttention) {
+        const isCrHold = isCrossReviewNeedsAttention(proposal);
         return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
           el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
-          el('span', { textContent: 'Needs review · worktree preserved' }),
+          el('span', {
+            textContent: isCrHold
+              ? 'Needs cross-model review · worktree preserved'
+              : 'Needs review · worktree preserved',
+          }),
         ]);
       }
       if (emptyDiff) {
@@ -9427,12 +9435,30 @@
         proposal.build?.autoVerifyStatus === 'needs_attention' &&
         !isBuildInterruptedOnRestart(proposal)
       ) {
+        const isCrHold = isCrossReviewNeedsAttention(proposal);
+        const cr = proposal.build?.crossReview || null;
+        const crShort = cr ? formatShortVerifierName(cr) : 'Opposite model';
+        const noticeText = isCrHold
+          ? cr?.status === 'rework_requested'
+            ? `${crShort} requested changes${cr.round > 1 ? ` (round ${cr.round})` : ''}. Fix the findings or re-run cross-model review.`
+            : cr?.status === 'stale'
+              ? 'Branch changed after cross-model review. Re-run review on the latest commit.'
+              : cr?.status === 'proof_missing'
+                ? `${crShort} approved without live product proof. Re-run cross-model review.`
+                : cr?.status === 'invalid_bundle'
+                  ? 'Cross-model review bundle could not be verified. Run a fresh cross-model review.'
+                  : cr?.status === 'same_family_violation'
+                    ? 'Review must come from an opposite-family frontier model. Run cross-model review.'
+                    : cr?.status === 'blocked'
+                      ? `Cross-model review could not complete (${crShort}). Worktree preserved — retry when ready.`
+                      : 'Cross-model review required before marking this branch ready to merge.'
+          : `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`;
         nodes.push(
           el('p', {
             id: cardNoticeId,
             className: 'queue-note error',
             role: 'status',
-            textContent: `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`,
+            textContent: noticeText,
           }),
         );
       } else if (needsCrossReviewBeforeMerge(proposal, view)) {

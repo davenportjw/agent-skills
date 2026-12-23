@@ -631,6 +631,16 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   btnFixFindings.listeners.get('click')[0]();
   assert.equal(actionCalls.at(-1).action, 'revise');
   assert.match(actionCalls.at(-1).payload.instructions, /Guard concurrent refresh mutex/);
+  assert.match(reworkCard.textContent, /Needs cross-model review · worktree preserved/);
+  assert.match(reworkCard.textContent, /Opus requested changes/);
+  assert.equal(
+    sandbox.statusMeta({
+      id: 'spec_cr_hold',
+      status: 'building',
+      build: { autoVerifyStatus: 'needs_attention', holdKind: 'cross_review_rework' },
+    }).label,
+    'Cross-review needed',
+  );
 
   // 5c. Legacy unreviewed ready_branch shows Review required pill, explicit notice, Run review CTA, and disabled Merge
   const unreviewedReadyCard = sandbox.renderProposalCard({
