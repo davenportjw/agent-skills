@@ -4774,6 +4774,125 @@
       margin: 0;
     }
 
+    .drawer-revise-target-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .drawer-fleet-details {
+      border-top: 1px solid var(--ui-divider);
+      padding-top: 6px;
+      margin-top: 2px;
+    }
+
+    .drawer-fleet-details > summary {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      cursor: pointer;
+      list-style: none;
+      user-select: none;
+      min-block-size: 26px;
+      border-radius: 4px;
+    }
+
+    .drawer-fleet-details > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .drawer-fleet-details > summary:focus-visible,
+    .executor-chip:focus-visible {
+      outline: 2px solid var(--ui-accent);
+      outline-offset: 2px;
+    }
+
+    .drawer-fleet-summary-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .drawer-fleet-body {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 6px;
+    }
+
+    .drawer-fleet-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .drawer-fleet-toolbar-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .drawer-fleet-log-list {
+      list-style: none;
+      margin: 0;
+      padding: 6px 8px;
+      max-height: 180px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-divider);
+      background: var(--ui-card);
+      font-size: 11px;
+    }
+
+    .drawer-fleet-log-item {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      line-height: 1.35;
+      color: var(--ui-fg);
+      overflow-wrap: anywhere;
+    }
+
+    .drawer-fleet-log-tag {
+      flex-shrink: 0;
+      color: var(--ui-accent);
+      font-weight: 600;
+    }
+
+    .drawer-fleet-log-time {
+      flex-shrink: 0;
+      color: var(--ui-muted);
+    }
+
+    .drawer-fleet-pre {
+      margin: 0;
+      padding: 6px 8px;
+      max-height: 120px;
+      overflow: auto;
+      border-radius: 6px;
+      border: 1px solid var(--ui-divider);
+      background: var(--ui-card);
+      font-size: 10.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--ui-fg);
+    }
+
     .drawer-refinement-note {
       font-size: 11.5px;
       color: var(--ui-muted);
@@ -7262,6 +7381,9 @@
     const PROPOSAL_GUIDANCE_MAX_LEN = 2000;
     const GUIDANCE_DRAFTS_STORAGE_KEY = 'speculative_dev_guidance_drafts_v1';
     const proposalGuidanceState = new Map();
+    const proposalReviseTargetState = new Map();
+    const proposalFleetLogsState = new Map();
+    let fleetLogsRefreshTimer = null;
     let pendingRatingFocusId = '';
     let discoveredRepos = [];
     let discoverLoaded = false;
@@ -9445,6 +9567,341 @@
       return `conversation://${convId}`;
     }
 
+    function ensureProposalFleetLogsState(proposalId, jobId = '') {
+      let entry = proposalFleetLogsState.get(proposalId);
+      if (!entry) {
+        entry = {
+          open: false,
+          loading: false,
+          data: null,
+          error: '',
+          fetchedAt: 0,
+          lastErrorAt: 0,
+          jobId: String(jobId || ''),
+        };
+        proposalFleetLogsState.set(proposalId, entry);
+      } else if (jobId && entry.jobId && entry.jobId !== jobId) {
+        entry.jobId = String(jobId);
+        entry.data = null;
+        entry.error = '';
+        entry.fetchedAt = 0;
+        entry.lastErrorAt = 0;
+      } else if (jobId && !entry.jobId) {
+        entry.jobId = String(jobId);
+      }
+      return entry;
+    }
+
+    function stopFleetLogsPollTimer() {
+      if (fleetLogsRefreshTimer) {
+        clearInterval(fleetLogsRefreshTimer);
+        fleetLogsRefreshTimer = null;
+      }
+    }
+
+    function syncFleetLogsPollTimer() {
+      stopFleetLogsPollTimer();
+      if (!openDrawerProposalId || !proposalDrawer?.open) return;
+      const prop = findProposalById(openDrawerProposalId, currentView);
+      const entry = proposalFleetLogsState.get(openDrawerProposalId);
+      if (!prop || !entry?.open) return;
+      const isRunningFleet = Boolean(
+        prop.status === 'building' &&
+          prop.build?.executor === 'fleet' &&
+          prop.build?.fleetJobId &&
+          !prop.build?.fleetCollectedAt,
+      );
+      if (!isRunningFleet) return;
+      fleetLogsRefreshTimer = setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
+        if (!openDrawerProposalId || !proposalDrawer?.open) {
+          stopFleetLogsPollTimer();
+          return;
+        }
+        const liveProp = findProposalById(openDrawerProposalId, currentView);
+        const liveEntry = proposalFleetLogsState.get(openDrawerProposalId);
+        if (
+          !liveProp ||
+          !liveEntry?.open ||
+          liveProp.status !== 'building' ||
+          liveProp.build?.executor !== 'fleet' ||
+          !liveProp.build?.fleetJobId ||
+          liveProp.build?.fleetCollectedAt
+        ) {
+          stopFleetLogsPollTimer();
+          return;
+        }
+        if (liveEntry.lastErrorAt && Date.now() - liveEntry.lastErrorAt < 15_000) {
+          return;
+        }
+        void fetchProposalFleetLogs(openDrawerProposalId, { silent: true });
+      }, 4000);
+    }
+
+    async function fetchProposalFleetLogs(proposalId, { raw = false, silent = false, fresh = false } = {}) {
+      if (!proposalId) return null;
+      const prop = findProposalById(proposalId, currentView);
+      const entry = ensureProposalFleetLogsState(proposalId, prop?.build?.fleetJobId || '');
+      if (entry.loading) return entry.data;
+      entry.loading = true;
+      if (!silent) {
+        entry.error = '';
+        if (openDrawerProposalId === proposalId && prop) {
+          renderProposalDrawer(prop, currentView);
+        }
+      }
+      try {
+        const params = new URLSearchParams();
+        if (raw) params.set('raw', '1');
+        if (fresh) params.set('fresh', '1');
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const res = await fetch(`/api/proposals/${encodeURIComponent(proposalId)}/fleet-logs${qs}`, {
+          headers: { Accept: 'application/json' },
+        });
+        const body = await res.json().catch(() => ({}));
+        entry.fetchedAt = Date.now();
+        if (!res.ok && !body.cleanedUp) {
+          entry.error = body.error || `Failed to load fleet activity (HTTP ${res.status}).`;
+          entry.lastErrorAt = Date.now();
+        } else {
+          entry.data = body;
+          entry.error = '';
+          entry.lastErrorAt = 0;
+        }
+      } catch (err) {
+        entry.fetchedAt = Date.now();
+        entry.lastErrorAt = Date.now();
+        entry.error = err?.message || 'Could not reach local daemon for fleet activity.';
+      } finally {
+        entry.loading = false;
+        const latestProp = findProposalById(proposalId, currentView);
+        if (openDrawerProposalId === proposalId && latestProp) {
+          renderProposalDrawer(latestProp, currentView);
+        }
+        syncFleetLogsPollTimer();
+      }
+      return entry.data;
+    }
+
+    function formatFleetStepTime(iso) {
+      if (!iso) return '';
+      try {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '';
+        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      } catch {
+        return '';
+      }
+    }
+
+    function buildDrawerFleetSection(proposal) {
+      const b = proposal?.build;
+      if (!b?.fleetJobId) return [];
+      const nodes = [];
+      const workerName = String(b.fleetWorker || 'remote').trim();
+      const jobId = String(b.fleetJobId || '').trim();
+      const turnCount = Math.max(1, Number(b.fleetTurnCount || 1));
+      const isRunningRemote =
+        proposal.status === 'building' && b.executor === 'fleet' && !b.fleetCollectedAt;
+      const isWarm = b.fleetRemoteRetained !== false && !b.fleetRemoteCleanedAt;
+      const stateWord = isRunningRemote
+        ? 'running'
+        : isWarm
+          ? `turn ${turnCount} · warm`
+          : 'cleaned up';
+      const jobCodeId = `drawer-fleet-job-${safeDomId(proposal.id)}`;
+
+      nodes.push(
+        el('div', { className: 'drawer-path-row', 'data-fleet-worker-row': 'true' }, [
+          el('span', { textContent: `Fleet · ${workerName}` }),
+          el('span', { className: 'mono', textContent: stateWord }),
+        ]),
+      );
+      nodes.push(
+        el('div', { className: 'drawer-path-row', 'data-fleet-job-row': 'true' }, [
+          el('code', {
+            id: jobCodeId,
+            className: 'drawer-path-code mono',
+            textContent: jobId,
+            title: `agy-fleet job ${jobId} on ${workerName}`,
+          }),
+          el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            command: '--copy',
+            commandfor: jobCodeId,
+            textContent: 'Copy job',
+          }),
+        ]),
+      );
+
+      const logEntry = ensureProposalFleetLogsState(proposal.id, jobId);
+      const data = logEntry.data;
+      const steps =
+        Array.isArray(data?.recentSteps) && data.recentSteps.length > 0
+          ? data.recentSteps
+          : Array.isArray(b.fleetRecentSteps)
+            ? b.fleetRecentSteps
+            : [];
+      const rawEvents = Array.isArray(data?.rawEvents) ? data.rawEvents : [];
+      const diffStat = String(data?.diffStat || b.fleetDiffStat || '').trim();
+      const stderrTail = String(data?.stderrTail || '').trim();
+      const responseText = String(data?.response || '').trim();
+
+      const detailsEl = el('details', {
+        className: 'drawer-fleet-details',
+        'data-fleet-logs-for': proposal.id,
+        open: Boolean(logEntry.open),
+      });
+      detailsEl.addEventListener('toggle', () => {
+        const nextOpen = Boolean(detailsEl.open);
+        if (nextOpen === Boolean(logEntry.open)) return;
+        logEntry.open = nextOpen;
+        if (logEntry.open) {
+          const staleMs = Date.now() - Number(logEntry.fetchedAt || 0);
+          const inErrorCooldown =
+            Boolean(logEntry.lastErrorAt) && Date.now() - Number(logEntry.lastErrorAt) < 15_000;
+          if (!logEntry.loading && !inErrorCooldown && (!logEntry.data || staleMs > 4000)) {
+            void fetchProposalFleetLogs(proposal.id);
+          } else {
+            syncFleetLogsPollTimer();
+          }
+        } else {
+          syncFleetLogsPollTimer();
+        }
+      });
+
+      const summaryPillText = isRunningRemote
+        ? 'live'
+        : data?.cleanedUp || !isWarm
+          ? 'cached'
+          : 'warm';
+      const summaryEl = el('summary', {}, [
+        el('span', { className: 'drawer-fleet-summary-left' }, [
+          'Fleet activity',
+          el('span', { className: 'pill unscored', textContent: summaryPillText }),
+        ]),
+      ]);
+
+      const bodyChildren = [];
+      const statusText = logEntry.loading
+        ? 'Refreshing from worker…'
+        : data?.status
+          ? `Status: ${data.status}${data.turnCount ? ` · turn ${data.turnCount}` : ''}${data.commitsAhead ? ` · +${data.commitsAhead} commit${data.commitsAhead === 1 ? '' : 's'}` : ''}`
+          : isRunningRemote
+            ? 'Live remote execution'
+            : isWarm
+              ? 'Remote worktree retained for follow-ups'
+              : 'Remote job cleaned up';
+
+      const toolbarActions = [];
+      const btnRefresh = el('button', {
+        type: 'button',
+        className: 'compact-btn',
+        'data-action': 'refresh-fleet-logs',
+        disabled: Boolean(logEntry.loading),
+        textContent: logEntry.loading ? 'Loading…' : 'Refresh',
+      });
+      btnRefresh.addEventListener('click', () => {
+        void fetchProposalFleetLogs(proposal.id, { raw: false, fresh: true });
+      });
+      toolbarActions.push(btnRefresh);
+
+      if (data?.isTerminal && !data?.cleanedUp && rawEvents.length === 0) {
+        const btnRaw = el('button', {
+          type: 'button',
+          className: 'compact-btn',
+          'data-action': 'load-fleet-raw-logs',
+          disabled: Boolean(logEntry.loading),
+          textContent: 'Full log',
+        });
+        btnRaw.addEventListener('click', () => {
+          void fetchProposalFleetLogs(proposal.id, { raw: true, fresh: true });
+        });
+        toolbarActions.push(btnRaw);
+      }
+
+      bodyChildren.push(
+        el('div', { className: 'drawer-fleet-toolbar' }, [
+          el('span', { className: 'mono', textContent: statusText }),
+          el('div', { className: 'drawer-fleet-toolbar-actions' }, toolbarActions),
+        ]),
+      );
+
+      if (logEntry.error) {
+        bodyChildren.push(
+          el('p', {
+            className: 'queue-note error',
+            role: 'status',
+            'aria-live': 'polite',
+            textContent: logEntry.error,
+          }),
+        );
+      } else if (data?.message) {
+        bodyChildren.push(
+          el('p', {
+            className: 'drawer-guidance-hint',
+            role: 'status',
+            'aria-live': 'polite',
+            textContent: data.message,
+          }),
+        );
+      }
+
+      const displayItems = rawEvents.length > 0 ? rawEvents : steps;
+      if (displayItems.length > 0) {
+        const listEl = el(
+          'ul',
+          { className: 'drawer-fleet-log-list', 'aria-label': 'Remote fleet job steps' },
+          displayItems.slice(-25).map((st) => {
+            const tag = st.toolName || st.stepType || st.event || 'step';
+            const stateSuffix = st.state ? ` (${st.state})` : '';
+            const timeLabel = formatFleetStepTime(st.timestamp);
+            const itemChildren = [];
+            if (timeLabel) {
+              itemChildren.push(el('span', { className: 'drawer-fleet-log-time mono', textContent: timeLabel }));
+            }
+            itemChildren.push(
+              el('span', { className: 'drawer-fleet-log-tag mono', textContent: `${tag}${stateSuffix}` }),
+            );
+            if (st.summary) {
+              itemChildren.push(el('span', { textContent: st.summary }));
+            }
+            return el('li', { className: 'drawer-fleet-log-item' }, itemChildren);
+          }),
+        );
+        bodyChildren.push(listEl);
+      } else if (!logEntry.loading && !logEntry.error) {
+        bodyChildren.push(
+          el('p', {
+            className: 'drawer-guidance-hint',
+            textContent: isRunningRemote
+              ? 'Waiting for first tool step from worker…'
+              : 'No step events recorded for this job.',
+          }),
+        );
+      }
+
+      if (diffStat) {
+        bodyChildren.push(
+          el('pre', { className: 'drawer-fleet-pre mono', textContent: diffStat }),
+        );
+      }
+      if (stderrTail) {
+        bodyChildren.push(
+          el('pre', { className: 'drawer-fleet-pre mono', textContent: stderrTail }),
+        );
+      } else if (responseText) {
+        bodyChildren.push(
+          el('pre', { className: 'drawer-fleet-pre', textContent: responseText.slice(0, 600) }),
+        );
+      }
+
+      detailsEl.append(summaryEl, el('div', { className: 'drawer-fleet-body' }, bodyChildren));
+      nodes.push(detailsEl);
+      return nodes;
+    }
+
     function resolveDiscussionChatUrl(proposal) {
       const convId = String(proposal?.discussion?.conversationId || '').trim();
       if (convId && SAFE_UI_CONVERSATION_ID_RE.test(convId)) {
@@ -9731,6 +10188,39 @@
 
       let btnRefine = null;
       let btnRevise = null;
+      const showReviseTarget = Boolean(
+        isReadyOrBuilding &&
+          (view?.executor?.mode && view.executor.mode !== 'local' ||
+            proposal.build?.executor === 'fleet' ||
+            proposal.build?.fleetJobId),
+      );
+      const getSelectedReviseTarget = () =>
+        typeof proposalReviseTargetState !== 'undefined'
+          ? proposalReviseTargetState.get(proposal.id) || 'auto'
+          : 'auto';
+      const resolveRevisePayload = (text) => ({
+        instructions: text,
+        ...(showReviseTarget ? { executorTarget: getSelectedReviseTarget() } : {}),
+      });
+      const reviseTargetHintId = `proposal-revise-target-hint-${safeId}`;
+      const computeReviseTargetHint = (target) => {
+        const b = proposal.build || {};
+        const willUseFleet =
+          target === 'fleet' ||
+          (target === 'auto' &&
+            proposal.executorPreference !== 'local' &&
+            (view?.executor?.mode === 'fleet' ||
+              view?.executor?.mode === 'hybrid' ||
+              proposal.executorPreference === 'fleet'));
+        if (willUseFleet) {
+          const isWarm = Boolean(b.fleetJobId && b.fleetRemoteRetained !== false && !b.fleetRemoteCleanedAt);
+          return isWarm
+            ? `Continues warm job ${b.fleetJobId} on ${b.fleetWorker || 'Fleet'} (reuses remote context).`
+            : 'Syncs this local worktree branch to an online agy-fleet worker.';
+        }
+        return 'Runs locally in this preserved worktree.';
+      };
+
       if (isPreBuild) {
         btnRefine = el(
           'button',
@@ -9759,6 +10249,7 @@
             type: 'button',
             className: isRevising ? 'primary compact-btn is-busy' : 'primary compact-btn',
             'data-action': 'revise-proposal',
+            ...(showReviseTarget ? { 'aria-describedby': reviseTargetHintId } : {}),
             title: 'Apply these follow-up changes in the preserved worktree and re-verify',
             disabled: isBusy || !String(entry.text || '').trim(),
             ...(isRevising ? { 'aria-busy': 'true' } : {}),
@@ -9769,7 +10260,7 @@
           btnRevise.addEventListener('click', () => {
             const text = String(textareaEl.value || '').trim();
             if (!text) return;
-            runProposalAction(proposal.id, 'revise', btnRevise, { instructions: text });
+            runProposalAction(proposal.id, 'revise', btnRevise, resolveRevisePayload(text));
           });
         }
         actionsRow.append(btnRevise);
@@ -9834,12 +10325,60 @@
           if (isPreBuild) {
             runProposalAction(proposal.id, 'build', null, { instructions: text });
           } else if (isReadyOrBuilding) {
-            runProposalAction(proposal.id, 'revise', btnRevise, { instructions: text });
+            runProposalAction(proposal.id, 'revise', btnRevise, resolveRevisePayload(text));
           }
         }
       });
 
-      const bodyChildren = [labelEl, textareaEl, actionsRow];
+      const bodyChildren = [labelEl, textareaEl];
+      if (showReviseTarget) {
+        const curTarget = getSelectedReviseTarget();
+        const hintEl = el('p', {
+          id: reviseTargetHintId,
+          className: 'drawer-guidance-hint',
+          'data-revise-target-hint': proposal.id,
+          textContent: computeReviseTargetHint(curTarget),
+        });
+        const targetGroup = el('div', {
+          className: 'drawer-executor-group',
+          role: 'group',
+          'aria-label': 'Follow-up execution target',
+        });
+        const targetChips = [];
+        for (const opt of [
+          { id: 'auto', label: 'Auto' },
+          { id: 'fleet', label: 'Fleet' },
+          { id: 'local', label: 'Local' },
+        ]) {
+          const chip = el('button', {
+            type: 'button',
+            className: 'executor-chip',
+            'data-revise-target': opt.id,
+            'aria-pressed': String(curTarget === opt.id),
+            disabled: isBusy,
+            textContent: opt.label,
+          });
+          chip.addEventListener('click', () => {
+            if (typeof proposalReviseTargetState !== 'undefined') {
+              proposalReviseTargetState.set(proposal.id, opt.id);
+            }
+            for (const c of targetChips) {
+              c.setAttribute('aria-pressed', String(c.getAttribute('data-revise-target') === opt.id));
+            }
+            hintEl.textContent = computeReviseTargetHint(opt.id);
+          });
+          targetChips.push(chip);
+          targetGroup.append(chip);
+        }
+        bodyChildren.push(
+          el('div', { className: 'drawer-revise-target-row' }, [
+            el('span', { className: 'drawer-guidance-label', textContent: 'Run on' }),
+            targetGroup,
+          ]),
+          hintEl,
+        );
+      }
+      bodyChildren.push(actionsRow);
 
       if (isReadyOrBuilding && (proposal.build?.lastRevisionInstructions || proposal.userInstructions)) {
         bodyChildren.push(
@@ -9983,9 +10522,22 @@
         return el('div', { className: 'build-live-strip', 'data-state': 'idle' }, readyChildren);
       }
 
+      const latestFleetStep =
+        b.executor === 'fleet' && Array.isArray(b.fleetRecentSteps) && b.fleetRecentSteps.length > 0
+          ? b.fleetRecentSteps[b.fleetRecentSteps.length - 1]
+          : null;
+      const fleetStepLabel = latestFleetStep
+        ? latestFleetStep.toolName
+          ? `tool: ${latestFleetStep.toolName}`
+          : latestFleetStep.stepType || latestFleetStep.event || ''
+        : '';
       const stripChildren = [
         el('span', { className: 'live-dot is-running', 'aria-hidden': 'true' }),
-        el('span', { textContent: `Running · ${execLabel}` }),
+        el('span', {
+          textContent: fleetStepLabel
+            ? `Running · ${execLabel} · ${fleetStepLabel}`
+            : `Running · ${execLabel}`,
+        }),
       ];
       if (startedIso) {
         stripChildren.push(
@@ -12252,11 +12804,16 @@
                 el('span', { textContent: 'Builder chat' }),
                 el('span', {
                   className: 'session-chip',
-                  title: `Build ran on remote fleet worker ${workerLabel} (${proposal.build.conversationId}); use Take over to open a local chat in this worktree.`,
+                  title: `Build ran on remote fleet worker ${workerLabel} (${proposal.build.conversationId}); use Request changes on Fleet or Take over to open a local chat.`,
                   textContent: `Remote · ${workerLabel}`,
                 }),
               ]),
             );
+          }
+          if (typeof buildDrawerFleetSection === 'function') {
+            for (const fleetNode of buildDrawerFleetSection(proposal)) {
+              telNodes.push(fleetNode);
+            }
           }
           if (discussionChatUrl) {
             telNodes.push(
@@ -12736,6 +13293,7 @@
       if (!proposal) return;
       openDrawerProposalId = proposal.id;
       renderProposalDrawer(proposal, currentView);
+      if (typeof syncFleetLogsPollTimer === 'function') syncFleetLogsPollTimer();
       if (!proposalDrawer.open) {
         if (typeof proposalDrawer.showModal === 'function') {
           proposalDrawer.showModal();
@@ -12747,6 +13305,7 @@
 
     function closeProposalDrawer() {
       openDrawerProposalId = '';
+      if (typeof stopFleetLogsPollTimer === 'function') stopFleetLogsPollTimer();
       if (drawerFeedback) {
         drawerFeedback.textContent = '';
         drawerFeedback.hidden = true;
@@ -12766,6 +13325,7 @@
     if (proposalDrawer) {
       proposalDrawer.addEventListener('close', () => {
         openDrawerProposalId = '';
+        if (typeof stopFleetLogsPollTimer === 'function') stopFleetLogsPollTimer();
         if (drawerFeedback) {
           drawerFeedback.textContent = '';
           drawerFeedback.hidden = true;
@@ -16764,12 +17324,26 @@
         } else if (action === 'refine') {
           const summary = res.refinement?.changeSummary ? ` — ${res.refinement.changeSummary}` : '';
           showFeedback(`Refined card (${res.proposal?.ideaSize || 'updated'})${summary}`);
-        } else if (action === 'revise') {
-          if (res.dispatched) {
+        } else if (action === 'revise' || action === 'resume') {
+          if (res.dispatched && res.executor === 'fleet') {
+            if (res.fleetMode === 'continued') {
+              showFeedback(
+                `Continued Fleet job on ${res.fleetWorker || 'worker'} (turn ${res.fleetTurnCount || 2})`,
+              );
+            } else {
+              showFeedback(
+                `Dispatched follow-up to Fleet (${res.fleetWorker || 'worker'})`,
+              );
+            }
+          } else if (res.dispatched) {
             showFeedback(
               res.branch
-                ? `Applying changes on ${res.branch} in preserved worktree`
-                : 'Applying changes in preserved worktree',
+                ? action === 'resume'
+                  ? `Resumed build on ${res.branch}`
+                  : `Applying changes on ${res.branch} in preserved worktree`
+                : action === 'resume'
+                  ? 'Resumed build in preserved worktree'
+                  : 'Applying changes in preserved worktree',
             );
           } else {
             showFeedback(

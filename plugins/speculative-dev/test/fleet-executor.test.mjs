@@ -13,13 +13,16 @@ import {
 } from '../scripts/fleet-executor.mjs';
 import { writeState, emptyState, saveUserConfig } from '../scripts/ledger.mjs';
 import {
+  adoptProposal,
   discardProposal,
   flushWorktreeForProposalAsync,
   launchSpeculativeBuild,
   pollActiveBuildsAndDrain,
+  resumeSpeculativeBuild,
   updateSpeculativeBudget,
 } from '../scripts/runner.mjs';
 import { runCli } from '../scripts/speculative-cli.mjs';
+import { createSpeculativeServer } from '../scripts/speculative-server.mjs';
 
 function makeTempDir(prefix = 'spec-fleet-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -431,7 +434,7 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
   assert.ok(propAfterPoll1.build.sessionTokensUsed >= 1650);
   assert.equal(propAfterPoll1.build.transcriptCacheReadTokens, 9000);
 
-  // 3. Poll once remote job finishes -> collects into local worktree, cleans remote, Silent Flushes to ready_branch!
+  // 3. Poll once remote job finishes -> collects into local worktree, defers remote cleanup (warm), Silent Flushes to ready_branch!
   remoteStatus = 'done';
   const poll2 = await pollActiveBuildsAndDrain({
     ...commonOpts,
@@ -445,13 +448,36 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
   const finalProp = poll2.state.proposals.find((p) => p.id === 'spec_fleet_1');
   assert.equal(finalProp.status, 'ready_branch');
   assert.ok(finalProp.build.fleetCollectedAt);
-  // Confirm remote cleanup was called and temp branch deleted.
-  assert.ok(fleetCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fleet-123'));
+  assert.equal(finalProp.build.fleetRemoteRetained, true, 'Remote fleet job stays retained for warm follow-ups until resolved');
+  assert.equal(
+    fleetCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fleet-123'),
+    false,
+    'Remote cleanup must be deferred until terminal resolution or TTL',
+  );
   const branches = spawnSync('git', ['branch', '--list', 'fleet/spec-import-*'], {
     cwd: repoDir,
     encoding: 'utf8',
   }).stdout.trim();
   assert.equal(branches, '');
+
+  // 4. Adopting (merging) the verified branch triggers deferred remote cleanup cleanly
+  //    and persists fleetRemoteCleanedAt ONLY after cleanupFleetBuild confirms ok.
+  const adoptRes = adoptProposal('spec_fleet_1', {
+    ...commonOpts,
+    requireCrossReview: false,
+    now: new Date('2026-12-22T12:04:00Z'),
+  });
+  assert.equal(adoptRes.ok, true);
+  assert.ok(adoptRes.fleetCleanupPromise, 'adoptProposal must expose fleetCleanupPromise for retained fleet jobs');
+  await adoptRes.fleetCleanupPromise;
+  assert.ok(
+    fleetCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fleet-123'),
+    'adoptProposal must trigger deferred remote cleanup for retained fleet job',
+  );
+  const stateAfterAdoptCleanup = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const adoptedAfter = stateAfterAdoptCleanup.proposals.find((p) => p.id === 'spec_fleet_1');
+  assert.equal(adoptedAfter.build.fleetRemoteRetained, false);
+  assert.ok(adoptedAfter.build.fleetRemoteCleanedAt);
 });
 
 test('hybrid executor keeps local-only Godot proposals local and CLI executor command persists settings', async () => {
@@ -993,6 +1019,521 @@ test('manual flushWorktreeForProposalAsync handles remote fleet builds (running,
     assert.equal(vFail.outcome, 'flushed_red');
     assert.match(vFail.verification.reason, /remote build crashed/i);
     assert.equal(fs.existsSync(launchFail.worktreePath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('multi-turn fleet interaction: warm continue, fallback re-dispatch with dirty edits, explicit local/fleet target, TTL sweep, HTTP logs & CLI parity', async () => {
+  const dir = makeTempDir('spec-fleet-interact-');
+  const repoDir = makeTempRepo();
+  const statePath = path.join(dir, 'state.json');
+  const userConfigPath = path.join(dir, 'config.json');
+
+  const baseNowMs = Date.now();
+  const tsAt = (offsetMin) => new Date(baseNowMs + offsetMin * 60_000);
+  seedProposalState(
+    statePath,
+    userConfigPath,
+    {
+      id: 'spec_fleet_multi',
+      slug: 'fleet-multi-turn',
+      title: 'Add multi-turn helper',
+      status: 'proposed',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['index.mjs'],
+      technicalNotes: 'Export helper function and tests.',
+      createdAt: tsAt(-20).toISOString(),
+      updatedAt: tsAt(-20).toISOString(),
+    },
+    {
+      mode: 'hybrid',
+      fleetOS: 'linux',
+      fleetBin: '/fake/agy-fleet',
+      retainRemoteUntilResolved: true,
+      remoteCleanupTtlHours: 6,
+    },
+  );
+
+  const calls = [];
+  let remoteStatus = 'running';
+  let currentJobId = 'job-mt-1';
+  let turnCount = 1;
+  let continueMode = 'ok'; // 'ok' | 'not_found'
+  let dispatchSeq = 1;
+  let latestCommitText = 'export const value = 1;\nexport const turn1 = true;\n';
+
+  const fleetExecImpl = async (_bin, args) => {
+    calls.push(args);
+    const sub = args[0];
+    if (sub === 'workers') {
+      return {
+        stdout: JSON.stringify([
+          {
+            name: 'debian-worker-1',
+            trusted: true,
+            reachable: true,
+            health: {
+              os: 'linux',
+              arch: 'amd64',
+              cpus: 8,
+              agy_available: true,
+              max_concurrent_jobs: 2,
+              active_jobs: 0,
+              toolchains: ['node', 'python'],
+            },
+          },
+        ]),
+        stderr: '',
+      };
+    }
+    if (sub === 'dispatch') {
+      currentJobId = `job-mt-${dispatchSeq++}`;
+      turnCount = 1;
+      remoteStatus = 'running';
+      return {
+        stdout: JSON.stringify({
+          worker: 'debian-worker-1',
+          sync_mode: 'bundle',
+          job: {
+            job_id: currentJobId,
+            branch: `fleet/${currentJobId}`,
+            status: 'running',
+            turn_count: 1,
+            conversation_id: `remote-conv-${currentJobId}`,
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'continue') {
+      if (continueMode === 'not_found') {
+        throw new Error(`job "${args[1]}" not found on any reachable worker`);
+      }
+      turnCount += 1;
+      remoteStatus = 'running';
+      return {
+        stdout: JSON.stringify({
+          job_id: args[1],
+          worker_name: 'debian-worker-1',
+          branch: `fleet/${args[1]}`,
+          status: 'running',
+          turn_count: turnCount,
+          conversation_id: `remote-conv-${args[1]}`,
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'status') {
+      if (continueMode === 'not_found' && args[1] === 'job-mt-1') {
+        throw new Error(`job "${args[1]}" not found`);
+      }
+      return {
+        stdout: JSON.stringify({
+          job_id: args[1],
+          worker_name: 'debian-worker-1',
+          status: remoteStatus,
+          turn_count: turnCount,
+          conversation_id: `remote-conv-${args[1]}`,
+          commits_ahead: remoteStatus === 'done' ? turnCount : 0,
+          diff_stat: ' index.mjs | 2 ++',
+          response: `Completed turn ${turnCount}`,
+          recent_steps: [
+            {
+              timestamp: '2026-12-22T12:02:00Z',
+              event: 'step_update',
+              step_type: 'tool',
+              state: 'DONE',
+              tool_name: 'edit_file',
+              summary: `Updated index.mjs (turn ${turnCount})`,
+            },
+          ],
+          usage: {
+            input_tokens: 1000 * turnCount,
+            output_tokens: 300 * turnCount,
+            cache_read_tokens: 4000,
+            total_tokens: 1300 * turnCount + 4000,
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'logs') {
+      return {
+        stdout: [
+          JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'DONE', tool_name: 'run_command', summary: 'npm test passed' } }),
+          JSON.stringify({ event: 'fleet_done', status: 'done' }),
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (sub === 'collect') {
+      const branchIdx = args.indexOf('--branch');
+      const tempBranch = args[branchIdx + 1];
+      const tempWt = makeTempDir('spec-fleet-mt-sim-');
+      execFileSync('git', ['worktree', 'add', '-b', tempBranch, tempWt, 'HEAD'], { cwd: repoDir, stdio: 'pipe' });
+      fs.writeFileSync(path.join(tempWt, 'index.mjs'), latestCommitText, 'utf8');
+      execFileSync('git', ['add', 'index.mjs'], { cwd: tempWt, stdio: 'pipe' });
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fleet', '-c', 'user.email=fleet@local', 'commit', '-m', `feat: turn ${turnCount}`],
+        { cwd: tempWt, stdio: 'pipe' },
+      );
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tempWt, encoding: 'utf8' }).trim();
+      execFileSync('git', ['worktree', 'remove', '--force', tempWt], { cwd: repoDir, stdio: 'pipe' });
+      return {
+        stdout: JSON.stringify({
+          branch: tempBranch,
+          head_sha: headSha,
+          has_commits: true,
+          commit_log: `${headSha.slice(0, 7)} feat: turn ${turnCount}`,
+        }),
+        stderr: '',
+      };
+    }
+    if (sub === 'cleanup' || sub === 'cancel') {
+      return { stdout: 'ok\n', stderr: '' };
+    }
+    throw new Error(`Unexpected fleet args: ${args.join(' ')}`);
+  };
+
+  const baseOpts = {
+    statePath,
+    userConfigPath,
+    fleetExecImpl,
+    existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+  };
+
+  try {
+    // 1. Initial launch & Turn 1 completion (retained remote job)
+    const launch = await launchSpeculativeBuild('spec_fleet_multi', {
+      ...baseOpts,
+      dispatchConversation: false,
+      now: tsAt(-15),
+    });
+    assert.equal(launch.ok, true);
+    assert.equal(launch.fleetJobId, 'job-mt-1');
+
+    remoteStatus = 'done';
+    const poll1 = await pollActiveBuildsAndDrain({
+      ...baseOpts,
+      drain: false,
+      promoteDeferred: false,
+      testCommand: '',
+      now: tsAt(-12),
+    });
+    assert.equal(poll1.verified[0]?.outcome, 'ready_branch');
+    const ready1 = poll1.state.proposals[0];
+    assert.equal(ready1.build.fleetRemoteRetained, true);
+    assert.ok(ready1.build.fleetHeadSha);
+    assert.equal(ready1.build.fleetRecentSteps?.length, 1);
+
+    // 2. Request changes on ready_branch -> warm `agy-fleet continue` reuses job-mt-1 (turn 2)!
+    calls.length = 0;
+    const rev1 = await resumeSpeculativeBuild('spec_fleet_multi', {
+      ...baseOpts,
+      instructions: 'Add turn2 export and keep tests green',
+      requireInstructions: true,
+      executorTarget: 'fleet',
+      now: tsAt(-10),
+    });
+    assert.equal(rev1.ok, true);
+    assert.equal(rev1.executor, 'fleet');
+    assert.equal(rev1.fleetMode, 'continued');
+    assert.equal(rev1.fleetJobId, 'job-mt-1');
+    assert.equal(rev1.fleetTurnCount, 2);
+    assert.equal(rev1.proposal.status, 'building');
+    assert.equal(rev1.proposal.build.fleetCollectedAt, '');
+    assert.equal(rev1.proposal.build.builderRunState, 'FLEET_RUNNING');
+    const contCall = calls.find((c) => c[0] === 'continue' && c[1] === 'job-mt-1');
+    assert.ok(contCall, 'Must invoke agy-fleet continue on retained remote job');
+    const promptArg = contCall[contCall.indexOf('--prompt') + 1];
+    assert.match(promptArg, /Add turn2 export/);
+    assert.doesNotMatch(promptArg, new RegExp(launch.worktreePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'Remote fleet prompt must not reference local host worktree path');
+
+    // 3. Turn 2 completes -> polls & re-collects into local worktree -> ready_branch again!
+    latestCommitText = 'export const value = 1;\nexport const turn1 = true;\nexport const turn2 = true;\n';
+    remoteStatus = 'done';
+    const poll2 = await pollActiveBuildsAndDrain({
+      ...baseOpts,
+      drain: false,
+      promoteDeferred: false,
+      testCommand: '',
+      now: tsAt(-8),
+    });
+    assert.equal(poll2.verified[0]?.outcome, 'ready_branch');
+    assert.match(fs.readFileSync(path.join(launch.worktreePath, 'index.mjs'), 'utf8'), /turn2 = true/);
+
+    // 4. Local dirty edit in worktree forces fresh `dispatch --include-dirty` instead of overwriting via continue!
+    fs.writeFileSync(path.join(launch.worktreePath, 'index.mjs'), `${latestCommitText}export const localEdit = 1;\n`, 'utf8');
+    calls.length = 0;
+    const revDirty = await resumeSpeculativeBuild('spec_fleet_multi', {
+      ...baseOpts,
+      instructions: 'Keep localEdit and refine formatting',
+      requireInstructions: true,
+      executorTarget: 'fleet',
+      now: tsAt(-6),
+    });
+    assert.equal(revDirty.ok, true);
+    assert.equal(revDirty.executor, 'fleet');
+    assert.equal(revDirty.fleetMode, 'dispatched');
+    assert.equal(revDirty.fleetJobId, 'job-mt-2');
+    assert.ok(
+      calls.some((c) => c[0] === 'dispatch' && c.includes('--include-dirty')),
+      'Dirty local worktree must re-dispatch with --include-dirty instead of warm continue',
+    );
+    assert.ok(revDirty.fleetCleanupPromise, 'Superseded fleet dispatch must expose fleetCleanupPromise');
+    await revDirty.fleetCleanupPromise;
+    assert.ok(
+      calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-mt-1'),
+      'Superseded remote job must be cleaned up when re-dispatching',
+    );
+    const stateAfterSuperseded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.deepEqual(
+      stateAfterSuperseded.proposals[0].build.pendingRemoteCleanups || [],
+      [],
+      'pendingRemoteCleanups must drain once superseded job cleanup succeeds',
+    );
+
+    // Finish job-mt-2 so we can test HTTP /fleet-logs, CLI fleet-logs, explicit local target, and TTL sweep.
+    latestCommitText = 'export const value = 1;\nexport const localEdit = 1;\nexport const turn3 = true;\n';
+    remoteStatus = 'done';
+    const poll3 = await pollActiveBuildsAndDrain({
+      ...baseOpts,
+      drain: false,
+      promoteDeferred: false,
+      testCommand: '',
+      now: tsAt(-4),
+    });
+    assert.equal(poll3.verified[0]?.outcome, 'ready_branch');
+
+    // 5. HTTP server GET /api/proposals/:id/fleet-logs (live + raw) and POST /revise validation
+    const srv = createSpeculativeServer({
+      port: 0,
+      statePath,
+      userConfigPath,
+      ambient: false,
+      buildPollIntervalMs: 0,
+      reconcileOnStartup: false,
+      fleetExecImpl,
+      existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+      dispatchConversation: false,
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+      const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+      const htmlText = await (await fetch(`${baseUrl}/`)).text();
+      const csrfToken = htmlText.match(/name="speculative-csrf" content="([^"]+)"/)?.[1] || srv.csrfToken;
+
+      const logsResp = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/fleet-logs?raw=1`);
+      assert.equal(logsResp.status, 200);
+      const logsJson = await logsResp.json();
+      assert.equal(logsJson.ok, true);
+      assert.equal(logsJson.jobId, 'job-mt-2');
+      assert.equal(logsJson.worker, 'debian-worker-1');
+      assert.equal(logsJson.recentSteps.length, 1);
+      assert.equal(logsJson.rawEvents.length, 2);
+
+      // Rapid repeat GET hits the short 2.5s server cache without spawning a second agy-fleet status process,
+      // while ?fresh=1 bypasses the cache explicitly.
+      const statusCallsBefore = calls.filter((c) => c[0] === 'status').length;
+      const cachedResp = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/fleet-logs?raw=1`);
+      assert.equal(cachedResp.status, 200);
+      assert.equal(
+        calls.filter((c) => c[0] === 'status').length,
+        statusCallsBefore,
+        'Repeat /fleet-logs GET within 2.5s must serve from cache without spawning agy-fleet status',
+      );
+      const freshResp = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/fleet-logs?raw=1&fresh=1`);
+      assert.equal(freshResp.status, 200);
+      assert.equal(
+        calls.filter((c) => c[0] === 'status').length,
+        statusCallsBefore + 1,
+        '?fresh=1 must bypass /fleet-logs cache',
+      );
+
+      // Invalid executorTarget returns 400
+      const badRev = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/revise`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': csrfToken,
+        },
+        body: JSON.stringify({ instructions: 'Tweak something', executorTarget: 'mars' }),
+      });
+      assert.equal(badRev.status, 400);
+
+      // Explicit local target routes locally instead of fleet
+      const localRev = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/revise`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-speculative-csrf': csrfToken,
+        },
+        body: JSON.stringify({ instructions: 'Run locally this time', executorTarget: 'local' }),
+      });
+      assert.equal(localRev.status, 200);
+      const localRevJson = await localRev.json();
+      assert.equal(localRevJson.executor, 'local');
+      assert.equal(localRevJson.conversationId, '', 'Switching from Fleet to Local without a new local chat must clear remote conversationId');
+    } finally {
+      await srv.close();
+    }
+
+    // 6. CLI `fleet-logs <id> --json` works cleanly
+    const cliOut = [];
+    const cliRc = await runCli(['fleet-logs', 'spec_fleet_multi', '--json', '--state', statePath, '--config', userConfigPath], {
+      stdout: (s) => cliOut.push(s),
+      stderr: () => {},
+      notify: false,
+      fleetExecImpl,
+      existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    });
+    assert.equal(cliRc, 0);
+    const cliLogs = JSON.parse(cliOut.join('\n'));
+    assert.equal(cliLogs.jobId, 'job-mt-2');
+
+    // 7. TTL sweep cleans up retained remote worktree after remoteCleanupTtlHours (6h) without deleting local worktree!
+    calls.length = 0;
+    const sweepPoll = await pollActiveBuildsAndDrain({
+      ...baseOpts,
+      drain: false,
+      promoteDeferred: false,
+      now: tsAt(7 * 60), // +7h > 6h remoteCleanupTtlHours
+    });
+    assert.ok(
+      calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-mt-2'),
+      'TTL sweep must clean up retained remote job once remoteCleanupTtlHours elapsed',
+    );
+    const sweptProp = sweepPoll.state.proposals.find((p) => p.id === 'spec_fleet_multi');
+    assert.equal(sweptProp.build.fleetRemoteRetained, false);
+    assert.ok(sweptProp.build.fleetRemoteCleanedAt);
+    assert.equal(fs.existsSync(launch.worktreePath), true, 'Local worktree must stay intact after remote TTL cleanup');
+
+    // 8. Offline worker during CLI discard leaves fleetRemoteRetained:true so terminal sweep retries once online,
+    //    and online CLI discard awaits BOTH cancel and cleanup before returning!
+    let cleanupShouldFail = true;
+    const discardCalls = [];
+    const discardFleetExec = async (_bin, args) => {
+      discardCalls.push(args);
+      if (args[0] === 'cleanup' && cleanupShouldFail) {
+        throw new Error('worker offline: connection refused');
+      }
+      return { stdout: 'ok\n', stderr: '' };
+    };
+    const stOffline = emptyState(tsAt(0));
+    stOffline.proposals = [
+      {
+        id: 'spec_offline_disc',
+        slug: 'offline-disc',
+        title: 'Offline discard retry test',
+        status: 'ready_branch',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        build: {
+          executor: 'fleet',
+          fleetJobId: 'job-offline-99',
+          fleetWorker: 'debian-worker-1',
+          fleetRemoteRetained: true,
+          fleetRemoteCleanedAt: '',
+          fleetCollectedAt: tsAt(-2).toISOString(),
+        },
+        createdAt: tsAt(-10).toISOString(),
+        updatedAt: tsAt(-2).toISOString(),
+      },
+      {
+        id: 'spec_online_disc',
+        slug: 'online-disc',
+        title: 'Online CLI discard awaits cleanup',
+        status: 'ready_branch',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        build: {
+          executor: 'fleet',
+          fleetJobId: 'job-online-88',
+          fleetWorker: 'debian-worker-1',
+          fleetRemoteRetained: true,
+          fleetRemoteCleanedAt: '',
+          fleetCollectedAt: tsAt(-2).toISOString(),
+        },
+        createdAt: tsAt(-10).toISOString(),
+        updatedAt: tsAt(-2).toISOString(),
+      },
+    ];
+    writeState(stOffline, statePath);
+
+    // 8a. Offline CLI discard -> cleanup fails -> state MUST keep fleetRemoteRetained:true, fleetRemoteCleanedAt:''
+    const offRc = await runCli(
+      ['discard', 'spec_offline_disc', '--no-drain', '--state', statePath, '--config', userConfigPath],
+      {
+        stdout: () => {},
+        stderr: () => {},
+        notify: false,
+        fleetExecImpl: discardFleetExec,
+        existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+      },
+    );
+    assert.equal(offRc, 0);
+    const afterOffState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const offProp = afterOffState.proposals.find((p) => p.id === 'spec_offline_disc');
+    assert.equal(offProp.status, 'discarded');
+    assert.equal(
+      offProp.build.fleetRemoteRetained,
+      true,
+      'Failed remote cleanup must NOT prematurely mark fleetRemoteRetained=false',
+    );
+    assert.equal(offProp.build.fleetRemoteCleanedAt, '', 'Failed remote cleanup must NOT stamp fleetRemoteCleanedAt');
+
+    // 8b. Worker comes back online -> pollActiveBuildsAndDrain terminal sweep retries and succeeds!
+    cleanupShouldFail = false;
+    discardCalls.length = 0;
+    const retrySweep = await pollActiveBuildsAndDrain({
+      statePath,
+      userConfigPath,
+      drain: false,
+      promoteDeferred: false,
+      now: tsAt(5),
+      fleetExecImpl: discardFleetExec,
+      existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    });
+    assert.ok(
+      discardCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-offline-99'),
+      'Terminal sweep must retry previously failed remote cleanup once worker returns',
+    );
+    const retriedProp = retrySweep.state.proposals.find((p) => p.id === 'spec_offline_disc');
+    assert.equal(retriedProp.build.fleetRemoteRetained, false);
+    assert.ok(retriedProp.build.fleetRemoteCleanedAt);
+
+    // 8c. Online CLI discard awaits BOTH cancel and cleanup BEFORE runCli resolves!
+    discardCalls.length = 0;
+    const onRc = await runCli(
+      ['discard', 'spec_online_disc', '--no-drain', '--state', statePath, '--config', userConfigPath],
+      {
+        stdout: () => {},
+        stderr: () => {},
+        notify: false,
+        fleetExecImpl: discardFleetExec,
+        existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+      },
+    );
+    assert.equal(onRc, 0);
+    assert.ok(
+      discardCalls.some((c) => c[0] === 'cancel' && c[1] === 'job-online-88'),
+      'CLI discard must run cancel before exiting',
+    );
+    assert.ok(
+      discardCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-online-88'),
+      'CLI discard must await cleanup before exiting',
+    );
+    const afterOnState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const onProp = afterOnState.proposals.find((p) => p.id === 'spec_online_disc');
+    assert.equal(onProp.build.fleetRemoteRetained, false);
+    assert.ok(onProp.build.fleetRemoteCleanedAt);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });

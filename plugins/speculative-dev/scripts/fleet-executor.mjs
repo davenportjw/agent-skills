@@ -42,6 +42,8 @@ export const DEFAULT_EXECUTOR_CONFIG = {
   localOnlyPathExtensions: DEFAULT_LOCAL_ONLY_EXTENSIONS,
   localOnlyPathSegments: DEFAULT_LOCAL_ONLY_SEGMENTS,
   fallbackToLocal: true,
+  retainRemoteUntilResolved: true,
+  remoteCleanupTtlHours: 12,
   model: '',
 };
 
@@ -96,6 +98,11 @@ export function normalizeExecutorConfig(raw = {}) {
       ? normalizeStringList(src.localOnlyPathSegments).map((s) => s.toLowerCase())
       : [...DEFAULT_LOCAL_ONLY_SEGMENTS];
 
+  const ttlRaw = Number(src.remoteCleanupTtlHours ?? DEFAULT_EXECUTOR_CONFIG.remoteCleanupTtlHours);
+  const remoteCleanupTtlHours = Number.isFinite(ttlRaw)
+    ? Math.max(1, Math.min(168, Math.round(ttlRaw)))
+    : DEFAULT_EXECUTOR_CONFIG.remoteCleanupTtlHours;
+
   return {
     mode,
     fleetBin: String(src.fleetBin || DEFAULT_EXECUTOR_CONFIG.fleetBin).trim(),
@@ -109,6 +116,8 @@ export function normalizeExecutorConfig(raw = {}) {
     localOnlyPathExtensions: exts,
     localOnlyPathSegments: segs,
     fallbackToLocal: src.fallbackToLocal !== false,
+    retainRemoteUntilResolved: src.retainRemoteUntilResolved !== false,
+    remoteCleanupTtlHours,
     model: String(src.model || '').trim(),
   };
 }
@@ -486,6 +495,9 @@ export async function dispatchFleetBuild(proposal, prompt, worktreeInfo, config 
     `${executorConfig.timeoutSeconds}s`,
     '--json',
   ];
+  if (options.includeDirty === true) {
+    args.push('--include-dirty');
+  }
   if (executorConfig.dangerouslySkipPermissions) {
     args.push('--dangerously-skip-permissions');
   }
@@ -515,6 +527,8 @@ export async function dispatchFleetBuild(proposal, prompt, worktreeInfo, config 
       fleetBranch: String(job.branch || `fleet/${job.job_id}`),
       fleetRoutingReason: `${classification.reason}; ${selection.reason}`,
       conversationId: String(job.conversation_id || ''),
+      turnCount: Math.max(1, Number(job.turn_count || 1)),
+      fleetRemoteRetained: true,
       error: '',
     };
   } catch (err) {
@@ -536,18 +550,188 @@ export async function dispatchFleetBuild(proposal, prompt, worktreeInfo, config 
   }
 }
 
+export function normalizeFleetSteps(rawSteps, maxSteps = 20) {
+  if (!Array.isArray(rawSteps)) return [];
+  const cap = Math.max(1, Math.min(50, Number(maxSteps || 20)));
+  return rawSteps
+    .filter((s) => s && typeof s === 'object')
+    .slice(-cap)
+    .map((s) => ({
+      timestamp: String(s.timestamp || s.Timestamp || '').trim(),
+      event: String(s.event || s.Event || '').trim(),
+      ...(Number.isFinite(Number(s.step_index ?? s.stepIndex))
+        ? { stepIndex: Number(s.step_index ?? s.stepIndex) }
+        : {}),
+      stepType: String(s.step_type || s.stepType || '').trim(),
+      state: String(s.state || s.State || '').trim(),
+      toolName: String(s.tool_name || s.toolName || '').trim(),
+      summary: String(s.summary || s.Summary || '').trim().slice(0, 280),
+    }));
+}
+
+function parseFleetRawEventLine(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return null;
+  try {
+    const obj = JSON.parse(trimmed);
+    if (!obj || typeof obj !== 'object') return null;
+    const step = obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : null;
+    return {
+      timestamp: String(obj.timestamp || obj.time || '').trim(),
+      event: String(obj.event || obj.type || 'event').trim(),
+      status: String(obj.status || '').trim(),
+      stepType: String(step?.step_type || obj.step_type || '').trim(),
+      state: String(step?.state || obj.state || '').trim(),
+      toolName: String(step?.tool_name || obj.tool_name || '').trim(),
+      summary: String(
+        step?.summary || obj.summary || obj.message || obj.error || obj.response || '',
+      )
+        .trim()
+        .slice(0, 280),
+    };
+  } catch {
+    return {
+      timestamp: '',
+      event: 'raw',
+      status: '',
+      stepType: '',
+      state: '',
+      toolName: '',
+      summary: trimmed.slice(0, 280),
+    };
+  }
+}
+
+/**
+ * Sends a multi-turn follow-up prompt directly to an existing retained agy-fleet job
+ * (`agy-fleet continue <job-id>`) so the worker resumes in its warm conversation and worktree.
+ */
+export async function continueFleetBuild(build = {}, prompt = '', executorConfig = {}, options = {}) {
+  const jobId = String(build.fleetJobId || '').trim();
+  const worker = String(build.fleetWorker || '').trim();
+  const cleanPrompt = String(prompt || '').trim();
+  if (!jobId) {
+    return {
+      ok: false,
+      attempted: false,
+      continued: false,
+      dispatched: false,
+      fallbackToDispatch: true,
+      error: 'Missing fleetJobId',
+    };
+  }
+  if (!cleanPrompt) {
+    return {
+      ok: false,
+      attempted: false,
+      continued: false,
+      dispatched: false,
+      fallbackToDispatch: false,
+      error: 'Follow-up prompt is required.',
+    };
+  }
+  if (!isFleetExecAllowedInEnv(options)) {
+    return {
+      ok: false,
+      attempted: false,
+      continued: false,
+      dispatched: false,
+      fallbackToDispatch: false,
+      error: 'Fleet execution disabled in test environment.',
+    };
+  }
+  const cfg = normalizeExecutorConfig(executorConfig);
+  const bin = resolveFleetBinary(cfg, options);
+  if (!bin.ok) {
+    return {
+      ok: false,
+      attempted: true,
+      continued: false,
+      dispatched: false,
+      fallbackToDispatch: false,
+      error: bin.error,
+    };
+  }
+
+  const args = [
+    'continue',
+    jobId,
+    '--prompt',
+    cleanPrompt,
+    '--timeout',
+    `${cfg.timeoutSeconds}s`,
+    '--json',
+  ];
+  if (worker) {
+    args.push('--worker', worker);
+  }
+  if (cfg.dangerouslySkipPermissions) {
+    args.push('--dangerously-skip-permissions');
+  }
+  if (cfg.model) {
+    args.push('--model', cfg.model);
+  }
+
+  try {
+    const { stdout } = await runFleetCli(bin.binPath, args, {
+      ...options,
+      timeoutMs: Number(options.continueTimeoutMs || 30_000),
+    });
+    const rec = JSON.parse(String(stdout || '{}').trim() || '{}');
+    const resolvedJobId = String(rec.job_id || jobId).trim();
+    const resolvedWorker = String(rec.worker_name || worker).trim();
+    const prevTurns = Math.max(1, Number(build.fleetTurnCount || 1));
+    const turnCount = Math.max(prevTurns + 1, Number(rec.turn_count || prevTurns + 1));
+    return {
+      ok: true,
+      attempted: true,
+      continued: true,
+      dispatched: true,
+      fallbackToDispatch: false,
+      status: 'dispatched',
+      executor: 'fleet',
+      fleetJobId: resolvedJobId,
+      fleetWorker: resolvedWorker,
+      fleetBranch: String(rec.branch || build.fleetBranch || `fleet/${resolvedJobId}`),
+      conversationId: String(rec.conversation_id || build.conversationId || ''),
+      turnCount,
+      remoteStatus: String(rec.status || 'running'),
+      fleetRemoteRetained: true,
+      error: '',
+    };
+  } catch (err) {
+    const msg = err?.stderr?.trim() || err?.message || 'agy-fleet continue failed.';
+    const alreadyRunning = /\b(already running|job is running|still running|409)\b/i.test(msg);
+    return {
+      ok: false,
+      attempted: true,
+      continued: false,
+      dispatched: false,
+      alreadyRunning,
+      fallbackToDispatch: !alreadyRunning,
+      error: msg,
+    };
+  }
+}
+
 export async function pollFleetBuildStatus(build = {}, executorConfig = {}, options = {}) {
   const jobId = String(build.fleetJobId || '').trim();
   const worker = String(build.fleetWorker || '').trim();
   if (!jobId) {
-    return { ok: false, status: 'invalid_id', isTerminal: false, error: 'Missing fleetJobId' };
+    return { ok: false, status: 'invalid_id', isTerminal: false, notFound: false, error: 'Missing fleetJobId' };
   }
   if (!isFleetExecAllowedInEnv(options)) {
-    return { ok: false, status: 'disabled', isTerminal: false, error: 'Fleet disabled in test environment.' };
+    return {
+      ok: false,
+      status: 'disabled',
+      isTerminal: false,
+      notFound: false,
+      error: 'Fleet disabled in test environment.',
+    };
   }
   const bin = resolveFleetBinary(executorConfig, options);
   if (!bin.ok) {
-    return { ok: false, status: 'unavailable', isTerminal: false, error: bin.error };
+    return { ok: false, status: 'unavailable', isTerminal: false, notFound: false, error: bin.error };
   }
   const args = ['status', jobId, '--json'];
   if (worker) args.push('--worker', worker);
@@ -565,10 +749,19 @@ export async function pollFleetBuildStatus(build = {}, executorConfig = {}, opti
       ok: true,
       status,
       isTerminal,
+      notFound: false,
+      workerName: String(rec.worker_name || worker || ''),
+      turnCount: Math.max(0, Number(rec.turn_count || 0)),
       commitsAhead: Number(rec.commits_ahead || 0),
       headSha: String(rec.head_sha || ''),
       conversationId: String(rec.conversation_id || ''),
       durationSeconds: Number(rec.duration_seconds || 0),
+      diffStat: String(rec.diff_stat || '').slice(0, 4000),
+      response: String(rec.response || '').slice(0, 4000),
+      stderrTail: String(rec.stderr_tail || '').slice(-2000),
+      updatedAt: String(rec.updated_at || ''),
+      finishedAt: String(rec.finished_at || ''),
+      recentSteps: normalizeFleetSteps(rec.recent_steps, 20),
       error: String(rec.error || ''),
       usage: {
         inputTokens: Number(usage.input_tokens || 0),
@@ -579,19 +772,135 @@ export async function pollFleetBuildStatus(build = {}, executorConfig = {}, opti
       },
     };
   } catch (err) {
+    const msg = err?.stderr?.trim() || err?.message || 'Failed to query fleet job status.';
+    const notFound = /\b(not found|404)\b/i.test(msg);
     return {
       ok: false,
-      status: 'poll_error',
+      status: notFound ? 'not_found' : 'poll_error',
       isTerminal: false,
-      error: err?.stderr?.trim() || err?.message || 'Failed to query fleet job status.',
+      notFound,
+      error: msg,
     };
   }
 }
 
 /**
- * Downloads the finished fleet job's delta git bundle, imports its commits cleanly
- * onto the local speculative worktree branch (`build.branch` in `build.worktreePath`),
- * and removes the remote worktree so Silent Flush verification runs identically to local builds.
+ * Retrieves live or completed remote fleet telemetry, recent tool steps, diff stat,
+ * and (for terminal jobs when requested) replayed NDJSON event lines without ever
+ * blocking on an active SSE stream.
+ */
+export async function fetchFleetBuildLogs(build = {}, executorConfig = {}, options = {}) {
+  const jobId = String(build.fleetJobId || '').trim();
+  const worker = String(build.fleetWorker || '').trim();
+  if (!jobId) {
+    return { ok: false, available: false, cleanedUp: false, error: 'Proposal has no fleetJobId.' };
+  }
+  const cachedSteps = normalizeFleetSteps(build.fleetRecentSteps, 20);
+  const cachedDiffStat = String(build.fleetDiffStat || '');
+  const cachedTurns = Math.max(0, Number(build.fleetTurnCount || 0));
+
+  const statusRes = await pollFleetBuildStatus(build, executorConfig, options);
+  if (!statusRes.ok) {
+    if (statusRes.notFound || build.fleetRemoteCleanedAt) {
+      return {
+        ok: true,
+        available: false,
+        cleanedUp: true,
+        jobId,
+        worker,
+        status: 'cleaned_up',
+        isTerminal: true,
+        turnCount: cachedTurns,
+        commitsAhead: 0,
+        headSha: String(build.fleetHeadSha || ''),
+        durationSeconds: 0,
+        usage: null,
+        diffStat: cachedDiffStat,
+        response: '',
+        stderrTail: '',
+        error: '',
+        recentSteps: cachedSteps,
+        rawEvents: [],
+        updatedAt: String(build.fleetLastUpdatedAt || build.fleetCollectedAt || ''),
+        message: 'Remote fleet job was cleaned up or expired on the worker; follow-ups will re-sync from this local worktree.',
+      };
+    }
+    return {
+      ok: false,
+      available: false,
+      cleanedUp: false,
+      jobId,
+      worker,
+      status: statusRes.status || 'poll_error',
+      isTerminal: false,
+      turnCount: cachedTurns,
+      recentSteps: cachedSteps,
+      diffStat: cachedDiffStat,
+      rawEvents: [],
+      error: statusRes.error || 'Could not reach remote fleet worker.',
+    };
+  }
+
+  let rawEvents = [];
+  const wantRaw =
+    statusRes.isTerminal &&
+    (options.includeRawEvents === true || statusRes.recentSteps.length === 0);
+  if (wantRaw && isFleetExecAllowedInEnv(options)) {
+    const bin = resolveFleetBinary(executorConfig, options);
+    if (bin.ok) {
+      const logArgs = ['logs', jobId];
+      if (statusRes.workerName || worker) {
+        logArgs.push('--worker', statusRes.workerName || worker);
+      }
+      try {
+        const { stdout } = await runFleetCli(bin.binPath, logArgs, {
+          ...options,
+          timeoutMs: Number(options.logsTimeoutMs || 4000),
+        });
+        const maxEvents = Math.max(1, Math.min(100, Number(options.maxEvents || 50)));
+        rawEvents = String(stdout || '')
+          .split(/\r?\n/)
+          .filter((l) => l.trim())
+          .slice(-maxEvents)
+          .map(parseFleetRawEventLine)
+          .filter(Boolean);
+      } catch {
+        // Non-fatal: live status + recentSteps still returned cleanly.
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    available: true,
+    cleanedUp: false,
+    jobId,
+    worker: statusRes.workerName || worker,
+    status: statusRes.status,
+    isTerminal: statusRes.isTerminal,
+    turnCount: statusRes.turnCount || cachedTurns,
+    commitsAhead: statusRes.commitsAhead,
+    headSha: statusRes.headSha || String(build.fleetHeadSha || ''),
+    durationSeconds: statusRes.durationSeconds,
+    usage: statusRes.usage,
+    diffStat: statusRes.diffStat || cachedDiffStat,
+    response: statusRes.response,
+    stderrTail: statusRes.stderrTail,
+    error: statusRes.error,
+    recentSteps: statusRes.recentSteps.length > 0 ? statusRes.recentSteps : cachedSteps,
+    rawEvents,
+    updatedAt: statusRes.updatedAt || String(build.fleetLastUpdatedAt || ''),
+    finishedAt: statusRes.finishedAt || '',
+    message: '',
+  };
+}
+
+/**
+ * Downloads the finished fleet job's delta git bundle and imports its commits cleanly
+ * onto the local speculative worktree branch (`build.branch` in `build.worktreePath`).
+ * By default (`retainRemoteUntilResolved: true`), keeps the remote job/worktree alive
+ * for warm `agy-fleet continue` follow-ups until terminal resolution or TTL sweep; pass
+ * `options.cleanupRemote: true` to delete the remote worktree immediately.
  */
 export async function collectFleetBuildIntoWorktree(build = {}, executorConfig = {}, options = {}) {
   const jobId = String(build.fleetJobId || '').trim();
@@ -601,7 +910,8 @@ export async function collectFleetBuildIntoWorktree(build = {}, executorConfig =
   if (!jobId || !repoRoot || !worktreePath) {
     return { ok: false, error: 'Missing fleetJobId, repoRoot, or worktreePath for fleet collect.' };
   }
-  const bin = resolveFleetBinary(executorConfig, options);
+  const cfg = normalizeExecutorConfig(executorConfig);
+  const bin = resolveFleetBinary(cfg, options);
   if (!bin.ok) {
     return { ok: false, error: bin.error };
   }
@@ -628,6 +938,7 @@ export async function collectFleetBuildIntoWorktree(build = {}, executorConfig =
     const summary = JSON.parse(String(stdout || '{}').trim() || '{}');
     const hasCommits = Boolean(summary.has_commits);
     const runGit = options.gitSpawnImpl || ((cwd, gArgs) => spawnSync('git', gArgs, { cwd, encoding: 'utf8' }));
+    let headSha = String(summary.head_sha || '').trim();
 
     if (hasCommits) {
       const resetRes = runGit(worktreePath, ['reset', '--hard', `refs/heads/${tempBranch}`]);
@@ -637,25 +948,39 @@ export async function collectFleetBuildIntoWorktree(build = {}, executorConfig =
           error: `git reset --hard ${tempBranch} failed: ${String(resetRes.stderr || '').trim()}`,
         };
       }
+      if (!headSha) {
+        const rev = runGit(worktreePath, ['rev-parse', 'HEAD']);
+        if (rev.status === 0) headSha = String(rev.stdout || '').trim();
+      }
       runGit(repoRoot, ['branch', '-D', tempBranch]);
+    } else if (!headSha) {
+      const rev = runGit(worktreePath, ['rev-parse', 'HEAD']);
+      if (rev.status === 0) headSha = String(rev.stdout || '').trim();
     }
 
+    const shouldCleanupRemote =
+      typeof options.cleanupRemote === 'boolean'
+        ? options.cleanupRemote
+        : !cfg.retainRemoteUntilResolved;
     let cleanedRemote = false;
-    try {
-      const cleanArgs = ['cleanup', jobId];
-      if (worker) cleanArgs.push('--worker', worker);
-      await runFleetCli(bin.binPath, cleanArgs, { ...options, timeoutMs: 10_000 });
-      cleanedRemote = true;
-    } catch {
-      cleanedRemote = false;
+    if (shouldCleanupRemote) {
+      try {
+        const cleanArgs = ['cleanup', jobId];
+        if (worker) cleanArgs.push('--worker', worker);
+        await runFleetCli(bin.binPath, cleanArgs, { ...options, timeoutMs: 10_000 });
+        cleanedRemote = true;
+      } catch {
+        cleanedRemote = false;
+      }
     }
 
     return {
       ok: true,
       hasCommits,
-      headSha: String(summary.head_sha || ''),
+      headSha,
       commitLog: String(summary.commit_log || ''),
       cleanedRemote,
+      remoteRetained: !cleanedRemote,
     };
   } catch (err) {
     return {
@@ -717,8 +1042,12 @@ export async function cleanupFleetBuild(build = {}, executorConfig = {}, options
   }
   try {
     await runFleetCli(bin.binPath, ['cleanup', jobId, ...workerArgs], { ...options, timeoutMs: 8000 });
-    return { ok: true };
-  } catch {
-    return { ok: false };
+    return { ok: true, alreadyGone: false };
+  } catch (err) {
+    const msg = err?.stderr?.trim() || err?.message || '';
+    if (/\b(not found|404)\b/i.test(msg)) {
+      return { ok: true, alreadyGone: true };
+    }
+    return { ok: false, error: msg };
   }
 }

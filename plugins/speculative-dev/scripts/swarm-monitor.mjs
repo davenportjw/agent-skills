@@ -943,6 +943,7 @@ export function buildMonitorSnapshot({
       chatUrl: localConvId ? `conversation://${localConvId}` : '',
       isRemoteConversation: isRemoteFleetConv,
       proposalId: p.id,
+      fleetJobId: String(p.build?.fleetJobId || '').trim(),
       workerName: String(p.build?.fleetWorker || '').trim(),
       steeringCount: Array.isArray(p.build?.steeringNotes) ? p.build.steeringNotes.length : 0,
       lastSteeringNote: Array.isArray(p.build?.steeringNotes) && p.build.steeringNotes.length > 0

@@ -90,6 +90,7 @@ import {
   runMergeTrain,
   runProposalCrossAudit,
 } from './merge-train.mjs';
+import { fetchFleetBuildLogs } from './fleet-executor.mjs';
 import { buildMonitorSnapshot, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
 import { findGitRootFast } from './fast-utils.mjs';
 import { VALID_CHAT_VIEWS, normalizeChatView, writeChatCard } from './chat-card.mjs';
@@ -174,6 +175,7 @@ export function parseArgs(argv = []) {
         'enqueue-overflow',
         'live-only',
         'build',
+        'raw',
         'help',
       ].includes(key)
     ) {
@@ -665,7 +667,9 @@ function usageText() {
     '  build <id> [--instructions "..."] [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  refine <id> --instructions "..." [--force]     1-shot spec rewrite incorporating your modification',
-    '  revise <id> --instructions "..." [--force]     Apply follow-up changes in an existing building/ready worktree',
+    '  revise <id> --instructions "..." [--executor auto|local|fleet] [--force]',
+    '                                                 Apply follow-up changes in an existing building/ready worktree (continues warm Fleet job when available)',
+    '  fleet-logs <id> [--raw]                        Inspect live or cached agy-fleet job steps, diff stat, and logs for a proposal',
     '  discuss <id> [--instructions "..."] [--new]    Open a plan/discuss Antigravity chat seeded with this proposal',
     '  queue [list|add <id> [--reason "..."] [--instructions "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
@@ -733,6 +737,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     fetchImpl: io.fetchImpl,
     agyExecImpl: io.agyExecImpl,
     existsSyncImpl: io.existsSyncImpl,
+    fleetExecImpl: io.fleetExecImpl,
     readKeychainImpl: io.readKeychainImpl,
     crossReviewImpl: io.crossReviewImpl,
     requireCrossReview: io.requireCrossReview,
@@ -1813,22 +1818,37 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const id = args[0];
     const instructions = typeof flags.instructions === 'string' ? flags.instructions : args.slice(1).join(' ');
     if (!id || !instructions.trim()) {
-      errOut('Usage: speculative-cli.mjs revise <id> --instructions "<changes>" [--force]');
+      errOut('Usage: speculative-cli.mjs revise <id> --instructions "<changes>" [--executor auto|local|fleet] [--force]');
+      return 1;
+    }
+    const rawExec = typeof flags.executor === 'string' ? flags.executor.trim().toLowerCase() : '';
+    if (rawExec && !['auto', 'local', 'fleet'].includes(rawExec)) {
+      errOut('Invalid --executor target. Expected one of: auto, local, fleet.');
       return 1;
     }
     const res = await resumeSpeculativeBuild(id, {
       ...runnerOpts,
       instructions,
       requireInstructions: true,
+      ...(rawExec ? { executorTarget: rawExec } : {}),
       force: Boolean(flags.force),
       dispatchConversation: flags['no-dispatch'] ? false : undefined,
     });
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (!res.ok) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
     }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
+      const fleetNote =
+        res.executor === 'fleet'
+          ? res.fleetMode === 'continued'
+            ? ` (continued remote fleet job ${res.fleetJobId} on ${res.fleetWorker || 'worker'}, turn ${res.fleetTurnCount || 2})`
+            : ` (dispatched to fleet worker ${res.fleetWorker || 'worker'}, job ${res.fleetJobId || ''})`
+          : '';
       out(
         flags.json
           ? JSON.stringify(
@@ -1839,14 +1859,74 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 proposalId: res.proposal.id,
                 branch: res.branch,
                 worktreePath: res.worktreePath,
+                executor: res.executor || 'local',
+                ...(res.fleetMode ? { fleetMode: res.fleetMode } : {}),
+                ...(res.fleetJobId ? { fleetJobId: res.fleetJobId } : {}),
+                ...(res.fleetWorker ? { fleetWorker: res.fleetWorker } : {}),
+                ...(res.fleetTurnCount ? { fleetTurnCount: res.fleetTurnCount } : {}),
                 conversationId: res.conversationId || '',
                 dispatchStatus: res.dispatchStatus,
               },
               null,
               2,
             )
-          : `Requested changes on ${res.proposal.id} (${res.branch}, dispatch: ${res.dispatchStatus})${res.conversationId ? `\nChat: conversation://${res.conversationId}` : ''}`,
+          : `Requested changes on ${res.proposal.id} (${res.branch}, dispatch: ${res.dispatchStatus})${fleetNote}${res.conversationId && res.executor !== 'fleet' ? `\nChat: conversation://${res.conversationId}` : ''}`,
       );
+    }
+    return 0;
+  }
+
+  if (command === 'fleet-logs') {
+    const id = args[0];
+    if (!id) {
+      errOut('Usage: speculative-cli.mjs fleet-logs <id> [--raw] [--json]');
+      return 1;
+    }
+    const config = loadConfig({ userConfigPath });
+    const state = readState(statePath);
+    const prop = (state.proposals || []).find((p) => p && p.id === id);
+    if (!prop) {
+      const msg = `Proposal "${id}" not found.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'NOT_FOUND', error: msg }, null, 2) : msg);
+      return 1;
+    }
+    if (!prop.build?.fleetJobId) {
+      const msg = `Proposal "${id}" has no agy-fleet job.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'NO_FLEET_JOB', error: msg }, null, 2) : msg);
+      return 1;
+    }
+    const logsRes = await fetchFleetBuildLogs(prop.build, config.executor, {
+      ...runnerOpts,
+      includeRawEvents: Boolean(flags.raw),
+    });
+    if (!logsRes.ok) {
+      errOut(flags.json ? JSON.stringify(logsRes, null, 2) : logsRes.error || 'Failed to load fleet logs.');
+      return 1;
+    }
+    if (!flags.quiet) {
+      if (flags.json) {
+        out(JSON.stringify(logsRes, null, 2));
+      } else {
+        const lines = [
+          `Fleet job: ${logsRes.jobId} (${logsRes.status}) on ${logsRes.worker || 'unknown'}`,
+          ...(logsRes.turnCount ? [`Turns: ${logsRes.turnCount}`] : []),
+          ...(logsRes.message ? [`Note: ${logsRes.message}`] : []),
+        ];
+        if (Array.isArray(logsRes.recentSteps) && logsRes.recentSteps.length > 0) {
+          lines.push('Recent steps:');
+          for (const st of logsRes.recentSteps) {
+            const label = [st.toolName || st.stepType || st.event, st.state, st.summary].filter(Boolean).join(' · ');
+            lines.push(`  - ${st.timestamp ? `[${st.timestamp}] ` : ''}${label}`);
+          }
+        }
+        if (logsRes.diffStat) {
+          lines.push('', 'Diff stat:', logsRes.diffStat);
+        }
+        if (logsRes.error) {
+          lines.push('', `Error: ${logsRes.error}`);
+        }
+        out(lines.join('\n'));
+      }
     }
     return 0;
   }
@@ -2242,6 +2322,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       ...(flags['no-merge'] ? { merge: false } : {}),
     });
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (!res.ok) {
       const errMsg =
         res.code === 'CROSS_REVIEW_REQUIRED'
@@ -2317,6 +2400,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       return 1;
     }
     const res = discardProposal(id, { ...runnerOpts, reason: flags.reason || '' });
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (!res.ok) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
@@ -4087,6 +4173,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
   if (command === 'clear') {
     const res = clearAllProposals(runnerOpts);
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
       out(
