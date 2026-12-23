@@ -12,6 +12,7 @@ import {
   createSpeculativeWorktree,
   flushWorktreeForProposalAsync,
   pollActiveBuildsAndDrain,
+  runCrossReviewForProposal,
 } from '../scripts/runner.mjs';
 import { runCli } from '../scripts/speculative-cli.mjs';
 import { createSpeculativeServer } from '../scripts/speculative-server.mjs';
@@ -885,7 +886,9 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       })
     ).json();
     assert.equal(rBlockedHub.ok, false);
-    assert.equal(rBlockedHub.outcome, 'flushed_red');
+    assert.equal(rBlockedHub.outcome, 'needs_attention');
+    assert.equal(rBlockedHub.proposal?.build?.holdKind, 'ast_risk_blocked');
+    assert.equal(fs.existsSync(wt2.worktreePath), true, 'Blocked hub must preserve worktree as alert instead of flushing');
     assert.match(rBlockedHub.verification?.reason || '', /untestedHub/);
 
     // Sequence 4: Risk-cap hold -> Verify anyway (ignoreAstRisk: true) -> Merge (adopt) succeeds cleanly!
@@ -1092,8 +1095,72 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       })
     ).json();
     assert.equal(rBlockedByDiffIgnore.ok, false);
-    assert.equal(rBlockedByDiffIgnore.outcome, 'flushed_red');
+    assert.equal(rBlockedByDiffIgnore.outcome, 'needs_attention');
+    assert.equal(rBlockedByDiffIgnore.proposal?.build?.holdKind, 'ast_risk_blocked');
+    assert.equal(fs.existsSync(wt7.worktreePath), true, 'Blocked hub must preserve worktree as alert instead of flushing');
     assert.match(rBlockedByDiffIgnore.verification?.reason || '', /untestedHub/);
+
+    // Sequence 8: AST risk-cap hold -> Verify anyway (ignoreAstRisk: true) -> cross-review blocked -> Run review succeeds without bouncing back to ast_risk_cap
+    const { wt: wt8 } = seedBuildingProposal(statePath, repoDir, 'ast-risk-cr-retry', {
+      id: 'spec_trans008',
+      files: ['src/tested_hub.ts'],
+    });
+    // Also seed a stale awaiting_ls recoveryState to confirm verification clears it on needs_attention
+    const st8 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const p8 = st8.proposals.find((p) => p.id === 'spec_trans008');
+    if (p8?.build) p8.build.recoveryState = 'awaiting_ls';
+    writeState(st8, statePath);
+    fs.writeFileSync(
+      path.join(wt8.worktreePath, 'src', 'tested_hub.ts'),
+      'export function testedFn() { return 1; }\n' + body160,
+    );
+    const rRiskHold8 = await flushWorktreeForProposalAsync('spec_trans008', {
+      statePath,
+      userConfigPath,
+      requireCrossReview: true,
+      testCommand: '',
+    });
+    assert.equal(rRiskHold8.outcome, 'needs_attention');
+    assert.equal(rRiskHold8.proposal.build.holdKind, 'ast_risk_cap');
+    assert.equal(rRiskHold8.proposal.build.recoveryState, '', 'stale awaiting_ls recoveryState must clear after verification holds as ast_risk_cap');
+
+    const rRiskCrBlocked = await flushWorktreeForProposalAsync('spec_trans008', {
+      statePath,
+      userConfigPath,
+      requireCrossReview: true,
+      ignoreAstRiskCap: true,
+      testCommand: '',
+      crossReviewImpl: async () => {
+        throw new Error('transient opus outage');
+      },
+    });
+    assert.equal(rRiskCrBlocked.outcome, 'needs_attention');
+    assert.equal(rRiskCrBlocked.proposal.build.holdKind, 'cross_review_blocked');
+    const head8 = git(wt8.worktreePath, ['rev-parse', 'HEAD']);
+    assert.deepEqual(rRiskCrBlocked.proposal.build.acceptedCapOverride, {
+      commit: head8,
+      ignoreAstRiskCap: true,
+      ignoreDiffCap: false,
+    });
+
+    let crReached8 = false;
+    const rRiskCrRetry = await runCrossReviewForProposal('spec_trans008', {
+      statePath,
+      userConfigPath,
+      requireCrossReview: true,
+      testCommand: '',
+      crossReviewImpl: async () => {
+        crReached8 = true;
+        throw new Error('still blocked');
+      },
+    });
+    assert.equal(crReached8, true, 'Run review must reuse ignoreAstRiskCap on unchanged commit instead of bouncing back to ast_risk_cap');
+    assert.equal(rRiskCrRetry.proposal.build.holdKind, 'cross_review_blocked');
+    assert.deepEqual(rRiskCrRetry.proposal.build.acceptedCapOverride, {
+      commit: head8,
+      ignoreAstRiskCap: true,
+      ignoreDiffCap: false,
+    });
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

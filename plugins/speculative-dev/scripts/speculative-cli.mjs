@@ -18,7 +18,7 @@
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
- *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]
+ *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]
  *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue
  *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]
  *                                                  Run opposite-family cross-model review on a speculative worktree
@@ -93,7 +93,7 @@ import {
 import { fetchFleetBuildLogs } from './fleet-executor.mjs';
 import { buildMonitorSnapshot, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
 import { findGitRootFast } from './fast-utils.mjs';
-import { writeMissionControlCard } from './chat-card.mjs';
+import { VALID_CHAT_VIEWS, normalizeChatView, writeChatCard } from './chat-card.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -168,6 +168,8 @@ export function parseArgs(argv = []) {
         'new',
         'dry-run',
         'no-work-nodes',
+        'no-markdown',
+        'local',
         'enqueue-overflow',
         'live-only',
         'build',
@@ -670,7 +672,7 @@ function usageText() {
     '  queue [list|add <id> [--reason "..."] [--instructions "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]',
+    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]',
     '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue',
     '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]',
     '                                                 Run opposite-family cross-model review on a speculative worktree',
@@ -683,11 +685,11 @@ function usageText() {
     '  memory [list|distill|add|pin|unpin|forget]     Manage auto-distilled & pinned taste memory rules',
     '  projects [list|discover|add <dir>|remove <r>|sync [r] [--force]]',
     '                                                 Manage watched repos & sync planning docs into backlog',
-    '  backlog [list [repo]|add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--notes "..."]]',
+    '  backlog [list [repo]|add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file <md>] [--files a,b] [--depends k1,k2] [--priority 1|2|3] [--notes "..."] [--local]]',
     '          [done <repo> <id>|todo <repo> <id>|remove <repo> <id>]',
-    '                                                 Inspect or update dependency-ordered backlog items',
-    '  work-graph [list [--repo <r>] [--source <s>]|promote <id> [--build]|close <id> [--no-markdown]|reopen <id>|reconcile [--repo <dir>]]',
-    '                                                 Inspect deduplicated federated backlog across docs/reviews/AST/TODOs & run commit auto-closure',
+    '                                                 Inspect or update repo-backed & dependency-ordered backlog items (defaults to .speculative/backlog.json)',
+    '  work-graph [list [--repo <r>] [--source <s>]|add <repo> "<title>" [--write-repo manifest|markdown|both|local]|promote <id> [--build]|close <id> [--no-markdown]|reopen <id>|reconcile [--repo <dir>]]',
+    '                                                 Inspect/add deduplicated federated backlog across docs/.speculative/backlog.json/reviews/AST/TODOs & run commit auto-closure',
     '  schedule [show [--repo <r>]|launch-wave [--max N] [--repo <r>] [--dry-run] [--no-work-nodes]]',
     '                                                 Inspect AST-aware conflict-free parallel execution waves or launch Wave 1',
     '  executor-pin <id> <auto|local|fleet>           Pin a proposed or queued item to local worktree, agy-fleet, or auto routing',
@@ -699,7 +701,8 @@ function usageText() {
     '  note|steer <id> "<text>"                       Attach a guidance note to an active building worktree (carried across resume/revise)',
     '  handoff "<title>" [--repo <dir>] [--branch <b>] [--files a,b] [--conv <id>] [--notes "..."] [--executor auto|local|fleet] [--build]',
     '                                                 Hand off a human chat / workstream into the Inbox as a tracked human_handoff item',
-    '  chat-card [--out <path>] [--repo <r>]          Render a compact mobile-friendly <agent-embed> Mission Control HTML card + suggested actions',
+    '  chat-card [overview|inbox|board|train|backlog|settings] [--view <v>] [--out <path>] [--repo <r>]',
+    '                                                 Render a compact mobile-friendly <agent-embed> screen card + ask_question flow',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  clear                                          Clear all proposals & scan caches (useful when testing)',
@@ -2158,6 +2161,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
       ...(flags['ignore-diff-cap'] ? { ignoreDiffCap: true } : {}),
+      ...(flags['ignore-uncovered-tests'] ? { ignoreUncoveredTests: true } : {}),
       testCommand: flags['test-cmd'] !== undefined ? String(flags['test-cmd']) : undefined,
       maxDiffLines: flags['max-diff'] !== undefined ? Number(flags['max-diff']) : undefined,
     });
@@ -2834,7 +2838,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       const title = args.slice(2).join(' ').trim();
       if (!repo || !title) {
         errOut(
-          'Usage: speculative-cli.mjs backlog add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--summary "..."] [--notes "..."]',
+          'Usage: speculative-cli.mjs backlog add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file docs/BACKLOG.md] [--files f1,f2] [--depends k1,k2] [--priority 1|2|3] [--summary "..."] [--notes "..."] [--local]',
         );
         return 1;
       }
@@ -2842,11 +2846,28 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         typeof flags.depends === 'string' && flags.depends.trim()
           ? flags.depends.split(',').map((s) => s.trim()).filter(Boolean)
           : [];
+      const files =
+        typeof flags.files === 'string' && flags.files.trim()
+          ? flags.files.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
       const technicalNotes =
         typeof flags['technical-notes'] === 'string'
           ? flags['technical-notes']
           : typeof flags.notes === 'string'
             ? flags.notes
+            : '';
+      const writeToRepo = flags.local
+        ? 'local'
+        : typeof flags['write-repo'] === 'string'
+          ? flags['write-repo']
+          : typeof flags.target === 'string'
+            ? flags.target
+            : 'manifest';
+      const markdownFile =
+        typeof flags['markdown-file'] === 'string'
+          ? flags['markdown-file']
+          : typeof flags.markdown === 'string'
+            ? flags.markdown
             : '';
       const res = addBacklogItem(
         repo,
@@ -2854,9 +2875,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           title,
           summary: typeof flags.summary === 'string' ? flags.summary : '',
           ...(technicalNotes ? { technicalNotes } : {}),
+          ...(files.length > 0 ? { files } : {}),
           dependsOn: deps,
           priority: flags.priority !== undefined ? Number(flags.priority) : 2,
           pinned: true,
+          writeToRepo,
+          ...(markdownFile ? { markdownFile } : {}),
         },
         runnerOpts,
       );
@@ -2866,11 +2890,35 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       }
       if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
       if (!flags.quiet) {
-        out(
-          flags.json
-            ? JSON.stringify({ ok: true, repo: res.repo, item: res.item }, null, 2)
-            : `Added backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.`,
-        );
+        if (flags.json) {
+          out(
+            JSON.stringify(
+              {
+                ok: true,
+                repo: res.repo,
+                item: res.item,
+                updated: Boolean(res.updated),
+                writeToRepo: res.writeToRepo,
+                repoWrites: res.repoWrites || [],
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          const verb = res.updated ? 'Updated' : 'Added';
+          const written = (res.repoWrites || []).map((w) =>
+            w.kind === 'markdown' && w.line ? `${w.relPath}:${w.line}` : w.relPath,
+          );
+          const ignored = (res.repoWrites || []).filter((w) => w.ignored).map((w) => w.relPath);
+          const writeNote = written.length > 0
+            ? ` Saved to ${written.join(' + ')} (commit to share across agents & machines).`
+            : ' Saved locally on this machine.';
+          const ignoreWarn = ignored.length > 0
+            ? ` Warning: ${ignored.join(', ')} is ignored by git — unignore to share via git.`
+            : '';
+          out(`${verb} backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.${writeNote}${ignoreWarn}`);
+        }
       }
       return 0;
     }
@@ -2927,7 +2975,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const config = loadConfig({ userConfigPath });
     const state = readState(statePath);
     if (sub === 'list') {
-      const wg = buildFederatedWorkGraph({ state, config });
+      const wg = buildFederatedWorkGraph({ state, config, maxNodes: Infinity });
       let nodes = wg.nodes || [];
       if (flags.repo) {
         const rf = String(flags.repo).trim().toLowerCase();
@@ -2937,7 +2985,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       }
       if (flags.source && String(flags.source).toLowerCase() !== 'all') {
         const sf = String(flags.source).trim().toLowerCase();
-        nodes = nodes.filter((n) => Array.isArray(n.sourceKinds) && n.sourceKinds.includes(sf));
+        nodes = nodes.filter((n) => {
+          const kinds = Array.isArray(n.sourceKinds) ? n.sourceKinds : [];
+          if (sf === 'ast_intent') return kinds.includes('ast') || kinds.includes('intent');
+          if (sf === 'backlog') return kinds.includes('backlog') || kinds.includes('manifest');
+          return kinds.includes(sf);
+        });
       }
       if (flags.json) {
         out(JSON.stringify({ ok: true, ...wg, nodes }, null, 2));
@@ -2951,6 +3004,101 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           const srcs = (n.sourceKinds || []).join('+');
           const statusTag = n.status === 'in_inbox' ? `[in inbox: ${n.linkedProposal?.status || 'proposed'}]` : `[${n.status}]`;
           out(`  ${n.id}  P${n.priority}  ${statusTag}  (${n.repoName} · ${srcs})  ${n.title}`);
+        }
+      }
+      return 0;
+    }
+    if (sub === 'add') {
+      const repo = args[1] || flags.repo || process.cwd();
+      const title = (args[1] ? args.slice(2).join(' ') : '').trim();
+      if (!repo || !title) {
+        errOut(
+          'Usage: speculative-cli.mjs work-graph add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file docs/BACKLOG.md] [--files f1,f2] [--depends k1,k2] [--priority 1|2|3] [--summary "..."] [--notes "..."] [--local]',
+        );
+        return 1;
+      }
+      const deps =
+        typeof flags.depends === 'string' && flags.depends.trim()
+          ? flags.depends.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      const files =
+        typeof flags.files === 'string' && flags.files.trim()
+          ? flags.files.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      const technicalNotes =
+        typeof flags['technical-notes'] === 'string'
+          ? flags['technical-notes']
+          : typeof flags.notes === 'string'
+            ? flags.notes
+            : '';
+      const writeToRepo = flags.local
+        ? 'local'
+        : typeof flags['write-repo'] === 'string'
+          ? flags['write-repo']
+          : typeof flags.target === 'string'
+            ? flags.target
+            : 'manifest';
+      const markdownFile =
+        typeof flags['markdown-file'] === 'string'
+          ? flags['markdown-file']
+          : typeof flags.markdown === 'string'
+            ? flags.markdown
+            : '';
+      const res = await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () =>
+          addBacklogItem(
+            repo,
+            {
+              title,
+              summary: typeof flags.summary === 'string' ? flags.summary : '',
+              ...(technicalNotes ? { technicalNotes } : {}),
+              ...(files.length > 0 ? { files } : {}),
+              dependsOn: deps,
+              priority: flags.priority !== undefined ? Number(flags.priority) : 2,
+              pinned: true,
+              writeToRepo,
+              ...(markdownFile ? { markdownFile } : {}),
+              autoWatch: true,
+            },
+            runnerOpts,
+          ),
+        ),
+      );
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(
+            JSON.stringify(
+              {
+                ok: true,
+                repo: res.repo,
+                item: res.item,
+                updated: Boolean(res.updated),
+                autoWatched: Boolean(res.autoWatched),
+                writeToRepo: res.writeToRepo,
+                repoWrites: res.repoWrites || [],
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          const verb = res.updated ? 'Updated' : 'Added';
+          const written = (res.repoWrites || []).map((w) =>
+            w.kind === 'markdown' && w.line ? `${w.relPath}:${w.line}` : w.relPath,
+          );
+          const ignored = (res.repoWrites || []).filter((w) => w.ignored).map((w) => w.relPath);
+          const writeNote = written.length > 0
+            ? ` Saved to ${written.join(' + ')} (commit to share across agents & machines).`
+            : ' Saved locally on this machine.';
+          const ignoreWarn = ignored.length > 0
+            ? ` Warning: ${ignored.join(', ')} is ignored by git — unignore to share via git.`
+            : '';
+          out(`${verb} backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.${writeNote}${ignoreWarn}`);
         }
       }
       return 0;
@@ -3035,6 +3183,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               ok: true,
               nodeId,
               markdownCheckedOff: res.markdownCheckedOff,
+              manifestUpdated: res.manifestUpdated || [],
               skippedDirtyFiles: res.skippedDirtyFiles,
               backlogMarkedDoneCount: res.backlogMarkedDoneCount,
             },
@@ -3046,10 +3195,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         const mdNote = res.markdownCheckedOff.length
           ? ` · checked off ${res.markdownCheckedOff.length} markdown line(s)`
           : '';
-        const dirtyNote = res.skippedDirtyFiles?.length
-          ? ` · skipped dirty markdown file(s): ${res.skippedDirtyFiles.join(', ')}`
+        const mfNote = res.manifestUpdated?.length
+          ? ` · updated ${res.manifestUpdated.map((m) => m.relPath).join(', ')}`
           : '';
-        out(`Closed ${nodeId} (${res.node.title})${mdNote}${dirtyNote}.`);
+        const dirtyNote = res.skippedDirtyFiles?.length
+          ? ` · skipped dirty repo file(s): ${res.skippedDirtyFiles.join(', ')}`
+          : '';
+        out(`Closed ${nodeId} (${res.node.title})${mdNote}${mfNote}${dirtyNote}.`);
       }
       return 0;
     }
@@ -3077,9 +3229,23 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       }
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
       if (flags.json) {
-        out(JSON.stringify({ ok: true, nodeId, markdownReopened: res.markdownReopened }, null, 2));
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              nodeId,
+              markdownReopened: res.markdownReopened,
+              manifestReopened: res.manifestReopened || [],
+            },
+            null,
+            2,
+          ),
+        );
       } else {
-        out(`Reopened ${nodeId} (${res.reopened.title}).`);
+        const extra = [];
+        if (res.markdownReopened?.length) extra.push(`unchecked ${res.markdownReopened.length} markdown line(s)`);
+        if (res.manifestReopened?.length) extra.push(`reopened in ${res.manifestReopened.map((m) => m.relPath).join(', ')}`);
+        out(`Reopened ${nodeId} (${res.reopened.title})${extra.length ? ` · ${extra.join(' · ')}` : ''}.`);
       }
       return 0;
     }
@@ -3121,7 +3287,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       }
       return 0;
     }
-    errOut(`Unknown work-graph subcommand "${sub}". Expected: list, promote, close, reopen, or reconcile.`);
+    errOut(`Unknown work-graph subcommand "${sub}". Expected: list, add, promote, close, reopen, or reconcile.`);
     return 1;
   }
 
@@ -3789,6 +3955,18 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   }
 
   if (command === 'chat-card') {
+    if (flags.view === true) {
+      const msg = `Missing value for --view. Expected one of: ${VALID_CHAT_VIEWS.join(', ')}.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_VIEW', error: msg, validViews: VALID_CHAT_VIEWS }) : msg);
+      return 1;
+    }
+    const rawView = String(typeof flags.view === 'string' ? flags.view : args[0] || 'overview').trim();
+    const view = normalizeChatView(rawView, { strict: true });
+    if (!view) {
+      const msg = `Invalid chat-card view "${rawView}". Expected one of: ${VALID_CHAT_VIEWS.join(', ')}.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_VIEW', error: msg, validViews: VALID_CHAT_VIEWS }) : msg);
+      return 1;
+    }
     const config = loadConfig({ userConfigPath });
     const state = readState(statePath);
     const monitor = await resolveMonitorForCli(state, config);
@@ -3796,8 +3974,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const scheduler = buildDagSchedule({ state, config, monitor, workGraph });
     const mergeTrain = buildMergeTrainSnapshot({ state, config, repo: flags.repo || '' });
     const outPath = typeof flags.out === 'string' && flags.out.trim() ? flags.out.trim() : '';
-    const card = writeMissionControlCard({
+    const card = writeChatCard({
       outputPath: outPath,
+      view,
       state,
       config,
       monitor,
@@ -3811,9 +3990,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         JSON.stringify(
           {
             ok: true,
+            view: card.view,
             path: card.path,
             summary: card.summary,
             suggestedActions: card.suggestedActions,
+            askQuestionFlow: card.askQuestionFlow,
             ...(outPath ? {} : { html: card.html }),
           },
           null,
@@ -3821,7 +4002,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         ),
       );
     } else if (card.path) {
-      out(`Wrote Mission Control chat card to ${card.path}`);
+      out(`Wrote Speculative ${card.view} chat card to ${card.path}`);
       for (const act of card.suggestedActions) {
         out(`  - ${act.label} (${act.command})`);
       }

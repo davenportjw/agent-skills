@@ -1065,23 +1065,29 @@ export function inspectRepoContext(repoPath) {
   };
 }
 
-export function detectTestCommand(repoPath) {
+export function detectTestCommands(repoPath) {
+  if (!repoPath || !fs.existsSync(repoPath)) return [];
+  const commands = [];
   if (fs.existsSync(path.join(repoPath, 'pyproject.toml')) || fs.existsSync(path.join(repoPath, 'pytest.ini'))) {
-    return 'uv run pytest -q';
+    commands.push('uv run pytest -q');
   }
   if (fs.existsSync(path.join(repoPath, 'package.json'))) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8'));
       if (pkg?.scripts?.test && !String(pkg.scripts.test).includes('no test specified')) {
-        return 'npm test';
+        commands.push('npm test');
       }
     } catch {
       // ignore
     }
   }
-  if (fs.existsSync(path.join(repoPath, 'go.mod'))) return 'go test ./...';
-  if (fs.existsSync(path.join(repoPath, 'Cargo.toml'))) return 'cargo test';
-  return '';
+  if (fs.existsSync(path.join(repoPath, 'go.mod'))) commands.push('go test ./...');
+  if (fs.existsSync(path.join(repoPath, 'Cargo.toml'))) commands.push('cargo test');
+  return commands;
+}
+
+export function detectTestCommand(repoPath) {
+  return detectTestCommands(repoPath)[0] || '';
 }
 
 function runGitLines(cwd, args) {
@@ -1883,6 +1889,7 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
         'TODO.md',
         'TASKS.md',
         'BACKLOG.md',
+        'docs/BACKLOG.md',
         'docs/planning',
         'docs/cards',
         'docs/design',
@@ -2026,6 +2033,7 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
       repoPath: primary,
       repoName,
       files: [],
+      checklistFiles: [],
       manifestItems: [],
       openChecklists: [],
       docHash: '',
@@ -2160,6 +2168,10 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
   discovered.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
 
   const files = [];
+  const checklistFiles = discovered
+    .filter((entry) => Array.isArray(entry.checklists) && entry.checklists.length > 0)
+    .slice(0, 40)
+    .map((entry) => entry.relPath);
   const openChecklists = [];
   const hashParts = manifestHashPart ? [manifestHashPart] : [];
   let totalChars = 0;
@@ -2200,6 +2212,7 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
     repoPath: primary,
     repoName,
     files,
+    checklistFiles,
     manifestItems,
     openChecklists,
     docHash,
@@ -2480,16 +2493,16 @@ function relativeFiles(files, repoPath) {
 
 function cleanSnippet(s) {
   let out = String(s || '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*\*([\s\S]+?)\*\*/g, '$1')
+    .replace(/__([\s\S]+?)__/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\s+/g, ' ')
-    .replace(/^[`"'*\-\s]+|[`"'\s]+$/g, '')
+    .replace(/^["'*\-\s]+|["'\s]+$/g, '')
     .trim();
   // Strip dangling unclosed backtick or parenthetical at the end of a truncated clause
   const ticks = (out.match(/`/g) || []).length;
   if (ticks % 2 === 1) {
-    out = out.replace(/`[^`]*$/, '').trim();
+    out = out.startsWith('`') ? out.slice(1).trim() : out.replace(/`[^`]*$/, '').trim();
   }
   const openParens = (out.match(/\(/g) || []).length;
   const closeParens = (out.match(/\)/g) || []).length;

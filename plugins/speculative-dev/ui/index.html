@@ -2936,7 +2936,8 @@
       color: var(--ui-muted);
     }
 
-    button.compact-btn {
+    button.compact-btn,
+    a.btn-link.compact-btn {
       padding: 3px 9px;
       min-block-size: 26px;
       font-size: 11.5px;
@@ -4585,6 +4586,11 @@
       color: var(--ui-fg);
     }
 
+    .drawer-feedback {
+      margin: 0 16px 8px;
+      flex-shrink: 0;
+    }
+
     .drawer-footer {
       display: flex;
       flex-wrap: wrap;
@@ -5684,6 +5690,20 @@
       background: var(--ui-card);
     }
 
+    .wg-node-card-deferred {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 96px;
+    }
+
+    .wg-more-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-top: 4px;
+    }
+
     .wg-node-top {
       display: flex;
       align-items: flex-start;
@@ -5801,6 +5821,181 @@
     .wg-closed-meta {
       font-size: 11px;
       color: var(--ui-muted);
+    }
+
+    .wg-add-panel {
+      margin-bottom: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .wg-add-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .wg-add-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .wg-add-form {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .wg-add-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 130px;
+      gap: 10px;
+    }
+
+    @media (max-width: 520px) {
+      .wg-add-row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .wg-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .wg-field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-fg);
+    }
+
+    .wg-field input,
+    .wg-field select {
+      font: inherit;
+      font-size: 12.5px;
+      padding: 6px 9px;
+      min-block-size: 32px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      box-sizing: border-box;
+      width: 100%;
+    }
+
+    .wg-field input:focus-visible,
+    .wg-field select:focus-visible {
+      outline: 2px solid var(--ui-accent);
+      outline-offset: 1px;
+    }
+
+    .wg-field input:is(:user-invalid, [aria-invalid="true"]) {
+      border-color: var(--err-light, #c5221f);
+    }
+
+    .wg-field-error {
+      font-size: 11.5px;
+      color: var(--err-light, #c5221f);
+    }
+
+    .wg-target-fieldset {
+      border: 0;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .wg-target-fieldset legend {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-fg);
+      padding: 0;
+      margin-bottom: 2px;
+    }
+
+    .wg-target-radios {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .wg-radio-option {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      font-size: 12px;
+      color: var(--ui-fg);
+      cursor: pointer;
+    }
+
+    .wg-radio-option:has(input:checked) {
+      border-color: var(--ui-accent);
+      background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-card));
+      color: var(--ui-accent);
+      font-weight: 600;
+    }
+
+    .wg-radio-option input[type="radio"] {
+      margin: 0;
+      accent-color: var(--ui-accent);
+    }
+
+    .wg-radio-option label {
+      cursor: pointer;
+    }
+
+    .wg-target-hint {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.4;
+    }
+
+    .wg-target-hint[data-tone="warn"] {
+      color: var(--ui-warn);
+      font-weight: 500;
+    }
+
+    .wg-add-more {
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      background: var(--ui-bg);
+      padding: 6px 10px;
+    }
+
+    .wg-add-more > summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--ui-muted);
+      font-weight: 500;
+    }
+
+    .wg-add-more-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .wg-add-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
     }
   </style>
 </head>
@@ -6120,10 +6315,93 @@
           <span id="wg-header-sub" class="wg-header-sub">Deduplicated work across markdown checklists, cross-reviews, AST hubs, intent drift, and code TODOs.</span>
         </div>
         <div class="wg-header-actions">
+          <button id="btn-wg-toggle-add" class="compact-btn primary" type="button" aria-expanded="false" aria-controls="wg-add-panel">Add item</button>
           <button id="btn-wg-launch-wave" class="compact-btn" type="button" title="Launch Wave 1 conflict-free items in parallel up to available build slots" hidden>Run wave</button>
           <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
         </div>
       </div>
+
+      <section id="wg-add-panel" class="wg-add-panel" aria-labelledby="wg-add-heading" hidden>
+        <div class="wg-add-head">
+          <h3 id="wg-add-heading" class="wg-add-title">Add backlog item</h3>
+        </div>
+        <form id="wg-add-form" class="wg-add-form" method="post" action="/api/work-graph/add" aria-labelledby="wg-add-heading" novalidate>
+          <div class="wg-field">
+            <label for="wg-add-title">Title <span aria-hidden="true">*</span></label>
+            <input id="wg-add-title" name="title" type="text" required minlength="4" maxlength="140" placeholder="e.g. Add retry backoff to webhook worker" enterkeyhint="done" aria-invalid="false" data-error="wg-add-title-error">
+            <div id="wg-add-title-error" class="wg-field-error" hidden>Enter a title of at least 4 characters.</div>
+          </div>
+
+          <div class="wg-add-row">
+            <div class="wg-field">
+              <label for="wg-add-repo">Repository</label>
+              <select id="wg-add-repo" name="repoPath" required></select>
+            </div>
+            <div class="wg-field">
+              <label for="wg-add-priority">Priority</label>
+              <select id="wg-add-priority" name="priority">
+                <option value="1">P1 High</option>
+                <option value="2" selected>P2 Normal</option>
+                <option value="3">P3 Later</option>
+              </select>
+            </div>
+          </div>
+
+          <fieldset class="wg-target-fieldset">
+            <legend>Save to</legend>
+            <div class="wg-target-radios">
+              <div class="wg-radio-option">
+                <input id="wg-target-manifest" type="radio" name="writeToRepo" value="manifest" checked>
+                <label for="wg-target-manifest">Repo JSON</label>
+              </div>
+              <div class="wg-radio-option">
+                <input id="wg-target-markdown" type="radio" name="writeToRepo" value="markdown">
+                <label for="wg-target-markdown">Markdown</label>
+              </div>
+              <div class="wg-radio-option">
+                <input id="wg-target-both" type="radio" name="writeToRepo" value="both">
+                <label for="wg-target-both">Both</label>
+              </div>
+              <div class="wg-radio-option">
+                <input id="wg-target-local" type="radio" name="writeToRepo" value="local">
+                <label for="wg-target-local">Local only</label>
+              </div>
+            </div>
+            <p id="wg-add-target-hint" class="wg-target-hint" aria-live="polite">Writes .speculative/backlog.json — commit to share across agents &amp; machines.</p>
+          </fieldset>
+
+          <div id="wg-add-md-field" class="wg-field" hidden>
+            <label for="wg-add-md-file">Markdown file</label>
+            <input id="wg-add-md-file" name="markdownFile" type="text" list="wg-add-md-list" placeholder="docs/BACKLOG.md" maxlength="180" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="wg-add-target-hint">
+            <datalist id="wg-add-md-list"></datalist>
+          </div>
+
+          <details id="wg-add-more" class="wg-add-more">
+            <summary>Notes, files &amp; dependency (optional)</summary>
+            <div class="wg-add-more-body">
+              <div class="wg-field">
+                <label for="wg-add-notes">Notes</label>
+                <input id="wg-add-notes" name="technicalNotes" type="text" maxlength="420" placeholder="What's new vs existing code, acceptance criteria, verification...">
+              </div>
+              <div class="wg-field">
+                <label for="wg-add-files">Target files (comma-separated)</label>
+                <input id="wg-add-files" name="files" type="text" maxlength="260" placeholder="e.g. src/auth.mjs, test/auth.test.mjs" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+              <div class="wg-field">
+                <label for="wg-add-depends">Depends on</label>
+                <select id="wg-add-depends" name="dependsOn">
+                  <option value="">No prerequisite (ready now)</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <div class="wg-add-actions">
+            <button id="btn-wg-save-item" class="primary" type="submit">Save item</button>
+            <button id="btn-wg-cancel-add" class="ghost-btn" type="button">Cancel</button>
+          </div>
+        </form>
+      </section>
 
       <details id="dag-waves-section" class="panel dag-waves-panel" data-detail-key="dag-waves" hidden>
         <summary id="dag-waves-summary">Execution waves</summary>
@@ -6143,7 +6421,7 @@
       </div>
 
       <ul id="wg-node-list" class="wg-node-list" role="list" aria-label="Open federated backlog items"></ul>
-      <div id="wg-empty-state" class="empty-state" hidden>No open backlog items match this filter. Watch a repo under Settings or switch filters.</div>
+      <div id="wg-empty-state" class="empty-state" hidden>No open backlog items match this filter. Click Add item above, watch a repo under Settings, or switch filters.</div>
 
       <details id="wg-closed-section" class="panel" data-detail-key="wg-closed" style="margin-top: 12px;" hidden>
         <summary id="wg-closed-summary">Recently closed (0)</summary>
@@ -6289,6 +6567,12 @@
                 <option value="1">P1 High</option>
                 <option value="2" selected>P2 Normal</option>
                 <option value="3">P3 Later</option>
+              </select>
+              <select id="backlog-add-target" name="writeToRepo" aria-label="Where to save backlog item">
+                <option value="manifest" selected>Repo (.speculative/backlog.json)</option>
+                <option value="markdown">Repo Markdown (docs/BACKLOG.md)</option>
+                <option value="both">Both (JSON + Markdown)</option>
+                <option value="local">Local only</option>
               </select>
               <button id="btn-add-backlog-item" type="submit">Add item</button>
             </form>
@@ -6705,6 +6989,7 @@
       <button id="btn-drawer-close" class="ghost-btn drawer-close-btn" type="button" aria-label="Close details" autofocus>✕</button>
     </div>
     <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-feedback" class="notice drawer-feedback" role="status" aria-live="polite" hidden></div>
     <div id="drawer-footer" class="drawer-footer"></div>
   </dialog>
 
@@ -6723,6 +7008,22 @@
     const btnBackInbox = document.getElementById('btn-back-inbox');
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const btnReconcileBacklogMenu = document.getElementById('btn-reconcile-backlog-menu');
+    const btnWgToggleAdd = document.getElementById('btn-wg-toggle-add');
+    const wgAddPanel = document.getElementById('wg-add-panel');
+    const wgAddForm = document.getElementById('wg-add-form');
+    const wgAddTitle = document.getElementById('wg-add-title');
+    const wgAddTitleError = document.getElementById('wg-add-title-error');
+    const wgAddRepo = document.getElementById('wg-add-repo');
+    const wgAddPriority = document.getElementById('wg-add-priority');
+    const wgAddMdField = document.getElementById('wg-add-md-field');
+    const wgAddMdFile = document.getElementById('wg-add-md-file');
+    const wgAddMdList = document.getElementById('wg-add-md-list');
+    const wgAddTargetHint = document.getElementById('wg-add-target-hint');
+    const wgAddNotes = document.getElementById('wg-add-notes');
+    const wgAddFiles = document.getElementById('wg-add-files');
+    const wgAddDepends = document.getElementById('wg-add-depends');
+    const btnWgSaveItem = document.getElementById('btn-wg-save-item');
+    const btnWgCancelAdd = document.getElementById('btn-wg-cancel-add');
     const btnWgLaunchWave = document.getElementById('btn-wg-launch-wave');
     const btnWgReconcile = document.getElementById('btn-wg-reconcile');
     const dagWavesSection = document.getElementById('dag-waves-section');
@@ -6857,6 +7158,7 @@
     const backlogAddRepo = document.getElementById('backlog-add-repo');
     const backlogAddDepends = document.getElementById('backlog-add-depends');
     const backlogAddPriority = document.getElementById('backlog-add-priority');
+    const backlogAddTarget = document.getElementById('backlog-add-target');
     const tournamentsList = document.getElementById('tournaments-list');
     const proposalsList = document.getElementById('proposals-list');
     const discardBlocksSection = document.getElementById('discard-blocks-section');
@@ -6905,6 +7207,7 @@
     const drawerHeaderMeta = document.getElementById('drawer-header-meta');
     const drawerTitle = document.getElementById('drawer-title');
     const drawerBody = document.getElementById('drawer-body');
+    const drawerFeedback = document.getElementById('drawer-feedback');
     const drawerFooter = document.getElementById('drawer-footer');
     const btnDrawerClose = document.getElementById('btn-drawer-close');
 
@@ -7083,7 +7386,8 @@
     }
 
     const expandedBoardColumns = new Set();
-    let wgVisibleLimit = 15;
+    const WG_DEFAULT_VISIBLE_LIMIT = 100;
+    let wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
 
     function resolveProposalDriver(proposal = {}) {
       const sk = String(proposal?.sourceKind || proposal?.source || '').trim().toLowerCase();
@@ -7656,16 +7960,39 @@
       clearTimeout(feedbackTimer);
       feedbackBanner.textContent = '';
       feedbackBanner.hidden = true;
+      if (drawerFeedback) {
+        drawerFeedback.textContent = '';
+        drawerFeedback.hidden = true;
+      }
     }
 
-    function showFeedback(text, isError = false) {
+    function showFeedback(text, tone = false) {
       clearTimeout(feedbackTimer);
-      feedbackBanner.textContent = text;
-      feedbackBanner.className = isError ? 'notice error' : 'notice info';
-      feedbackBanner.hidden = false;
+      const isError = tone === true || tone === 'error';
+      const isWarn = tone === 'warn';
+      const baseNoticeClass = isError ? 'notice error' : isWarn ? 'notice' : 'notice info';
+      const useDrawerBanner = Boolean(proposalDrawer && proposalDrawer.open && drawerFeedback);
+      if (useDrawerBanner) {
+        feedbackBanner.textContent = '';
+        feedbackBanner.hidden = true;
+        drawerFeedback.textContent = text;
+        drawerFeedback.className = `${baseNoticeClass} drawer-feedback`;
+        drawerFeedback.setAttribute('role', isError ? 'alert' : 'status');
+        drawerFeedback.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+        drawerFeedback.hidden = false;
+      } else {
+        if (drawerFeedback) {
+          drawerFeedback.textContent = '';
+          drawerFeedback.hidden = true;
+        }
+        feedbackBanner.textContent = text;
+        feedbackBanner.className = baseNoticeClass;
+        feedbackBanner.hidden = false;
+      }
       feedbackTimer = setTimeout(() => {
         feedbackBanner.hidden = true;
-      }, isError ? 8500 : 6500);
+        if (drawerFeedback) drawerFeedback.hidden = true;
+      }, isError || isWarn ? 8500 : 6500);
     }
 
     function showUiUpdateBanner(text, { showReloadButton = false } = {}) {
@@ -7703,6 +8030,16 @@
           backlogItemTitle?.value.trim() ||
           backlogItemNotes?.value.trim() ||
           (activeEl && backlogAddForm.contains(activeEl))
+        ) {
+          return true;
+        }
+      }
+      if (wgAddPanel && !wgAddPanel.hidden) {
+        if (
+          wgAddTitle?.value.trim() ||
+          wgAddNotes?.value.trim() ||
+          wgAddFiles?.value.trim() ||
+          (activeEl && wgAddPanel.contains(activeEl))
         ) {
           return true;
         }
@@ -7833,7 +8170,7 @@
       });
     }
 
-    for (const formEl of [memoryAddForm, projectRegisterForm, backlogAddForm, discardBlocksSection]) {
+    for (const formEl of [memoryAddForm, projectRegisterForm, backlogAddForm, wgAddForm, discardBlocksSection]) {
       if (!formEl) continue;
       formEl.addEventListener('focusout', () => {
         setTimeout(flushPendingUiReload, 0);
@@ -7971,6 +8308,30 @@
       return b.holdKind === 'diff_cap';
     }
 
+    function isUncoveredTestsNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'uncovered_tests';
+    }
+
+    function isAstRiskBlockedNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'ast_risk_blocked';
+    }
+
+    function isTestFailedNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'test_failed';
+    }
+
     function hasAnyVerifyingProposal(view = currentView) {
       for (const actions of inFlightProposalActions.values()) {
         if (actions?.has('verify')) return true;
@@ -8009,9 +8370,33 @@
         if (isCrossReviewNeedsAttention(proposal)) {
           return { label: 'Cross-review needed', cls: 'pill building' };
         }
+        if (isUncoveredTestsNeedsAttention(proposal)) {
+          return { label: 'Tests need review', cls: 'pill stale' };
+        }
+        if (isTestFailedNeedsAttention(proposal)) {
+          return { label: 'Checks failed', cls: 'pill stale' };
+        }
+        if (isAstRiskBlockedNeedsAttention(proposal)) {
+          return { label: 'AST review needed', cls: 'pill stale' };
+        }
+        if (
+          proposal.build?.autoVerifyStatus === 'needs_attention' &&
+          proposal.build?.holdKind === 'merge_conflict'
+        ) {
+          return { label: 'Merge conflict', cls: 'pill stale' };
+        }
+        if (
+          proposal.build?.autoVerifyStatus === 'needs_attention' &&
+          !isBuildInterruptedOnRestart(proposal)
+        ) {
+          return { label: 'Needs review', cls: 'pill building' };
+        }
         const ds = proposal.build?.dispatchStatus;
+        const isRunning =
+          ds === 'dispatched' ||
+          String(proposal.build?.builderRunState || '').toUpperCase() === 'RUN_STATE_RUNNING';
         return {
-          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
+          label: isRunning ? 'Building' : 'Worktree ready',
           cls: 'pill building',
         };
       }
@@ -9504,19 +9889,127 @@
       return entry;
     }
 
-    function openConversationLink(chatUrl) {
-      const url = String(chatUrl || '').trim();
-      if (!url || !url.startsWith('conversation://')) return;
+    function extractConversationId(chatUrlOrId) {
+      const raw = String(chatUrlOrId || '').trim();
+      if (!raw) return '';
+      const convId = raw.startsWith('conversation://')
+        ? raw.slice('conversation://'.length).trim()
+        : raw;
+      if (!convId || convId.includes('..')) return '';
+      return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{3,159}$/.test(convId) ? convId : '';
+    }
+
+    function isEmbeddedInHostFrame() {
       try {
-        const link = document.createElement('a');
-        link.href = url;
-        link.style.display = 'none';
-        document.body.append(link);
-        link.click();
-        link.remove();
+        return Boolean(window.parent && window.parent !== window);
       } catch {
-        // Ignore in headless/non-navigation environments; visible link remains in drawer.
+        return true;
       }
+    }
+
+    function openConversationLink(chatUrl, { isRemote = false, workerName = '' } = {}) {
+      const url = String(chatUrl || '').trim();
+      if (isRemote) {
+        if (typeof showFeedback === 'function') {
+          showFeedback(
+            `Chat ran on remote worker ${workerName || 'fleet'} — use Take over or Inspect to work in this local worktree.`,
+          );
+        }
+        return false;
+      }
+      const convId = extractConversationId(url);
+      if (!convId) return false;
+      const inHostFrame = isEmbeddedInHostFrame();
+      const sidecarToggle =
+        typeof window.sidecar?.ui?.toggleConversation === 'function'
+          ? window.sidecar.ui.toggleConversation.bind(window.sidecar.ui)
+          : null;
+
+      if (inHostFrame) {
+        const nowMs = Date.now();
+        const prev = openConversationLink._lastToggle || null;
+        if (prev && prev.id === convId && nowMs - prev.atMs < 350) {
+          return true;
+        }
+        try {
+          if (sidecarToggle) {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
+            sidecarToggle(convId);
+            return true;
+          }
+          if (window.parent && typeof window.parent.postMessage === 'function') {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
+            window.parent.postMessage(
+              { type: 'toggle-conversation', payload: { conversationId: convId } },
+              '*',
+            );
+            return true;
+          }
+        } catch {
+          // Fall through if host bridge throws
+        }
+      }
+
+      if (!inHostFrame) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            void navigator.clipboard.writeText(convId).catch(() => {});
+          }
+        } catch {
+          // Clipboard access is optional
+        }
+        if (typeof showFeedback === 'function') {
+          showFeedback(
+            `Copied chat ID (${convId.slice(0, 8)}) — open Speculative Inbox inside the Antigravity side pane to jump directly to chats.`,
+          );
+        }
+      }
+      return false;
+    }
+
+    function handleConversationLinkClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      if (typeof ev.button === 'number' && ev.button !== 0) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : rawTarget && rawTarget.tagName === 'A'
+            ? rawTarget
+            : null;
+      if (!anchor) return false;
+      const href =
+        (typeof anchor.getAttribute === 'function' ? anchor.getAttribute('href') : '') ||
+        String(anchor.href || '');
+      if (!href.startsWith('conversation://')) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      openConversationLink(href, {
+        isRemote:
+          typeof anchor.getAttribute === 'function' &&
+          anchor.getAttribute('data-remote-conversation') === 'true',
+        workerName:
+          (typeof anchor.getAttribute === 'function' &&
+            anchor.getAttribute('data-worker-name')) ||
+          '',
+      });
+      return true;
+    }
+
+    function handleConversationLinkAuxClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : null;
+      if (!anchor) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      return true;
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('click', handleConversationLinkClick);
+      document.addEventListener('auxclick', handleConversationLinkAuxClick);
     }
 
     function buildProposalGuidanceSection(proposal, view = currentView) {
@@ -10081,10 +10574,21 @@
         const crossReviewHeld = isCrossReviewNeedsAttention(proposal);
         const crossReviewRework = isCrossReviewReworkNeedsAttention(proposal);
         const riskCapHeld = isRiskCapNeedsAttention(proposal);
-        const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
+        const astRiskBlockedHeld = !riskCapHeld && isAstRiskBlockedNeedsAttention(proposal);
+        const diffCapHeld = !riskCapHeld && !astRiskBlockedHeld && isDiffCapNeedsAttention(proposal);
+        const uncoveredTestsHeld =
+          !riskCapHeld && !astRiskBlockedHeld && !diffCapHeld && isUncoveredTestsNeedsAttention(proposal);
+        const testFailedHeld =
+          !riskCapHeld &&
+          !astRiskBlockedHeld &&
+          !diffCapHeld &&
+          !uncoveredTestsHeld &&
+          isTestFailedNeedsAttention(proposal);
+        const specialHold =
+          riskCapHeld || astRiskBlockedHeld || diffCapHeld || uncoveredTestsHeld || testFailedHeld;
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
-        const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+        const noticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
 
         if (reviewingNow) {
           const btnReviewBusy = el(
@@ -10197,7 +10701,7 @@
               }),
             );
           }
-        } else if (chatUrl && !riskCapHeld && !diffCapHeld) {
+        } else if (chatUrl && !specialHold) {
           primaryButtons.push(
             el('a', {
               className: 'btn-link primary',
@@ -10213,6 +10717,121 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
+        } else if (riskCapHeld || diffCapHeld || uncoveredTestsHeld) {
+          const btnVerifyAnyway = riskCapHeld
+            ? el('button', {
+                className: 'primary',
+                type: 'button',
+                'data-action': 'verify-ignore-ast-risk',
+                'aria-describedby': noticeId,
+                title: 'Accept diff size over the AST risk-weighted cap and verify branch',
+                textContent: 'Verify anyway',
+              })
+            : uncoveredTestsHeld
+              ? el('button', {
+                  className: 'primary',
+                  type: 'button',
+                  'data-action': 'verify-ignore-uncovered-tests',
+                  'aria-describedby': noticeId,
+                  title: 'Accept manually verified tests and continue checks',
+                  textContent: 'Verify anyway',
+                })
+              : el('button', {
+                  className: 'primary',
+                  type: 'button',
+                  'data-action': 'verify-ignore-diff-cap',
+                  'aria-describedby': noticeId,
+                  title: 'Accept diff size over the size-tier cap and verify branch',
+                  textContent: 'Verify anyway',
+                });
+          btnVerifyAnyway.addEventListener('click', () =>
+            runProposalAction(
+              proposal.id,
+              'verify',
+              btnVerifyAnyway,
+              riskCapHeld
+                ? { ignoreAstRisk: true }
+                : uncoveredTestsHeld
+                  ? { ignoreUncoveredTests: true }
+                  : { ignoreDiffCap: true },
+            ),
+          );
+          primaryButtons.push(btnVerifyAnyway);
+          const btnRecheck = el('button', {
+            type: 'button',
+            'data-action': 'recheck-cap',
+            title: 'Re-run standard checks in the preserved worktree',
+            textContent: 'Run checks',
+          });
+          btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
+          primaryButtons.push(btnRecheck);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
+        } else if (testFailedHeld || astRiskBlockedHeld) {
+          const fixPrompt = astRiskBlockedHeld
+            ? [
+                'Add covering tests for the high-risk untested symbol(s) flagged by the AST blast-radius gate:',
+                proposal.build?.verifyReason || 'Add targeted tests covering the modified hub symbol(s).',
+                'Run the new tests, commit the changes, and leave the worktree clean.',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            : [
+                'Fix the failing verification check in this preserved worktree:',
+                proposal.build?.verifyReason || 'Re-run tests and fix all failures.',
+                'Re-run the failing tests, commit the fix, and leave the worktree clean.',
+              ]
+                .filter(Boolean)
+                .join('\n\n');
+          const isFixing = isActionBusy('revise');
+          const btnFix = el(
+            'button',
+            {
+              type: 'button',
+              className: isFixing ? 'primary is-busy' : 'primary',
+              'data-action': astRiskBlockedHeld ? 'fix-ast-risk-blocked' : 'fix-failed-checks',
+              'aria-describedby': noticeId,
+              title: astRiskBlockedHeld
+                ? 'Dispatch builder to add covering tests for the high-risk hub in the preserved worktree'
+                : 'Dispatch builder to fix the failing check in the preserved worktree',
+              ...(isFixing
+                ? { disabled: true, 'aria-busy': 'true' }
+                : { textContent: astRiskBlockedHeld ? 'Add tests' : 'Fix checks' }),
+            },
+            isFixing ? [createInlineSpinner(), 'Starting...'] : [],
+          );
+          if (!isFixing) {
+            btnFix.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'revise', btnFix, { instructions: fixPrompt }),
+            );
+          }
+          primaryButtons.push(btnFix);
+          const btnRecheck = el('button', {
+            type: 'button',
+            'data-action': 'recheck-failed',
+            title: 'Re-run checks in the preserved worktree',
+            textContent: 'Run checks',
+          });
+          btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
+          primaryButtons.push(btnRecheck);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
         } else {
           const btnVerify = el('button', {
             className: 'primary',
@@ -10222,31 +10841,6 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
-          if (riskCapHeld) {
-            const btnVerifyAnyway = el('button', {
-              type: 'button',
-              'data-action': 'verify-ignore-ast-risk',
-              'aria-describedby': noticeId,
-              title: 'Accept diff size over the AST risk-weighted cap and run tests',
-              textContent: 'Verify anyway',
-            });
-            btnVerifyAnyway.addEventListener('click', () =>
-              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreAstRisk: true }),
-            );
-            primaryButtons.push(btnVerifyAnyway);
-          } else if (diffCapHeld) {
-            const btnVerifyAnyway = el('button', {
-              type: 'button',
-              'data-action': 'verify-ignore-diff-cap',
-              'aria-describedby': noticeId,
-              title: 'Accept diff size over the size-tier cap and verify branch',
-              textContent: 'Verify anyway',
-            });
-            btnVerifyAnyway.addEventListener('click', () =>
-              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreDiffCap: true }),
-            );
-            primaryButtons.push(btnVerifyAnyway);
-          }
           if (chatUrl) {
             secondaryButtons.push(
               el('a', {
@@ -10442,11 +11036,11 @@
       return { primaryButtons, secondaryButtons };
     }
 
-    function buildProposalStatusNotices(proposal, view = currentView) {
+    function buildProposalStatusNotices(proposal, view = currentView, { inDrawer = false } = {}) {
       const nodes = [];
       const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
       const mergingNow = proposal.status === 'ready_branch' && hasInFlightProposalAction(proposal.id, 'adopt');
-      const cardNoticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+      const cardNoticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
 
       if (proposal.nonBuildable) {
         nodes.push(
@@ -11066,11 +11660,9 @@
         });
         if (res.view) renderView(res.view);
         if (res.chatUrl) {
-          showFeedback(`Opened takeover chat for "${stream.title}".`);
-          try {
-            window.location.href = res.chatUrl;
-          } catch {
-            // ignore non-navigable custom scheme in headless tests
+          const opened = openConversationLink(res.chatUrl);
+          if (opened) {
+            showFeedback(`Opened takeover chat for "${stream.title}".`);
           }
         } else if (res.handoffCommand) {
           showFeedback(`Take over in worktree: ${res.handoffCommand}`);
@@ -11197,12 +11789,17 @@
         });
         acts.push(btnReady);
       }
-      if (needsInput.length > 0 && needsInput[0].chatUrl) {
+      const waitingChat =
+        needsInput.find((s) => s.kind === 'human_chat' && s.chatUrl && !s.isRemoteConversation) ||
+        needsInput.find((s) => s.chatUrl && !s.isRemoteConversation) ||
+        null;
+      if (waitingChat) {
         acts.push(
           el('a', {
-            className: 'session-chip session-link',
-            href: needsInput[0].chatUrl,
+            className: 'btn-link compact-btn',
+            href: waitingChat.chatUrl,
             textContent: 'Open waiting chat',
+            title: waitingChat.title ? `Open waiting chat: ${waitingChat.title}` : 'Open waiting chat',
           }),
         );
       } else if (attentionBuilds.length > 0) {
@@ -11446,7 +12043,7 @@
       if (stream.chatUrl) {
         actionNodes.push(
           el('a', {
-            className: 'session-chip session-link',
+            className: 'btn-link compact-btn',
             href: stream.chatUrl,
             textContent: 'Open chat',
             'aria-label': `Open chat for ${stream.title}`,
@@ -12107,7 +12704,7 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Builder chat' }),
                 el('a', {
-                  className: 'session-chip session-link',
+                  className: 'btn-link compact-btn',
                   href: chatUrl,
                   textContent: 'Open chat',
                 }),
@@ -12139,7 +12736,7 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Discussion' }),
                 el('a', {
-                  className: 'session-chip session-link discussion-chip',
+                  className: 'btn-link compact-btn',
                   href: discussionChatUrl,
                   textContent: 'Open discussion',
                 }),
@@ -12296,6 +12893,10 @@
           }
         }
 
+        for (const noticeNode of buildProposalStatusNotices(proposal, view, { inDrawer: true })) {
+          bodyNodes.push(noticeNode);
+        }
+
         if (proposal.status === 'proposed' || proposal.status === 'queued') {
           const curPref = String(proposal.executorPreference || 'auto').toLowerCase();
           const prefGroup = el('div', {
@@ -12432,10 +13033,6 @@
           bodyNodes.push(el('div', { className: 'drawer-collision-box' }, overlapNodes));
         }
 
-        for (const noticeNode of buildProposalStatusNotices(proposal, view)) {
-          bodyNodes.push(noticeNode);
-        }
-
         const ratingFeedback = buildRatingFeedbackSection(proposal);
         if (ratingFeedback) bodyNodes.push(ratingFeedback);
 
@@ -12484,6 +13081,10 @@
     function closeProposalDrawer() {
       openDrawerProposalId = '';
       stopFleetLogsPollTimer();
+      if (drawerFeedback) {
+        drawerFeedback.textContent = '';
+        drawerFeedback.hidden = true;
+      }
       if (proposalDrawer && proposalDrawer.open) {
         if (typeof proposalDrawer.close === 'function') {
           proposalDrawer.close();
@@ -12500,6 +13101,10 @@
       proposalDrawer.addEventListener('close', () => {
         openDrawerProposalId = '';
         stopFleetLogsPollTimer();
+        if (drawerFeedback) {
+          drawerFeedback.textContent = '';
+          drawerFeedback.hidden = true;
+        }
         flushPendingUiReload();
       });
     }
@@ -12590,7 +13195,7 @@
     function collectDoneItems(view = currentView, options = {}) {
       const repoFilter = String(options.repoFilter || '').trim();
       const sizeFilter = String(options.sizeFilter || 'ALL').trim().toUpperCase();
-      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 6;
+      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 50;
       const resolved = Array.isArray(view?.resolvedProposals) ? view.resolvedProposals : [];
       const rawCompleted = Array.isArray(view?.completedProposals)
         ? view.completedProposals
@@ -12620,7 +13225,18 @@
         seen.add(p.id);
         failed.push(p);
       }
-      const items = [...completed, ...failed];
+      const doneTimestamp = (p) => {
+        const raw =
+          p?.resolvedAt ||
+          p?.build?.flushedAt ||
+          p?.build?.verifiedAt ||
+          p?.updatedAt ||
+          p?.createdAt ||
+          '';
+        const ms = Date.parse(raw);
+        return Number.isFinite(ms) ? ms : 0;
+      };
+      const items = [...completed, ...failed].sort((a, b) => doneTimestamp(b) - doneTimestamp(a));
       return {
         completed,
         failed,
@@ -14082,6 +14698,7 @@
 
     function renderView(view) {
       if (!view) return;
+      pendingPointerRenderView = null;
       currentView = view;
       if (maybeAutoReloadForUiHash(view?.ambient?.uiHash, view?.ambient?.serverBootId)) {
         return;
@@ -15296,6 +15913,278 @@
       }
     }
 
+    function getSelectedWgWriteTarget() {
+      if (!wgAddForm) return 'manifest';
+      const checked = wgAddForm.querySelector('input[name="writeToRepo"]:checked');
+      return checked ? checked.value : 'manifest';
+    }
+
+    function formatRepoWriteFeedback(repoName, res) {
+      const writes = Array.isArray(res?.repoWrites) ? res.repoWrites : [];
+      if (writes.length === 0) {
+        return `Added backlog item to ${repoName || 'project'} (local only).`;
+      }
+      const paths = writes.map((w) => (w.kind === 'markdown' && w.line ? `${w.relPath}:${w.line}` : w.relPath));
+      const ignored = writes.filter((w) => w.ignored).map((w) => w.relPath);
+      const base = `Saved to ${paths.join(' + ')} in ${repoName || 'repo'}`;
+      if (ignored.length > 0) {
+        return `${base} (note: ${ignored.join(', ')} is gitignored — unignore to share via git).`;
+      }
+      return `${base} — commit to share across agents & machines.`;
+    }
+
+    function collectWgAddRepos(view = currentView) {
+      const byPath = new Map();
+      const addRepo = (entry) => {
+        if (!entry || !entry.repoPath) return;
+        const prev = byPath.get(entry.repoPath);
+        byPath.set(entry.repoPath, {
+          repoPath: entry.repoPath,
+          repoName: entry.repoName || prev?.repoName || entry.repoPath.split('/').pop() || 'repo',
+          backlogTargets: entry.backlogTargets || prev?.backlogTargets || null,
+          items: Array.isArray(entry.items) ? entry.items : prev?.items || [],
+        });
+      };
+      for (const r of Array.isArray(view?.workGraph?.repos) ? view.workGraph.repos : []) addRepo(r);
+      for (const r of Array.isArray(view?.backlog?.registeredRepos) ? view.backlog.registeredRepos : []) addRepo(r);
+      for (const d of Array.isArray(discoveredRepos) ? discoveredRepos : []) {
+        if (!d.ignored) addRepo({ repoPath: d.repoPath, repoName: d.repoName });
+      }
+      return Array.from(byPath.values());
+    }
+
+    function updateWgAddDependsOptions(view = currentView) {
+      if (!wgAddDepends || !wgAddRepo) return;
+      const repos = Array.isArray(view?.backlog?.registeredRepos) ? view.backlog.registeredRepos : [];
+      const target = repos.find((r) => r.repoPath === wgAddRepo.value);
+      const prevDep = wgAddDepends.value;
+      wgAddDepends.replaceChildren(el('option', { value: '', textContent: 'No prerequisite (ready now)' }));
+      if (target && Array.isArray(target.items)) {
+        for (const item of target.items) {
+          if (item.effectiveStatus === 'dismissed' || item.effectiveStatus === 'done') continue;
+          wgAddDepends.append(
+            el('option', {
+              value: item.key,
+              textContent: `After: ${item.title.slice(0, 48)}`,
+            }),
+          );
+        }
+      }
+      if (prevDep && Array.from(wgAddDepends.options).some((o) => o.value === prevDep)) {
+        wgAddDepends.value = prevDep;
+      }
+    }
+
+    function updateWgAddTargetHint(view = currentView) {
+      if (!wgAddTargetHint) return;
+      const target = getSelectedWgWriteTarget();
+      const showMd = target === 'markdown' || target === 'both';
+      if (wgAddMdField) wgAddMdField.hidden = !showMd;
+
+      const repos = collectWgAddRepos(view);
+      const selected = repos.find((r) => r.repoPath === wgAddRepo?.value) || repos[0] || null;
+      const bt = selected?.backlogTargets || null;
+      const mdDefault = bt?.defaultMarkdownPath || 'docs/BACKLOG.md';
+      if (wgAddMdFile) {
+        wgAddMdFile.placeholder = mdDefault;
+      }
+      if (wgAddMdList) {
+        const candidates = Array.isArray(bt?.markdownCandidates) && bt.markdownCandidates.length > 0
+          ? bt.markdownCandidates
+          : [{ relPath: 'docs/BACKLOG.md' }, { relPath: 'ROADMAP.md' }];
+        wgAddMdList.replaceChildren(
+          ...candidates.map((c) => el('option', { value: c.relPath })),
+        );
+      }
+      const chosenMd = (wgAddMdFile?.value || '').trim() || mdDefault;
+
+      const isSessionStartMd = /^(?:docs\/)?backlog\.md$/i.test(chosenMd);
+      let tone = 'neutral';
+      let msg = '';
+      if (target === 'manifest') {
+        if (bt?.manifestIgnored) {
+          tone = 'warn';
+          msg = 'Writes .speculative/backlog.json — currently gitignored (unignore to share via git).';
+        } else if (bt?.manifestTracked) {
+          msg = 'Updates checked-in .speculative/backlog.json — coding agents discover this automatically via SessionStart.';
+        } else {
+          msg = 'Writes .speculative/backlog.json — commit this file to share across agents & machines.';
+        }
+      } else if (target === 'markdown') {
+        msg = isSessionStartMd
+          ? `Appends "- [ ] ..." to ${chosenMd} — auto-checked off on merge and surfaced to agents via SessionStart.`
+          : `Appends "- [ ] ..." to ${chosenMd} — auto-checked off on merge (for SessionStart auto-discovery, use .speculative/backlog.json or docs/BACKLOG.md).`;
+      } else if (target === 'both') {
+        if (bt?.manifestIgnored) {
+          tone = 'warn';
+          msg = `Writes .speculative/backlog.json (gitignored) and appends "- [ ] ..." to ${chosenMd}.`;
+        } else {
+          msg = `Writes .speculative/backlog.json and appends "- [ ] ..." to ${chosenMd} — commit both to share.`;
+        }
+      } else {
+        msg = 'Saved locally in Speculative Dev state on this machine (leaves repository files untouched).';
+      }
+      wgAddTargetHint.textContent = msg;
+      if (tone === 'warn') wgAddTargetHint.setAttribute('data-tone', 'warn');
+      else wgAddTargetHint.removeAttribute('data-tone');
+    }
+
+    function populateWgAddRepoControls(view = currentView, { preferActiveFilter = false } = {}) {
+      if (!wgAddRepo) return;
+      const repos = collectWgAddRepos(view);
+      const prevVal = wgAddRepo.value;
+      wgAddRepo.replaceChildren();
+      if (repos.length === 0) {
+        wgAddRepo.append(el('option', { value: '', textContent: 'Watch a repository under Settings first' }));
+        if (btnWgSaveItem) btnWgSaveItem.disabled = true;
+      } else {
+        for (const r of repos) {
+          wgAddRepo.append(el('option', { value: r.repoPath, textContent: r.repoName }));
+        }
+        if (btnWgSaveItem) btnWgSaveItem.disabled = false;
+        if (preferActiveFilter && activeWgRepoFilter) {
+          const byFilter = repos.find((r) => r.repoName === activeWgRepoFilter);
+          if (byFilter) wgAddRepo.value = byFilter.repoPath;
+        } else if (prevVal && repos.some((r) => r.repoPath === prevVal)) {
+          wgAddRepo.value = prevVal;
+        }
+      }
+      updateWgAddDependsOptions(view);
+      updateWgAddTargetHint(view);
+    }
+
+    function syncWgTitleValidity(showError = false) {
+      if (!wgAddTitle || !wgAddTitleError) return true;
+      const clean = wgAddTitle.value.trim();
+      const valid = clean.length >= 4;
+      if (!valid && showError) {
+        wgAddTitle.setAttribute('aria-invalid', 'true');
+        wgAddTitle.setAttribute('aria-describedby', 'wg-add-title-error');
+        wgAddTitleError.hidden = false;
+      } else {
+        wgAddTitle.setAttribute('aria-invalid', 'false');
+        wgAddTitle.removeAttribute('aria-describedby');
+        wgAddTitleError.hidden = true;
+      }
+      return valid;
+    }
+
+    function setWgAddOpen(open) {
+      if (!wgAddPanel || !btnWgToggleAdd) return;
+      const next = Boolean(open);
+      wgAddPanel.hidden = !next;
+      btnWgToggleAdd.setAttribute('aria-expanded', String(next));
+      btnWgToggleAdd.classList.toggle('primary', !next);
+      btnWgToggleAdd.textContent = next ? 'Close' : 'Add item';
+      if (next) {
+        if (collectWgAddRepos(currentView).length === 0 && typeof loadDiscoveredRepos === 'function') {
+          void loadDiscoveredRepos(false).then(() => populateWgAddRepoControls(currentView, { preferActiveFilter: true }));
+        }
+        populateWgAddRepoControls(currentView, { preferActiveFilter: true });
+        syncWgTitleValidity(false);
+        if (wgAddTitle) wgAddTitle.focus();
+      } else {
+        syncWgTitleValidity(false);
+        flushPendingUiReload();
+      }
+    }
+
+    if (btnWgToggleAdd) {
+      btnWgToggleAdd.addEventListener('click', () => {
+        setWgAddOpen(wgAddPanel?.hidden !== false);
+      });
+    }
+    if (btnWgCancelAdd) {
+      btnWgCancelAdd.addEventListener('click', () => {
+        setWgAddOpen(false);
+        btnWgToggleAdd?.focus();
+      });
+    }
+    if (wgAddTitle) {
+      let wgTitleEdited = false;
+      wgAddTitle.addEventListener('input', () => {
+        wgTitleEdited = true;
+        if (wgAddTitle.getAttribute('aria-invalid') === 'true') {
+          syncWgTitleValidity(true);
+        }
+      });
+      wgAddTitle.addEventListener('blur', () => {
+        if (wgTitleEdited) syncWgTitleValidity(true);
+      });
+    }
+    if (wgAddRepo) {
+      wgAddRepo.addEventListener('change', () => {
+        if (wgAddMdFile) wgAddMdFile.value = '';
+        updateWgAddDependsOptions(currentView);
+        updateWgAddTargetHint(currentView);
+      });
+    }
+    if (wgAddMdFile) {
+      wgAddMdFile.addEventListener('input', () => updateWgAddTargetHint(currentView));
+    }
+    if (wgAddForm) {
+      wgAddForm.addEventListener('change', (ev) => {
+        if (ev.target && ev.target.name === 'writeToRepo') {
+          updateWgAddTargetHint(currentView);
+        }
+      });
+      wgAddForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!syncWgTitleValidity(true)) {
+          wgAddTitle?.focus();
+          return;
+        }
+        const repoPath = wgAddRepo?.value || '';
+        if (!repoPath) {
+          showFeedback('Select or watch a repository first.', true);
+          wgAddRepo?.focus();
+          return;
+        }
+        const writeToRepo = getSelectedWgWriteTarget();
+        const markdownFile = wgAddMdFile ? wgAddMdFile.value.trim() : '';
+        const technicalNotes = wgAddNotes ? wgAddNotes.value.trim() : '';
+        const files = wgAddFiles
+          ? wgAddFiles.value
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        const dep = wgAddDepends ? wgAddDepends.value.trim() : '';
+        if (btnWgSaveItem) btnWgSaveItem.disabled = true;
+        try {
+          const res = await postJson('/api/work-graph/add', {
+            repoPath,
+            title: wgAddTitle.value.trim(),
+            priority: Number(wgAddPriority?.value || 2),
+            writeToRepo,
+            ...(markdownFile && (writeToRepo === 'markdown' || writeToRepo === 'both') ? { markdownFile } : {}),
+            ...(technicalNotes ? { technicalNotes } : {}),
+            ...(files.length > 0 ? { files } : {}),
+            ...(dep ? { dependsOn: [dep] } : {}),
+            autoWatch: true,
+          });
+          wgAddTitle.value = '';
+          if (wgAddNotes) wgAddNotes.value = '';
+          if (wgAddFiles) wgAddFiles.value = '';
+          if (wgAddDepends) wgAddDepends.value = '';
+          setWgAddOpen(false);
+          if (res.view) renderView(res.view);
+          flushPendingUiReload();
+          if (!uiReloadTriggered) {
+            showFeedback(formatRepoWriteFeedback(res.repo?.name, res));
+          }
+          if (typeof window.scrollTo === 'function') {
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }
+          btnWgToggleAdd?.focus({ preventScroll: true });
+        } catch (err) {
+          showFeedback(err.message || 'Failed to add backlog item', true);
+        } finally {
+          if (btnWgSaveItem) btnWgSaveItem.disabled = false;
+        }
+      });
+    }
+
     if (btnWgLaunchWave) {
       btnWgLaunchWave.addEventListener('click', () => runLaunchExecutionWave(btnWgLaunchWave));
     }
@@ -15313,6 +16202,7 @@
         const btn = ev.target.closest('[data-wg-source]');
         if (!btn) return;
         activeWgSourceFilter = btn.getAttribute('data-wg-source') || 'all';
+        wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
         if (currentView) renderFederatedBacklog(currentView);
       });
     }
@@ -15322,6 +16212,7 @@
         if (!btn) return;
         const chosen = btn.getAttribute('data-wg-repo') || '';
         activeWgRepoFilter = chosen && chosen === activeWgRepoFilter ? '' : chosen;
+        wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
         if (currentView) renderFederatedBacklog(currentView);
       });
     }
@@ -15329,8 +16220,28 @@
     function renderFederatedBacklog(view = currentView) {
       const wg = view?.workGraph;
       const allNodes = Array.isArray(wg?.nodes) ? wg.nodes : [];
-      const recentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
-      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: recentClosed.length };
+      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
+      const allRecentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
+      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: allRecentClosed.length };
+
+      if (
+        activeWgRepoFilter &&
+        repos.length > 0 &&
+        !repos.some((r) => r.repoName === activeWgRepoFilter) &&
+        !allNodes.some((n) => n.repoName === activeWgRepoFilter)
+      ) {
+        activeWgRepoFilter = '';
+      }
+
+      const repoScopedNodes = activeWgRepoFilter
+        ? allNodes.filter((n) => n.repoName === activeWgRepoFilter)
+        : allNodes;
+      const activeRepoSummary = activeWgRepoFilter
+        ? repos.find((r) => r.repoName === activeWgRepoFilter) || null
+        : null;
+      const recentClosed = activeWgRepoFilter
+        ? allRecentClosed.filter((rec) => rec.repoName === activeWgRepoFilter)
+        : allRecentClosed;
 
       if (tabBacklogCount) {
         const actionableOpen = Number(counts.open || 0) + Number(counts.blocked || 0);
@@ -15339,11 +16250,41 @@
       }
 
       if (wgHeaderSub) {
-        const summaryParts = [
-          `${counts.open || 0} open`,
-          `${counts.inInbox || 0} in Inbox`,
-          `${counts.closed || 0} closed`,
-        ];
+        let summaryParts;
+        if (activeWgRepoFilter) {
+          const openCount = activeRepoSummary
+            ? Number(activeRepoSummary.openCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'open').length;
+          const blockedCount = activeRepoSummary
+            ? Number(activeRepoSummary.blockedCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'blocked').length;
+          const inInboxCount = activeRepoSummary
+            ? Number(activeRepoSummary.inInboxCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'in_inbox').length;
+          const closedCount = activeRepoSummary
+            ? Number(activeRepoSummary.closedCount || 0)
+            : recentClosed.length;
+          summaryParts = [
+            `${activeWgRepoFilter}: ${openCount} open`,
+            ...(blockedCount > 0 ? [`${blockedCount} blocked`] : []),
+            `${inInboxCount} in Inbox`,
+            `${closedCount} closed`,
+          ];
+          const repoTotalActive = Number(activeRepoSummary?.totalActive || 0);
+          if (repoTotalActive > repoScopedNodes.length) {
+            summaryParts.push(`showing ${repoScopedNodes.length} of ${repoTotalActive}`);
+          }
+        } else {
+          summaryParts = [
+            `${counts.open || 0} open`,
+            ...(Number(counts.blocked || 0) > 0 ? [`${counts.blocked} blocked`] : []),
+            `${counts.inInbox || 0} in Inbox`,
+            `${counts.closed || 0} closed`,
+          ];
+          if (Number(counts.truncated || 0) > 0 && Number(counts.total || 0) > allNodes.length) {
+            summaryParts.push(`showing ${allNodes.length} of ${counts.total}`);
+          }
+        }
         if (wg?.lastReconcileSummary) {
           summaryParts.push(wg.lastReconcileSummary);
         }
@@ -15351,14 +16292,13 @@
       }
 
       if (wgSourceFilters) {
-        const bySrc = counts.bySource || {};
         const filterCounts = {
-          all: allNodes.length,
-          doc: bySrc.doc || 0,
-          review: bySrc.review || 0,
-          ast_intent: (bySrc.ast || 0) + (bySrc.intent || 0),
-          backlog: (bySrc.backlog || 0) + (bySrc.manifest || 0),
-          todo: bySrc.todo || 0,
+          all: repoScopedNodes.length,
+          doc: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'doc')).length,
+          review: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'review')).length,
+          ast_intent: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'ast_intent')).length,
+          backlog: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'backlog')).length,
+          todo: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'todo')).length,
         };
         const baseLabels = {
           all: 'All',
@@ -15376,7 +16316,6 @@
         }
       }
 
-      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
       if (wgRepoFilters) {
         if (repos.length > 1) {
           wgRepoFilters.hidden = false;
@@ -15407,10 +16346,7 @@
         }
       }
 
-      const filtered = allNodes.filter((n) => {
-        if (activeWgRepoFilter && n.repoName !== activeWgRepoFilter) return false;
-        return matchesWgSourceFilter(n, activeWgSourceFilter);
-      });
+      const filtered = repoScopedNodes.filter((n) => matchesWgSourceFilter(n, activeWgSourceFilter));
 
       if (wgNodeList && wgEmptyState) {
         if (filtered.length === 0) {
@@ -15419,7 +16355,7 @@
         } else {
           wgEmptyState.hidden = true;
           const visibleNodes = filtered.slice(0, wgVisibleLimit);
-          const rows = visibleNodes.map((node) => {
+          const rows = visibleNodes.map((node, idx) => {
             const metaPills = [
               el('span', { className: 'pill mono', textContent: node.repoName || 'repo' }),
             ];
@@ -15458,6 +16394,24 @@
                   className: 'monitor-footprint-chip mono',
                   title: node.files.join(', '),
                   textContent: node.files.length > 2 ? `${fileSummary} +${node.files.length - 2}` : fileSummary,
+                }),
+              );
+            }
+            const seenRepoLocs = new Set(Array.isArray(node.files) ? node.files : []);
+            const locCandidates = Array.isArray(node.repoLocations) && node.repoLocations.length > 0
+              ? node.repoLocations
+              : (Array.isArray(node.sources) ? node.sources : [])
+                  .filter((s) => s && (s.kind === 'manifest' || s.kind === 'doc') && s.file)
+                  .map((s) => (s.kind === 'doc' && Number(s.line) > 0 ? `${s.file}:${s.line}` : s.file));
+            for (const loc of locCandidates) {
+              const baseFile = String(loc || '').replace(/:\d+$/, '');
+              if (!loc || seenRepoLocs.has(loc) || seenRepoLocs.has(baseFile)) continue;
+              seenRepoLocs.add(loc);
+              metaPills.push(
+                el('span', {
+                  className: 'monitor-footprint-chip mono',
+                  title: `Stored in repository file ${loc}`,
+                  textContent: loc,
                 }),
               );
             }
@@ -15538,11 +16492,17 @@
                   const res = await postJson('/api/work-graph/close', { nodeId: node.id });
                   if (res.view) renderView(res.view);
                   const mdCount = Array.isArray(res.markdownCheckedOff) ? res.markdownCheckedOff.length : 0;
+                  const mfCount = Array.isArray(res.manifestUpdated) ? res.manifestUpdated.length : 0;
                   const dirtyCount = Array.isArray(res.skippedDirtyFiles) ? res.skippedDirtyFiles.length : 0;
+                  const wbWarnings = Array.isArray(res.writeBackWarnings) ? res.writeBackWarnings : [];
                   let msg = `Closed "${node.title}".`;
+                  if (mfCount > 0) msg += ' Updated .speculative/backlog.json.';
                   if (mdCount > 0) msg += ` Checked off ${mdCount} markdown item${mdCount === 1 ? '' : 's'}.`;
-                  if (dirtyCount > 0) msg += ` Skipped ${dirtyCount} dirty markdown file${dirtyCount === 1 ? '' : 's'}.`;
-                  showFeedback(msg);
+                  if (dirtyCount > 0) msg += ` Skipped ${dirtyCount} dirty repo file${dirtyCount === 1 ? '' : 's'}.`;
+                  if (wbWarnings.length > 0) {
+                    msg += ` Could not update ${wbWarnings.map((w) => w.file).join(', ')} (${wbWarnings[0].code || 'check file'}).`;
+                  }
+                  showFeedback(msg, wbWarnings.length > 0);
                 } catch (err) {
                   showFeedback(err.message || 'Failed to close item', true);
                   doneBtn.disabled = false;
@@ -15551,29 +16511,75 @@
               actionBtns.push(doneBtn);
             }
 
-            return el('li', { className: 'wg-node-card', 'data-work-node-id': node.id }, [
-              el('div', { className: 'wg-node-top' }, [
-                el('div', { className: 'wg-node-title-wrap' }, [
-                  el('h3', { className: 'wg-node-title', textContent: node.title }),
-                  ...(node.summary ? [el('p', { className: 'wg-node-summary', textContent: node.summary })] : []),
+            let cleanNotes = typeof node.displayNotes === 'string' ? node.displayNotes.trim() : '';
+            if (!cleanNotes && node.technicalNotes) {
+              const seenNotes = new Set();
+              const rawNotesLines = [];
+              for (const rawLine of String(node.technicalNotes || '').split('\n')) {
+                const cleaned = rawLine.replace(/^what'?s new:\s*/i, '').trim();
+                if (!cleaned || /^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(cleaned)) continue;
+                const normKey = cleaned.toLowerCase();
+                if (seenNotes.has(normKey)) continue;
+                seenNotes.add(normKey);
+                rawNotesLines.push(cleaned);
+              }
+              cleanNotes = rawNotesLines.join(' · ').slice(0, 260);
+            }
+            const rawSummary = String(node.summary || '').trim();
+            const isBoilerplateSummary =
+              /^From\s+\S+\.md(?:\s+\([^)]+\))?$/i.test(rawSummary) ||
+              /^Open checklist item in\s+\S+\.md$/i.test(rawSummary);
+            const hasManifestSource =
+              Array.isArray(node.sourceKinds) && node.sourceKinds.includes('manifest');
+            const cardSubtitle =
+              rawSummary && !isBoilerplateSummary
+                ? rawSummary
+                : cleanNotes || (hasManifestSource && isBoilerplateSummary ? '' : rawSummary);
+
+            return el(
+              'li',
+              {
+                className: idx >= 12 ? 'wg-node-card wg-node-card-deferred' : 'wg-node-card',
+                'data-work-node-id': node.id,
+              },
+              [
+                el('div', { className: 'wg-node-top' }, [
+                  el('div', { className: 'wg-node-title-wrap' }, [
+                    el('h3', { className: 'wg-node-title', textContent: node.title }),
+                    ...(cardSubtitle ? [el('p', { className: 'wg-node-summary', textContent: cardSubtitle })] : []),
+                  ]),
+                  el('div', { className: 'wg-node-actions' }, actionBtns),
                 ]),
-                el('div', { className: 'wg-node-actions' }, actionBtns),
-              ]),
-              el('div', { className: 'wg-node-meta' }, metaPills),
-            ]);
+                el('div', { className: 'wg-node-meta' }, metaPills),
+              ],
+            );
           });
           if (filtered.length > visibleNodes.length) {
             const remaining = filtered.length - visibleNodes.length;
+            const step = Math.min(50, remaining);
             const moreWgBtn = el('button', {
               type: 'button',
               className: 'compact-btn col-fold-btn',
-              textContent: `Show ${Math.min(25, remaining)} more (${remaining} remaining)`,
+              textContent: `Show ${step} more (${remaining} remaining)`,
             });
             moreWgBtn.addEventListener('click', () => {
-              wgVisibleLimit += 25;
+              wgVisibleLimit += 50;
               if (currentView) renderFederatedBacklog(currentView);
             });
-            rows.push(el('li', { className: 'wg-more-row' }, [moreWgBtn]));
+            const moreBtns = [moreWgBtn];
+            if (remaining > step) {
+              const showAllWgBtn = el('button', {
+                type: 'button',
+                className: 'ghost-btn compact-btn',
+                textContent: `Show all (${filtered.length})`,
+              });
+              showAllWgBtn.addEventListener('click', () => {
+                wgVisibleLimit = filtered.length;
+                if (currentView) renderFederatedBacklog(currentView);
+              });
+              moreBtns.push(showAllWgBtn);
+            }
+            rows.push(el('li', { className: 'wg-more-row' }, moreBtns));
           }
           wgNodeList.replaceChildren(...rows);
         }
@@ -15591,6 +16597,9 @@
             if (rec.commitSha) metaParts.push(`commit ${String(rec.commitSha).slice(0, 7)}`);
             if (Array.isArray(rec.markdownCheckedOff) && rec.markdownCheckedOff.length > 0) {
               metaParts.push(`checked off ${rec.markdownCheckedOff.map((m) => m.relPath).join(', ')}`);
+            }
+            if (Array.isArray(rec.manifestUpdated) && rec.manifestUpdated.length > 0) {
+              metaParts.push(`updated ${rec.manifestUpdated.map((m) => m.relPath).join(', ')}`);
             }
             if (rec.reason) metaParts.push(rec.reason);
             const rowChildren = [
@@ -15610,7 +16619,14 @@
                 try {
                   const res = await postJson('/api/work-graph/reopen', { nodeId: rec.nodeId });
                   if (res.view) renderView(res.view);
-                  showFeedback(`Reopened "${rec.title || rec.nodeId}".`);
+                  const parts = [`Reopened "${rec.title || rec.nodeId}".`];
+                  if (Array.isArray(res.manifestReopened) && res.manifestReopened.length > 0) {
+                    parts.push('Updated .speculative/backlog.json.');
+                  }
+                  if (Array.isArray(res.markdownReopened) && res.markdownReopened.length > 0) {
+                    parts.push(`Unchecked ${res.markdownReopened.length} markdown item${res.markdownReopened.length === 1 ? '' : 's'}.`);
+                  }
+                  showFeedback(parts.join(' '));
                 } catch (err) {
                   showFeedback(err.message || 'Failed to reopen item', true);
                   reopenBtn.disabled = false;
@@ -15626,6 +16642,9 @@
 
       if (typeof renderDagWaves === 'function') {
         renderDagWaves(view);
+      }
+      if (wgAddPanel && !wgAddPanel.hidden) {
+        populateWgAddRepoControls(view, { preferActiveFilter: false });
       }
     }
 
@@ -16086,8 +17105,10 @@
           }
         } else if (action === 'discuss') {
           if (res.chatUrl) {
-            openConversationLink(res.chatUrl);
-            showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+            const opened = openConversationLink(res.chatUrl);
+            if (opened) {
+              showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+            }
           } else {
             showFeedback('Discussion chat ready');
           }
@@ -16109,10 +17130,39 @@
             const nLines = Number(res.verification?.diffLines ?? 0);
             showFeedback(`Checks passed (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
+            const inOpenDrawer = Boolean(
+              proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+            );
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
-            if (!cardVisible) {
+            if (inOpenDrawer) {
+              if (drawerBody) drawerBody.scrollTop = 0;
+              const holdKind = res.proposal?.build?.holdKind || '';
+              const isCapHold =
+                holdKind === 'ast_risk_cap' ||
+                holdKind === 'ast_risk_blocked' ||
+                holdKind === 'diff_cap';
+              const isUncoveredHold = holdKind === 'uncovered_tests';
+              const isTestFailedHold = holdKind === 'test_failed';
+              const testsRan = Number(res.verification?.testsRan ?? res.proposal?.build?.testsRan ?? 0);
+              const drawerMsg =
+                res.outcome === 'empty_diff'
+                  ? 'No code changes in this branch yet — see the notice above.'
+                  : isUncoveredHold
+                    ? 'Worktree preserved — changed test files could not be auto-run. Run manually or click Verify anyway.'
+                    : isTestFailedHold
+                      ? 'Worktree preserved — verification checks failed. Click Fix checks or inspect the notice above.'
+                      : isCapHold
+                        ? testsRan > 0
+                          ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                          : 'Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                        : 'Checks finished — branch still needs review (see notice above).';
+              showFeedback(
+                drawerMsg,
+                isCapHold || isUncoveredHold || res.outcome === 'empty_diff' ? 'warn' : true,
+              );
+            } else if (!cardVisible) {
               showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
             } else {
               clearFeedback();
@@ -16138,10 +17188,19 @@
               `Cross-model review approved (${formatShortVerifierName(cr)})${drainSuffix}`,
             );
           } else if (res.outcome === 'needs_attention') {
+            const inOpenDrawer = Boolean(
+              proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+            );
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
-            if (!cardVisible) {
+            if (inOpenDrawer) {
+              if (drawerBody) drawerBody.scrollTop = 0;
+              showFeedback(
+                'Cross-model review did not approve this branch — see the notice above.',
+                true,
+              );
+            } else if (!cardVisible) {
               showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
             } else {
               clearFeedback();
@@ -16254,10 +17313,16 @@
           }
           if (err.view) renderView(err.view);
           else if (currentView) renderView(currentView);
+          const inOpenDrawer = Boolean(
+            proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+          );
           const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
             (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
           );
-          if (!nextStatus || !cardVisible) {
+          if (inOpenDrawer) {
+            if (drawerBody) drawerBody.scrollTop = 0;
+            showFeedback(errMsg, true);
+          } else if (!nextStatus || !cardVisible) {
             showFeedback(errMsg, true);
           } else {
             clearFeedback();
@@ -17070,6 +18135,7 @@
       btn.disabled = true;
       try {
         const dep = backlogAddDepends.value.trim();
+        const writeToRepo = backlogAddTarget ? backlogAddTarget.value : 'manifest';
         const res = await postJson('/api/projects/items', {
           repoPath,
           title,
@@ -17077,6 +18143,7 @@
           dependsOn: dep ? [dep] : [],
           priority: Number(backlogAddPriority.value || 2),
           pinned: true,
+          writeToRepo,
         });
         backlogItemTitle.value = '';
         if (backlogItemNotes) backlogItemNotes.value = '';
@@ -17084,7 +18151,7 @@
         if (res.view) renderView(res.view);
         flushPendingUiReload();
         if (!uiReloadTriggered) {
-          showFeedback(`Added backlog item to ${res.repo?.name || 'project'}`);
+          showFeedback(formatRepoWriteFeedback(res.repo?.name, res));
         }
       } catch (err) {
         showFeedback(err.message || 'Failed to add backlog item', true);
@@ -17254,6 +18321,43 @@
     let pollController = null;
     let pollStopped = false;
     let errorBackoffMs = 3000;
+    let pointerPressed = false;
+    let pointerReleaseTimer = null;
+    let pendingPointerRenderView = null;
+
+    function flushPendingPointerRender() {
+      if (pointerPressed || !pendingPointerRenderView) return;
+      const nextView = pendingPointerRenderView;
+      pendingPointerRenderView = null;
+      renderView(nextView);
+    }
+
+    function clearPointerPressed() {
+      if (!pointerPressed) return;
+      pointerPressed = false;
+      clearTimeout(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+      if (pendingPointerRenderView) {
+        setTimeout(flushPendingPointerRender, 0);
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener(
+        'pointerdown',
+        () => {
+          pointerPressed = true;
+          clearTimeout(pointerReleaseTimer);
+          pointerReleaseTimer = setTimeout(clearPointerPressed, 1500);
+        },
+        true,
+      );
+      document.addEventListener('pointerup', clearPointerPressed, true);
+      document.addEventListener('pointercancel', clearPointerPressed, true);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', clearPointerPressed);
+    }
 
     function nextPollDelayMs() {
       if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
@@ -17316,7 +18420,12 @@
           lastEtag = etagHeader;
         }
         if (!data?.unchanged) {
-          renderView(data);
+          if (pointerPressed) {
+            pendingPointerRenderView = data;
+          } else {
+            pendingPointerRenderView = null;
+            renderView(data);
+          }
         }
         errorBackoffMs = 3000;
         updateSyncStatus(true, data?.unchanged ? currentView : data);

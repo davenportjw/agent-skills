@@ -1894,11 +1894,18 @@ test('Silent Flush catches an untracked failing test inside a brand-new director
       "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails', () => { assert.equal(1, 2); });\n",
     );
 
-    const flushed = flushWorktreeForProposal(propId, cfg);
-    assert.equal(flushed.ok, false, 'Untracked failing test in new directory must fail Silent Flush');
+    const held = flushWorktreeForProposal(propId, cfg);
+    assert.equal(held.ok, false, 'Untracked failing test in new directory must fail verification');
+    assert.equal(held.outcome, 'needs_attention');
+    assert.equal(held.proposal?.build?.holdKind, 'test_failed');
+    assert.equal(held.verification.flushed, false);
+    assert.equal(fs.existsSync(built.worktreePath), true, 'Worktree must be preserved as alert by default');
+
+    const flushed = flushWorktreeForProposal(propId, { ...cfg, preserveOnFailure: false });
+    assert.equal(flushed.ok, false, 'Explicit preserveOnFailure: false must flush red');
     assert.equal(flushed.outcome, 'flushed_red');
     assert.equal(flushed.verification.flushed, true);
-    assert.equal(fs.existsSync(built.worktreePath), false, 'Worktree must be deleted on red flush');
+    assert.equal(fs.existsSync(built.worktreePath), false, 'Worktree must be deleted when preserveOnFailure is false');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
@@ -1961,9 +1968,10 @@ test('Silent Flush batches >6 new test files and fails closed on unexecutable te
       "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('broken', () => { assert.equal(1, 2); });\n",
     );
     const resG = flushWorktreeForProposal(idG, cfg);
-    assert.equal(resG.ok, false, '7th broken test file must be executed via batching and flush red');
-    assert.equal(resG.outcome, 'flushed_red');
-    assert.equal(fs.existsSync(builtG.worktreePath), false);
+    assert.equal(resG.ok, false, '7th broken test file must be executed via batching and alert as test_failed');
+    assert.equal(resG.outcome, 'needs_attention');
+    assert.equal(resG.proposal?.build?.holdKind, 'test_failed');
+    assert.equal(fs.existsSync(builtG.worktreePath), true);
 
     // Case 2 (control): 7 passing new test files -> MUST pass ready_branch
     const { propId: idPass, built: builtPass } = await makeBuiltProposal('Add 7 passing subpackage tests');
@@ -1978,7 +1986,7 @@ test('Silent Flush batches >6 new test files and fails closed on unexecutable te
     assert.equal(resPass.ok, true, 'All 7 passing batched test files should reach ready_branch');
     assert.equal(resPass.outcome, 'ready_branch');
 
-    // Case 3 (R4 Case D5): broken test inside a directory with spaces -> MUST fail closed (flushed_red)
+    // Case 3 (R4 Case D5): broken test inside a directory with spaces -> MUST fail closed as needs_attention alert (never false-green, worktree preserved)
     const { propId: idSpace, built: builtSpace } = await makeBuiltProposal('Add test in spaced directory');
     fs.mkdirSync(path.join(builtSpace.worktreePath, 'plugins', 'sub', 'my tests'), { recursive: true });
     fs.writeFileSync(
@@ -1986,10 +1994,11 @@ test('Silent Flush batches >6 new test files and fails closed on unexecutable te
       "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('broken', () => { assert.equal(1, 2); });\n",
     );
     const resSpace = flushWorktreeForProposal(idSpace, cfg);
-    assert.equal(resSpace.ok, false, 'Unexecutable test path with spaces must fail closed');
-    assert.equal(resSpace.outcome, 'flushed_red');
-    assert.match(resSpace.verification.reason, /failed closed/i);
-    assert.equal(fs.existsSync(builtSpace.worktreePath), false);
+    assert.equal(resSpace.ok, false, 'Unexecutable test path with spaces must fail closed without promoting');
+    assert.equal(resSpace.outcome, 'needs_attention');
+    assert.equal(resSpace.proposal?.build?.holdKind, 'uncovered_tests');
+    assert.match(resSpace.verification.reason, /could not be automatically executed/i);
+    assert.equal(fs.existsSync(builtSpace.worktreePath), true, 'Worktree must be preserved on uncovered tests alert');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(cfg.dir, { recursive: true, force: true });
