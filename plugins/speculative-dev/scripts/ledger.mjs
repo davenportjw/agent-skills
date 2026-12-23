@@ -913,6 +913,53 @@ export function writeJsonAtomic(filePath, data, { compact = false } = {}) {
   return data;
 }
 
+export const DEFAULT_MERGE_TRAIN_CONFIG = {
+  autoHeal: true,
+  requireAuditForSizes: [],
+  requireAuditOnHighRisk: false,
+  auditTimeout: '300s',
+  auditAuthorFamily: 'gemini',
+  maxMergesPerRun: 8,
+};
+
+export function normalizeMergeTrainConfig(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawSizes = Array.isArray(src.requireAuditForSizes)
+    ? src.requireAuditForSizes
+    : typeof src.requireAuditForSizes === 'string' && src.requireAuditForSizes.trim()
+      ? src.requireAuditForSizes.split(',')
+      : DEFAULT_MERGE_TRAIN_CONFIG.requireAuditForSizes;
+  const requireAuditForSizes = [];
+  const seenSizes = new Set();
+  for (const s of rawSizes) {
+    const norm = normalizeIdeaSize(s);
+    if (norm && !seenSizes.has(norm)) {
+      seenSizes.add(norm);
+      requireAuditForSizes.push(norm);
+    }
+  }
+  const rawAuthor = String(src.auditAuthorFamily || DEFAULT_MERGE_TRAIN_CONFIG.auditAuthorFamily)
+    .trim()
+    .toLowerCase();
+  const auditAuthorFamily = rawAuthor === 'claude' ? 'claude' : 'gemini';
+  const rawTimeout = String(src.auditTimeout || DEFAULT_MERGE_TRAIN_CONFIG.auditTimeout).trim();
+  const auditTimeout = /^\d+[smh]?$/i.test(rawTimeout)
+    ? rawTimeout
+    : DEFAULT_MERGE_TRAIN_CONFIG.auditTimeout;
+  const maxRaw = Number(src.maxMergesPerRun ?? DEFAULT_MERGE_TRAIN_CONFIG.maxMergesPerRun);
+  const maxMergesPerRun = Number.isFinite(maxRaw)
+    ? Math.max(1, Math.min(20, Math.round(maxRaw)))
+    : DEFAULT_MERGE_TRAIN_CONFIG.maxMergesPerRun;
+  return {
+    autoHeal: src.autoHeal !== false,
+    requireAuditForSizes,
+    requireAuditOnHighRisk: src.requireAuditOnHighRisk === true,
+    auditTimeout,
+    auditAuthorFamily,
+    maxMergesPerRun,
+  };
+}
+
 export function loadConfig(options = {}) {
   const defaults = readJsonSafe(options.defaultsPath || DEFAULTS_PATH) || {};
   const userPath = options.userConfigPath || DEFAULT_USER_CONFIG_PATH;
@@ -934,6 +981,7 @@ export function loadConfig(options = {}) {
     backlog: normalizeBacklogConfig({ ...(defaults.backlog || {}), ...(user.backlog || {}) }),
     ambientContext: { ...(defaults.ambientContext || {}), ...(user.ambientContext || {}) },
     executor: normalizeExecutorConfig({ ...(defaults.executor || {}), ...(user.executor || {}) }),
+    mergeTrain: normalizeMergeTrainConfig({ ...(defaults.mergeTrain || {}), ...(user.mergeTrain || {}) }),
   };
 }
 
@@ -953,6 +1001,7 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     backlog: { ...(current.backlog || {}), ...(patch.backlog || {}) },
     ambientContext: { ...(current.ambientContext || {}), ...(patch.ambientContext || {}) },
     executor: { ...(current.executor || {}), ...(patch.executor || {}) },
+    mergeTrain: { ...(current.mergeTrain || {}), ...(patch.mergeTrain || {}) },
   };
   writeJsonAtomic(userConfigPath, next);
   return next;

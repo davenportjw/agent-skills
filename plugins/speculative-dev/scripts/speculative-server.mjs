@@ -77,6 +77,12 @@ import {
   normalizeExecutorPreference,
 } from './dag-scheduler.mjs';
 import {
+  buildMergeTrainSnapshot,
+  healReadyBranch,
+  runMergeTrain,
+  runProposalCrossAudit,
+} from './merge-train.mjs';
+import {
   addBacklogItem,
   addMemoryRule,
   adoptProposal,
@@ -305,6 +311,7 @@ function computeViewEtag(view, hasStateFile = true) {
     monitor: view.monitor ? { ...view.monitor, updatedAt: null } : null,
     workGraph: view.workGraph ? { ...view.workGraph, updatedAt: null } : null,
     scheduler: view.scheduler ? { ...view.scheduler, updatedAt: null } : null,
+    mergeTrain: view.mergeTrain ? { ...view.mergeTrain, updatedAt: null } : null,
   };
   return crypto.createHash('sha1').update(JSON.stringify(stable)).digest('hex').slice(0, 16);
 }
@@ -405,6 +412,9 @@ export function createSpeculativeServer(options = {}) {
   }
   const sseClients = new Set();
   const activeVerifications = new Set();
+  const activeHeals = new Set();
+  const activeAudits = new Set();
+  let mergeTrainInFlight = false;
   const activeResumes = new Set();
   const activeRefines = new Set();
   const activeDiscussions = new Set();
@@ -789,6 +799,10 @@ export function createSpeculativeServer(options = {}) {
   let cachedSchedulerKey = '';
   let cachedSchedulerSnap = null;
   let cachedSchedulerAtMs = 0;
+  let mergeTrainSeq = 0;
+  let cachedMergeTrainKey = '';
+  let cachedMergeTrainSnap = null;
+  let cachedMergeTrainAtMs = 0;
 
   function buildServerSchedulerSnapshot(state, config, monitor, workGraph, { force = false } = {}) {
     const nowMs = Date.now();
@@ -822,6 +836,41 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
+  function buildServerMergeTrainSnapshot(state, config, { force = false, repo = '' } = {}) {
+    const nowMs = Date.now();
+    const cleanRepo = String(repo || '').trim().toLowerCase();
+    const key = [
+      statMtimeMs(statePath),
+      statMtimeMs(userConfigPath),
+      state?.updatedAt || '',
+      mergeTrainSeq,
+      cleanRepo,
+    ].join('|');
+    if (
+      !force &&
+      !cleanRepo &&
+      cachedMergeTrainSnap &&
+      cachedMergeTrainKey === key &&
+      nowMs - cachedMergeTrainAtMs < 4000
+    ) {
+      return cachedMergeTrainSnap;
+    }
+    const snap = buildMergeTrainSnapshot({
+      state,
+      config,
+      repo: cleanRepo,
+      now: new Date(nowMs),
+      astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
+      readAuditImpl: options.readAuditImpl,
+    });
+    if (!cleanRepo) {
+      cachedMergeTrainKey = key;
+      cachedMergeTrainSnap = snap;
+      cachedMergeTrainAtMs = nowMs;
+    }
+    return snap;
+  }
+
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
     const state = readState(statePath);
@@ -839,11 +888,13 @@ export function createSpeculativeServer(options = {}) {
     const monitor = buildServerMonitorSnapshot(state, config);
     const workGraph = buildServerWorkGraphSnapshot(state, config);
     const scheduler = buildServerSchedulerSnapshot(state, config, monitor, workGraph);
+    const mergeTrain = buildServerMergeTrainSnapshot(state, config);
     return {
       ...baseView,
       monitor,
       workGraph,
       scheduler,
+      mergeTrain,
     };
   }
 
@@ -901,6 +952,7 @@ export function createSpeculativeServer(options = {}) {
     const monitor = buildServerMonitorSnapshot(diskState, config);
     const workGraph = buildServerWorkGraphSnapshot(diskState, config);
     const scheduler = buildServerSchedulerSnapshot(diskState, config, monitor, workGraph);
+    const mergeTrain = buildServerMergeTrainSnapshot(diskState, config);
     return {
       ...view,
       budget,
@@ -910,6 +962,7 @@ export function createSpeculativeServer(options = {}) {
       monitor,
       workGraph,
       scheduler,
+      mergeTrain,
     };
   }
 
@@ -1966,6 +2019,28 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/merge-train') {
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const state = readState(statePath);
+        const forceRefresh = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+        const repoFilter = String(url.searchParams.get('repo') || '').trim();
+        const mergeTrain = buildServerMergeTrainSnapshot(state, config, {
+          force: forceRefresh,
+          repo: repoFilter,
+        });
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, { ok: true, mergeTrain, ...mergeTrain });
+        return;
+      }
+
       if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/projects/discover') {
         const repos = discoverBacklogRepos({
           ...runnerOpts,
@@ -2119,6 +2194,135 @@ export function createSpeculativeServer(options = {}) {
           });
           return;
         }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/merge-train/run') {
+        const body = await readJsonBody(req);
+        if (body.maxMerges !== undefined && (!Number.isInteger(body.maxMerges) || body.maxMerges < 1 || body.maxMerges > 20)) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_MAX_MERGES', error: 'maxMerges must be an integer between 1 and 20.' });
+          return;
+        }
+        if (body.repo !== undefined && typeof body.repo !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repo must be a string.' });
+          return;
+        }
+        if (body.autoHeal !== undefined && typeof body.autoHeal !== 'boolean') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_AUTO_HEAL', error: 'autoHeal must be a boolean.' });
+          return;
+        }
+        if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_DRY_RUN', error: 'dryRun must be a boolean.' });
+          return;
+        }
+        if (!body.dryRun && mergeTrainInFlight) {
+          sendJson(res, 409, {
+            ok: false,
+            code: 'MERGE_TRAIN_IN_PROGRESS',
+            error: 'A merge train run is already in progress.',
+            view: getFreshView(),
+          });
+          return;
+        }
+        if (!body.dryRun) mergeTrainInFlight = true;
+        let result;
+        try {
+          result = await runMergeTrain({
+            ...runnerOpts,
+            repo: body.repo || '',
+            maxMerges: body.maxMerges,
+            ...(body.autoHeal !== undefined ? { autoHeal: body.autoHeal } : {}),
+            dryRun: Boolean(body.dryRun),
+            astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
+            readAuditImpl: options.readAuditImpl,
+          });
+        } finally {
+          if (!body.dryRun) mergeTrainInFlight = false;
+        }
+        if (!body.dryRun && result.mergedCount > 0) {
+          const curState = readState(statePath);
+          const cfg = loadConfig({ userConfigPath, defaultsPath });
+          const mon = buildServerMonitorSnapshot(curState, cfg);
+          await drainBuildQueue({
+            ...runnerOpts,
+            monitor: mon,
+            astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
+            dispatchConversation: options.dispatchConversation,
+          });
+        }
+        cachedMonitorKey = '';
+        cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
+        cachedMergeTrainKey = '';
+        mergeTrainSeq += 1;
+        const view = body.dryRun ? getFreshView() : broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: result.ok,
+          dryRun: Boolean(result.dryRun),
+          planned: result.planned || [],
+          mergedCount: result.mergedCount || 0,
+          healedCount: result.healedCount || 0,
+          skippedCount: result.skippedCount || 0,
+          failedCount: result.failedCount || 0,
+          merged: result.merged || [],
+          healed: result.healed || [],
+          skipped: result.skipped || [],
+          failed: result.failed || [],
+          reason: result.reason || '',
+          mergeTrain: result.mergeTrain || view.mergeTrain,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/merge-train/heal') {
+        const body = await readJsonBody(req);
+        const proposalId = String(body.proposalId || '').trim();
+        if (!proposalId) {
+          sendJson(res, 400, { ok: false, code: 'MISSING_PROPOSAL_ID', error: 'proposalId is required.' });
+          return;
+        }
+        if (activeVerifications.has(proposalId) || activeHeals.has(proposalId)) {
+          sendJson(res, 409, {
+            ok: false,
+            code: 'HEAL_IN_PROGRESS',
+            error: `Checks or healing already in progress for proposal "${proposalId}".`,
+            view: getFreshView(),
+          });
+          return;
+        }
+        activeHeals.add(proposalId);
+        let result;
+        try {
+          result = await healReadyBranch(proposalId, {
+            ...runnerOpts,
+            force: body.force === true,
+          });
+        } finally {
+          activeHeals.delete(proposalId);
+        }
+        cachedMonitorKey = '';
+        cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
+        cachedMergeTrainKey = '';
+        mergeTrainSeq += 1;
+        const view = broadcast(getFreshView());
+        if (!result.ok) {
+          const status =
+            result.code === 'NOT_FOUND'
+              ? 404
+              : result.code === 'REBASE_CONFLICT' ||
+                  result.code === 'VERIFY_FAILED' ||
+                  result.code === 'DIRTY_WORKTREE' ||
+                  result.code === 'GIT_OP_IN_PROGRESS' ||
+                  result.code === 'ALREADY_RESOLVED' ||
+                  result.code === 'NOT_HEALABLE_STATUS'
+                ? 409
+                : 400;
+          sendJson(res, status, { ...result, view });
+          return;
+        }
+        sendJson(res, 200, { ...result, view });
+        return;
       }
 
       if (req.method === 'POST' && pathname === '/api/scheduler/launch-wave') {
@@ -3528,7 +3732,7 @@ export function createSpeculativeServer(options = {}) {
       }
 
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament|executor)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament|executor|heal|audit)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -3568,6 +3772,115 @@ export function createSpeculativeServer(options = {}) {
             ok: true,
             proposal: result.proposal,
             executorPreference: result.executorPreference,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'heal') {
+          if (body.testCommand !== undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Custom testCommand is not permitted over HTTP.',
+            });
+            return;
+          }
+          if (activeVerifications.has(proposalId) || activeHeals.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'HEAL_IN_PROGRESS',
+              error: `Checks or healing already in progress for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          activeHeals.add(proposalId);
+          let result;
+          try {
+            result = await healReadyBranch(proposalId, {
+              ...runnerOpts,
+              force: body.force === true,
+            });
+          } finally {
+            activeHeals.delete(proposalId);
+          }
+          cachedMonitorKey = '';
+          cachedWorkGraphKey = '';
+          cachedSchedulerKey = '';
+          cachedMergeTrainKey = '';
+          mergeTrainSeq += 1;
+          const view = broadcast(getFreshView());
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'REBASE_CONFLICT' ||
+                    result.code === 'VERIFY_FAILED' ||
+                    result.code === 'DIRTY_WORKTREE' ||
+                    result.code === 'GIT_OP_IN_PROGRESS' ||
+                    result.code === 'ALREADY_RESOLVED' ||
+                    result.code === 'NOT_HEALABLE_STATUS'
+                  ? 409
+                  : 400;
+            sendJson(res, status, { ...result, view });
+            return;
+          }
+          sendJson(res, 200, { ...result, view });
+          return;
+        }
+
+        if (action === 'audit') {
+          if (body.tier !== undefined && typeof body.tier !== 'string') {
+            sendJson(res, 400, { ok: false, code: 'INVALID_TIER', error: 'tier must be a string.' });
+            return;
+          }
+          if (body.force !== undefined && typeof body.force !== 'boolean') {
+            sendJson(res, 400, { ok: false, code: 'INVALID_FORCE', error: 'force must be a boolean.' });
+            return;
+          }
+          if (activeAudits.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'AUDIT_IN_PROGRESS',
+              error: `Cross-family audit is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          activeAudits.add(proposalId);
+          let result;
+          try {
+            result = await runProposalCrossAudit(proposalId, {
+              ...runnerOpts,
+              tier: body.tier,
+              force: body.force === true,
+              auditExecImpl: options.auditExecImpl,
+              allowLiveAudit: options.allowLiveAudit,
+              crossReviewScript: options.crossReviewScript,
+            });
+          } finally {
+            activeAudits.delete(proposalId);
+          }
+          cachedMergeTrainKey = '';
+          mergeTrainSeq += 1;
+          const view = broadcast(getFreshView());
+          if (!result.ok && !result.audit) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED'
+                  ? 409
+                  : result.code === 'CROSS_REVIEW_NOT_FOUND' || result.code === 'AUDIT_DISABLED_IN_ENV'
+                    ? 503
+                    : 400;
+            sendJson(res, status, { ...result, view });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: result.ok,
+            reused: Boolean(result.reused),
+            audit: result.audit || null,
+            proposal: result.proposal || null,
             view,
           });
           return;
@@ -4035,6 +4348,8 @@ export function createSpeculativeServer(options = {}) {
             sendJson(res, status, { ...result, view: errView });
             return;
           }
+          cachedMergeTrainKey = '';
+          mergeTrainSeq += 1;
           const drain = await drainBuildQueue({
             ...runnerOpts,
             dispatchConversation: options.dispatchConversation,

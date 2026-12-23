@@ -75,6 +75,12 @@ import {
   reopenWorkNodeInState,
 } from './federated-backlog.mjs';
 import { buildDagSchedule, buildTakeoverBrief } from './dag-scheduler.mjs';
+import {
+  buildMergeTrainSnapshot,
+  healReadyBranch,
+  runMergeTrain,
+  runProposalCrossAudit,
+} from './merge-train.mjs';
 import { buildMonitorSnapshot } from './swarm-monitor.mjs';
 import {
   addBacklogItem,
@@ -613,6 +619,9 @@ function usageText() {
     '                                                 Inspect AST-aware conflict-free parallel execution waves or launch Wave 1',
     '  executor-pin <id> <auto|local|fleet>           Pin a proposed or queued item to local worktree, agy-fleet, or auto routing',
     '  takeover <id>                                  Print rich worktree diff/test takeover brief for handing a build back to human chat',
+    '  merge-train [show [--repo <r>]|run [--repo <r>] [--max N] [--no-heal] [--dry-run]|heal <id> [--force]]',
+    '                                                 Inspect AST-ordered merge train, rebase & re-verify drifted branches, or run sequential merges',
+    '  audit <id> [--tier ui|api|cli|lib] [--force]   Run on-demand cross-family review (cross-review.mjs) on a ready branch worktree',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  clear                                          Clear all proposals & scan caches (useful when testing)',
@@ -3034,6 +3043,176 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       if (brief.handoffCommand) out(`\nShell handoff: ${brief.handoffCommand}`);
     }
     return 0;
+  }
+
+  if (command === 'merge-train') {
+    const sub = String(args[0] || 'show').trim().toLowerCase();
+    if (sub === 'show' || sub === 'list' || sub === 'status') {
+      const config = loadConfig({ userConfigPath });
+      const state = readState(statePath);
+      const train = buildMergeTrainSnapshot({
+        state,
+        config,
+        repo: flags.repo || '',
+        astFootprintImpl: io.astFootprintImpl,
+        readAuditImpl: io.readAuditImpl,
+      });
+      if (flags.json) {
+        out(JSON.stringify({ ok: true, mergeTrain: train, ...train }, null, 2));
+      } else {
+        out(
+          `Merge train: ${train.totalReady} ready · ${train.cleanCount} clean · ${train.needsHealCount + train.staleChecksCount} need rebase/re-check · ${train.needsAuditCount} need audit · ${train.conflictedCount} conflicted`,
+        );
+        if (train.availabilityReason) out(`  ${train.availabilityReason}`);
+        for (const it of train.items) {
+          const auditStr = it.audit?.available
+            ? ` · audit:${it.audit.stale ? 'stale' : it.audit.verdict}`
+            : it.auditGateRequired
+              ? ' · audit:required'
+              : '';
+          out(
+            `  #${it.order} [${it.status}] ${it.repoName}/${it.baseBranch} · ${it.branch || it.proposalId} · ${it.title}${auditStr}`,
+          );
+          if (it.statusReason) out(`      ${it.statusReason}`);
+        }
+      }
+      return 0;
+    }
+
+    if (sub === 'heal') {
+      const id = args[1];
+      if (!id) {
+        errOut('Missing proposal id. Usage: speculative-cli.mjs merge-train heal <proposalId> [--force]');
+        return 1;
+      }
+      const res = await healReadyBranch(id, {
+        ...runnerOpts,
+        force: Boolean(flags.force),
+        testCommand: flags['test-cmd'],
+      });
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error || 'Heal failed.');
+        return 1;
+      }
+      if (flags.json) {
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              proposalId: id,
+              healed: Boolean(res.healed),
+              rebased: Boolean(res.rebased),
+              alreadyUpToDate: Boolean(res.alreadyUpToDate),
+              alreadyMerged: Boolean(res.alreadyMerged),
+              headCommit: res.headCommit || '',
+              baseCommit: res.baseCommit || '',
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (res.alreadyUpToDate) {
+        out(`Proposal ${id} is already up to date with base (${(res.baseCommit || '').slice(0, 7)}).`);
+      } else if (res.alreadyMerged) {
+        out(`Proposal ${id} is already merged into base.`);
+      } else {
+        out(
+          `Healed ${id}: ${res.rebased ? `rebased onto ${(res.baseCommit || '').slice(0, 7)} and ` : ''}re-verified (${(res.headCommit || '').slice(0, 7)}).`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === 'run') {
+      const maxMerges = flags.max ? Number(flags.max) : undefined;
+      const autoHeal = flags['no-heal'] ? false : undefined;
+      const res = await runMergeTrain({
+        ...runnerOpts,
+        repo: flags.repo || '',
+        maxMerges,
+        ...(autoHeal !== undefined ? { autoHeal } : {}),
+        dryRun: Boolean(flags['dry-run']),
+        testCommand: flags['test-cmd'],
+        astFootprintImpl: io.astFootprintImpl,
+        readAuditImpl: io.readAuditImpl,
+      });
+      if (!flags['dry-run'] && io.notify !== false) {
+        await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      }
+      if (flags.json) {
+        out(
+          JSON.stringify(
+            {
+              ok: res.ok,
+              dryRun: Boolean(res.dryRun),
+              planned: res.planned || [],
+              mergedCount: res.mergedCount || 0,
+              healedCount: res.healedCount || 0,
+              skippedCount: res.skippedCount || 0,
+              failedCount: res.failedCount || 0,
+              merged: res.merged || [],
+              healed: res.healed || [],
+              skipped: res.skipped || [],
+              failed: res.failed || [],
+              reason: res.reason || '',
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (res.dryRun) {
+        out(`Dry run: ${res.planned.length} branch${res.planned.length === 1 ? '' : 'es'} would merge.`);
+        for (const p of res.planned) {
+          out(`  #${p.order} ${p.repoName}/${p.baseBranch} · ${p.title}${p.willHeal ? ' (auto-heal)' : ''}`);
+        }
+        if (res.reason) out(`  ${res.reason}`);
+      } else {
+        out(
+          `Merge train complete: ${res.mergedCount} merged · ${res.healedCount} auto-healed · ${res.skippedCount} skipped · ${res.failedCount} failed.`,
+        );
+        for (const m of res.merged || []) {
+          out(`  ✓ ${m.repoName}/${m.mergedIntoBranch} <- ${m.branch} (${(m.mergeCommit || '').slice(0, 7)})`);
+        }
+        for (const f of res.failed || []) {
+          out(`  ✗ ${f.repoName} · ${f.proposalId}: ${f.error}`);
+        }
+      }
+      return res.ok ? 0 : 1;
+    }
+
+    errOut(`Unknown merge-train subcommand "${sub}". Expected: show, run, or heal.`);
+    return 1;
+  }
+
+  if (command === 'audit') {
+    const id = args[0];
+    if (!id) {
+      errOut('Missing proposal id. Usage: speculative-cli.mjs audit <proposalId> [--tier ui|api|cli|lib] [--force]');
+      return 1;
+    }
+    const res = await runProposalCrossAudit(id, {
+      ...runnerOpts,
+      tier: flags.tier,
+      force: Boolean(flags.force),
+      auditExecImpl: io.auditExecImpl,
+      allowLiveAudit: io.allowLiveAudit,
+      crossReviewScript: io.crossReviewScript,
+    });
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!res.ok && !res.audit) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error || 'Audit failed.');
+      return 1;
+    }
+    if (flags.json) {
+      out(JSON.stringify({ ok: res.ok, reused: Boolean(res.reused), proposalId: id, audit: res.audit }, null, 2));
+    } else {
+      const a = res.audit || {};
+      out(
+        `Audit ${res.reused ? '(reused fresh) ' : ''}for ${id}: ${a.verdict || a.status}${a.reviewId ? ` (${a.reviewId})` : ''}${a.verifier ? ` by ${a.verifier}` : ''}.`,
+      );
+    }
+    return res.ok ? 0 : 1;
   }
 
   if (command === 'restore') {
