@@ -489,8 +489,13 @@ export function resolveVerificationPlan(
       pushCmd(suite);
     }
     if (commands.length === 0 && detectedSuites.length > 0) {
-      fullSuiteCmds.push(detectedSuites[0]);
-      pushCmd(detectedSuites[0]);
+      const hasAnyUncoveredForeignLang = Array.from(changedLangs).some(
+        (lang) => !detectedSuites.some((suite) => suiteMatchesLang(suite, lang)),
+      );
+      if (!hasAnyUncoveredForeignLang) {
+        fullSuiteCmds.push(detectedSuites[0]);
+        pushCmd(detectedSuites[0]);
+      }
     }
   } else if (detectedSuites.length > 0) {
     fullSuiteCmds.push(detectedSuites[0]);
@@ -2341,6 +2346,8 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
       diffCapHoldKind,
       ideaSize,
       ignoreDiffCap,
+      ignoredUncoveredTestsCount:
+        options.ignoreUncoveredTests === true ? uncoveredTestFiles.length : 0,
       preserveOnFailure,
       testCommands,
       testTimeoutMs,
@@ -2363,6 +2370,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     diffCapHoldKind,
     ideaSize,
     ignoreDiffCap,
+    ignoredUncoveredTestsCount,
     preserveOnFailure,
     testCommands,
     diffLines,
@@ -2732,10 +2740,14 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     ignoreDiffCap && readiness.committedDiffLines > baseMaxDiffLines
       ? `${readiness.committedDiffLines} lines (${ideaSize ? `${ideaSize} ` : ''}cap ${baseMaxDiffLines}, accepted)`
       : `${readiness.committedDiffLines}/${maxDiffLines} lines`;
+  const manualAcceptSuffix =
+    ignoredUncoveredTestsCount > 0 ? '; uncovered tests accepted manually' : '';
   const reason =
     testCommands.length > 0
-      ? `Tests passed (${testCommands.length} command${testCommands.length === 1 ? '' : 's'}), clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`
-      : `Clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`;
+      ? `Tests passed (${testCommands.length} command${testCommands.length === 1 ? '' : 's'}${manualAcceptSuffix}), clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`
+      : ignoredUncoveredTestsCount > 0
+        ? `Accepted manually (0 automated tests ran), clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`
+        : `Clean to merge into ${targetLabel} (${commitLabel}, ${diffSummary}).`;
 
   return {
     ok: true,
@@ -2772,9 +2784,10 @@ function formatConciseCommandFailureDetail(res, tail) {
   const lines = String(tail || '')
     .split(/\r?\n/)
     .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
+    .filter((l) => Boolean(l) && !/^failures:?$/i.test(l));
   const signalLine =
-    lines.find((l) => /\b(?:FAILED|FAIL|AssertionError|panicked|error\[E\d+\]|Error:)/i.test(l)) ||
+    lines.find((l) => /\b(?:test result:\s*FAILED|panicked|AssertionError|error\[E\d+\]|Error:)/i.test(l)) ||
+    lines.find((l) => /\b(?:FAILED|FAIL)\b/i.test(l)) ||
     lines[lines.length - 1] ||
     '';
   if (!signalLine) return `exit code ${res.status}`;
@@ -2810,6 +2823,8 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
       if (res.error || res.status !== 0) {
         const errDetail = formatConciseCommandFailureDetail(res, tail);
         if (ctx.preserveOnFailure) {
+          cleanupTestSideEffects(worktreePath, ctx.preSnapshot);
+          restoreOutOfScopeGeneratedSidecars(worktreePath, ctx.targetFiles);
           return {
             ok: false,
             outcome: 'needs_attention',
@@ -2902,6 +2917,8 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
       if (res.error || res.status !== 0) {
         const errDetail = formatConciseCommandFailureDetail(res, tail);
         if (ctx.preserveOnFailure) {
+          cleanupTestSideEffects(worktreePath, ctx.preSnapshot);
+          restoreOutOfScopeGeneratedSidecars(worktreePath, ctx.targetFiles);
           return {
             ok: false,
             outcome: 'needs_attention',

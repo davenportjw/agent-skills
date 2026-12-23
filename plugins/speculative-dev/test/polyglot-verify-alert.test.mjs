@@ -234,10 +234,11 @@ test('uncoveredTestFiles and failing checks preserve worktree as needs_attention
     assert.doesNotMatch(heldUncovered.reason, /^Verification needs review:/i);
     assert.equal(fs.existsSync(launch.worktreePath), true, 'Worktree must be preserved on uncoveredTestFiles');
 
-    // 2. flushWorktreeForProposal with a failing test command preserves worktree as test_failed alert
+    // 2. flushWorktreeForProposal with a failing test command preserves worktree, cleans side-effect files, and skips bare "failures:" header
     const heldFail = flushWorktreeForProposal('spec_uncovered_1', {
       ...opts,
-      testCommand: 'node -e "console.log(\'compiling...\'); console.error(\'AssertionError: expected 1 == 2\'); process.exit(1)"',
+      testCommand:
+        'node -e "require(\'fs\').writeFileSync(\'Cargo.lock\', \'generated\\n\'); console.log(\'failures:\\n    test_add\\ntest result: FAILED. 0 passed; 1 failed\'); process.exit(1)"',
     });
     assert.equal(heldFail.ok, false);
     assert.equal(heldFail.outcome, 'needs_attention');
@@ -245,10 +246,24 @@ test('uncoveredTestFiles and failing checks preserve worktree as needs_attention
     assert.equal(heldFail.proposal.build.autoVerifyStatus, 'needs_attention');
     assert.equal(heldFail.proposal.build.holdKind, 'test_failed');
     assert.doesNotMatch(heldFail.verification.reason, /\n/, 'test_failed notice reason should stay single-line');
-    assert.match(heldFail.verification.reason, /AssertionError: expected 1 == 2/);
+    assert.match(heldFail.verification.reason, /test result: FAILED\. 0 passed; 1 failed/);
+    assert.equal(fs.existsSync(path.join(launch.worktreePath, 'Cargo.lock')), false, 'Failing command side-effect files must be cleaned up');
     assert.equal(fs.existsSync(launch.worktreePath), true, 'Worktree must be preserved when checks fail');
 
-    // 3. Re-running with ignoreUncoveredTests + passing command promotes cleanly to ready_branch
+    // 3. Verify anyway on uncovered tests with no automated test commands reports honest manual acceptance
+    const manualAccepted = verifyAndGateWorktree(launch.worktreePath, {
+      repoRoot: repo,
+      branch: launch.branch,
+      baseBranch: 'main',
+      baseCommit: launch.baseCommit,
+      uncoveredTestFiles: ['apps/bay-godot/tests/helper_only.gd'],
+      ignoreUncoveredTests: true,
+      testCommands: [],
+    });
+    assert.equal(manualAccepted.ok, true);
+    assert.match(manualAccepted.reason, /Accepted manually \(0 automated tests ran\)/);
+
+    // 4. Re-running with ignoreUncoveredTests + passing command promotes cleanly to ready_branch
     const passed = flushWorktreeForProposal('spec_uncovered_1', {
       ...opts,
       ignoreUncoveredTests: true,

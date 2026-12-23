@@ -672,19 +672,26 @@ export function buildTargetedTestCommand(repoPath, coveringTestFiles = [], manif
 
 function buildRustTargetedCommands(repoPath, rsFiles) {
   const commands = [];
+  const commandFiles = new Map(); // cmd -> Set<relPath>
   const coveredFiles = new Set();
-  const seen = new Set();
   const libCrates = new Map(); // packageName ('' = root) -> files[]
+
+  const record = (cmd, files) => {
+    if (!commandFiles.has(cmd)) {
+      commandFiles.set(cmd, new Set());
+      commands.push(cmd);
+    }
+    const set = commandFiles.get(cmd);
+    for (const f of files) {
+      set.add(f);
+      coveredFiles.add(f);
+    }
+  };
 
   for (const f of rsFiles) {
     if (/^tests\/[a-zA-Z0-9_-]+\.rs$/.test(f)) {
       const stem = path.basename(f, '.rs');
-      const cmd = `cargo test --test ${stem}`;
-      if (!seen.has(cmd)) {
-        seen.add(cmd);
-        commands.push(cmd);
-      }
-      coveredFiles.add(f);
+      record(`cargo test --test ${stem}`, [f]);
       continue;
     }
     const pkg = findNearestCargoPackage(repoPath, f);
@@ -695,11 +702,7 @@ function buildRustTargetedCommands(repoPath, rsFiles) {
       const cmd = pkg.relCrateDir
         ? `cargo test -p ${pkg.packageName} --test ${stem}`
         : `cargo test --test ${stem}`;
-      if (!seen.has(cmd)) {
-        seen.add(cmd);
-        commands.push(cmd);
-      }
-      coveredFiles.add(f);
+      record(cmd, [f]);
       continue;
     }
     // Unit test file inside crate src/ (e.g. crates/sim-core/src/..._test.rs or tests/mod.rs)
@@ -712,14 +715,10 @@ function buildRustTargetedCommands(repoPath, rsFiles) {
 
   for (const [pkgName, files] of libCrates.entries()) {
     const cmd = pkgName ? `cargo test -p ${pkgName} --lib` : 'cargo test --lib';
-    if (!seen.has(cmd)) {
-      seen.add(cmd);
-      commands.push(cmd);
-    }
-    for (const f of files) coveredFiles.add(f);
+    record(cmd, files);
   }
 
-  return { commands, coveredFiles };
+  return { commands, commandFiles, coveredFiles };
 }
 
 /**
@@ -821,13 +820,8 @@ export function buildTargetedTestCommandsBatched(repoPath, testFiles = []) {
   if (rsFiles.length > 0 && fs.existsSync(path.join(repoPath, 'Cargo.toml'))) {
     const rustBatched = buildRustTargetedCommands(repoPath, rsFiles);
     for (const cmd of rustBatched.commands) {
-      const coveredForCmd = [];
-      for (const f of rustBatched.coveredFiles) {
-        if (cmd.includes(`--test ${path.basename(f, '.rs')}`) || cmd.endsWith('--lib')) {
-          coveredForCmd.push(f);
-        }
-      }
-      pushBatch(cmd, coveredForCmd.length > 0 ? coveredForCmd : Array.from(rustBatched.coveredFiles));
+      const filesForCmd = Array.from(rustBatched.commandFiles.get(cmd) || []);
+      pushBatch(cmd, filesForCmd);
     }
   }
 
