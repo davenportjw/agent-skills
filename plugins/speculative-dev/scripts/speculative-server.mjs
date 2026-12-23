@@ -70,6 +70,13 @@ import {
   reopenWorkNodeInState,
 } from './federated-backlog.mjs';
 import {
+  VALID_EXECUTOR_PREFERENCES,
+  buildDagSchedule,
+  buildHandoffContextSnapshot,
+  buildTakeoverBrief,
+  normalizeExecutorPreference,
+} from './dag-scheduler.mjs';
+import {
   addBacklogItem,
   addMemoryRule,
   adoptProposal,
@@ -82,6 +89,7 @@ import {
   enqueueSpeculativeBuild,
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
+  launchExecutionWave,
   launchSpeculativeBuild,
   launchSpeculativeTournament,
   pinMemoryRule,
@@ -100,6 +108,7 @@ import {
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
+  setProposalExecutorPreference,
   setSpeculativeMode,
   startProposalDiscussion,
   submitDiscardBlockFeedback,
@@ -295,6 +304,7 @@ function computeViewEtag(view, hasStateFile = true) {
     ambient: view.ambient ? { ...view.ambient, lastCheckAt: null } : null,
     monitor: view.monitor ? { ...view.monitor, updatedAt: null } : null,
     workGraph: view.workGraph ? { ...view.workGraph, updatedAt: null } : null,
+    scheduler: view.scheduler ? { ...view.scheduler, updatedAt: null } : null,
   };
   return crypto.createHash('sha1').update(JSON.stringify(stable)).digest('hex').slice(0, 16);
 }
@@ -776,6 +786,17 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
+  function buildServerSchedulerSnapshot(state, config, monitor, workGraph) {
+    return buildDagSchedule({
+      state,
+      config,
+      monitor,
+      workGraph,
+      now: new Date(),
+      astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
+    });
+  }
+
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
     const state = readState(statePath);
@@ -790,10 +811,14 @@ export function createSpeculativeServer(options = {}) {
       decisionInFlightTokensApprox: ambientState.inFlightDecisionTokensApprox,
       ambient: buildAmbientSnapshot(state, config),
     });
+    const monitor = buildServerMonitorSnapshot(state, config);
+    const workGraph = buildServerWorkGraphSnapshot(state, config);
+    const scheduler = buildServerSchedulerSnapshot(state, config, monitor, workGraph);
     return {
       ...baseView,
-      monitor: buildServerMonitorSnapshot(state, config),
-      workGraph: buildServerWorkGraphSnapshot(state, config),
+      monitor,
+      workGraph,
+      scheduler,
     };
   }
 
@@ -850,7 +875,17 @@ export function createSpeculativeServer(options = {}) {
       : view.rotTracker;
     const monitor = buildServerMonitorSnapshot(diskState, config);
     const workGraph = buildServerWorkGraphSnapshot(diskState, config);
-    return { ...view, budget, validityCheck, rotTracker, ambient: ambientSnap, monitor, workGraph };
+    const scheduler = buildServerSchedulerSnapshot(diskState, config, monitor, workGraph);
+    return {
+      ...view,
+      budget,
+      validityCheck,
+      rotTracker,
+      ambient: ambientSnap,
+      monitor,
+      workGraph,
+      scheduler,
+    };
   }
 
   function computeDiskSig() {
@@ -1574,9 +1609,12 @@ export function createSpeculativeServer(options = {}) {
     }
     buildPollInFlight = true;
     try {
+      const monitor = buildServerMonitorSnapshot(state, config);
       const res = await pollActiveBuildsAndDrain({
         ...runnerOpts,
         ...(pollNow ? { now: pollNow } : {}),
+        monitor,
+        astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
         activeVerifications,
         onVerificationChange: () => {
           if (!closed && sseClients.size > 0) {
@@ -1866,6 +1904,43 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/scheduler') {
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const state = readState(statePath);
+        const forceRefresh = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+        const monitor = buildServerMonitorSnapshot(state, config);
+        const wg = buildServerWorkGraphSnapshot(state, config, { force: forceRefresh });
+        const scheduler = buildServerSchedulerSnapshot(state, config, monitor, wg);
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        const repoFilter = String(url.searchParams.get('repo') || '').trim().toLowerCase();
+        if (repoFilter) {
+          const matchesRepo = (it) =>
+            String(it.repoName || '').toLowerCase() === repoFilter ||
+            String(it.repoPath || '').toLowerCase() === repoFilter;
+          const filteredWaves = (scheduler.waves || [])
+            .map((w) => ({ ...w, items: (w.items || []).filter(matchesRepo) }))
+            .filter((w) => w.items.length > 0);
+          const filtered = {
+            ...scheduler,
+            waves: filteredWaves,
+            blocked: (scheduler.blocked || []).filter(matchesRepo),
+            held: (scheduler.held || []).filter(matchesRepo),
+          };
+          sendJson(res, 200, { ok: true, scheduler: filtered, ...filtered });
+          return;
+        }
+        sendJson(res, 200, { ok: true, scheduler, ...scheduler });
+        return;
+      }
+
       if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/projects/discover') {
         const repos = discoverBacklogRepos({
           ...runnerOpts,
@@ -2021,11 +2096,72 @@ export function createSpeculativeServer(options = {}) {
         }
       }
 
+      if (req.method === 'POST' && pathname === '/api/scheduler/launch-wave') {
+        const body = await readJsonBody(req);
+        if (body.maxItems !== undefined && (!Number.isInteger(body.maxItems) || body.maxItems < 1 || body.maxItems > 8)) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_MAX_ITEMS', error: 'maxItems must be an integer between 1 and 8.' });
+          return;
+        }
+        if (body.repo !== undefined && typeof body.repo !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repo must be a string.' });
+          return;
+        }
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const curState = readState(statePath);
+        const monitor = buildServerMonitorSnapshot(curState, config);
+        const workGraph = buildServerWorkGraphSnapshot(curState, config);
+        const result = await launchExecutionWave({
+          ...runnerOpts,
+          monitor,
+          workGraph,
+          maxItems: body.maxItems,
+          repo: body.repo || '',
+          includeWorkNodes: body.includeWorkNodes !== false,
+          enqueueOverflow: Boolean(body.enqueueOverflow),
+          dryRun: Boolean(body.dryRun),
+          astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
+          dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
+        });
+        if (!result.ok) {
+          const status = result.code === 'BUDGET_EXHAUSTED' ? 429 : 400;
+          sendJson(res, status, result);
+          return;
+        }
+        cachedMonitorKey = '';
+        cachedWorkGraphKey = '';
+        const view = body.dryRun ? getFreshView() : broadcast(result.view || getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          dryRun: Boolean(result.dryRun),
+          planned: result.planned || [],
+          launchedCount: result.launchedCount || 0,
+          queuedCount: result.queuedCount || 0,
+          launched: result.launched || [],
+          queued: result.queued || [],
+          skipped: result.skipped || [],
+          reason: result.reason || '',
+          scheduler: result.scheduler || view.scheduler,
+          view,
+        });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/monitor/handoff') {
         const body = await readJsonBody(req);
         if (body.conversationId !== undefined && typeof body.conversationId !== 'string') {
           sendJson(res, 400, { ok: false, code: 'INVALID_CONVERSATION_ID', error: 'conversationId must be a string.' });
           return;
+        }
+        if (body.executorPreference !== undefined) {
+          const rawPref = String(body.executorPreference || '').trim().toLowerCase();
+          if (typeof body.executorPreference !== 'string' || !VALID_EXECUTOR_PREFERENCES.has(rawPref)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_EXECUTOR_PREFERENCE',
+              error: 'executorPreference must be one of: auto, local, fleet.',
+            });
+            return;
+          }
         }
         const convId = String(body.conversationId || '').trim();
         const config = loadConfig({ userConfigPath, defaultsPath });
@@ -2063,98 +2199,140 @@ export function createSpeculativeServer(options = {}) {
           });
           return;
         }
-        const nowIso = new Date().toISOString();
-        const repoName = path.basename(canonicalRepo);
-        const branchContext =
-          typeof body.branch === 'string' && body.branch.trim()
-            ? body.branch.trim()
-            : String(stream?.branch || '').trim();
         const rawFilesInput =
           Array.isArray(body.files) && body.files.length > 0
             ? body.files
             : Array.isArray(body.targetFiles) && body.targetFiles.length > 0
               ? body.targetFiles
               : stream?.activeFiles || [];
-        const targetFiles = Array.from(
-          new Set(
-            rawFilesInput
-              .filter((f) => typeof f === 'string')
-              .map((f) => normalizeRepoRelativeFile(f, canonicalRepo))
-              .filter(Boolean),
-          ),
-        ).slice(0, 12);
         const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 800) : '';
+        const wgSnap = buildServerWorkGraphSnapshot(curState, config);
+        const handoffContext = buildHandoffContextSnapshot({
+          repoPath: canonicalRepo,
+          branch:
+            typeof body.branch === 'string' && body.branch.trim()
+              ? body.branch.trim()
+              : String(stream?.branch || '').trim(),
+          files: rawFilesInput.filter((f) => typeof f === 'string'),
+          conversationId: convId,
+          notes,
+          workGraph: wgSnap,
+        });
+        const branchContext = handoffContext.branch;
+        const targetFiles = handoffContext.targetFiles;
+        const executorPref = normalizeExecutorPreference(body.executorPreference);
         const dedupeFingerprint = `handoff:${canonicalRepo}:${convId || 'manual'}:${rawTitle.toLowerCase().slice(0, 48)}`;
-        const existingHandoff = (Array.isArray(curState.proposals) ? curState.proposals : []).find(
-          (p) =>
-            p &&
-            p.sourceKind === 'human_handoff' &&
-            p.fingerprint === dedupeFingerprint &&
-            ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+
+        const persisted = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const latestState = readState(statePath);
+            const existingHandoff = (Array.isArray(latestState.proposals) ? latestState.proposals : []).find(
+              (p) =>
+                p &&
+                p.sourceKind === 'human_handoff' &&
+                p.fingerprint === dedupeFingerprint &&
+                ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+            );
+            if (existingHandoff && body.buildNow !== true) {
+              return { deduplicated: true, proposal: existingHandoff };
+            }
+            if (existingHandoff && body.buildNow === true) {
+              return { deduplicated: true, proposal: existingHandoff, runBuild: true };
+            }
+            const nowIso = new Date().toISOString();
+            const repoName = path.basename(canonicalRepo);
+            const proposalId = `prop_handoff_${crypto.randomBytes(4).toString('hex')}`;
+            const newProposal = {
+              id: proposalId,
+              fingerprint: dedupeFingerprint,
+              title: rawTitle.slice(0, 120),
+              rationale:
+                notes ||
+                `Handed off from live human chat${convId ? ` (${convId.slice(0, 8)})` : ''} to finish in an isolated background worktree.`,
+              impactSummary:
+                notes ||
+                `Continue and verify work from live chat${branchContext ? ` on ${branchContext}` : ''} in an isolated worktree.`,
+              technicalNotes:
+                notes ||
+                [
+                  targetFiles.length ? `Active files: ${targetFiles.join(', ')}` : '',
+                  handoffContext.astSummary ? `AST: ${handoffContext.astSummary}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
+              sourceKind: 'human_handoff',
+              angle: 'branch_momentum',
+              ideaSize: targetFiles.length > 3 ? 'M' : 'S',
+              repoPath: canonicalRepo,
+              repoName,
+              branchContext,
+              files: targetFiles,
+              targetFiles,
+              ...(handoffContext.targetedTestCommand
+                ? { targetedTestCommand: handoffContext.targetedTestCommand }
+                : {}),
+              ...(handoffContext.linkedWorkNodeId
+                ? { federatedNodeId: handoffContext.linkedWorkNodeId }
+                : {}),
+              executorPreference: executorPref,
+              handoffContext,
+              sourceSessionIds: convId ? [convId] : [],
+              linkedSessionIds: convId ? [convId] : [],
+              status: 'proposed',
+              pinned: true,
+              decisionStatus: 'manual',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            const nextState = {
+              ...latestState,
+              proposals: [newProposal, ...(Array.isArray(latestState.proposals) ? latestState.proposals : [])],
+              updatedAt: nowIso,
+            };
+            writeState(nextState, statePath);
+            return { deduplicated: false, proposal: newProposal };
+          }),
         );
-        if (existingHandoff && body.buildNow !== true) {
+
+        cachedMonitorKey = '';
+        cachedWorkGraphKey = '';
+        if (persisted.deduplicated && body.buildNow !== true) {
           const view = getFreshView();
-          sendJson(res, 200, { ok: true, deduplicated: true, proposal: existingHandoff, view });
+          sendJson(res, 200, {
+            ok: true,
+            deduplicated: true,
+            proposal: persisted.proposal,
+            handoffContext,
+            view,
+          });
           return;
         }
-        const proposalId = `prop_handoff_${crypto.randomBytes(4).toString('hex')}`;
-        const newProposal = {
-          id: proposalId,
-          fingerprint: dedupeFingerprint,
-          title: rawTitle.slice(0, 120),
-          rationale:
-            notes ||
-            `Handed off from live human chat${convId ? ` (${convId.slice(0, 8)})` : ''} to finish in an isolated background worktree.`,
-          impactSummary:
-            notes ||
-            `Continue and verify work from live chat${branchContext ? ` on ${branchContext}` : ''} in an isolated worktree.`,
-          technicalNotes: notes || (targetFiles.length ? `Active files: ${targetFiles.join(', ')}` : ''),
-          sourceKind: 'human_handoff',
-          angle: 'branch_momentum',
-          ideaSize: targetFiles.length > 3 ? 'M' : 'S',
-          repoPath: canonicalRepo,
-          repoName,
-          branchContext,
-          files: targetFiles,
-          targetFiles,
-          sourceSessionIds: convId ? [convId] : [],
-          linkedSessionIds: convId ? [convId] : [],
-          status: 'proposed',
-          pinned: true,
-          decisionStatus: 'manual',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        const nextState = {
-          ...curState,
-          proposals: [newProposal, ...(Array.isArray(curState.proposals) ? curState.proposals : [])],
-          updatedAt: nowIso,
-        };
-        writeState(nextState, statePath);
-        cachedMonitorKey = '';
 
         if (body.buildNow === true) {
-          const buildRes = await launchSpeculativeBuild(proposalId, {
+          const buildRes = await launchSpeculativeBuild(persisted.proposal.id, {
             ...runnerOpts,
             force: true,
             enqueueIfBusy: true,
             queuePriority: 'manual',
+            executorPreference: executorPref,
             dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
           });
           const view = broadcast(buildRes.view || getFreshView());
           sendJson(res, 200, {
             ok: true,
-            proposal: buildRes.proposal || newProposal,
+            proposal: buildRes.proposal || persisted.proposal,
+            handoffContext,
             queued: Boolean(buildRes.queued),
             branch: buildRes.branch || '',
             worktreePath: buildRes.worktreePath || '',
+            executor: buildRes.executor || 'local',
             dispatchStatus: buildRes.dispatchStatus || '',
             view,
           });
           return;
         }
         const view = broadcast(getFreshView());
-        sendJson(res, 200, { ok: true, proposal: newProposal, view });
+        sendJson(res, 200, { ok: true, proposal: persisted.proposal, handoffContext, view });
         return;
       }
 
@@ -2174,6 +2352,12 @@ export function createSpeculativeServer(options = {}) {
         const worktreePath = String(proposal.build?.worktreePath || '').trim();
         const branch = String(proposal.build?.branch || proposal.branchContext || '').trim();
         const existingConvId = String(proposal.build?.conversationId || '').trim();
+        const takeoverBrief = buildTakeoverBrief({
+          proposal,
+          worktreePath,
+          branch,
+          baseCommit: proposal.build?.baseCommit || '',
+        });
         if (existingConvId && body.forceNew !== true) {
           sendJson(res, 200, {
             ok: true,
@@ -2182,35 +2366,23 @@ export function createSpeculativeServer(options = {}) {
             chatUrl: `conversation://${existingConvId}`,
             worktreePath,
             branch,
+            takeoverBrief,
           });
           return;
         }
         const lsAddr = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
         const lsCsrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
         const fetchFn = options.fetchImpl || globalThis.fetch;
-        const handoffCommand = worktreePath
-          ? `cd ${JSON.stringify(worktreePath)} && git status`
-          : branch
-            ? `git checkout ${JSON.stringify(branch)}`
-            : '';
+        const handoffCommand = takeoverBrief.handoffCommand;
 
         if (lsAddr && lsCsrf && typeof fetchFn === 'function') {
-          const takeoverPrompt = [
-            `Taking over speculative build "${proposal.title}" directly in this conversation.`,
-            worktreePath ? `Worktree: ${worktreePath}` : '',
-            branch ? `Branch: ${branch}` : '',
-            proposal.build?.verifyReason ? `Current status note: ${proposal.build.verifyReason}` : '',
-            'Inspect git status/diff in the worktree and continue from the current state.',
-          ]
-            .filter(Boolean)
-            .join('\n');
           const ctrl = new AbortController();
           const t = setTimeout(() => ctrl.abort(), 6000);
           try {
             const createBody = {
               title: `Takeover: ${String(proposal.title || 'build').slice(0, 72)}`,
               tags: ['speculative-dev', 'takeover'],
-              prompt: [{ text: takeoverPrompt }],
+              prompt: [{ text: takeoverBrief.prompt }],
             };
             if (env.ANTIGRAVITY_PROJECT_ID) {
               createBody.projectId = String(env.ANTIGRAVITY_PROJECT_ID).trim();
@@ -2232,17 +2404,28 @@ export function createSpeculativeServer(options = {}) {
             const newConvId =
               parsed?.conversation?.id || parsed?.conversationId || parsed?.id || '';
             if (r.ok && newConvId) {
-              const nowIso = new Date().toISOString();
-              const updatedProposals = (curState.proposals || []).map((p) =>
-                p && p.id === proposalId
-                  ? {
-                      ...p,
-                      updatedAt: nowIso,
-                      build: { ...(p.build || {}), conversationId: newConvId },
-                    }
-                  : p,
+              await withStateMutationLock(statePath, () =>
+                withStateFileLock(statePath, () => {
+                  const latestState = readState(statePath);
+                  const nowIso = new Date().toISOString();
+                  const updatedProposals = (latestState.proposals || []).map((p) =>
+                    p && p.id === proposalId
+                      ? {
+                          ...p,
+                          updatedAt: nowIso,
+                          handoffState: {
+                            status: 'taken_over',
+                            takenOverAt: nowIso,
+                            conversationId: newConvId,
+                            summary: takeoverBrief.summary,
+                          },
+                          build: { ...(p.build || {}), conversationId: newConvId },
+                        }
+                      : p,
+                  );
+                  writeState({ ...latestState, proposals: updatedProposals, updatedAt: nowIso }, statePath);
+                }),
               );
-              writeState({ ...curState, proposals: updatedProposals, updatedAt: nowIso }, statePath);
               cachedMonitorKey = '';
               const view = broadcast(getFreshView());
               sendJson(res, 200, {
@@ -2252,6 +2435,7 @@ export function createSpeculativeServer(options = {}) {
                 chatUrl: `conversation://${newConvId}`,
                 worktreePath,
                 branch,
+                takeoverBrief,
                 view,
               });
               return;
@@ -2270,6 +2454,7 @@ export function createSpeculativeServer(options = {}) {
           worktreePath,
           branch,
           handoffCommand,
+          takeoverBrief,
         });
         return;
       }
@@ -3286,11 +3471,18 @@ export function createSpeculativeServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/queue/drain') {
-        await readJsonBody(req);
+        const body = await readJsonBody(req);
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const curState = readState(statePath);
+        const monitor = buildServerMonitorSnapshot(curState, config);
         const drain = await drainBuildQueue({
           ...runnerOpts,
+          monitor,
+          ignoreCollisions: Boolean(body.ignoreCollisions),
+          astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
           dispatchConversation: options.dispatchConversation,
         });
+        cachedMonitorKey = '';
         const view = broadcast(drain.view);
         sendJson(res, 200, {
           ok: true,
@@ -3299,6 +3491,7 @@ export function createSpeculativeServer(options = {}) {
             proposalId: l.proposal?.id || '',
             branch: l.branch || '',
             dispatchStatus: l.dispatchStatus || '',
+            workStolen: Boolean(l.workStolen),
           })),
           skipped: drain.skipped,
           view,
@@ -3307,7 +3500,7 @@ export function createSpeculativeServer(options = {}) {
       }
 
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament|executor)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -3323,6 +3516,30 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, {
             ok: false,
             error: 'Invalid instructions field. Expected string.',
+          });
+          return;
+        }
+
+        if (action === 'executor') {
+          const pref = String(body.preference ?? body.executorPreference ?? '').trim().toLowerCase();
+          const result = await setProposalExecutorPreference(proposalId, pref, runnerOpts);
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'NOT_ELIGIBLE'
+                  ? 409
+                  : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          cachedMonitorKey = '';
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
+            executorPreference: result.executorPreference,
+            view,
           });
           return;
         }

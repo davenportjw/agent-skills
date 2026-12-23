@@ -49,7 +49,18 @@ import {
   normalizeStringList,
   pollFleetBuildStatus,
 } from './fleet-executor.mjs';
-import { reconcileFederatedClosure } from './federated-backlog.mjs';
+import {
+  buildFederatedWorkGraph,
+  promoteWorkNodeToProposalInState,
+  reconcileFederatedClosure,
+} from './federated-backlog.mjs';
+import {
+  VALID_EXECUTOR_PREFERENCES,
+  buildDagSchedule,
+  normalizeExecutorPreference,
+  selectNextWorkStealingQueueItem,
+} from './dag-scheduler.mjs';
+import { buildMonitorSnapshot, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
 import {
   buildCrossRepoContext,
   buildCrossSessionSnapshot,
@@ -2745,6 +2756,22 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     ? `Key AST symbols:\n${proposal.astSymbols.map((s) => `- ${s.kind} ${s.name} (${s.filePath}#L${s.startLine}-L${s.endLine})`).join('\n')}`
     : '';
   const userInstructions = sanitizeUserInstructions(proposal.userInstructions || '');
+  const handoffCtx = proposal.handoffContext && typeof proposal.handoffContext === 'object'
+    ? proposal.handoffContext
+    : null;
+  const handoffLines = [];
+  if (handoffCtx) {
+    if (handoffCtx.branch) handoffLines.push(`Origin branch: ${handoffCtx.branch}`);
+    if (Array.isArray(handoffCtx.dirtyFiles) && handoffCtx.dirtyFiles.length > 0) {
+      handoffLines.push(`Live uncommitted files in origin checkout: ${handoffCtx.dirtyFiles.join(', ')}`);
+    }
+    if (handoffCtx.diffStat) {
+      handoffLines.push(`Origin diff summary:\n${scrubSecrets(String(handoffCtx.diffStat)).slice(0, 480)}`);
+    }
+    if (handoffCtx.notes) {
+      handoffLines.push(`Handoff notes: ${scrubSecrets(String(handoffCtx.notes)).slice(0, 600)}`);
+    }
+  }
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   return [
     `Speculative task: ${proposal.title}`,
@@ -2757,6 +2784,9 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
       : `Diff cap (${ideaSize}): keep total changed lines <= ${maxDiff} (passing diffs above the cap are held for manual review; failing tests are flushed).`,
     userInstructions
       ? `User modifications (HIGHEST PRIORITY — override technical notes and original sketch wherever they conflict):\n${userInstructions}`
+      : '',
+    handoffLines.length > 0
+      ? `Live handoff context (captured read-only from the human session; do not touch the primary checkout):\n${handoffLines.join('\n')}`
       : '',
     proposal.branchContext ? `Branch context: ${proposal.branchContext}` : '',
     proposal.linkedSessionIds?.length
@@ -4590,15 +4620,28 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
 
   // Network dispatch runs outside the mutation lock so concurrent UI/queue requests are not blocked.
   const executorCfg = normalizeExecutorConfig(config.executor);
+  const executorPref = normalizeExecutorPreference(
+    options.executorPreference ?? reservedProposal.executorPreference,
+  );
+  const effectiveExecutorMode =
+    executorPref === 'local'
+      ? 'local'
+      : executorPref === 'fleet'
+        ? 'fleet'
+        : executorCfg.mode;
+  const effectiveConfigForDispatch =
+    effectiveExecutorMode !== executorCfg.mode
+      ? { ...config, executor: { ...executorCfg, mode: effectiveExecutorMode } }
+      : config;
   let dispatch;
-  let executorMeta = { executor: 'local' };
+  let executorMeta = { executor: 'local', executorPreference: executorPref };
 
-  if (executorCfg.mode === 'hybrid' || executorCfg.mode === 'fleet') {
+  if (effectiveExecutorMode === 'hybrid' || effectiveExecutorMode === 'fleet') {
     const fleetRes = await dispatchFleetBuild(
       reservedProposal,
       prompt,
       worktreeInfo,
-      config,
+      effectiveConfigForDispatch,
       options,
     );
     if (fleetRes.dispatched) {
@@ -4610,6 +4653,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       };
       executorMeta = {
         executor: 'fleet',
+        executorPreference: executorPref,
         fleetJobId: fleetRes.fleetJobId,
         fleetWorker: fleetRes.fleetWorker,
         fleetSyncMode: fleetRes.fleetSyncMode,
@@ -4626,6 +4670,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       );
       executorMeta = {
         executor: 'local',
+        executorPreference: executorPref,
         fleetRoutingReason: fleetRes.routingReason || '',
       };
     } else {
@@ -4637,6 +4682,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       };
       executorMeta = {
         executor: 'fleet',
+        executorPreference: executorPref,
         fleetRoutingReason: fleetRes.routingReason || '',
       };
     }
@@ -4648,6 +4694,13 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       config,
       options,
     );
+    if (executorPref === 'local' && executorCfg.mode !== 'local') {
+      executorMeta = {
+        executor: 'local',
+        executorPreference: 'local',
+        fleetRoutingReason: 'Pinned to local worktree.',
+      };
+    }
   }
 
   // Phase 2: Re-read fresh state from disk under lock and merge ONLY this proposal's dispatch metadata
@@ -5427,7 +5480,82 @@ export async function drainBuildQueue(options = {}) {
       const ordered = getOrderedBuildQueue(state.proposals).filter((p) => !attempted.has(p.id));
       if (ordered.length === 0) break;
 
-      const next = ordered[0];
+      // Collision-aware work-stealing: skip queued items that overlap currently building
+      // worktrees or active live streams and promote the next conflict-free slice!
+      const selection = selectNextWorkStealingQueueItem({
+        orderedQueue: ordered,
+        state,
+        monitor: options.monitor || null,
+        astFootprintImpl: options.astFootprintImpl,
+        force: options.ignoreCollisions === true,
+      });
+
+      if (selection.deferred.length > 0 || (selection.selected && selection.selected.queue?.deferredReason)) {
+        const deferredById = new Map(selection.deferred.map((d) => [d.proposalId, d]));
+        await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const latest = loadSyncedStateAndConfig({
+              statePath,
+              userConfigPath,
+              defaultsPath,
+              now,
+            });
+            let changed = false;
+            const nowIso = now.toISOString();
+            const nextProposals = latest.state.proposals.map((p) => {
+              if (!p || p.status !== 'queued') return p;
+              const def = deferredById.get(p.id);
+              if (def) {
+                if (
+                  p.queue?.deferredReason === def.reason &&
+                  p.queue?.deferredByStreamId === def.streamId
+                ) {
+                  return p;
+                }
+                changed = true;
+                return {
+                  ...p,
+                  updatedAt: nowIso,
+                  queue: {
+                    ...(p.queue || {}),
+                    deferredReason: def.reason,
+                    deferredByStreamId: def.streamId,
+                    deferredAt: nowIso,
+                  },
+                };
+              }
+              if (selection.selected && p.id === selection.selected.id && p.queue?.deferredReason) {
+                changed = true;
+                const cleanQueue = { ...(p.queue || {}) };
+                delete cleanQueue.deferredReason;
+                delete cleanQueue.deferredByStreamId;
+                delete cleanQueue.deferredAt;
+                return { ...p, updatedAt: nowIso, queue: cleanQueue };
+              }
+              return p;
+            });
+            if (changed) {
+              writeState({ ...latest.state, proposals: nextProposals }, statePath);
+            }
+          }),
+        );
+      }
+
+      if (!selection.selected) {
+        for (const def of selection.deferred) {
+          skipped.push({
+            id: def.proposalId,
+            reason: def.reason,
+            deferredByCollision: true,
+            streamId: def.streamId,
+            overlapFiles: def.overlapFiles,
+          });
+        }
+        break;
+      }
+
+      const next = selection.selected;
+      const workStolen = Boolean(selection.workStolen);
       attempted.add(next.id);
 
       // Drop auto-queued items whose rating turned negative or repo became ignored.
@@ -5503,7 +5631,7 @@ export async function drainBuildQueue(options = {}) {
         now,
       });
       if (res.ok) {
-        launched.push(res);
+        launched.push(workStolen ? { ...res, workStolen: true } : res);
         continue;
       }
       if (res.code === 'TOKEN_LIMIT_DROPPED') {
@@ -5551,6 +5679,302 @@ export async function drainBuildQueue(options = {}) {
       view: buildViewPayload(final.state, final.config, options.env, { ...authOpts(options), now: finalNow }),
     };
   });
+}
+
+/**
+ * Sets or clears a proposal's per-card executor routing preference (`auto|local|fleet`).
+ */
+export async function setProposalExecutorPreference(proposalId, preference, options = {}) {
+  const cleanPref = String(preference || '').trim().toLowerCase();
+  if (!VALID_EXECUTOR_PREFERENCES.has(cleanPref)) {
+    return {
+      ok: false,
+      code: 'INVALID_EXECUTOR_PREFERENCE',
+      error: `Executor preference must be one of: auto, local, fleet (got "${preference}").`,
+    };
+  }
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  return withStateMutationLock(statePath, () =>
+    withStateFileLock(statePath, () => {
+      const now = options.now instanceof Date ? options.now : new Date();
+      const { state, config } = loadSyncedStateAndConfig({
+        statePath,
+        userConfigPath,
+        defaultsPath,
+        now,
+      });
+      const idx = state.proposals.findIndex((p) => p && p.id === proposalId);
+      if (idx === -1) {
+        return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+      }
+      const proposal = state.proposals[idx];
+      if (proposal.status !== 'proposed' && proposal.status !== 'queued') {
+        return {
+          ok: false,
+          code: 'NOT_ELIGIBLE',
+          error: `Executor target can only be changed for proposed or queued ideas (current status: ${proposal.status}).`,
+        };
+      }
+      const nowIso = now.toISOString();
+      const updatedProposal = {
+        ...proposal,
+        executorPreference: cleanPref,
+        updatedAt: nowIso,
+      };
+      const nextProposals = [...state.proposals];
+      nextProposals[idx] = updatedProposal;
+      const saved = writeState({ ...state, proposals: nextProposals, updatedAt: nowIso }, statePath);
+      return {
+        ok: true,
+        proposal: updatedProposal,
+        executorPreference: cleanPref,
+        state: saved,
+        config,
+        view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
+      };
+    }),
+  );
+}
+
+/**
+ * Promotes and launches Wave 1 (mutually conflict-free, live-stream-clear, unblocked)
+ * items from the Predictive DAG Scheduler up to available concurrency slots.
+ */
+export async function launchExecutionWave(options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const initial = loadSyncedStateAndConfig({
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    now,
+  });
+
+  const monitor =
+    options.monitor ||
+    buildMonitorSnapshot({
+      state: initial.state,
+      config: initial.config,
+      now,
+      includeAstFootprints: true,
+      astFootprintImpl: options.astFootprintImpl,
+    });
+  const workGraph =
+    options.workGraph ||
+    buildFederatedWorkGraph({
+      state: initial.state,
+      config: initial.config,
+      now,
+    });
+
+  const scheduler = buildDagSchedule({
+    state: initial.state,
+    config: initial.config,
+    monitor,
+    workGraph,
+    now,
+    astFootprintImpl: options.astFootprintImpl,
+  });
+
+  const wave1 = scheduler.waves.find((w) => w.index === 1) || null;
+  let candidates = wave1 ? [...wave1.items] : [];
+  if (options.includeWorkNodes === false) {
+    candidates = candidates.filter((it) => it.kind === 'proposal');
+  }
+  const repoFilter = String(options.repo || options.repoPath || '').trim();
+  if (repoFilter) {
+    const filterLower = repoFilter.toLowerCase();
+    const filterCanon = fs.existsSync(repoFilter) ? resolveRepoCanonicalKey(repoFilter) : '';
+    candidates = candidates.filter(
+      (it) =>
+        String(it.repoName || '').toLowerCase() === filterLower ||
+        String(it.repoPath || '').toLowerCase() === filterLower ||
+        (filterCanon && resolveRepoCanonicalKey(it.repoPath) === filterCanon),
+    );
+  }
+
+  const slots = Math.max(0, Number(scheduler.slotsAvailable || 0));
+  const requestedMax = Number(options.maxItems || 0);
+  const effectiveCap =
+    requestedMax > 0
+      ? Math.min(requestedMax, options.enqueueOverflow ? candidates.length : Math.max(slots, 0))
+      : options.enqueueOverflow
+        ? candidates.length
+        : slots;
+
+  const planned = effectiveCap > 0 ? candidates.slice(0, effectiveCap) : [];
+
+  if (options.dryRun === true) {
+    return {
+      ok: true,
+      dryRun: true,
+      planned,
+      launchedCount: 0,
+      queuedCount: 0,
+      launched: [],
+      queued: [],
+      skipped: [],
+      scheduler,
+      state: initial.state,
+      config: initial.config,
+      view: buildViewPayload(initial.state, initial.config, options.env, { ...authOpts(options), now }),
+    };
+  }
+
+  if (scheduler.tokenLimitReached) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      error: 'Daily AGY token limit reached; cannot launch a new wave today.',
+      scheduler,
+      launched: [],
+      queued: [],
+      skipped: [],
+    };
+  }
+
+  if (planned.length === 0) {
+    return {
+      ok: true,
+      launchedCount: 0,
+      queuedCount: 0,
+      launched: [],
+      queued: [],
+      skipped: [],
+      reason:
+        !wave1 || wave1.items.length === 0
+          ? 'No conflict-free Wave 1 items are runnable right now.'
+          : slots <= 0
+            ? `All ${scheduler.maxConcurrentBuilds} concurrent build slots are currently in use.`
+            : 'No matching Wave 1 items to launch.',
+      scheduler,
+      state: initial.state,
+      config: initial.config,
+      view: buildViewPayload(initial.state, initial.config, options.env, { ...authOpts(options), now }),
+    };
+  }
+
+  const launched = [];
+  const queued = [];
+  const skipped = [];
+
+  for (const item of planned) {
+    let targetProposalId = item.proposalId || '';
+    if (!targetProposalId && item.kind === 'work_node' && item.workNodeId) {
+      const promoted = await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const cur = loadSyncedStateAndConfig({
+            statePath,
+            userConfigPath,
+            defaultsPath,
+            now,
+          });
+          const res = promoteWorkNodeToProposalInState({
+            state: cur.state,
+            config: cur.config,
+            nodeId: item.workNodeId,
+            now,
+          });
+          if (res.ok && res.state && !res.deduplicated) {
+            writeState(res.state, statePath);
+          }
+          return res;
+        }),
+      );
+      if (!promoted.ok || !promoted.proposal?.id) {
+        skipped.push({
+          scheduleId: item.scheduleId,
+          title: item.title,
+          error: promoted.error || 'Failed to promote work node',
+        });
+        continue;
+      }
+      targetProposalId = promoted.proposal.id;
+    }
+
+    if (!targetProposalId) {
+      skipped.push({ scheduleId: item.scheduleId, title: item.title, error: 'Missing proposal ID' });
+      continue;
+    }
+
+    const res = await launchSpeculativeBuild(targetProposalId, {
+      ...options,
+      statePath,
+      userConfigPath,
+      defaultsPath,
+      force: false,
+      enqueueIfBusy: Boolean(options.enqueueOverflow),
+      queuePriority: 'manual',
+      now,
+    });
+    if (res.ok && res.queued) {
+      queued.push({
+        scheduleId: item.scheduleId,
+        proposalId: targetProposalId,
+        title: item.title,
+        queuePosition: res.queuePosition,
+      });
+    } else if (res.ok) {
+      launched.push({
+        scheduleId: item.scheduleId,
+        proposalId: targetProposalId,
+        title: item.title,
+        branch: res.branch || '',
+        worktreePath: res.worktreePath || '',
+        executor: res.executor || 'local',
+        dispatchStatus: res.dispatchStatus || '',
+      });
+    } else {
+      skipped.push({
+        scheduleId: item.scheduleId,
+        proposalId: targetProposalId,
+        title: item.title,
+        code: res.code || 'LAUNCH_FAILED',
+        error: res.error || 'Launch failed',
+      });
+    }
+  }
+
+  const finalNow = options.now instanceof Date ? options.now : new Date();
+  const final = loadSyncedStateAndConfig({
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    now: finalNow,
+  });
+  const updatedMonitor = buildMonitorSnapshot({
+    state: final.state,
+    config: final.config,
+    now: finalNow,
+    includeAstFootprints: true,
+    astFootprintImpl: options.astFootprintImpl,
+  });
+  const updatedWorkGraph = buildFederatedWorkGraph({
+    state: final.state,
+    config: final.config,
+    now: finalNow,
+  });
+  const updatedScheduler = buildDagSchedule({
+    state: final.state,
+    config: final.config,
+    monitor: updatedMonitor,
+    workGraph: updatedWorkGraph,
+    now: finalNow,
+    astFootprintImpl: options.astFootprintImpl,
+  });
+
+  return {
+    ok: true,
+    launchedCount: launched.length,
+    queuedCount: queued.length,
+    launched,
+    queued,
+    skipped,
+    scheduler: updatedScheduler,
+    state: final.state,
+    config: final.config,
+    view: buildViewPayload(final.state, final.config, options.env, { ...authOpts(options), now: finalNow }),
+  };
 }
 
 function parseTranscriptStepTimestampMs(step, rawLine = '') {
