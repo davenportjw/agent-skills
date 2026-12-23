@@ -22,7 +22,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeAutoshipConfig } from './decisions-client.mjs';
+import { normalizeAutoshipConfig, normalizeIdeaSize } from './decisions-client.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import { getBudgetSnapshot } from './ledger.mjs';
 
@@ -396,7 +396,7 @@ export function buildMissionControlChatSummary({
     id: p.id,
     title: p.title || p.id,
     repoName: p.repoName || '',
-    size: String(p.ideaSize || p.size || 'S').toUpperCase(),
+    size: normalizeIdeaSize(p.ideaSize || p.size, 'S') || 'S',
     confidence: formatPercent(p.decision?.confidence ?? p.decisionConfidence ?? p.confidence),
     impactSummary: String(p.impactSummary || p.rationale || '').trim(),
     files: Array.isArray(p.files) ? p.files.slice(0, 4) : [],
@@ -683,7 +683,13 @@ function buildViewActionsAndFlow({
     const optionMappings = { items: {}, actions: {} };
     if (inboxItems.length > 0) {
       const itemOpts = inboxItems.slice(0, 4).map((p, idx) => {
-        const meta = [p.size, p.confidence, sanitizeOptionText(p.repoName)].filter(Boolean).join(' · ');
+        const meta = [
+          sanitizeOptionText(p.size),
+          sanitizeOptionText(p.confidence),
+          sanitizeOptionText(p.repoName),
+        ]
+          .filter(Boolean)
+          .join(' · ');
         const opt = `${idx + 1}. ${formatDistinguishableOptionTitle(p.title, { max: 38 })} [${meta}]`;
         optionMappings.items[opt] = p.id;
         return opt;
@@ -893,6 +899,20 @@ function buildViewActionsAndFlow({
       command: `chat-card --view board${repoFlag}`,
       description: 'Inspect active and queued builds.',
     });
+    if (trainItems.length === 0) {
+      suggestedActions.push({
+        id: 'open_inbox',
+        label: `Open Inbox (${inboxProposals.length} ideas)`,
+        command: `chat-card --view inbox${repoFlag}`,
+        description: 'Pick ideas to build or queue.',
+      });
+      suggestedActions.push({
+        id: 'open_backlog',
+        label: `Open Backlog & Waves (${openWorkNodes.length} open)`,
+        command: `chat-card --view backlog${repoFlag}`,
+        description: 'Launch Wave 1 or promote backlog items.',
+      });
+    }
     suggestedActions.push({
       id: 'open_overview',
       label: 'Back to Mission Control',
@@ -1170,6 +1190,22 @@ function buildViewActionsAndFlow({
       command: `chat-card --view board${repoFlag}`,
       description: 'Review attention/paused builds and choose Verify, Resume, or Discard.',
     });
+  } else if (boardActiveItems.length > 0 || queuedProposals.length > 0) {
+    suggestedActions.push({
+      id: 'open_board',
+      label: `Open Flow Board (${boardActiveItems.length} active · ${queuedProposals.length} queued)`,
+      command: `chat-card --view board${repoFlag}`,
+      description: 'Inspect active builds, add notes, or drain queue.',
+    });
+  }
+
+  if (trainItems.length > 0 && trainRunnable === 0 && !suggestedActions.some((a) => a.id === 'heal_branch' || a.id === 'audit_branch')) {
+    suggestedActions.push({
+      id: 'open_train',
+      label: `Open Merge Train (${trainItems.length} ready)`,
+      command: `chat-card --view train${repoFlag}`,
+      description: 'Inspect merge readiness and resolve train blockers.',
+    });
   }
 
   if (inboxProposals.length > 0 && suggestedActions.length < 4) {
@@ -1232,29 +1268,24 @@ function buildViewActionsAndFlow({
 }
 
 function renderScreenNavStrip(s) {
-  const c = s.counts;
   const views = [
     { id: 'overview', label: 'Mission' },
-    { id: 'inbox', label: 'Inbox', count: c.inbox },
-    { id: 'board', label: 'Board', count: c.building + c.queued },
-    { id: 'train', label: 'Train', count: s.mergeTrain.totalReady },
-    { id: 'backlog', label: 'Backlog', count: c.backlogOpen },
+    { id: 'inbox', label: 'Inbox' },
+    { id: 'board', label: 'Board' },
+    { id: 'train', label: 'Train' },
+    { id: 'backlog', label: 'Backlog' },
     { id: 'settings', label: 'Settings' },
   ];
-  // Non-interactive visual location strip (with explicit "Switch below" hint so users don't tap spans)
+  // Compact single-row location indicator (fits cleanly within 360px with zero clipping)
   const crumbs = views
     .map((t) => {
       const isActive = s.view === t.id;
-      const countText =
-        typeof t.count === 'number' && t.count > 0
-          ? `<span class="ml-1 tabular-nums text-[var(--muted-foreground)]">${t.count}</span>`
-          : '';
       const cls = isActive
-        ? 'shrink-0 px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] border-b-2 border-b-[var(--primary)] font-semibold text-[var(--foreground)]'
-        : 'shrink-0 py-0.5 text-[var(--muted-foreground)]';
-      return `<span class="${cls}"${isActive ? ' aria-current="page"' : ''}>${escapeHtml(t.label)}${countText}</span>`;
+        ? 'shrink-0 pb-0.5 border-b-2 border-b-[var(--primary)] font-semibold text-[var(--foreground)]'
+        : 'shrink-0 pb-0.5 text-[var(--muted-foreground)]';
+      return `<span class="${cls}"${isActive ? ' aria-current="page"' : ''}>${escapeHtml(t.label)}</span>`;
     })
-    .join('<span class="text-[var(--card-border)] select-none" aria-hidden="true">·</span>');
+    .join('<span class="text-[var(--card-border)] select-none" aria-hidden="true">/</span>');
 
   return `<div aria-label="Current screen indicator" class="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--card-border)] text-xs min-w-0">
     <div class="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap min-w-0">${crumbs}</div>

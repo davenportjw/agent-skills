@@ -407,7 +407,7 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
           title: 'Second Inbox Idea',
           repoName: 'turflight',
           status: 'proposed',
-          ideaSize: 'XS',
+          ideaSize: 'XS"><script>alert(2)</script>',
           decision: { confidence: 0.84 },
         },
         {
