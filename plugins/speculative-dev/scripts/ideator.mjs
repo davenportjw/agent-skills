@@ -34,6 +34,7 @@ import {
   isNonBuildableRawItem,
   makeCandidate,
   mergeLinkedSessions,
+  normalizeRepoFilePath,
   sanitizeSessionLabel,
 } from './harvester.mjs';
 import {
@@ -2848,6 +2849,252 @@ export async function evaluateBacklogValidity(context = {}, options = {}) {
       status: 'cli_error',
       error: `Backlog validity check parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`,
       invalidItems: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+}
+
+export const REFINE_PROPOSAL_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: {
+      type: 'string',
+      description: 'Concise updated proposal title (6-12 words) reflecting the user modification.',
+    },
+    impactSummary: {
+      type: 'string',
+      description:
+        'Plain-English 25-70 word impact summary explaining what the modified idea does and why it matters.',
+    },
+    technicalNotes: {
+      type: 'string',
+      description:
+        'Concrete technical notes describing the updated net-new implementation plan, files, and tradeoffs.',
+    },
+    challengeNote: {
+      type: 'string',
+      description:
+        'Optional concise 1-sentence engineering tradeoff or risk for the modified approach (empty string if none).',
+    },
+    ideaSize: {
+      type: 'string',
+      enum: ['XS', 'S', 'M', 'L', 'XL'],
+      description: 'Updated rough implementation size tier after applying the modification.',
+    },
+    files: {
+      type: 'array',
+      maxItems: 8,
+      items: { type: 'string' },
+      description: 'Repo-relative file paths expected to be touched by the modified proposal.',
+    },
+    testHint: {
+      type: 'string',
+      description: 'Optional targeted test file or test command hint for the updated scope (empty string if unchanged).',
+    },
+    changeSummary: {
+      type: 'string',
+      description: 'One concise plain-English sentence summarizing how the proposal was updated.',
+    },
+  },
+  required: ['title', 'impactSummary', 'technicalNotes', 'ideaSize', 'files', 'changeSummary'],
+};
+
+export function buildRefineProposalPrompt(proposal = {}, instructions = '') {
+  const cleanInstructions = scrubSecrets(String(instructions || '').trim()).slice(0, 2000);
+  const existingFiles = Array.isArray(proposal.files)
+    ? proposal.files.map((f) => scrubSecrets(String(f || ''))).filter(Boolean).slice(0, 8)
+    : [];
+  const sections = [
+    '## Original Speculative Proposal',
+    `- Title: ${scrubSecrets(String(proposal.title || '')).slice(0, 160)}`,
+    `- Repository: ${scrubSecrets(String(proposal.repoName || 'unknown'))}`,
+    proposal.branchContext ? `- Branch context: ${scrubSecrets(String(proposal.branchContext))}` : '',
+    `- Current size: ${normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal)}`,
+    proposal.impactSummary || proposal.rationale
+      ? `- Impact summary: ${scrubSecrets(String(proposal.impactSummary || proposal.rationale)).slice(0, 600)}`
+      : '',
+    proposal.challengeNote
+      ? `- Challenge note: ${scrubSecrets(String(proposal.challengeNote)).slice(0, 300)}`
+      : '',
+    proposal.technicalNotes || proposal.implementationSketch
+      ? `- Technical notes: ${scrubSecrets(String(proposal.technicalNotes || proposal.implementationSketch)).slice(0, 1200)}`
+      : '',
+    existingFiles.length > 0 ? `- Referenced files: ${existingFiles.join(', ')}` : '',
+    proposal.testHint ? `- Test hint: ${scrubSecrets(String(proposal.testHint)).slice(0, 240)}` : '',
+    proposal.userInstructions
+      ? `- Previous user instructions: ${scrubSecrets(String(proposal.userInstructions)).slice(0, 800)}`
+      : '',
+    '',
+    '## Requested User Modification (HIGHEST PRIORITY)',
+    cleanInstructions,
+    '',
+    '## Task (1-Shot Spec Refinement)',
+    'Rewrite this proposal so it cleanly incorporates the requested user modification while staying grounded in the repository.',
+    '- Follow the user modification strictly wherever it narrows, expands, or redirects the original proposal.',
+    '- Recalculate `ideaSize` (`XS` <=150 lines, `S` <=300, `M` <=700, `L` <=1500, `XL` >1500) to match the modified scope.',
+    '- Keep `impactSummary` clear and plain-English (~30-65 words, no internal jargon).',
+    '- Keep `technicalNotes` concrete and actionable (naming real paths/symbols from the original proposal or user note).',
+    '- Keep `files` to <=8 repo-relative paths (no `.ast-graph/`, `.worktrees/`, or ephemeral paths).',
+    '- Set `changeSummary` to one short plain-English sentence explaining what changed.',
+  ];
+  return sections.filter((line) => line !== '').join('\n');
+}
+
+export function buildRefineProposalRequest(proposal = {}, instructions = '', options = {}) {
+  const model = options.model || DEFAULT_IDEATOR_MODEL;
+  const thinkingLevel = String(options.thinkingLevel || 'low').trim().toLowerCase();
+  const input = buildRefineProposalPrompt(proposal, instructions);
+  return {
+    runtime: DEFAULT_IDEATOR_RUNTIME,
+    model,
+    modelSlug: resolveAgyModelSlug(model, thinkingLevel),
+    system_instruction:
+      'You are a pragmatic staff engineer refining a speculative coding proposal based on explicit developer instructions. Incorporate the developer modifications faithfully, keep the plan concrete and scoped, update the size tier accurately, and return strictly valid JSON matching the schema.',
+    input,
+    ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: REFINE_PROPOSAL_SCHEMA,
+    },
+  };
+}
+
+export function parseRefineProposalResponse(body, proposal = {}, options = {}) {
+  const { parsed, rawText } = extractStructuredPayload(body, 'Proposal Refine');
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Malformed Proposal Refine response: expected JSON object');
+  }
+  const title = truncateAtWord(scrubSecrets(String(parsed.title || '').trim()), 140);
+  const impactSummary = truncateAtWord(scrubSecrets(String(parsed.impactSummary || '').trim()), 560);
+  const technicalNotes = truncateAtWord(scrubSecrets(String(parsed.technicalNotes || '').trim()), 1800);
+  if (!title || title.length < 4) {
+    throw new Error('Malformed Proposal Refine response: missing valid title');
+  }
+  if (!impactSummary || impactSummary.length < 15) {
+    throw new Error('Malformed Proposal Refine response: missing valid impactSummary');
+  }
+  if (!technicalNotes || technicalNotes.length < 15) {
+    throw new Error('Malformed Proposal Refine response: missing valid technicalNotes');
+  }
+  const challengeNote = truncateAtWord(scrubSecrets(String(parsed.challengeNote || '').trim()), 320);
+  const changeSummary = truncateAtWord(
+    scrubSecrets(String(parsed.changeSummary || '').trim()),
+    220,
+  );
+  const ideaSize =
+    normalizeIdeaSize(parsed.ideaSize) ||
+    normalizeIdeaSize(proposal.ideaSize) ||
+    inferIdeaSize({ ...proposal, title, impactSummary, technicalNotes });
+  const rawFiles = Array.isArray(parsed.files) ? parsed.files : [];
+  const cleanedFiles = Array.from(
+    new Set(
+      rawFiles
+        .map((f) => normalizeRepoFilePath(String(f || ''), proposal.repoPath || ''))
+        .filter((f) => f && !isEphemeralRepoFile(f)),
+    ),
+  ).slice(0, 8);
+  const testHint = truncateAtWord(scrubSecrets(String(parsed.testHint || '').trim()), 260);
+  return {
+    model: body.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
+    refined: {
+      title,
+      impactSummary,
+      technicalNotes,
+      challengeNote,
+      ideaSize,
+      files: cleanedFiles.length > 0 ? cleanedFiles : Array.isArray(proposal.files) ? proposal.files : [],
+      testHint,
+      changeSummary: changeSummary || 'Updated proposal to incorporate your instructions.',
+    },
+    rawText,
+    usage: normalizeTokenUsage(body.usage),
+  };
+}
+
+/**
+ * Runs a fast 1-shot headless `agy --print` (`gemini-4-hydrogen-low`) refinement
+ * on a single proposal using explicit user modification instructions.
+ * Fails closed without fabricating changes if disabled or if `agy` fails.
+ */
+export async function refineProposalWithIdeator(proposal, instructions, options = {}) {
+  const ideatorConfig = options.ideatorConfig || {};
+  const env = options.env || process.env;
+  const cleanInstructions = scrubSecrets(String(instructions || '').trim()).slice(0, 2000);
+  if (!cleanInstructions) {
+    return {
+      ok: false,
+      status: 'empty_instructions',
+      error: 'Modification instructions are required to refine a proposal.',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+  if (ideatorConfig.enabled === false) {
+    return {
+      ok: false,
+      status: 'disabled',
+      error: 'Proposal refinement is unavailable while the headless ideator is disabled.',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const model = String(
+    env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL,
+  ).trim();
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS;
+  const thinkingLevel = options.thinkingLevel ?? 'low';
+  const payload = buildRefineProposalRequest(proposal, cleanInstructions, { model, thinkingLevel });
+  const estimatedInputTokens = estimateTokensFromText(
+    buildAgyPromptText(payload.system_instruction, payload.input),
+  );
+
+  const runRes = await runAgyStructuredPrompt({
+    label: 'Proposal refine',
+    model,
+    thinkingLevel,
+    systemInstruction: payload.system_instruction,
+    input: payload.input,
+    schema: REFINE_PROPOSAL_SCHEMA,
+    timeoutMs,
+    ideatorConfig,
+    env,
+    options,
+  });
+  if (!runRes.ok) {
+    return {
+      ok: false,
+      status: runRes.status,
+      error: runRes.error,
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  try {
+    const decoded = parseRefineProposalResponse(runRes.envelope, proposal, {
+      defaultModel: runRes.modelSlug,
+    });
+    const usage =
+      decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
+        ? decoded.usage
+        : {
+            inputTokens: runRes.estimatedInputTokens || estimatedInputTokens,
+            outputTokens: estimateTokensFromText(decoded.rawText),
+            estimated: true,
+          };
+    return {
+      ok: true,
+      status: 'ok',
+      model: decoded.model,
+      latencyMs: runRes.latencyMs,
+      refined: decoded.refined,
+      usage,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'cli_error',
+      error: `Proposal refine parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`,
       usage: { inputTokens: 0, outputTokens: 0 },
     };
   }

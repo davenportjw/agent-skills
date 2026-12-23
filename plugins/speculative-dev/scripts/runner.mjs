@@ -84,6 +84,8 @@ import {
   evaluateBacklogValidity,
   extractRepoBacklog,
   generateCreativeCandidates,
+  refineProposalWithIdeator,
+  scrubSecrets,
 } from './ideator.mjs';
 import {
   DEFAULT_STATE_PATH,
@@ -2671,6 +2673,23 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
   });
 }
 
+export const MAX_USER_INSTRUCTIONS_LEN = 2000;
+
+/**
+ * Normalizes and secret-scrubs user-supplied modification/build instructions
+ * before persisting on a proposal or injecting into a builder/discussion prompt.
+ */
+export function sanitizeUserInstructions(raw) {
+  if (typeof raw !== 'string') return '';
+  const normalized = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!normalized) return '';
+  return scrubSecrets(normalized).slice(0, MAX_USER_INSTRUCTIONS_LEN).trim();
+}
+
 export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
   const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
   const maxDiff = resolveMaxDiffLinesForSize(ideaSize);
@@ -2693,6 +2712,7 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
   const symbolLines = Array.isArray(proposal.astSymbols) && proposal.astSymbols.length > 0
     ? `Key AST symbols:\n${proposal.astSymbols.map((s) => `- ${s.kind} ${s.name} (${s.filePath}#L${s.startLine}-L${s.endLine})`).join('\n')}`
     : '';
+  const userInstructions = sanitizeUserInstructions(proposal.userInstructions || '');
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   return [
     `Speculative task: ${proposal.title}`,
@@ -2703,6 +2723,9 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     isLarge
       ? `Scope note: this is a larger (${ideaSize}) initiative. Implement a clean, verifiable milestone within <= ${maxDiff} lines (passing diffs above the cap are held for manual review rather than discarded).`
       : `Diff cap (${ideaSize}): keep total changed lines <= ${maxDiff} (passing diffs above the cap are held for manual review; failing tests are flushed).`,
+    userInstructions
+      ? `User modifications (HIGHEST PRIORITY — override technical notes and original sketch wherever they conflict):\n${userInstructions}`
+      : '',
     proposal.branchContext ? `Branch context: ${proposal.branchContext}` : '',
     proposal.linkedSessionIds?.length
       ? `Related sessions: ${proposal.linkedSessionIds.join(', ')}`
@@ -2755,6 +2778,13 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     '',
     '## Worktree Isolation Rules (Highest Priority)',
     `Do NOT merge this branch into \`${baseBranchLabel}\` (or \`main\`), do NOT switch branches, and do NOT delete or recreate the worktree — this overrides any general git worktree auto-merge rule. Leave your clean commits on \`${worktreeInfo.branch}\` inside \`${worktreeInfo.worktreePath}\` so Speculative Dev can verify and present/merge them.`,
+    ...(sanitizeUserInstructions(proposal.userInstructions || '')
+      ? [
+          '',
+          '## User Modifications (Highest Priority)',
+          sanitizeUserInstructions(proposal.userInstructions || ''),
+        ]
+      : []),
     '',
     "## What's New & Technical Notes",
     proposal.technicalNotes || proposal.implementationSketch || 'No technical notes recorded.',
@@ -2829,10 +2859,17 @@ async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, c
   const url = `http://${lsAddress}/product.v1.ConversationService/CreateConversation`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Number(options.dispatchTimeoutMs || 10000));
+  const titlePrefix = typeof options.titlePrefix === 'string' ? options.titlePrefix : 'Speculative';
+  const tags = Array.isArray(options.tags) && options.tags.length > 0 ? options.tags : ['speculative-dev'];
+  const model =
+    typeof options.model === 'string' && options.model.trim()
+      ? options.model.trim()
+      : config.budget?.builderModel || 'flash';
+  const errorLabel = typeof options.errorLabel === 'string' ? options.errorLabel : 'builder';
   const body = {
-    title: `Speculative: ${String(proposal.title || 'branch').slice(0, 72)}`,
-    model: config.budget?.builderModel || 'flash',
-    tags: ['speculative-dev'],
+    title: `${titlePrefix}: ${String(proposal.title || 'branch').slice(0, 72)}`,
+    model,
+    tags,
     prompt: [{ text: prompt }],
   };
   if (env.ANTIGRAVITY_PROJECT_ID) {
@@ -2861,7 +2898,7 @@ async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, c
         dispatched: false,
         status: 'worktree_ready',
         conversationId: '',
-        error: `Could not auto-start Antigravity builder (HTTP ${res.status}). Use the worktree handoff below.`,
+        error: `Could not auto-start Antigravity ${errorLabel} (HTTP ${res.status}).${errorLabel === 'builder' ? ' Use the worktree handoff below.' : ''}`,
       };
     }
     const conversationId =
@@ -2877,7 +2914,7 @@ async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, c
       dispatched: false,
       status: 'worktree_ready',
       conversationId: '',
-      error: 'Could not reach Antigravity builder service. Use the worktree handoff below.',
+      error: `Could not reach Antigravity ${errorLabel} service.${errorLabel === 'builder' ? ' Use the worktree handoff below.' : ''}`,
     };
   } finally {
     clearTimeout(timer);
@@ -4162,9 +4199,14 @@ export function enqueueSpeculativeBuild(proposalId, options = {}) {
     typeof options.reason === 'string' && options.reason.trim() ? options.reason.trim() : defaultReason
   ).slice(0, 200);
 
+  const hasInstructionsOpt = typeof options.instructions === 'string';
+  const cleanInstructions = hasInstructionsOpt ? sanitizeUserInstructions(options.instructions) : null;
+
   if (proposal.status === 'queued') {
     const prevPriority = proposal.queue?.priority === 'auto' ? 'auto' : 'manual';
-    if (prevPriority === 'manual' || priority === 'auto') {
+    const instructionsChanged =
+      hasInstructionsOpt && cleanInstructions !== sanitizeUserInstructions(proposal.userInstructions || '');
+    if ((prevPriority === 'manual' || priority === 'auto') && !instructionsChanged) {
       const ordered = getOrderedBuildQueue(state.proposals);
       const pos = Math.max(1, ordered.findIndex((p) => p.id === proposal.id) + 1);
       return {
@@ -4191,13 +4233,23 @@ export function enqueueSpeculativeBuild(proposalId, options = {}) {
     status: 'queued',
     updatedAt: nowIso,
     queue: {
-      priority,
-      queuedAt: nowIso,
-      order: nextQueueOrder(state.proposals),
-      reason,
-      forNextDay,
+      ...(proposal.status === 'queued' && proposal.queue ? proposal.queue : {}),
+      priority: proposal.status === 'queued' && proposal.queue?.priority === 'manual' ? 'manual' : priority,
+      queuedAt: proposal.status === 'queued' && proposal.queue?.queuedAt ? proposal.queue.queuedAt : nowIso,
+      order: proposal.status === 'queued' && Number.isFinite(proposal.queue?.order) ? proposal.queue.order : nextQueueOrder(state.proposals),
+      reason: proposal.status === 'queued' && proposal.queue?.reason ? proposal.queue.reason : reason,
+      forNextDay: proposal.status === 'queued' ? Boolean(proposal.queue?.forNextDay || forNextDay) : forNextDay,
     },
   };
+  if (hasInstructionsOpt) {
+    if (cleanInstructions) {
+      updatedProposal.userInstructions = cleanInstructions;
+      updatedProposal.userInstructionsUpdatedAt = nowIso;
+    } else {
+      delete updatedProposal.userInstructions;
+      delete updatedProposal.userInstructionsUpdatedAt;
+    }
+  }
   const nextProposals = [...state.proposals];
   nextProposals[idx] = updatedProposal;
   const saved = writeState({ ...state, proposals: nextProposals }, statePath);
@@ -4421,19 +4473,31 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       };
     }
 
-    const prompt = buildSpeculativePrompt(proposal, worktreeInfo, config);
-    const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, prompt);
+    const nowIso = (options.now || new Date()).toISOString();
+    const effectiveProposal = { ...proposal };
+    if (typeof options.instructions === 'string') {
+      const cleanInstructions = sanitizeUserInstructions(options.instructions);
+      if (cleanInstructions) {
+        effectiveProposal.userInstructions = cleanInstructions;
+        effectiveProposal.userInstructionsUpdatedAt = nowIso;
+      } else {
+        delete effectiveProposal.userInstructions;
+        delete effectiveProposal.userInstructionsUpdatedAt;
+      }
+    }
+
+    const prompt = buildSpeculativePrompt(effectiveProposal, worktreeInfo, config);
+    const briefPath = writeWorktreeBrief(effectiveProposal, worktreeInfo, config, prompt);
     const approxBuildPromptTokens = estimateTokensFromText(prompt);
     const handoffCommand = `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
-    const nowIso = (options.now || new Date()).toISOString();
 
-    const nextGate = proposal.gate ? { ...proposal.gate } : undefined;
+    const nextGate = effectiveProposal.gate ? { ...effectiveProposal.gate } : undefined;
     if (nextGate) {
       delete nextGate.droppedByTokenLimit;
       delete nextGate.deferredByTokenLimit;
     }
     const reservedProposal = {
-      ...proposal,
+      ...effectiveProposal,
       ...(nextGate ? { gate: nextGate } : {}),
       status: 'building',
       updatedAt: nowIso,
@@ -4451,7 +4515,7 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
         launchedAt: nowIso,
         promptTokensEstimate: approxBuildPromptTokens,
         sessionTokensUsed: approxBuildPromptTokens,
-        tokensUsed: Number(proposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
+        tokensUsed: Number(effectiveProposal.build?.tokensUsed || 0) + approxBuildPromptTokens,
       },
     };
     delete reservedProposal.queue;
@@ -6066,7 +6130,8 @@ export async function reconcileBuildsOnStartup(options = {}) {
 }
 
 function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext = {}) {
-  const maxDiff = Number(config.budget?.maxDiffLines ?? 250);
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const maxDiff = resolveMaxDiffLinesForSize(ideaSize);
   const verifyCmd = resolveSafeTestCommand(
     proposal.repoPath,
     proposal.testHint,
@@ -6074,6 +6139,9 @@ function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext
     proposal.files || [],
   );
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
+  const revisionInstructions = sanitizeUserInstructions(gitContext.instructions || '');
+  const priorInstructions = sanitizeUserInstructions(proposal.userInstructions || '');
+  const isRevision = Boolean(revisionInstructions);
   const statusBlock = gitContext.statusShort
     ? `Current uncommitted changes (\`git status --short\`):\n\`\`\`text\n${gitContext.statusShort}\n\`\`\``
     : 'Current uncommitted changes (`git status --short`): (clean working tree)';
@@ -6082,14 +6150,21 @@ function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext
     : `Commits already on \`${worktreeInfo.branch}\`: (no commits ahead of base yet)`;
 
   return [
-    `Resume speculative task: ${proposal.title}`,
+    isRevision
+      ? `Revise speculative branch: ${proposal.title}`
+      : `Resume speculative task: ${proposal.title}`,
     `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
     `Strict isolation: edit files ONLY inside ${worktreeInfo.worktreePath}. Never modify the primary checkout.`,
     `Do NOT merge this branch into \`${baseBranchLabel}\` (or \`main\`), do NOT switch branches, and do NOT delete or recreate the worktree — this overrides any general git worktree auto-merge rule. Leave your clean commits on \`${worktreeInfo.branch}\` inside \`${worktreeInfo.worktreePath}\` so Speculative Dev can verify and present/merge them.`,
-    'Continuation context: the previous builder turn was paused/interrupted before finishing. Inspect the existing work in the worktree and continue from where it left off without discarding valid progress.',
+    isRevision
+      ? `Requested user modifications (HIGHEST PRIORITY — apply these changes on top of the existing branch commits inside the worktree, overriding earlier assumptions where they conflict):\n${revisionInstructions}`
+      : 'Continuation context: the previous builder turn was paused/interrupted before finishing. Inspect the existing work in the worktree and continue from where it left off without discarding valid progress.',
+    priorInstructions && priorInstructions !== revisionInstructions
+      ? `Original user build instructions:\n${priorInstructions}`
+      : '',
     statusBlock,
     commitsBlock,
-    `Diff cap: keep total changed lines <= ${maxDiff} (Silent Flush discards oversized or failing diffs).`,
+    `Diff cap (${ideaSize}): keep total changed lines <= ${maxDiff} (passing diffs above the cap are held for manual review; failing tests are flushed).`,
     proposal.technicalNotes || proposal.implementationSketch
       ? `Technical notes: ${proposal.technicalNotes || proposal.implementationSketch}`
       : '',
@@ -6097,19 +6172,29 @@ function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext
     verifyCmd
       ? `Verification command: ${verifyCmd}`
       : 'Verification: run targeted tests for touched files.',
-    `Deliverable (clean to merge): finish the scoped implementation inside \`${worktreeInfo.worktreePath}\`, verify targeted tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, ensure \`git status --short\` is empty (excluding \`.speculative-brief.md\`), and do NOT merge into \`${baseBranchLabel}\`.`,
+    `Deliverable (clean to merge): ${isRevision ? 'apply the requested modifications cleanly' : 'finish the scoped implementation'} inside \`${worktreeInfo.worktreePath}\`, verify targeted tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, ensure \`git status --short\` is empty (excluding \`.speculative-brief.md\`), and do NOT merge into \`${baseBranchLabel}\`.`,
   ]
     .filter(Boolean)
     .join('\n\n');
 }
 
 /**
- * Resumes an interrupted or paused speculative build inside its existing isolated worktree.
+ * Resumes an interrupted/paused speculative build OR applies follow-up user
+ * modifications (`options.instructions`) to an existing `building` or
+ * `ready_branch` worktree.
  */
 export async function resumeSpeculativeBuild(proposalId, options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
   const now = options.now instanceof Date ? options.now : new Date();
   const nowIso = now.toISOString();
+  const cleanInstructions = sanitizeUserInstructions(options.instructions || '');
+  if (options.requireInstructions && !cleanInstructions) {
+    return {
+      ok: false,
+      code: 'EMPTY_INSTRUCTIONS',
+      error: 'Change instructions are required to revise a branch.',
+    };
+  }
   const resumeLockKey = `${path.resolve(statePath)}::${proposalId}`;
   if (ACTIVE_RESUME_PROPOSALS.has(resumeLockKey)) {
     return {
@@ -6134,12 +6219,35 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       error: `Proposal "${proposalId}" is already ${proposal.status}.`,
     };
   }
-  if (proposal.status !== 'building') {
+  const isReadyBranchRevision = proposal.status === 'ready_branch' && Boolean(cleanInstructions);
+  if (proposal.status !== 'building' && !isReadyBranchRevision) {
     return {
       ok: false,
       code: 'NOT_BUILDING',
-      error: `Proposal "${proposalId}" has status "${proposal.status}" and cannot be resumed.`,
+      error:
+        proposal.status === 'ready_branch'
+          ? `Proposal "${proposalId}" is already ready to merge. Provide change instructions to revise it.`
+          : `Proposal "${proposalId}" has status "${proposal.status}" and cannot be resumed.`,
     };
+  }
+
+  if (isReadyBranchRevision && options.force !== true) {
+    const budget = getBudgetSnapshot(state, config, { now });
+    if (budget.tokenLimitReached) {
+      return {
+        ok: false,
+        code: 'BUDGET_EXHAUSTED',
+        tokenLimitReached: true,
+        error: `Daily token limit reached (${budget.tokensUsed}/${budget.tokensCap}).`,
+      };
+    }
+    if (budget.concurrentSlotsRemaining <= 0) {
+      return {
+        ok: false,
+        code: 'CONCURRENCY_LIMIT',
+        error: `All ${budget.maxConcurrentBuilds} concurrent build slots in use (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running). Wait for an active build or verify/discard one first.`,
+      };
+    }
   }
 
   const build = proposal.build || {};
@@ -6178,7 +6286,7 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
     };
   }
 
-  if (options.force !== true) {
+  if (options.force !== true && proposal.status === 'building') {
     if (build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt) {
       const fleetSync = checkBuilderActiveForVerifySync(proposal, options);
       if (fleetSync.active) {
@@ -6236,11 +6344,16 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
   const logRes = runGitSpawn(worktreePath, logArgs);
   const commitsLog = logRes.status === 0 ? String(logRes.stdout || '').trim() : '';
 
+  const proposalForPrompt = cleanInstructions
+    ? { ...proposal, userInstructions: cleanInstructions }
+    : proposal;
   const resumePrompt = buildResumeSpeculativePrompt(proposal, worktreeInfo, config, {
     statusShort: statusLines.join('\n'),
     commitsLog,
+    instructions: cleanInstructions,
   });
-  const briefPath = writeWorktreeBrief(proposal, worktreeInfo, config, resumePrompt);
+  const approxPromptTokens = estimateTokensFromText(resumePrompt);
+  const briefPath = writeWorktreeBrief(proposalForPrompt, worktreeInfo, config, resumePrompt);
   const handoffCommand =
     build.handoffCommand || `cd ${shellQuote(worktreeInfo.worktreePath)} && cat ${BRIEF_FILENAME}`;
 
@@ -6314,39 +6427,83 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       };
     }
 
+    const nextBuild = {
+      ...curBuild,
+      briefPath,
+      handoffCommand,
+      dispatchStatus: dispatch.status,
+      dispatchError: dispatch.error,
+      conversationId:
+        dispatch.dispatched && dispatch.conversationId
+          ? dispatch.conversationId
+          : curBuild.conversationId || '',
+      ...(prevConvIds.length > 0 ? { previousConversationIds: prevConvIds.slice(-10) } : {}),
+      recoveryState: '',
+      interruptedAt: null,
+      reconcileSawRestart: false,
+      holdKind: '',
+      autoVerifyStatus: '',
+      autoVerifyDeferredReason: '',
+      verifyReason: '',
+      resumedAt: nowIso,
+      resumeCount: Math.max(0, Number(curBuild.resumeCount || 0)) + 1,
+      builderRunState: dispatch.dispatched ? 'RUN_STATE_RUNNING' : curBuild.builderRunState || '',
+    };
+    if (isReadyBranchRevision || cleanInstructions) {
+      delete nextBuild.mergeReadiness;
+      delete nextBuild.mergeRot;
+      delete nextBuild.verifiedAt;
+      delete nextBuild.headCommit;
+      delete nextBuild.verification;
+      if (cleanInstructions) {
+        nextBuild.lastRevisionInstructions = cleanInstructions;
+        nextBuild.lastRevisedAt = nowIso;
+        nextBuild.revisionCount = Math.max(0, Number(curBuild.revisionCount || 0)) + 1;
+        nextBuild.tokensUsed = Number(curBuild.tokensUsed || 0) + approxPromptTokens;
+      }
+    }
+
     const updatedProposal = {
       ...curProp,
+      status: 'building',
       updatedAt: nowIso,
-      build: {
-        ...curBuild,
-        briefPath,
-        handoffCommand,
-        dispatchStatus: dispatch.status,
-        dispatchError: dispatch.error,
-        conversationId:
-          dispatch.dispatched && dispatch.conversationId
-            ? dispatch.conversationId
-            : curBuild.conversationId || '',
-        ...(prevConvIds.length > 0 ? { previousConversationIds: prevConvIds.slice(-10) } : {}),
-        recoveryState: '',
-        interruptedAt: null,
-        reconcileSawRestart: false,
-        holdKind: '',
-        autoVerifyStatus: '',
-        autoVerifyDeferredReason: '',
-        verifyReason: '',
-        resumedAt: nowIso,
-        resumeCount: Math.max(0, Number(curBuild.resumeCount || 0)) + 1,
-        builderRunState: dispatch.dispatched ? 'RUN_STATE_RUNNING' : curBuild.builderRunState || '',
-      },
+      ...(cleanInstructions
+        ? {
+            userInstructions: cleanInstructions,
+            userInstructionsUpdatedAt: nowIso,
+          }
+        : {}),
+      build: nextBuild,
     };
     const nextProposals = [...fresh.state.proposals];
     nextProposals[curIdx] = updatedProposal;
-    const saved = writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+    const nextState = {
+      ...fresh.state,
+      proposals: nextProposals,
+      ...(cleanInstructions
+        ? {
+            dailyUsage: {
+              ...fresh.state.dailyUsage,
+              buildTokensUsed: Number(fresh.state.dailyUsage?.buildTokensUsed || 0) + approxPromptTokens,
+              tokensUsed: Number(fresh.state.dailyUsage?.tokensUsed || 0) + approxPromptTokens,
+            },
+            stats: {
+              ...fresh.state.stats,
+              lifetimeAgyTokensUsed:
+                Number(fresh.state.stats?.lifetimeAgyTokensUsed || 0) + approxPromptTokens,
+              lifetimeTokensUsed:
+                Number(fresh.state.stats?.lifetimeTokensUsed || 0) + approxPromptTokens,
+            },
+          }
+        : {}),
+    };
+    const saved = writeState(nextState, statePath);
     const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
     return {
       ok: true,
       resumed: true,
+      revised: Boolean(cleanInstructions),
+      reopenedFromReady: isReadyBranchRevision,
       dispatched: Boolean(dispatch.dispatched),
       dispatchStatus: dispatch.status,
       dispatchError: dispatch.error,
@@ -6363,6 +6520,327 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
   } finally {
     ACTIVE_RESUME_PROPOSALS.delete(resumeLockKey);
   }
+}
+
+/**
+ * Tier 1b: Runs a fast 1-shot headless `agy --print` refinement on a `proposed`
+ * or `queued` proposal to rewrite its title, impact summary, technical notes,
+ * files, and size tier according to explicit user modification instructions.
+ */
+export async function refineSpeculativeProposal(proposalId, instructions, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const cleanInstructions = sanitizeUserInstructions(instructions);
+  if (!cleanInstructions) {
+    return {
+      ok: false,
+      code: 'EMPTY_INSTRUCTIONS',
+      error: 'Modification instructions are required to refine a proposal.',
+    };
+  }
+
+  const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const proposal = state.proposals[idx];
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  if (proposal.status !== 'proposed' && proposal.status !== 'queued') {
+    return {
+      ok: false,
+      code: 'NOT_ELIGIBLE',
+      error: `Proposal "${proposalId}" is currently ${proposal.status}. Use "Request changes" to modify an active or ready branch.`,
+    };
+  }
+
+  const budget = getBudgetSnapshot(state, config, { now });
+  if (!options.force && budget.tokenLimitReached) {
+    return {
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      tokenLimitReached: true,
+      error: `Daily token limit reached (${budget.tokensUsed}/${budget.tokensCap}).`,
+    };
+  }
+
+  const refineFn =
+    typeof options.refineImpl === 'function' ? options.refineImpl : refineProposalWithIdeator;
+  const refineRes = await refineFn(proposal, cleanInstructions, {
+    ideatorConfig: config.ideator || {},
+    env: options.env || process.env,
+    agyExecImpl: options.agyExecImpl,
+    timeoutMs: options.timeoutMs,
+    thinkingLevel: options.thinkingLevel || 'low',
+  });
+  if (!refineRes || !refineRes.ok || !refineRes.refined) {
+    return {
+      ok: false,
+      code: refineRes?.status === 'disabled' ? 'IDEATOR_DISABLED' : 'REFINE_FAILED',
+      status: refineRes?.status || 'cli_error',
+      error: refineRes?.error || 'Could not refine proposal.',
+    };
+  }
+
+  const usage = refineRes.usage || { inputTokens: 0, outputTokens: 0 };
+  const addedTokens = Math.max(
+    0,
+    Math.round(Number(usage.inputTokens || 0) + Number(usage.outputTokens || 0)),
+  );
+
+  return withStateMutationLock(statePath, () => {
+    const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+    if (curIdx === -1) {
+      return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+    }
+    const curProp = fresh.state.proposals[curIdx];
+    if (curProp.status !== 'proposed' && curProp.status !== 'queued') {
+      return {
+        ok: false,
+        code: 'NOT_ELIGIBLE',
+        error: `Proposal "${proposalId}" changed to "${curProp.status}" while refining.`,
+      };
+    }
+
+    const r = refineRes.refined;
+    const prevSize = normalizeIdeaSize(curProp.ideaSize) || inferIdeaSize(curProp);
+    const updatedProposal = {
+      ...curProp,
+      title: r.title || curProp.title,
+      impactSummary: r.impactSummary || curProp.impactSummary,
+      rationale: r.impactSummary || curProp.rationale,
+      technicalNotes: r.technicalNotes || curProp.technicalNotes,
+      challengeNote: r.challengeNote !== undefined ? r.challengeNote : curProp.challengeNote,
+      ideaSize: r.ideaSize || prevSize,
+      files: Array.isArray(r.files) && r.files.length > 0 ? r.files : curProp.files,
+      ...(r.testHint ? { testHint: r.testHint } : {}),
+      userInstructions: cleanInstructions,
+      userInstructionsUpdatedAt: nowIso,
+      updatedAt: nowIso,
+      refinement: {
+        count: Math.max(0, Number(curProp.refinement?.count || 0)) + 1,
+        lastRefinedAt: nowIso,
+        lastInstructions: cleanInstructions,
+        changeSummary: r.changeSummary || 'Updated proposal to incorporate your instructions.',
+        previousTitle: curProp.title || '',
+        previousSize: prevSize,
+      },
+    };
+    const nextProposals = [...fresh.state.proposals];
+    nextProposals[curIdx] = updatedProposal;
+    const nextState = {
+      ...fresh.state,
+      proposals: nextProposals,
+      dailyUsage: {
+        ...fresh.state.dailyUsage,
+        ideationTokensUsed: Number(fresh.state.dailyUsage?.ideationTokensUsed || 0) + addedTokens,
+        tokensUsed: Number(fresh.state.dailyUsage?.tokensUsed || 0) + addedTokens,
+      },
+      stats: {
+        ...fresh.state.stats,
+        lifetimeAgyTokensUsed:
+          Number(fresh.state.stats?.lifetimeAgyTokensUsed || 0) + addedTokens,
+        lifetimeTokensUsed: Number(fresh.state.stats?.lifetimeTokensUsed || 0) + addedTokens,
+      },
+    };
+    const saved = writeState(nextState, statePath);
+    const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
+    return {
+      ok: true,
+      proposal: updatedProposal,
+      refinement: updatedProposal.refinement,
+      usage,
+      state: saved,
+      view: buildViewPayload(saved, refreshedConfig, options.env, { ...authOpts(options), now }),
+    };
+  });
+}
+
+/**
+ * Builds a plan/discuss-only prompt seeded with a proposal's full context for
+ * Tier 2 ("Discuss in chat") handoff into a native Antigravity conversation.
+ */
+export function buildDiscussionPrompt(proposal, config = {}, options = {}) {
+  const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
+  const sizeMeta = getIdeaSizeMeta(ideaSize);
+  const filesLine = proposal.files?.length ? `Referenced files: ${proposal.files.join(', ')}` : '';
+  const laws =
+    config.ambientContext?.projectLaws !== false && proposal.repoPath
+      ? collectRepoProjectLaws(proposal.repoPath)
+      : null;
+  const symbolLines = Array.isArray(proposal.astSymbols) && proposal.astSymbols.length > 0
+    ? `Key AST symbols:\n${proposal.astSymbols.map((s) => `- ${s.kind} ${s.name} (${s.filePath}#L${s.startLine}-L${s.endLine})`).join('\n')}`
+    : '';
+  const existingInstructions = sanitizeUserInstructions(proposal.userInstructions || '');
+  const openingNote = sanitizeUserInstructions(options.instructions || '');
+  return [
+    `Discuss speculative proposal: ${proposal.title}`,
+    proposal.repoPath
+      ? `Repository: ${proposal.repoName || path.basename(proposal.repoPath)} (${proposal.repoPath})`
+      : proposal.repoName
+        ? `Repository: ${proposal.repoName}`
+        : '',
+    proposal.branchContext ? `Branch context: ${proposal.branchContext}` : '',
+    'Mode: Discussion & planning ONLY. Do NOT create a git worktree, switch branches, or edit files yet unless I explicitly ask you to start implementing.',
+    sizeMeta ? `Estimated size: ${sizeMeta.id} (${sizeMeta.label} — ${sizeMeta.scope})` : '',
+    proposal.impactSummary || proposal.rationale
+      ? `Impact summary: ${proposal.impactSummary || proposal.rationale}`
+      : '',
+    proposal.challengeNote ? `Adversarial challenge: ${proposal.challengeNote}` : '',
+    proposal.technicalNotes || proposal.implementationSketch
+      ? `Technical notes:\n${proposal.technicalNotes || proposal.implementationSketch}`
+      : '',
+    proposal.astBlastRadius?.summary ? `AST blast radius: ${proposal.astBlastRadius.summary}` : '',
+    symbolLines,
+    filesLine,
+    laws?.digest ? `Project laws & guardrails (${(laws.files || []).join(', ')}):\n${laws.digest.slice(0, 1000)}` : '',
+    existingInstructions && existingInstructions !== openingNote
+      ? `Saved modification notes:\n${existingInstructions}`
+      : '',
+    openingNote ? `My question / proposed modification:\n${openingNote}` : '',
+    'Start by briefly reacting to this proposal (and my note if provided), call out key tradeoffs or scope alternatives, and ask what direction I want before writing any code.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * Tier 2: Opens (or reuses) a native Antigravity conversation pre-seeded with
+ * the proposal's context for interactive design discussion without launching
+ * a worktree build.
+ */
+export async function startProposalDiscussion(proposalId, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const cleanInstructions = sanitizeUserInstructions(options.instructions || '');
+
+  const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const proposal = state.proposals[idx];
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+
+  const existingConvId = String(proposal.discussion?.conversationId || '').trim();
+  if (existingConvId && options.newSession !== true && !cleanInstructions) {
+    return {
+      ok: true,
+      alreadyExists: true,
+      conversationId: existingConvId,
+      chatUrl: `conversation://${existingConvId}`,
+      proposal,
+      state,
+      view: buildViewPayload(state, config, options.env, { ...authOpts(options), now }),
+    };
+  }
+
+  const prompt = buildDiscussionPrompt(proposal, config, { instructions: cleanInstructions });
+  const approxPromptTokens = estimateTokensFromText(prompt);
+  const dispatch = await dispatchAntigravityConversation(
+    proposal,
+    prompt,
+    { repoRoot: proposal.repoPath || '', worktreePath: '', branch: '', baseBranch: '' },
+    config,
+    {
+      ...options,
+      titlePrefix: 'Discuss',
+      tags: ['speculative-dev', 'speculative-discussion'],
+      model: config.budget?.discussionModel || config.budget?.builderModel || 'flash',
+      errorLabel: 'chat',
+    },
+  );
+
+  if (!dispatch.dispatched || !dispatch.conversationId) {
+    const unavailable = !dispatch.error;
+    return {
+      ok: false,
+      code: unavailable ? 'DISPATCH_UNAVAILABLE' : 'DISPATCH_FAILED',
+      error:
+        dispatch.error ||
+        'Antigravity chat dispatch is unavailable in this environment. Copy the discussion prompt to start a chat manually.',
+      handoffPrompt: prompt,
+      proposal,
+      view: buildViewPayload(state, config, options.env, { ...authOpts(options), now }),
+    };
+  }
+
+  return withStateMutationLock(statePath, () => {
+    const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+    const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+    if (curIdx === -1) {
+      return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+    }
+    const curProp = fresh.state.proposals[curIdx];
+    const prevIds = Array.isArray(curProp.discussion?.previousConversationIds)
+      ? [...curProp.discussion.previousConversationIds]
+      : [];
+    const curDiscId = String(curProp.discussion?.conversationId || '').trim();
+    if (curDiscId && curDiscId !== dispatch.conversationId && !prevIds.includes(curDiscId)) {
+      prevIds.push(curDiscId);
+    }
+    const updatedProposal = {
+      ...curProp,
+      updatedAt: nowIso,
+      ...(cleanInstructions
+        ? {
+            userInstructions: cleanInstructions,
+            userInstructionsUpdatedAt: nowIso,
+          }
+        : {}),
+      discussion: {
+        conversationId: dispatch.conversationId,
+        launchedAt: nowIso,
+        ...(cleanInstructions ? { instructions: cleanInstructions } : {}),
+        promptTokensEstimate: approxPromptTokens,
+        ...(prevIds.length > 0 ? { previousConversationIds: prevIds.slice(-10) } : {}),
+      },
+    };
+    const nextProposals = [...fresh.state.proposals];
+    nextProposals[curIdx] = updatedProposal;
+    const nextState = {
+      ...fresh.state,
+      proposals: nextProposals,
+      dailyUsage: {
+        ...fresh.state.dailyUsage,
+        tokensUsed: Number(fresh.state.dailyUsage?.tokensUsed || 0) + approxPromptTokens,
+      },
+      stats: {
+        ...fresh.state.stats,
+        lifetimeAgyTokensUsed:
+          Number(fresh.state.stats?.lifetimeAgyTokensUsed || 0) + approxPromptTokens,
+        lifetimeTokensUsed:
+          Number(fresh.state.stats?.lifetimeTokensUsed || 0) + approxPromptTokens,
+      },
+    };
+    const saved = writeState(nextState, statePath);
+    const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
+    return {
+      ok: true,
+      alreadyExists: false,
+      conversationId: dispatch.conversationId,
+      chatUrl: `conversation://${dispatch.conversationId}`,
+      handoffPrompt: prompt,
+      proposal: updatedProposal,
+      state: saved,
+      view: buildViewPayload(saved, refreshedConfig, options.env, { ...authOpts(options), now }),
+    };
+  });
 }
 
 function hasUncommittedChangesWithNoCommits(worktreePath, baseCommit = '') {

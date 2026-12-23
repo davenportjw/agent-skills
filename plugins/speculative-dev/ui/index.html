@@ -4533,6 +4533,135 @@
       background: var(--ui-card);
       flex-shrink: 0;
     }
+
+    .drawer-guidance-details {
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      background: var(--ui-bg);
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .drawer-guidance-details > summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      cursor: pointer;
+      list-style: none;
+      user-select: none;
+    }
+
+    .drawer-guidance-details > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .drawer-guidance-details > summary::after {
+      content: '▸';
+      font-size: 11px;
+      color: var(--ui-muted);
+      transition: transform 140ms ease;
+    }
+
+    .drawer-guidance-details[open] > summary::after {
+      transform: rotate(90deg);
+    }
+
+    .drawer-guidance-summary-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .drawer-guidance-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 0 12px 12px;
+      border-top: 1px solid var(--ui-divider);
+      padding-top: 10px;
+    }
+
+    .drawer-guidance-label {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .drawer-guidance-textarea {
+      field-sizing: content;
+      height: auto;
+      width: 100%;
+      min-block-size: 3lh;
+      max-block-size: 9lh;
+      resize: vertical;
+      font: inherit;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--ui-fg);
+      background: var(--ui-card);
+      border: 1px solid var(--ui-border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      box-sizing: border-box;
+    }
+
+    .drawer-guidance-textarea:focus {
+      outline: 2px solid var(--ui-accent);
+      outline-offset: -1px;
+      border-color: var(--ui-accent);
+    }
+
+    .drawer-guidance-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .drawer-guidance-hint {
+      font-size: 11px;
+      color: var(--ui-muted);
+      margin: 0;
+    }
+
+    .drawer-refinement-note {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--ui-card);
+      border: 1px solid var(--ui-divider);
+    }
+
+    .drawer-discuss-fallback {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .drawer-discuss-fallback pre {
+      margin: 0;
+      max-height: 120px;
+      overflow: auto;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--ui-fg);
+    }
+
+    .discussion-chip {
+      border-color: var(--ui-accent);
+      color: var(--ui-accent);
+    }
   </style>
 </head>
 <body>
@@ -5622,6 +5751,8 @@
     let lastDiscardBlocksSignature = '';
     const discardFeedbackDrafts = new Map();
     const ratingFeedbackState = new Map();
+    const PROPOSAL_GUIDANCE_MAX_LEN = 2000;
+    const proposalGuidanceState = new Map();
     let pendingRatingFocusId = '';
     let discoveredRepos = [];
     let discoverLoaded = false;
@@ -6901,6 +7032,20 @@
         }
         parts.push(el('span', { className: 'provenance-origin' }, originChildren));
       }
+      const discussionUrl = resolveDiscussionChatUrl(proposal);
+      if (discussionUrl) {
+        if (parts.length > 0) {
+          parts.push(el('span', { className: 'provenance-sep', 'aria-hidden': 'true', textContent: '·' }));
+        }
+        parts.push(
+          el('a', {
+            className: 'session-chip session-link discussion-chip',
+            href: discussionUrl,
+            textContent: 'Discussion',
+            title: 'Open discussion conversation for this proposal',
+          }),
+        );
+      }
       if (parts.length === 0) return null;
       return el('div', { className: 'provenance-row', 'data-provenance-kind': prov.kind }, parts);
     }
@@ -7532,6 +7677,289 @@
       return '';
     }
 
+    function resolveDiscussionChatUrl(proposal) {
+      const convId = String(proposal?.discussion?.conversationId || '').trim();
+      if (convId && SAFE_UI_CONVERSATION_ID_RE.test(convId)) {
+        return `conversation://${convId}`;
+      }
+      return '';
+    }
+
+    function getProposalGuidanceDraft(proposal) {
+      if (!proposal || !proposal.id) return '';
+      const entry = proposalGuidanceState.get(proposal.id);
+      if (entry && entry.dirty) return String(entry.text || '');
+      return String(proposal.userInstructions || '');
+    }
+
+    function ensureProposalGuidanceDraft(proposal) {
+      let entry = proposalGuidanceState.get(proposal.id);
+      if (!entry) {
+        const saved = String(proposal.userInstructions || '');
+        entry = {
+          text: saved,
+          open: Boolean(saved),
+          dirty: false,
+          fallbackPrompt: '',
+        };
+        proposalGuidanceState.set(proposal.id, entry);
+      } else if (!entry.dirty) {
+        entry.text = String(proposal.userInstructions || '');
+      }
+      return entry;
+    }
+
+    function openConversationLink(chatUrl) {
+      const url = String(chatUrl || '').trim();
+      if (!url || !url.startsWith('conversation://')) return;
+      try {
+        const link = document.createElement('a');
+        link.href = url;
+        link.style.display = 'none';
+        document.body.append(link);
+        link.click();
+        link.remove();
+      } catch {
+        // Ignore in headless/non-navigation environments; visible link remains in drawer.
+      }
+    }
+
+    function buildProposalGuidanceSection(proposal, view = currentView) {
+      const isActiveStatus = ['proposed', 'queued', 'building', 'ready_branch'].includes(proposal.status);
+      if (!isActiveStatus) return null;
+      const entry = ensureProposalGuidanceDraft(proposal);
+      const isPreBuild = proposal.status === 'proposed' || proposal.status === 'queued';
+      const isReadyOrBuilding = proposal.status === 'ready_branch' || proposal.status === 'building';
+      const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
+      const isRefining = hasInFlightProposalAction(proposal.id, 'refine');
+      const isRevising = hasInFlightProposalAction(proposal.id, 'revise');
+      const isDiscussing = hasInFlightProposalAction(proposal.id, 'discuss');
+      const isBuildingStart = hasInFlightProposalAction(proposal.id, 'build');
+      const isBusy = isRefining || isRevising || isDiscussing || isBuildingStart || verifyingNow;
+      const discussionUrl = resolveDiscussionChatUrl(proposal);
+      const safeId = safeDomId(proposal.id);
+      const textareaId = `proposal-guidance-${safeId}`;
+
+      const detailsEl = el('details', {
+        className: 'drawer-guidance-details',
+        'data-guidance-section-for': proposal.id,
+        open: Boolean(entry.open || entry.dirty || entry.fallbackPrompt || proposal.userInstructions),
+      });
+      detailsEl.addEventListener('toggle', () => {
+        entry.open = Boolean(detailsEl.open);
+      });
+
+      const summaryTitleChildren = [
+        isPreBuild ? 'Modify before building' : 'Request changes',
+      ];
+      if (proposal.userInstructions && !entry.dirty) {
+        summaryTitleChildren.push(
+          el('span', { className: 'pill unscored', textContent: 'Saved' }),
+        );
+      } else if (entry.dirty && entry.text.trim()) {
+        summaryTitleChildren.push(
+          el('span', { className: 'pill unscored', textContent: 'Draft' }),
+        );
+      }
+
+      const summaryEl = el('summary', {}, [
+        el('span', { className: 'drawer-guidance-summary-title' }, summaryTitleChildren),
+      ]);
+
+      const labelEl = el('label', {
+        for: textareaId,
+        className: 'drawer-guidance-label',
+        textContent: isPreBuild
+          ? 'Modifications override the technical notes when building or refining.'
+          : 'Apply follow-up modifications directly in the existing branch worktree.',
+      });
+
+      const textareaEl = el('textarea', {
+        id: textareaId,
+        className: 'drawer-guidance-textarea',
+        'data-guidance-for': proposal.id,
+        maxlength: String(PROPOSAL_GUIDANCE_MAX_LEN),
+        placeholder: isPreBuild
+          ? 'e.g. Start with golf mode only, skip the wind slider, keep sim-core pure...'
+          : 'e.g. Rename the flag to --dry-run and add a unit test for empty input...',
+      });
+      textareaEl.value = entry.text || '';
+      textareaEl.disabled = isBusy;
+
+      const actionsRow = el('div', { className: 'drawer-guidance-actions' });
+      const syncActionStates = () => {
+        const hasText = Boolean(String(textareaEl.value || '').trim());
+        if (btnRefine) btnRefine.disabled = isBusy || !hasText;
+        if (btnRevise) btnRevise.disabled = isBusy || !hasText;
+        if (btnClear) btnClear.hidden = !textareaEl.value;
+        if (proposal.status === 'proposed' && drawerFooter) {
+          const footerBuildBtn = drawerFooter.querySelector('button[data-action="build-proposal"]');
+          if (footerBuildBtn && !isBuildingStart) {
+            const b = view?.budget || {};
+            const slotsRem = Number(
+              b.concurrentSlotsRemaining ?? Number(b.maxConcurrentBuilds ?? 2) - Number(b.runningBuilds ?? 0),
+            );
+            const tokReached = Boolean(b.tokenLimitReached) || Number(b.tokensRemaining ?? 1) <= 0;
+            const willQ = slotsRem <= 0 || tokReached;
+            footerBuildBtn.textContent = tokReached
+              ? 'Queue for tomorrow'
+              : willQ
+                ? hasText
+                  ? 'Queue with changes'
+                  : 'Queue build'
+                : hasText
+                  ? 'Build with changes'
+                  : 'Build';
+          }
+        }
+      };
+
+      let btnRefine = null;
+      let btnRevise = null;
+      if (isPreBuild) {
+        btnRefine = el(
+          'button',
+          {
+            type: 'button',
+            className: isRefining ? 'compact-btn is-busy' : 'compact-btn',
+            'data-action': 'refine-proposal',
+            title: 'Rewrite the card summary, technical notes, and size estimate using your instructions',
+            disabled: isBusy || !String(entry.text || '').trim(),
+            ...(isRefining ? { 'aria-busy': 'true' } : {}),
+          },
+          isRefining ? [createInlineSpinner(), 'Refining...'] : ['Refine card'],
+        );
+        if (!isRefining) {
+          btnRefine.addEventListener('click', () => {
+            const text = String(textareaEl.value || '').trim();
+            if (!text) return;
+            runProposalAction(proposal.id, 'refine', btnRefine, { instructions: text });
+          });
+        }
+        actionsRow.append(btnRefine);
+      } else if (isReadyOrBuilding) {
+        btnRevise = el(
+          'button',
+          {
+            type: 'button',
+            className: isRevising ? 'primary compact-btn is-busy' : 'primary compact-btn',
+            'data-action': 'revise-proposal',
+            title: 'Apply these follow-up changes in the preserved worktree and re-verify',
+            disabled: isBusy || !String(entry.text || '').trim(),
+            ...(isRevising ? { 'aria-busy': 'true' } : {}),
+          },
+          isRevising ? [createInlineSpinner(), 'Applying...'] : ['Apply changes'],
+        );
+        if (!isRevising) {
+          btnRevise.addEventListener('click', () => {
+            const text = String(textareaEl.value || '').trim();
+            if (!text) return;
+            runProposalAction(proposal.id, 'revise', btnRevise, { instructions: text });
+          });
+        }
+        actionsRow.append(btnRevise);
+      }
+
+      const btnDiscuss = el(
+        'button',
+        {
+          type: 'button',
+          className: isDiscussing ? 'compact-btn is-busy' : 'compact-btn',
+          'data-action': 'discuss-proposal',
+          title: discussionUrl
+            ? 'Start a new discussion chat seeded with your note (or open the existing discussion above)'
+            : 'Open a native Antigravity chat seeded with this proposal without creating a worktree',
+          disabled: isBusy,
+          ...(isDiscussing ? { 'aria-busy': 'true' } : {}),
+        },
+        isDiscussing
+          ? [createInlineSpinner(), 'Opening...']
+          : [discussionUrl ? 'New chat' : 'Discuss in chat'],
+      );
+      if (!isDiscussing) {
+        btnDiscuss.addEventListener('click', () => {
+          const text = String(textareaEl.value || '').trim();
+          const payload = {
+            ...(text ? { instructions: text } : {}),
+            ...(discussionUrl ? { newSession: true } : {}),
+          };
+          runProposalAction(proposal.id, 'discuss', btnDiscuss, payload);
+        });
+      }
+      actionsRow.append(btnDiscuss);
+
+      const btnClear = el('button', {
+        type: 'button',
+        className: 'compact-btn',
+        'data-action': 'clear-guidance',
+        textContent: 'Clear',
+        hidden: !entry.text,
+        disabled: isBusy,
+      });
+      btnClear.addEventListener('click', () => {
+        entry.text = '';
+        entry.dirty = true;
+        entry.fallbackPrompt = '';
+        textareaEl.value = '';
+        syncActionStates();
+        textareaEl.focus();
+      });
+      actionsRow.append(btnClear);
+
+      textareaEl.addEventListener('input', () => {
+        entry.text = textareaEl.value;
+        entry.dirty = true;
+        syncActionStates();
+      });
+
+      textareaEl.addEventListener('keydown', (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+          ev.preventDefault();
+          const text = String(textareaEl.value || '').trim();
+          if (!text || isBusy) return;
+          if (isPreBuild) {
+            runProposalAction(proposal.id, 'build', null, { instructions: text });
+          } else if (isReadyOrBuilding) {
+            runProposalAction(proposal.id, 'revise', btnRevise, { instructions: text });
+          }
+        }
+      });
+
+      const bodyChildren = [labelEl, textareaEl, actionsRow];
+
+      if (proposal.refinement?.changeSummary) {
+        bodyChildren.push(
+          el('div', {
+            className: 'drawer-refinement-note',
+            'data-refinement-summary-for': proposal.id,
+            textContent: `Refined: ${proposal.refinement.changeSummary}`,
+          }),
+        );
+      }
+
+      if (entry.fallbackPrompt) {
+        const promptCodeId = `discuss-fallback-${safeId}`;
+        bodyChildren.push(
+          el('div', { className: 'drawer-discuss-fallback' }, [
+            el('div', { className: 'drawer-path-row' }, [
+              el('span', { textContent: 'Chat service unavailable — copy prompt:' }),
+              el('button', {
+                type: 'button',
+                className: 'compact-btn',
+                command: '--copy',
+                commandfor: promptCodeId,
+                textContent: 'Copy prompt',
+              }),
+            ]),
+            el('pre', { id: promptCodeId, textContent: entry.fallbackPrompt }),
+          ]),
+        );
+      }
+
+      detailsEl.append(summaryEl, el('div', { className: 'drawer-guidance-body' }, bodyChildren));
+      return detailsEl;
+    }
+
     function tickElapsedTimers() {
       if (document.visibilityState === 'hidden') return;
       const nodes = document.querySelectorAll('[data-elapsed-since]');
@@ -7660,11 +8088,14 @@
 
       if (proposal.status === 'proposed') {
         const isBuildingStart = isActionBusy('build');
+        const guidanceDraft = inDrawer ? getProposalGuidanceDraft(proposal).trim() : '';
+        const hasGuidance = Boolean(guidanceDraft);
         const btnBuild = el(
           'button',
           {
             className: isBuildingStart ? 'primary is-busy' : 'primary',
             type: 'button',
+            'data-action': 'build-proposal',
             ...(isBuildingStart ? { disabled: true, 'aria-busy': 'true' } : {}),
             ...(isBuildingStart
               ? {}
@@ -7672,14 +8103,24 @@
                   textContent: tokenLimitReached
                     ? 'Queue for tomorrow'
                     : willQueue
-                      ? 'Queue build'
-                      : 'Build',
+                      ? hasGuidance
+                        ? 'Queue with changes'
+                        : 'Queue build'
+                      : hasGuidance
+                        ? 'Build with changes'
+                        : 'Build',
                 }),
           },
           isBuildingStart ? [createInlineSpinner(), 'Starting...'] : [],
         );
         if (!isBuildingStart) {
-          btnBuild.addEventListener('click', () => runProposalAction(proposal.id, 'build', btnBuild));
+          btnBuild.addEventListener('click', () => {
+            const entry = inDrawer ? proposalGuidanceState.get(proposal.id) : null;
+            const liveText = inDrawer ? getProposalGuidanceDraft(proposal).trim() : '';
+            const payload =
+              inDrawer && (entry?.dirty || liveText) ? { instructions: liveText } : {};
+            runProposalAction(proposal.id, 'build', btnBuild, payload);
+          });
         }
         primaryButtons.push(btnBuild);
 
@@ -7872,6 +8313,46 @@
           btnMerge.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnMerge));
         }
         primaryButtons.push(btnMerge);
+      }
+
+      if (inDrawer) {
+        const discUrl = resolveDiscussionChatUrl(proposal);
+        const isDiscussing = isActionBusy('discuss');
+        if (discUrl && !isDiscussing) {
+          secondaryButtons.push(
+            el('a', {
+              className: 'btn-link',
+              href: discUrl,
+              'data-action': 'open-discussion',
+              textContent: 'Open discussion',
+              title: 'Open the existing discussion chat for this proposal',
+            }),
+          );
+        } else {
+          const btnDiscussFooter = el(
+            'button',
+            {
+              type: 'button',
+              className: isDiscussing ? 'is-busy' : '',
+              'data-action': 'discuss-proposal',
+              title: 'Open an Antigravity chat seeded with this proposal without starting a build',
+              ...(isDiscussing ? { disabled: true, 'aria-busy': 'true' } : { textContent: 'Discuss' }),
+            },
+            isDiscussing ? [createInlineSpinner(), 'Opening...'] : [],
+          );
+          if (!isDiscussing) {
+            btnDiscussFooter.addEventListener('click', () => {
+              const liveText = getProposalGuidanceDraft(proposal).trim();
+              runProposalAction(
+                proposal.id,
+                'discuss',
+                btnDiscussFooter,
+                liveText ? { instructions: liveText } : {},
+              );
+            });
+          }
+          secondaryButtons.push(btnDiscussFooter);
+        }
       }
 
       if (!inDrawer) {
@@ -8311,8 +8792,14 @@
 
       if (drawerBody) {
         const bodyNodes = [];
+        const discussionChatUrl = resolveDiscussionChatUrl(proposal);
 
-        if (proposal.status === 'building' || proposal.build?.branch || proposal.build?.worktreePath) {
+        if (
+          proposal.status === 'building' ||
+          proposal.build?.branch ||
+          proposal.build?.worktreePath ||
+          discussionChatUrl
+        ) {
           const telNodes = [];
           if (proposal.status === 'building') {
             telNodes.push(buildLiveBuildStrip(proposal, view));
@@ -8326,6 +8813,18 @@
                   className: 'session-chip session-link',
                   href: chatUrl,
                   textContent: 'Open chat',
+                }),
+              ]),
+            );
+          }
+          if (discussionChatUrl) {
+            telNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('span', { textContent: 'Discussion' }),
+                el('a', {
+                  className: 'session-chip session-link discussion-chip',
+                  href: discussionChatUrl,
+                  textContent: 'Open discussion',
                 }),
               ]),
             );
@@ -8405,6 +8904,9 @@
 
         const ratingFeedback = buildRatingFeedbackSection(proposal);
         if (ratingFeedback) bodyNodes.push(ratingFeedback);
+
+        const guidanceSection = buildProposalGuidanceSection(proposal, view);
+        if (guidanceSection) bodyNodes.push(guidanceSection);
 
         const techDetails = el('details', { open: true }, [
           el('summary', { textContent: 'Technical notes & scoring' }),
@@ -10621,31 +11123,52 @@
       if (proposalDrawer && proposalDrawer.open && openDrawerProposalId) {
         const liveMatch = findProposalById(openDrawerProposalId, view);
         if (liveMatch) {
-          const activeInDrawer =
-            document.activeElement &&
-            proposalDrawer.contains(document.activeElement) &&
-            document.activeElement.matches?.('input[data-rating-note-for]');
-          const drawerRatingFocus = activeInDrawer
+          const activeEl = document.activeElement;
+          const activeRatingInDrawer =
+            activeEl &&
+            proposalDrawer.contains(activeEl) &&
+            activeEl.matches?.('input[data-rating-note-for]');
+          const activeGuidanceInDrawer =
+            activeEl &&
+            proposalDrawer.contains(activeEl) &&
+            activeEl.matches?.('textarea[data-guidance-for]');
+          const drawerFocusRestore = activeRatingInDrawer
             ? {
-                id: document.activeElement.getAttribute('data-rating-note-for') || '',
-                start: document.activeElement.selectionStart,
-                end: document.activeElement.selectionEnd,
-                dir: document.activeElement.selectionDirection || undefined,
+                kind: 'rating',
+                id: activeEl.getAttribute('data-rating-note-for') || '',
+                start: activeEl.selectionStart,
+                end: activeEl.selectionEnd,
+                dir: activeEl.selectionDirection || undefined,
               }
-            : null;
+            : activeGuidanceInDrawer
+              ? {
+                  kind: 'guidance',
+                  id: activeEl.getAttribute('data-guidance-for') || '',
+                  start: activeEl.selectionStart,
+                  end: activeEl.selectionEnd,
+                  dir: activeEl.selectionDirection || undefined,
+                }
+              : null;
           renderProposalDrawer(liveMatch, view);
-          if (drawerRatingFocus) {
-            const restored = proposalDrawer.querySelector(
-              `input[data-rating-note-for="${drawerRatingFocus.id}"]`,
-            );
+          if (drawerFocusRestore && drawerFocusRestore.id) {
+            const attrName =
+              drawerFocusRestore.kind === 'guidance' ? 'data-guidance-for' : 'data-rating-note-for';
+            const tagSel = drawerFocusRestore.kind === 'guidance' ? 'textarea' : 'input';
+            let restored = null;
+            for (const candidate of proposalDrawer.querySelectorAll(`${tagSel}[${attrName}]`)) {
+              if (candidate.getAttribute(attrName) === drawerFocusRestore.id) {
+                restored = candidate;
+                break;
+              }
+            }
             if (restored && !restored.disabled) {
               restored.focus({ preventScroll: true });
               try {
-                if (typeof drawerRatingFocus.start === 'number' && typeof drawerRatingFocus.end === 'number') {
+                if (typeof drawerFocusRestore.start === 'number' && typeof drawerFocusRestore.end === 'number') {
                   restored.setSelectionRange(
-                    drawerRatingFocus.start,
-                    drawerRatingFocus.end,
-                    drawerRatingFocus.dir,
+                    drawerFocusRestore.start,
+                    drawerFocusRestore.end,
+                    drawerFocusRestore.dir,
                   );
                 }
               } catch {
@@ -11108,6 +11631,33 @@
           openDetailsKeys.add('completed-ideas');
           persistOpenDetailsKeys();
         }
+        if (action === 'build') {
+          const draftEntry = proposalGuidanceState.get(proposalId);
+          if (draftEntry) {
+            draftEntry.dirty = false;
+            draftEntry.fallbackPrompt = '';
+          }
+        } else if (action === 'refine') {
+          proposalGuidanceState.set(proposalId, {
+            text: String(res.proposal?.userInstructions || ''),
+            open: true,
+            dirty: false,
+            fallbackPrompt: '',
+          });
+        } else if (action === 'revise') {
+          proposalGuidanceState.set(proposalId, {
+            text: '',
+            open: false,
+            dirty: false,
+            fallbackPrompt: '',
+          });
+        } else if (action === 'discuss') {
+          const entry = proposalGuidanceState.get(proposalId);
+          if (entry) {
+            entry.dirty = false;
+            entry.fallbackPrompt = '';
+          }
+        }
         if (action === 'verify') {
           locallyReportedVerifyIds.add(proposalId);
         }
@@ -11138,6 +11688,30 @@
                 ? `Dispatched build on ${res.branch}`
                 : `Branch ready on ${res.branch} (handoff in Details)`,
             );
+          }
+        } else if (action === 'refine') {
+          const summary = res.refinement?.changeSummary ? ` — ${res.refinement.changeSummary}` : '';
+          showFeedback(`Refined card (${res.proposal?.ideaSize || 'updated'})${summary}`);
+        } else if (action === 'revise') {
+          if (res.dispatched) {
+            showFeedback(
+              res.branch
+                ? `Applying changes on ${res.branch} in preserved worktree`
+                : 'Applying changes in preserved worktree',
+            );
+          } else {
+            showFeedback(
+              res.branch
+                ? `Change brief written on ${res.branch} — open Details for manual handoff`
+                : 'Change brief written — open Details for manual handoff',
+            );
+          }
+        } else if (action === 'discuss') {
+          if (res.chatUrl) {
+            openConversationLink(res.chatUrl);
+            showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+          } else {
+            showFeedback('Discussion chat ready');
           }
         } else if (action === 'promote') {
           showFeedback(`Moved to front of build queue (#${res.queuePosition ?? 1})`);
@@ -11237,6 +11811,17 @@
           showFeedback(busyMsg);
         } else {
           const errMsg = err.message || `Failed to ${action} proposal`;
+          if (action === 'discuss' && typeof err?.data?.handoffPrompt === 'string' && err.data.handoffPrompt.trim()) {
+            const existing = proposalGuidanceState.get(proposalId) || {
+              text: '',
+              open: true,
+              dirty: false,
+              fallbackPrompt: '',
+            };
+            existing.open = true;
+            existing.fallbackPrompt = err.data.handoffPrompt.trim();
+            proposalGuidanceState.set(proposalId, existing);
+          }
           const fallbackCmd =
             typeof err?.data?.mergeCommand === 'string' && err.data.mergeCommand.trim()
               ? err.data.mergeCommand.trim()

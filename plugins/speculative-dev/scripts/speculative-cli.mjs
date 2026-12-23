@@ -83,15 +83,18 @@ import {
   pinMemoryRule,
   promoteQueuedBuild,
   rateProposal,
+  refineSpeculativeProposal,
   refreshTasteMemory,
   registerBacklogRepo,
   removeBacklogItem,
   restoreDiscardBlockItem,
   restoreProposal,
+  resumeSpeculativeBuild,
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
   setSpeculativeMode,
+  startProposalDiscussion,
   submitDiscardBlockFeedback,
   syncRepoBacklog,
   unqueueSpeculativeBuild,
@@ -129,6 +132,7 @@ export function parseArgs(argv = []) {
         'verify',
         'group-by-branch',
         'all',
+        'new',
         'help',
       ].includes(key)
     ) {
@@ -368,6 +372,10 @@ function printStatus(view, { groupByBranch = false } = {}) {
         const proposedLine = formatProposedLineCli(p);
         if (proposedLine) lines.push(`${indent}  ${proposedLine}`);
         if (p.challengeNote) lines.push(`${indent}  Challenge: ${p.challengeNote}`);
+        if (p.userInstructions) lines.push(`${indent}  Instructions: ${p.userInstructions}`);
+        if (p.discussion?.conversationId) {
+          lines.push(`${indent}  Discussion: conversation://${p.discussion.conversationId}`);
+        }
         if (p.impactSummary) lines.push(`${indent}  Impact: ${p.impactSummary}`);
         const techNotes = p.technicalNotes || p.implementationSketch;
         if (p.nonBuildable) {
@@ -560,9 +568,12 @@ function usageText() {
     '         [--executor local|hybrid|fleet] [--decisions N] [--ideator N] [--interval M] [--validity-interval M]',
     '         [--ttl H] [--stale-ttl H] [--discard-ttl H] [--rot-interval M] [--thread-quiet M] [--no-drain]',
     '                                                 Show or update AGY & Decisions token limits, overflow policy, concurrency, TTLs & timers',
-    '  build <id> [--force] [--no-queue] [--no-dispatch]',
+    '  build <id> [--instructions "..."] [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
-    '  queue [list|add <id> [--reason "..."]|promote <id>|remove <id>|drain]',
+    '  refine <id> --instructions "..." [--force]     1-shot spec rewrite incorporating your modification',
+    '  revise <id> --instructions "..." [--force]     Apply follow-up changes in an existing building/ready worktree',
+    '  discuss <id> [--instructions "..."] [--new]    Open a plan/discuss Antigravity chat seeded with this proposal',
+    '  queue [list|add <id> [--reason "..."] [--instructions "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
     '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]',
@@ -1589,6 +1600,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       enqueueIfBusy: !flags['no-queue'],
       queuePriority: 'manual',
+      ...(typeof flags.instructions === 'string' ? { instructions: flags.instructions } : {}),
       dispatchConversation: flags['no-dispatch'] ? false : undefined,
     });
     if (!res.ok) {
@@ -1635,6 +1647,123 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             : `Worktree ready: ${res.worktreePath} (branch: ${res.branch}, dispatch: ${res.dispatchStatus})\nNext: ${res.handoffCommand}`,
         );
       }
+    }
+    return 0;
+  }
+
+  if (command === 'refine') {
+    const id = args[0];
+    const instructions = typeof flags.instructions === 'string' ? flags.instructions : args.slice(1).join(' ');
+    if (!id || !instructions.trim()) {
+      errOut('Usage: speculative-cli.mjs refine <id> --instructions "<modification>"');
+      return 1;
+    }
+    const res = await refineSpeculativeProposal(id, instructions, {
+      ...runnerOpts,
+      force: Boolean(flags.force),
+    });
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: true,
+                proposalId: res.proposal.id,
+                title: res.proposal.title,
+                ideaSize: res.proposal.ideaSize,
+                refinement: res.refinement,
+                usage: res.usage,
+              },
+              null,
+              2,
+            )
+          : `Refined ${res.proposal.id} [${res.proposal.ideaSize}]: ${res.proposal.title}\nChange: ${res.refinement?.changeSummary || 'Updated proposal.'}`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'revise') {
+    const id = args[0];
+    const instructions = typeof flags.instructions === 'string' ? flags.instructions : args.slice(1).join(' ');
+    if (!id || !instructions.trim()) {
+      errOut('Usage: speculative-cli.mjs revise <id> --instructions "<changes>" [--force]');
+      return 1;
+    }
+    const res = await resumeSpeculativeBuild(id, {
+      ...runnerOpts,
+      instructions,
+      requireInstructions: true,
+      force: Boolean(flags.force),
+      dispatchConversation: flags['no-dispatch'] ? false : undefined,
+    });
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: true,
+                revised: true,
+                reopenedFromReady: Boolean(res.reopenedFromReady),
+                proposalId: res.proposal.id,
+                branch: res.branch,
+                worktreePath: res.worktreePath,
+                conversationId: res.conversationId || '',
+                dispatchStatus: res.dispatchStatus,
+              },
+              null,
+              2,
+            )
+          : `Requested changes on ${res.proposal.id} (${res.branch}, dispatch: ${res.dispatchStatus})${res.conversationId ? `\nChat: conversation://${res.conversationId}` : ''}`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'discuss') {
+    const id = args[0];
+    if (!id) {
+      errOut('Usage: speculative-cli.mjs discuss <id> [--instructions "<question or tweak>"] [--new]');
+      return 1;
+    }
+    const instructions = typeof flags.instructions === 'string' ? flags.instructions : args.slice(1).join(' ');
+    const res = await startProposalDiscussion(id, {
+      ...runnerOpts,
+      ...(instructions.trim() ? { instructions } : {}),
+      newSession: Boolean(flags.new),
+      dispatchConversation: flags['no-dispatch'] ? false : undefined,
+    });
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: true,
+                alreadyExists: Boolean(res.alreadyExists),
+                proposalId: res.proposal.id,
+                conversationId: res.conversationId,
+                chatUrl: res.chatUrl,
+              },
+              null,
+              2,
+            )
+          : `${res.alreadyExists ? 'Existing discussion' : 'Started discussion'} for ${res.proposal.id}: ${res.chatUrl}`,
+      );
     }
     return 0;
   }
@@ -1718,6 +1847,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         ...runnerOpts,
         priority: 'manual',
         reason: typeof flags.reason === 'string' ? flags.reason : '',
+        ...(typeof flags.instructions === 'string' ? { instructions: flags.instructions } : {}),
       });
       if (!res.ok) {
         errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
