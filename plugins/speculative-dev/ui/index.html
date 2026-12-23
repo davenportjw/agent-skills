@@ -15106,7 +15106,7 @@
           msg = `Writes .speculative/backlog.json and appends "- [ ] ..." to ${chosenMd} — commit both to share.`;
         }
       } else {
-        msg = 'Saved locally on this machine only (~/.config/agent-skills/speculative-dev-state.json).';
+        msg = 'Saved locally in Speculative Dev state on this machine (leaves repository files untouched).';
       }
       wgAddTargetHint.textContent = msg;
       if (tone === 'warn') wgAddTargetHint.setAttribute('data-tone', 'warn');
@@ -15158,6 +15158,8 @@
       const next = Boolean(open);
       wgAddPanel.hidden = !next;
       btnWgToggleAdd.setAttribute('aria-expanded', String(next));
+      btnWgToggleAdd.classList.toggle('primary', !next);
+      btnWgToggleAdd.textContent = next ? 'Close' : 'Add item';
       if (next) {
         if (collectWgAddRepos(currentView).length === 0 && typeof loadDiscoveredRepos === 'function') {
           void loadDiscoveredRepos(false).then(() => populateWgAddRepoControls(currentView, { preferActiveFilter: true }));
@@ -15318,16 +15320,11 @@
         wgHeaderSub.textContent = summaryParts.join(' · ');
       }
 
+      const repoScopedNodes = activeWgRepoFilter
+        ? allNodes.filter((n) => n.repoName === activeWgRepoFilter)
+        : allNodes;
+
       if (wgSourceFilters) {
-        const bySrc = counts.bySource || {};
-        const filterCounts = {
-          all: allNodes.length,
-          doc: bySrc.doc || 0,
-          review: bySrc.review || 0,
-          ast_intent: (bySrc.ast || 0) + (bySrc.intent || 0),
-          backlog: (bySrc.backlog || 0) + (bySrc.manifest || 0),
-          todo: bySrc.todo || 0,
-        };
         const baseLabels = {
           all: 'All',
           doc: 'Docs',
@@ -15339,7 +15336,10 @@
         for (const btn of wgSourceFilters.querySelectorAll('[data-wg-source]')) {
           const key = btn.getAttribute('data-wg-source') || 'all';
           btn.setAttribute('aria-pressed', String(key === activeWgSourceFilter));
-          const n = filterCounts[key] || 0;
+          const n =
+            key === 'all'
+              ? repoScopedNodes.length
+              : repoScopedNodes.filter((node) => matchesWgSourceFilter(node, key)).length;
           btn.textContent = n > 0 ? `${baseLabels[key] || key} (${n})` : (baseLabels[key] || key);
         }
       }
@@ -15429,14 +15429,15 @@
                 }),
               );
             }
-            const repoBacklogSrc = (Array.isArray(node.sources) ? node.sources : []).find(
-              (s) => s && (s.kind === 'manifest' || s.kind === 'doc') && s.file,
-            );
-            if (repoBacklogSrc && !(Array.isArray(node.files) && node.files.includes(repoBacklogSrc.file))) {
+            const seenRepoLocs = new Set(Array.isArray(node.files) ? node.files : []);
+            for (const src of Array.isArray(node.sources) ? node.sources : []) {
+              if (!src || (src.kind !== 'manifest' && src.kind !== 'doc') || !src.file) continue;
               const loc =
-                repoBacklogSrc.kind === 'doc' && Number(repoBacklogSrc.line) > 0
-                  ? `${repoBacklogSrc.file}:${repoBacklogSrc.line}`
-                  : repoBacklogSrc.file;
+                src.kind === 'doc' && Number(src.line) > 0
+                  ? `${src.file}:${src.line}`
+                  : src.file;
+              if (seenRepoLocs.has(loc) || seenRepoLocs.has(src.file)) continue;
+              seenRepoLocs.add(loc);
               metaPills.push(
                 el('span', {
                   className: 'monitor-footprint-chip mono',
@@ -15537,11 +15538,25 @@
               actionBtns.push(doneBtn);
             }
 
+            const rawNotesLines = String(node.technicalNotes || '')
+              .split('\n')
+              .map((l) => l.replace(/^what'?s new:\s*/i, '').trim())
+              .filter((l) => l && !/^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(l));
+            const cleanNotes = rawNotesLines.join(' · ').slice(0, 260);
+            const rawSummary = String(node.summary || '').trim();
+            const isBoilerplateSummary =
+              /^From\s+\S+\.md(?:\s+\([^)]+\))?$/i.test(rawSummary) ||
+              /^Open checklist item in\s+\S+\.md$/i.test(rawSummary);
+            const cardSubtitle =
+              rawSummary && !isBoilerplateSummary
+                ? rawSummary
+                : cleanNotes || rawSummary;
+
             return el('li', { className: 'wg-node-card', 'data-work-node-id': node.id }, [
               el('div', { className: 'wg-node-top' }, [
                 el('div', { className: 'wg-node-title-wrap' }, [
                   el('h3', { className: 'wg-node-title', textContent: node.title }),
-                  ...(node.summary ? [el('p', { className: 'wg-node-summary', textContent: node.summary })] : []),
+                  ...(cardSubtitle ? [el('p', { className: 'wg-node-summary', textContent: cardSubtitle })] : []),
                 ]),
                 el('div', { className: 'wg-node-actions' }, actionBtns),
               ]),
@@ -15578,6 +15593,9 @@
             if (Array.isArray(rec.markdownCheckedOff) && rec.markdownCheckedOff.length > 0) {
               metaParts.push(`checked off ${rec.markdownCheckedOff.map((m) => m.relPath).join(', ')}`);
             }
+            if (Array.isArray(rec.manifestUpdated) && rec.manifestUpdated.length > 0) {
+              metaParts.push(`updated ${rec.manifestUpdated.map((m) => m.relPath).join(', ')}`);
+            }
             if (rec.reason) metaParts.push(rec.reason);
             const rowChildren = [
               el('div', { className: 'wg-closed-main' }, [
@@ -15596,7 +15614,14 @@
                 try {
                   const res = await postJson('/api/work-graph/reopen', { nodeId: rec.nodeId });
                   if (res.view) renderView(res.view);
-                  showFeedback(`Reopened "${rec.title || rec.nodeId}".`);
+                  const parts = [`Reopened "${rec.title || rec.nodeId}".`];
+                  if (Array.isArray(res.manifestReopened) && res.manifestReopened.length > 0) {
+                    parts.push('Updated .speculative/backlog.json.');
+                  }
+                  if (Array.isArray(res.markdownReopened) && res.markdownReopened.length > 0) {
+                    parts.push(`Unchecked ${res.markdownReopened.length} markdown item${res.markdownReopened.length === 1 ? '' : 's'}.`);
+                  }
+                  showFeedback(parts.join(' '));
                 } catch (err) {
                   showFeedback(err.message || 'Failed to reopen item', true);
                   reopenBtn.disabled = false;

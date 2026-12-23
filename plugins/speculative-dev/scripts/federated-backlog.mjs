@@ -100,16 +100,16 @@ function hasSymlinkInRelativePath(baseDir, relPath) {
 
 export function inspectRepoFileGitStatus(repoPath, relPath) {
   const resolved = resolveContainedPrimaryRepo(repoPath);
-  if (!resolved.ok) return { tracked: false, ignored: false, dirty: false };
+  if (!resolved.ok) return { tracked: false, ignored: false, dirty: false, statusOk: false };
   const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!norm) return { tracked: false, ignored: false, dirty: false };
+  if (!norm) return { tracked: false, ignored: false, dirty: false, statusOk: false };
 
   let tracked = false;
   try {
     execFileSync('git', ['-C', resolved.primary, 'ls-files', '--error-unmatch', '--', norm], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,
+      timeout: 4000,
     });
     tracked = true;
   } catch {
@@ -122,7 +122,7 @@ export function inspectRepoFileGitStatus(repoPath, relPath) {
       execFileSync('git', ['-C', resolved.primary, 'check-ignore', '-q', '--', norm], {
         encoding: 'utf8',
         stdio: ['ignore', 'ignore', 'ignore'],
-        timeout: 2000,
+        timeout: 4000,
       });
       ignored = true;
     } catch {
@@ -131,18 +131,21 @@ export function inspectRepoFileGitStatus(repoPath, relPath) {
   }
 
   let dirty = false;
+  let statusOk = false;
   try {
     const porcelain = execFileSync('git', ['-C', resolved.primary, 'status', '--porcelain', '--', norm], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,
+      timeout: 4000,
     }).trim();
     dirty = Boolean(porcelain);
+    statusOk = true;
   } catch {
-    dirty = false;
+    dirty = true;
+    statusOk = false;
   }
 
-  return { tracked, ignored, dirty };
+  return { tracked, ignored, dirty, statusOk };
 }
 
 export function validateRepoRelativeMarkdownPath(repoPath, rawRelPath) {
@@ -337,13 +340,12 @@ export function discoverRepoBacklogTargets(repoPath) {
   for (const rel of PREFERRED_MARKDOWN_BACKLOG_FILES) {
     const abs = path.join(primary, rel);
     if (fs.existsSync(abs) && !hasSymlinkInRelativePath(primary, rel)) {
-      const gitSt = inspectRepoFileGitStatus(primary, rel);
-      candidates.push({ relPath: rel, exists: true, tracked: gitSt.tracked, ignored: gitSt.ignored });
+      candidates.push({ relPath: rel, exists: true });
       seen.add(rel);
     }
   }
   if (!seen.has(DEFAULT_MARKDOWN_BACKLOG_REL_PATH)) {
-    candidates.push({ relPath: DEFAULT_MARKDOWN_BACKLOG_REL_PATH, exists: false, tracked: false, ignored: false });
+    candidates.push({ relPath: DEFAULT_MARKDOWN_BACKLOG_REL_PATH, exists: false });
   }
   const preferredExisting = candidates.find((c) => c.exists && /^(?:docs\/)?(?:BACKLOG|ROADMAP)\.md$/i.test(c.relPath));
   const defaultMarkdownPath = preferredExisting ? preferredExisting.relPath : DEFAULT_MARKDOWN_BACKLOG_REL_PATH;
@@ -568,6 +570,14 @@ export function updateRepoBacklogManifestItem(repoPath, matcher = {}, patch = {}
   const expectedSelfHash = typeof options.expectedSelfHash === 'string' ? options.expectedSelfHash : '';
   if (!allowDirty) {
     const gitSt = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+    if (!gitSt.statusOk) {
+      return {
+        ok: false,
+        code: 'GIT_STATUS_FAILED',
+        relPath: CANONICAL_MANIFEST_REL_PATH,
+        error: `Unable to verify git status for ${CANONICAL_MANIFEST_REL_PATH}.`,
+      };
+    }
     if (gitSt.dirty && (!expectedSelfHash || read.fileHash !== expectedSelfHash)) {
       return {
         ok: false,
@@ -667,6 +677,14 @@ export function removeRepoBacklogManifestItem(repoPath, matcher = {}, options = 
   const expectedSelfHash = typeof options.expectedSelfHash === 'string' ? options.expectedSelfHash : '';
   if (!allowDirty) {
     const gitSt = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+    if (!gitSt.statusOk) {
+      return {
+        ok: false,
+        code: 'GIT_STATUS_FAILED',
+        relPath: CANONICAL_MANIFEST_REL_PATH,
+        error: `Unable to verify git status for ${CANONICAL_MANIFEST_REL_PATH}.`,
+      };
+    }
     if (gitSt.dirty && (!expectedSelfHash || read.fileHash !== expectedSelfHash)) {
       return {
         ok: false,
