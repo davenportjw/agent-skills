@@ -5067,6 +5067,103 @@
       margin-bottom: 12px;
     }
 
+    .merge-train-panel {
+      margin-bottom: 12px;
+    }
+
+    .merge-train-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+
+    .merge-train-note {
+      font-size: 12px;
+      color: var(--ui-muted);
+      margin: 0;
+    }
+
+    .merge-train-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .merge-train-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--ui-card);
+      border: 1px solid var(--ui-border);
+    }
+
+    .merge-train-row-main {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1 1 220px;
+    }
+
+    .merge-train-row-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .merge-train-order {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ui-muted);
+    }
+
+    .merge-train-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ui-fg);
+    }
+
+    .merge-train-sub {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .merge-train-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .pill.audit-ok {
+      color: var(--ui-ok);
+      border-color: color-mix(in srgb, var(--ui-ok) 40%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-ok) 10%, transparent);
+    }
+
+    .pill.audit-warn {
+      color: var(--ui-warn);
+      border-color: color-mix(in srgb, var(--ui-warn) 40%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-warn) 10%, transparent);
+    }
+
+    .pill.audit-err {
+      color: var(--ui-err);
+      border-color: color-mix(in srgb, var(--ui-err) 40%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-err) 10%, transparent);
+    }
+
     .dag-wave-group {
       border: 1px solid var(--ui-border);
       border-radius: 8px;
@@ -5594,6 +5691,11 @@
       <div id="repo-filter-bar" class="repo-filter-bar" hidden></div>
 
       <div class="flow-container">
+        <details id="merge-train-section" class="panel merge-train-panel" data-detail-key="merge-train" hidden>
+          <summary id="merge-train-summary">Merge train</summary>
+          <div id="merge-train-body" class="detail-body"></div>
+        </details>
+
         <section id="proposals-section" aria-label="Speculative proposals">
           <div id="tournaments-list" class="list" style="margin-bottom: 10px;" hidden></div>
           <div id="proposals-list" class="flow-board" data-layout="auto"></div>
@@ -8165,7 +8267,16 @@
           lines.push(`Diff size: ${proposal.build.diffLines} lines`);
         }
         const mr = proposal.build.mergeReadiness;
-        if (mr) {
+        const liveMt =
+          proposal.status === 'ready_branch' && typeof getMergeTrainItem === 'function'
+            ? getMergeTrainItem(proposal.id, currentView)
+            : null;
+        if (liveMt) {
+          const shortSha = liveMt.headCommit ? String(liveMt.headCommit).slice(0, 7) : '';
+          lines.push(
+            `Merge readiness: ${liveMt.statusReason}${shortSha ? ` · ${shortSha}` : ''}`,
+          );
+        } else if (mr) {
           const targetBranch = mr.baseBranch || proposal.build.baseBranch || 'base';
           const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
           const nCommits = Number(mr.commitsAhead ?? 1);
@@ -9304,15 +9415,25 @@
           }
         }
       } else if (proposal.status === 'ready_branch') {
-        const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
+        const mtItem =
+          typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposal.id, view) : null;
+        const isConflicted =
+          mtItem?.status === 'conflicted' || proposal.build?.mergeRot?.status === 'conflicted';
+        const isAuditBlocked = mtItem?.status === 'needs_audit';
+        const isBehindOrStale =
+          mtItem?.status === 'needs_heal' ||
+          mtItem?.status === 'checks_stale' ||
+          Number(mtItem?.commitsBehind ?? proposal.build?.mergeRot?.commitsBehind ?? 0) > 0;
         const isMerging = isActionBusy('adopt');
         const isReviewing = isProposalReviewing(proposal.id, view);
         const unreviewedReady = needsCrossReviewBeforeMerge(proposal, view);
         const targetBranchName =
+          mtItem?.baseBranch ||
           proposal.build?.mergeRot?.baseBranch ||
           proposal.build?.mergeReadiness?.baseBranch ||
           proposal.build?.baseBranch ||
           'base branch';
+        const mergeDisabled = isConflicted || isAuditBlocked || unreviewedReady;
         if (unreviewedReady) {
           const btnReviewReady = el(
             'button',
@@ -9339,8 +9460,11 @@
         const btnMerge = el(
           'button',
           {
-            className:
-              isConflicted || unreviewedReady
+            className: mergeDisabled
+              ? isMerging
+                ? 'is-busy'
+                : ''
+              : isBehindOrStale
                 ? isMerging
                   ? 'is-busy'
                   : ''
@@ -9356,6 +9480,12 @@
                     disabled: true,
                     title: 'Resolve merge conflicts or discard this branch before merging',
                   }
+                : isAuditBlocked
+                  ? {
+                      textContent: 'Merge',
+                      disabled: true,
+                      title: mtItem?.auditGateReason || 'Complete cross-family audit before merging',
+                    }
                 : unreviewedReady
                   ? {
                       textContent: 'Merge',
@@ -9369,10 +9499,27 @@
           },
           isMerging ? [createInlineSpinner(), 'Merging...'] : [],
         );
-        if (!isMerging && !isConflicted && !unreviewedReady) {
+        if (!isMerging && !mergeDisabled) {
           btnMerge.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnMerge));
         }
         primaryButtons.push(btnMerge);
+
+        const needsHealAction = Boolean(mtItem?.canHeal || isBehindOrStale || isConflicted);
+        if (needsHealAction) {
+          const btnHeal = el('button', {
+            type: 'button',
+            className: inDrawer ? '' : 'card-icon-btn',
+            'data-action': 'heal-proposal',
+            textContent: 'Heal & re-check',
+            title: `Rebase onto ${targetBranchName} and re-verify tests in the isolated worktree`,
+          });
+          btnHeal.addEventListener('click', () => {
+            if (typeof handleHealProposal === 'function') {
+              handleHealProposal(proposal.id, proposal.title || proposal.id, btnHeal);
+            }
+          });
+          secondaryButtons.push(btnHeal);
+        }
       }
 
       if (inDrawer) {
@@ -9764,6 +9911,283 @@
       );
     }
 
+    const mergeTrainSection = document.getElementById('merge-train-section');
+    const mergeTrainSummary = document.getElementById('merge-train-summary');
+    const mergeTrainBody = document.getElementById('merge-train-body');
+
+    function getMergeTrainItem(proposalId, view = currentView) {
+      const items = Array.isArray(view?.mergeTrain?.items) ? view.mergeTrain.items : [];
+      return items.find((it) => it && it.proposalId === proposalId) || null;
+    }
+
+    function formatAuditPillInfo(audit, gateRequired = false) {
+      if (audit && audit.available) {
+        if (audit.verdict === 'REWORK_REQUESTED') {
+          return {
+            cls: 'pill audit-err',
+            text: `Audit · rework${audit.blockingCount ? ` (${audit.blockingCount})` : ''}`,
+            title: audit.stale
+              ? `Unresolved rework requested (${audit.reviewId || 'previous'}) before newer commits — re-audit and pass APPROVED`
+              : `Cross-family audit requested rework${audit.reviewId ? ` (${audit.reviewId})` : ''}`,
+          };
+        }
+        if (audit.stale) {
+          return { cls: 'pill audit-warn', text: 'Audit · stale', title: `Previous audit (${audit.reviewId || 'run'}) is stale after newer commits` };
+        }
+        if (audit.verdict === 'APPROVED') {
+          return {
+            cls: 'pill audit-ok',
+            text: 'Audit · approved',
+            title: `Cross-family audit approved${audit.verifier ? ` by ${audit.verifier}` : ''}${audit.reviewId ? ` (${audit.reviewId})` : ''}`,
+          };
+        }
+        if (audit.verdict === 'VERIFICATION_BLOCKED') {
+          return {
+            cls: 'pill audit-warn',
+            text: 'Audit · blocked',
+            title: `Cross-family audit was blocked${audit.reviewId ? ` (${audit.reviewId})` : ''}`,
+          };
+        }
+      }
+      if (gateRequired) {
+        return {
+          cls: 'pill audit-warn',
+          text: 'Audit required',
+          title: 'Cross-family audit is required before merging this branch',
+        };
+      }
+      return null;
+    }
+
+    async function handleHealProposal(proposalId, title = '', btn = null) {
+      if (!proposalId) return;
+      const origLabel = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+        btn.textContent = 'Healing...';
+      }
+      try {
+        const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/heal`, {});
+        if (res.view) renderView(res.view);
+        if (res.alreadyUpToDate) {
+          showFeedback(`"${title || proposalId}" is already up to date with its base branch.`);
+        } else if (res.alreadyMerged) {
+          showFeedback(`"${title || proposalId}" is already merged — ready to finalize.`);
+        } else {
+          const mtAfter =
+            typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposalId, res.view || currentView) : null;
+          if (mtAfter?.status === 'needs_audit') {
+            showFeedback(
+              `Rebased and re-verified "${title || proposalId}" — still needs a fresh APPROVED audit before merging.`,
+            );
+          } else {
+            showFeedback(`Rebased and re-verified "${title || proposalId}" cleanly.`);
+          }
+        }
+      } catch (err) {
+        if (err?.view) renderView(err.view);
+        showFeedback(err?.message || 'Heal & re-check failed', true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          if (origLabel) btn.textContent = origLabel;
+        }
+      }
+    }
+
+    async function handleAuditProposal(proposalId, title = '', btn = null, force = false) {
+      if (!proposalId) return;
+      const origLabel = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+        btn.textContent = 'Auditing...';
+      }
+      try {
+        const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/audit`, { force: Boolean(force) });
+        if (res.view) renderView(res.view);
+        const verdict = res.audit?.verdict || res.audit?.status || 'done';
+        showFeedback(`Cross-family audit for "${title || proposalId}": ${verdict}.`);
+      } catch (err) {
+        if (err?.view) renderView(err.view);
+        showFeedback(err?.message || 'Cross-family audit failed', true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          if (origLabel) btn.textContent = origLabel;
+        }
+      }
+    }
+
+    async function handleRunMergeTrain(btn = null) {
+      const origLabel = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+        btn.textContent = 'Running train...';
+      }
+      try {
+        const payload = activeRepoFilter ? { repo: activeRepoFilter } : {};
+        const res = await postJson('/api/merge-train/run', payload);
+        if (res.view) renderView(res.view);
+        if (res.mergedCount > 0) {
+          const healPart = res.healedCount > 0 ? ` (${res.healedCount} auto-healed)` : '';
+          const conflictedSkipped = (Array.isArray(res.skipped) ? res.skipped : []).filter(
+            (s) => s && s.status === 'conflicted',
+          );
+          const pausedItems = [...(Array.isArray(res.failed) ? res.failed : []), ...conflictedSkipped];
+          const pausePart =
+            pausedItems.length > 0
+              ? ` · paused ${pausedItems.length} (${pausedItems
+                  .slice(0, 2)
+                  .map((p) => p.title || p.proposalId)
+                  .join(', ')})`
+              : '';
+          showFeedback(
+            `Merge train landed ${res.mergedCount} branch${res.mergedCount === 1 ? '' : 'es'}${healPart}${pausePart}.`,
+          );
+        } else if (res.failedCount > 0) {
+          showFeedback(res.failed?.[0]?.error || 'Merge train stopped on conflict or check failure.', true);
+        } else {
+          showFeedback(res.reason || 'No eligible branches to merge right now.');
+        }
+      } catch (err) {
+        if (err?.view) renderView(err.view);
+        showFeedback(err?.message || 'Merge train failed', true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          if (origLabel) btn.textContent = origLabel;
+        }
+      }
+    }
+
+    function renderMergeTrainSection(train, view = currentView) {
+      if (!mergeTrainSection || !mergeTrainSummary || !mergeTrainBody) return;
+      const items = Array.isArray(train?.items) ? train.items : [];
+      if (items.length === 0) {
+        mergeTrainSection.hidden = true;
+        mergeTrainBody.replaceChildren();
+        return;
+      }
+      mergeTrainSection.hidden = false;
+      const parts = [`Merge train · ${items.length} ready`];
+      if (train.cleanCount > 0) parts.push(`${train.cleanCount} clean`);
+      const healNeeded = Number(train.needsHealCount || 0) + Number(train.staleChecksCount || 0);
+      if (healNeeded > 0) parts.push(`${healNeeded} need rebase`);
+      if (train.needsAuditCount > 0) parts.push(`${train.needsAuditCount} need audit`);
+      if (train.conflictedCount > 0) parts.push(`${train.conflictedCount} conflicted`);
+      mergeTrainSummary.textContent = parts.join(' · ');
+
+      const nodes = [];
+      const toolbarNote = train.canRunTrainNow
+        ? `Ordered by lowest blast radius first${train.overlapCount > 0 ? ` · ${train.overlapCount} pairwise file/AST overlap${train.overlapCount === 1 ? '' : 's'} detected` : ''}.`
+        : train.availabilityReason || 'Resolve blocked branches before running the train.';
+      const toolbarChildren = [el('p', { className: 'merge-train-note', textContent: toolbarNote })];
+      if (train.canRunTrainNow) {
+        const btnRunTrain = el('button', {
+          id: 'btn-run-merge-train',
+          type: 'button',
+          className: 'compact-btn',
+          textContent: `Run train (${train.runnableCount})`,
+          title: 'Sequentially merge clean branches and auto-rebase subsequent branches onto the updated base',
+        });
+        btnRunTrain.addEventListener('click', () => handleRunMergeTrain(btnRunTrain));
+        toolbarChildren.push(btnRunTrain);
+      }
+      nodes.push(el('div', { className: 'merge-train-toolbar' }, toolbarChildren));
+
+      const statusBadgeMap = {
+        clean: { cls: 'pill ready', text: 'Clean' },
+        already_merged: { cls: 'pill ready', text: 'Already merged' },
+        needs_heal: { cls: 'pill audit-warn', text: 'Needs rebase' },
+        checks_stale: { cls: 'pill audit-warn', text: 'Checks stale' },
+        needs_audit: { cls: 'pill audit-warn', text: 'Needs audit' },
+        conflicted: { cls: 'pill audit-err', text: 'Conflict' },
+        dirty_worktree: { cls: 'pill audit-warn', text: 'Dirty worktree' },
+        missing_worktree: { cls: 'pill stale', text: 'No worktree' },
+      };
+
+      const rowNodes = items.map((item) => {
+        const stInfo = statusBadgeMap[item.status] || { cls: 'pill unscored', text: item.status };
+        const topChildren = [
+          el('span', { className: 'merge-train-order mono', textContent: `#${item.order}` }),
+          el('span', { className: stInfo.cls, textContent: stInfo.text }),
+        ];
+        if (item.repoName) {
+          topChildren.push(
+            el('span', {
+              className: 'card-repo',
+              textContent: `${item.repoName}/${item.baseBranch || 'main'}`,
+            }),
+          );
+        }
+        const auditPill = formatAuditPillInfo(item.audit, item.auditGateRequired);
+        if (auditPill) {
+          topChildren.push(el('span', { className: auditPill.cls, textContent: auditPill.text, title: auditPill.title }));
+        }
+        if (item.willRebaseAfterEarlierMerge && item.rebaseAfterOrder) {
+          const hasShared = Array.isArray(item.overlapsWithEarlierIds) && item.overlapsWithEarlierIds.length > 0;
+          topChildren.push(
+            el('span', {
+              className: 'pill unscored',
+              textContent: hasShared
+                ? `Rebases after #${item.rebaseAfterOrder} (shared files)`
+                : `Rebases after #${item.rebaseAfterOrder}`,
+            }),
+          );
+        }
+
+        const actions = [];
+        if (item.canHeal) {
+          const btnHeal = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Heal & re-check',
+            'aria-label': `Heal and re-check ${item.title}`,
+          });
+          btnHeal.addEventListener('click', () => handleHealProposal(item.proposalId, item.title, btnHeal));
+          actions.push(btnHeal);
+        }
+        if (item.worktreeExists && !item.alreadyMerged) {
+          const btnAudit = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: item.audit?.available ? 'Re-audit' : 'Audit',
+            'aria-label': `Run cross-family audit for ${item.title}`,
+          });
+          btnAudit.addEventListener('click', () =>
+            handleAuditProposal(item.proposalId, item.title, btnAudit, Boolean(item.audit?.available)),
+          );
+          actions.push(btnAudit);
+        }
+        const btnInspect = el('button', {
+          type: 'button',
+          className: 'ghost-btn compact-btn',
+          textContent: 'Inspect',
+          'aria-label': `Inspect ${item.title}`,
+        });
+        btnInspect.addEventListener('click', () => openProposalDrawer(item.proposalId));
+        actions.push(btnInspect);
+
+        return el('li', { className: 'merge-train-row', 'data-train-proposal-id': item.proposalId }, [
+          el('div', { className: 'merge-train-row-main' }, [
+            el('div', { className: 'merge-train-row-top' }, topChildren),
+            el('span', { className: 'merge-train-title', textContent: item.title }),
+            item.statusReason ? el('span', { className: 'merge-train-sub', textContent: item.statusReason }) : null,
+          ]),
+          el('div', { className: 'merge-train-actions' }, actions),
+        ]);
+      });
+
+      nodes.push(el('ul', { className: 'merge-train-list', role: 'list' }, rowNodes));
+      mergeTrainBody.replaceChildren(...nodes);
+    }
+
     async function handleMonitorHandOff(stream, btn) {
       if (!stream) return;
       if (btn) btn.disabled = true;
@@ -9970,7 +10394,16 @@
       const items = [];
       const streamCap = monitorShowAllStreams ? streams.length : 12;
       for (const stream of streams.slice(0, streamCap)) {
-        const phaseInfo = formatMonitorPhase(stream);
+        const streamMt =
+          stream.proposalId && typeof getMergeTrainItem === 'function'
+            ? getMergeTrainItem(stream.proposalId, view)
+            : null;
+        const phaseInfo =
+          streamMt?.status === 'conflicted'
+            ? { label: 'Conflict', tone: 'warn' }
+            : streamMt?.status === 'needs_audit'
+              ? { label: streamMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'Rework' : 'Needs audit', tone: 'warn' }
+              : formatMonitorPhase(stream);
         const streamCols = Array.isArray(stream.collisions) ? stream.collisions : [];
         const hasHighCol = streamCols.some((c) => c.severity === 'high');
         const badges = [
@@ -10214,6 +10647,18 @@
       if (proposal.pinned) {
         eyebrowChildren.push(el('span', { className: 'pill unscored', textContent: 'Pinned' }));
       }
+      if (proposal.status === 'ready_branch' && typeof formatAuditPillInfo === 'function') {
+        const mtItem = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposal.id, view) : null;
+        const auditInfo = formatAuditPillInfo(
+          mtItem?.audit || proposal.build?.audit || null,
+          Boolean(mtItem?.auditGateRequired),
+        );
+        if (auditInfo) {
+          eyebrowChildren.push(
+            el('span', { className: auditInfo.cls, textContent: auditInfo.text, title: auditInfo.title }),
+          );
+        }
+      }
 
       const cardChildren = [
         el('div', { className: 'card-eyebrow' }, eyebrowChildren),
@@ -10230,15 +10675,23 @@
       }
 
       if (proposal.status === 'ready_branch') {
+        const mtItem = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposal.id, view) : null;
         const mr = proposal.build?.mergeReadiness || null;
         const rot = proposal.build?.mergeRot || null;
-        const targetBranch = rot?.baseBranch || mr?.baseBranch || proposal.build?.baseBranch || 'base';
-        const behind = Number(rot?.commitsBehind || 0);
+        const targetBranch =
+          mtItem?.baseBranch || rot?.baseBranch || mr?.baseBranch || proposal.build?.baseBranch || 'base';
+        const behind = Number(mtItem?.commitsBehind ?? rot?.commitsBehind ?? 0);
         const behindPart = behind > 0 ? `${behind} behind` : '';
-        if (rot?.status === 'conflicted') {
+        const conflictList =
+          Array.isArray(mtItem?.conflictFiles) && mtItem.conflictFiles.length > 0
+            ? mtItem.conflictFiles
+            : Array.isArray(rot?.conflictFiles)
+              ? rot.conflictFiles
+              : [];
+        if (mtItem?.status === 'conflicted' || rot?.status === 'conflicted') {
           const files =
-            Array.isArray(rot.conflictFiles) && rot.conflictFiles.length > 0
-              ? ` (${rot.conflictFiles.slice(0, 2).join(', ')}${rot.conflictFiles.length > 2 ? ` +${rot.conflictFiles.length - 2}` : ''})`
+            conflictList.length > 0
+              ? ` (${conflictList.slice(0, 2).join(', ')}${conflictList.length > 2 ? ` +${conflictList.length - 2}` : ''})`
               : '';
           cardChildren.push(
             el('p', {
@@ -10246,11 +10699,27 @@
               textContent: `Merge conflict with ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}${files}`,
             }),
           );
-        } else if (rot?.status === 'already_merged') {
+        } else if (mtItem?.status === 'already_merged' || rot?.status === 'already_merged') {
           cardChildren.push(
             el('div', {
               className: 'card-ready-meta',
               textContent: `Already merged into ${targetBranch}${behindPart ? ` · ${behindPart}` : ''}`,
+            }),
+          );
+        } else if (mtItem?.status === 'needs_audit') {
+          cardChildren.push(
+            el('p', {
+              className: 'queue-note',
+              textContent: mtItem.statusReason || 'Cross-family audit required before merging.',
+            }),
+          );
+        } else if (mtItem?.status === 'needs_heal' || mtItem?.status === 'checks_stale' || behind > 0) {
+          cardChildren.push(
+            el('p', {
+              className: 'queue-note',
+              textContent:
+                mtItem?.statusReason ||
+                `${behind} commit${behind === 1 ? '' : 's'} behind ${targetBranch} — rebase & re-verify before merging`,
             }),
           );
         } else if (mr?.clean) {
@@ -10266,7 +10735,6 @@
             `Clean to merge into ${targetBranch}`,
             `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
             crLabel,
-            behindPart,
           ]
             .filter(Boolean)
             .join(' · ');
@@ -10345,13 +10813,26 @@
       const originLabel = formatOriginLabel(proposal);
 
       if (drawerHeaderMeta) {
+        const drawerMt =
+          proposal.status === 'ready_branch' && typeof getMergeTrainItem === 'function'
+            ? getMergeTrainItem(proposal.id, view)
+            : null;
+        const effectiveBadge =
+          drawerMt?.status === 'conflicted'
+            ? { cls: 'pill audit-err', label: 'Conflict' }
+            : drawerMt?.status === 'needs_audit'
+              ? {
+                  cls: drawerMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'pill audit-err' : 'pill audit-warn',
+                  label: drawerMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'Rework requested' : 'Needs audit',
+                }
+              : badge;
         const showSizePill = Boolean(
           proposal.ideaSize ||
             !proposal.historyRecovered ||
             (proposal.decision && Number.isFinite(Number(proposal.decision.reviewTax))),
         );
         const metaNodes = [
-          el('span', { className: badge.cls, textContent: badge.label }),
+          el('span', { className: effectiveBadge.cls, textContent: effectiveBadge.label }),
         ];
         if (showSizePill) {
           metaNodes.push(
@@ -10580,6 +11061,34 @@
             });
             takeOverRowChildren.push(btnTakeOverDrawer);
             telNodes.push(el('div', { className: 'drawer-path-row' }, takeOverRowChildren));
+          }
+          if (proposal.status === 'ready_branch' && proposal.build?.worktreePath) {
+            const mtItem = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposal.id, view) : null;
+            const auditObj = mtItem?.audit || proposal.build?.audit || null;
+            const auditLabel = auditObj?.available
+              ? auditObj.verdict === 'REWORK_REQUESTED'
+                ? `Audit: REWORK_REQUESTED (${auditObj.reviewId || 'prev'} · re-audit required)`
+                : auditObj.stale
+                  ? `Audit stale (${auditObj.reviewId || 'prev'})`
+                  : `Audit: ${auditObj.verdict}${auditObj.verifier ? ` · ${auditObj.verifier}` : ''}`
+              : mtItem?.auditGateRequired
+                ? 'Cross-family audit required'
+                : 'Cross-family audit';
+            const auditRowChildren = [el('span', { textContent: auditLabel })];
+            const btnAuditDrawer = el('button', {
+              type: 'button',
+              className: 'compact-btn',
+              'data-action': 'drawer-audit-proposal',
+              textContent: auditObj?.available ? 'Re-audit' : 'Run audit',
+              'aria-label': `Run cross-family audit for ${proposal.title || proposal.id}`,
+            });
+            btnAuditDrawer.addEventListener('click', () => {
+              if (typeof handleAuditProposal === 'function') {
+                handleAuditProposal(proposal.id, proposal.title || proposal.id, btnAuditDrawer, Boolean(auditObj?.available));
+              }
+            });
+            auditRowChildren.push(btnAuditDrawer);
+            telNodes.push(el('div', { className: 'drawer-path-row' }, auditRowChildren));
           }
           if (telNodes.length > 0) {
             bodyNodes.push(el('div', { className: 'drawer-telemetry-box' }, telNodes));
@@ -12867,6 +13376,9 @@
 
       renderCollisionRadar(view.monitor || null, view);
       renderMonitorStrip(view.monitor || null, view);
+      if (typeof renderMergeTrainSection === 'function') {
+        renderMergeTrainSection(view.mergeTrain || null, view);
+      }
 
       const stageCounts = {
         all: filteredActive.length,
@@ -13064,7 +13576,13 @@
           {
             key: 'ready_branch',
             title: 'Ready to Merge',
-            items: filteredActive.filter((p) => p.status === 'ready_branch'),
+            items: filteredActive
+              .filter((p) => p.status === 'ready_branch')
+              .sort((a, b) => {
+                const oA = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(a.id, view)?.order ?? 999 : 999;
+                const oB = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(b.id, view)?.order ?? 999 : 999;
+                return oA - oB;
+              }),
             emptyText: 'No branches ready',
           },
           {
@@ -13138,6 +13656,12 @@
         const stageItems = filteredActive.filter(matcher);
         if (activeFlowStage === 'queued') {
           stageItems.sort((a, b) => Number(a.queuePosition ?? 999) - Number(b.queuePosition ?? 999));
+        } else if (activeFlowStage === 'ready') {
+          stageItems.sort((a, b) => {
+            const oA = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(a.id, view)?.order ?? 999 : 999;
+            const oB = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(b.id, view)?.order ?? 999 : 999;
+            return oA - oB;
+          });
         }
         proposalsList.className =
           activeFlowStage === 'queued' || (groupByRepo && canGroupByRepo && activeFlowStage === 'proposed')

@@ -151,6 +151,12 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs schedu
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs executor-pin <proposalId> <auto|local|fleet>
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs takeover <proposalId>
 
+# Inspect the AST-ordered Self-Healing Merge Train, rebase & re-verify drifted branches, run sequential merges, or trigger a cross-family audit
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-train show [--repo <name>] [--json]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-train run [--repo <name>] [--max N] [--no-heal] [--dry-run]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-train heal <proposalId> [--force]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs audit <proposalId> [--tier ui|api|cli|lib] [--force]
+
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
 

@@ -137,5 +137,13 @@
       "xcworkspace"
     ],
     "fallbackToLocal": true
+  },
+  "mergeTrain": {
+    "autoHeal": true,
+    "requireAuditForSizes": [],
+    "requireAuditOnHighRisk": false,
+    "auditTimeout": "300s",
+    "auditAuthorFamily": "gemini",
+    "maxMergesPerRun": 8
   }
 }
