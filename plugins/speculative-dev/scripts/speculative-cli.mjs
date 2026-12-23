@@ -76,6 +76,8 @@ import {
   reconcileFederatedClosure,
   reopenWorkNodeInState,
 } from './federated-backlog.mjs';
+import { buildDagSchedule, buildTakeoverBrief } from './dag-scheduler.mjs';
+import { buildMonitorSnapshot } from './swarm-monitor.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -90,6 +92,7 @@ import {
   flushWorktreeForProposal,
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
+  launchExecutionWave,
   launchSpeculativeBuild,
   pinMemoryRule,
   promoteQueuedBuild,
@@ -105,6 +108,7 @@ import {
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
+  setProposalExecutorPreference,
   setSpeculativeMode,
   startProposalDiscussion,
   submitDiscardBlockFeedback,
@@ -146,6 +150,9 @@ export function parseArgs(argv = []) {
         'group-by-branch',
         'all',
         'new',
+        'dry-run',
+        'no-work-nodes',
+        'enqueue-overflow',
         'help',
       ].includes(key)
     ) {
@@ -620,6 +627,10 @@ function usageText() {
     '                                                 Inspect or update dependency-ordered backlog items',
     '  work-graph [list [--repo <r>] [--source <s>]|promote <id> [--build]|close <id> [--no-markdown]|reopen <id>|reconcile [--repo <dir>]]',
     '                                                 Inspect deduplicated federated backlog across docs/reviews/AST/TODOs & run commit auto-closure',
+    '  schedule [show [--repo <r>]|launch-wave [--max N] [--repo <r>] [--dry-run] [--no-work-nodes]]',
+    '                                                 Inspect AST-aware conflict-free parallel execution waves or launch Wave 1',
+    '  executor-pin <id> <auto|local|fleet>           Pin a proposed or queued item to local worktree, agy-fleet, or auto routing',
+    '  takeover <id>                                  Print rich worktree diff/test takeover brief for handing a build back to human chat',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  clear                                          Clear all proposals & scan caches (useful when testing)',
@@ -2961,6 +2972,164 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     }
     errOut(`Unknown work-graph subcommand "${sub}". Expected: list, promote, close, reopen, or reconcile.`);
     return 1;
+  }
+
+  if (command === 'schedule') {
+    const sub = String(args[0] || 'show').trim().toLowerCase();
+    const config = loadConfig({ userConfigPath });
+    if (sub === 'show' || sub === 'list') {
+      const state = readState(statePath);
+      const monitor = buildMonitorSnapshot({ state, config, includeAstFootprints: true });
+      const wg = buildFederatedWorkGraph({ state, config });
+      const schedule = buildDagSchedule({ state, config, monitor, workGraph: wg });
+      const repoFilter = String(flags.repo || '').trim().toLowerCase();
+      const filteredWaves = repoFilter
+        ? (schedule.waves || [])
+            .map((w) => ({
+              ...w,
+              items: (w.items || []).filter(
+                (it) =>
+                  String(it.repoName || '').toLowerCase() === repoFilter ||
+                  String(it.repoPath || '').toLowerCase() === repoFilter,
+              ),
+            }))
+            .filter((w) => w.items.length > 0)
+        : schedule.waves;
+      const outSchedule = { ...schedule, waves: filteredWaves };
+      if (flags.json) {
+        out(JSON.stringify({ ok: true, scheduler: outSchedule, ...outSchedule }, null, 2));
+      } else {
+        const s = outSchedule.summary;
+        out(
+          `Execution Schedule: ${s.waveCount} wave${s.waveCount === 1 ? '' : 's'} · Wave 1 safe: ${s.wave1Count} (${s.wave1LaunchableCount} launchable now, ${outSchedule.slotsAvailable}/${outSchedule.maxConcurrentBuilds} slots free) · blocked: ${s.blockedCount} · held: ${s.heldCount}`,
+        );
+        for (const w of outSchedule.waves) {
+          out(`\n${w.label} (${w.items.length} item${w.items.length === 1 ? '' : 's'}):`);
+          for (const it of w.items) {
+            const target = it.executorRoute?.target === 'fleet' ? 'fleet' : 'local';
+            const waits = it.waitReasons?.length ? ` · ${it.waitReasons.join('; ')}` : '';
+            out(
+              `  - [${it.kind === 'proposal' ? it.proposalId : it.workNodeId}] ${it.repoName} · ${it.ideaSize} · ${target} · ${it.title}${waits}`,
+            );
+          }
+        }
+        if (outSchedule.blocked.length > 0) {
+          out(`\nBlocked (${outSchedule.blocked.length}):`);
+          for (const b of outSchedule.blocked) {
+            out(`  - ${b.title} (${(b.waitReasons || []).join('; ')})`);
+          }
+        }
+      }
+      return 0;
+    }
+    if (sub === 'launch-wave' || sub === 'launch' || sub === 'run') {
+      const maxItems = flags.max ? Number(flags.max) : undefined;
+      const res = await launchExecutionWave({
+        ...runnerOpts,
+        maxItems: Number.isFinite(maxItems) && maxItems > 0 ? Math.floor(maxItems) : undefined,
+        repo: flags.repo || '',
+        includeWorkNodes: !flags['no-work-nodes'],
+        enqueueOverflow: Boolean(flags['enqueue-overflow']),
+        dryRun: Boolean(flags['dry-run']),
+        dispatchConversation: flags['no-dispatch'] ? false : undefined,
+      });
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error || 'Failed to launch wave.');
+        return 1;
+      }
+      if (!flags['dry-run'] && io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (flags.json) {
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              dryRun: Boolean(res.dryRun),
+              planned: res.planned || [],
+              launchedCount: res.launchedCount,
+              queuedCount: res.queuedCount,
+              launched: res.launched,
+              queued: res.queued,
+              skipped: res.skipped,
+              reason: res.reason || '',
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (res.dryRun) {
+        out(`Dry run: ${res.planned.length} Wave 1 item${res.planned.length === 1 ? '' : 's'} would launch.`);
+        for (const it of res.planned) {
+          out(`  - ${it.repoName} · ${it.executorRoute?.target || 'local'} · ${it.title}`);
+        }
+      } else if (res.launchedCount === 0 && res.queuedCount === 0) {
+        out(res.reason || 'No Wave 1 items launched.');
+      } else {
+        out(
+          `Launched ${res.launchedCount} parallel build${res.launchedCount === 1 ? '' : 's'}${res.queuedCount ? ` and queued ${res.queuedCount}` : ''}.`,
+        );
+        for (const l of res.launched) {
+          out(`  - ${l.proposalId} (${l.executor}) -> ${l.branch || l.worktreePath}`);
+        }
+      }
+      return 0;
+    }
+    errOut(`Unknown schedule subcommand "${sub}". Expected: show or launch-wave.`);
+    return 1;
+  }
+
+  if (command === 'executor-pin') {
+    const id = args[0];
+    const pref = args[1];
+    if (!id || !pref) {
+      errOut('Usage: speculative-cli.mjs executor-pin <proposalId> <auto|local|fleet>');
+      return 1;
+    }
+    const res = await setProposalExecutorPreference(id, pref, runnerOpts);
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (flags.json) {
+      out(JSON.stringify({ ok: true, proposalId: id, executorPreference: res.executorPreference }, null, 2));
+    } else {
+      out(`Pinned ${id} executor preference to "${res.executorPreference}".`);
+    }
+    return 0;
+  }
+
+  if (command === 'takeover') {
+    const id = args[0];
+    if (!id) {
+      errOut('Missing proposal id. Usage: speculative-cli.mjs takeover <proposalId>');
+      return 1;
+    }
+    const state = readState(statePath);
+    const proposal = (state.proposals || []).find((p) => p && p.id === id);
+    if (!proposal) {
+      errOut(flags.json ? JSON.stringify({ ok: false, error: `Proposal "${id}" not found.` }) : `Proposal "${id}" not found.`);
+      return 1;
+    }
+    const brief = buildTakeoverBrief({ proposal });
+    if (flags.json) {
+      out(
+        JSON.stringify(
+          {
+            ok: true,
+            proposalId: id,
+            worktreePath: proposal.build?.worktreePath || '',
+            branch: proposal.build?.branch || proposal.branchContext || '',
+            takeoverBrief: brief,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      out(brief.prompt);
+      if (brief.handoffCommand) out(`\nShell handoff: ${brief.handoffCommand}`);
+    }
+    return 0;
   }
 
   if (command === 'restore') {
