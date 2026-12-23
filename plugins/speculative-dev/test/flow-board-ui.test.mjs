@@ -310,6 +310,7 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'formatElapsedDuration',
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
+    'isRemoteBuilderConversation',
     'resolveBuilderChatUrl',
     'resolveDiscussionChatUrl',
     'persistGuidanceDrafts',
@@ -359,6 +360,25 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'conversation://conv-1234567890ab',
   );
   assert.equal(
+    sandbox.resolveBuilderChatUrl({
+      build: { executor: 'fleet', fleetWorker: 'mini-pc', conversationId: 'conv-remote-1234567890' },
+    }),
+    '',
+    'Remote fleet conversationId must not produce a dead local conversation:// link',
+  );
+  assert.equal(
+    sandbox.resolveBuilderChatUrl({
+      build: {
+        executor: 'fleet',
+        fleetWorker: 'mini-pc',
+        conversationId: 'conv-local-1234567890',
+        conversationLocal: true,
+      },
+    }),
+    'conversation://conv-local-1234567890',
+    'Locally resumed/taken-over fleet build must produce a local conversation:// link',
+  );
+  assert.equal(
     sandbox.resolveBuilderChatUrl({ build: { conversationId: 'javascript:alert(1)' } }),
     '',
   );
@@ -393,6 +413,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'formatElapsedDuration',
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
+    'isRemoteBuilderConversation',
     'resolveBuilderChatUrl',
     'resolveDiscussionChatUrl',
     'persistGuidanceDrafts',
@@ -859,6 +880,219 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   assert.equal(partialBreakdown.textContent.includes('NaN'), false, 'Missing reviewTax must render n/a, never NaN');
   assert.equal(partialBreakdown.textContent.includes('Worktree: undefined'), false, 'Missing worktreePath must be omitted');
   assert.equal(partialBreakdown.textContent.includes('Code only'), false, 'History-recovered entries without sessions must not fabricate Code only origin');
+
+  // 10. Remote fleet build drawer shows honest remote worker pill instead of broken Open chat link
+  sandbox.renderProposalDrawer({
+    id: 'spec_fleet_remote_1',
+    status: 'building',
+    title: 'Remote Fleet Build',
+    repoName: 'davenporter-site',
+    ideaSize: 'L',
+    build: {
+      executor: 'fleet',
+      fleetWorker: 'jason-mini-pc-debian',
+      conversationId: 'f8e008c1-8fa1-4892-9faa-b6b8a3215076',
+      branch: 'spec/remote-fleet',
+      worktreePath: '/tmp/wt/remote-fleet',
+    },
+  });
+  assert.match(drawerBody.textContent, /Remote · jason-mini-pc-debian/);
+  assert.equal(
+    drawerBody.querySelector('a[href^="conversation://"]'),
+    null,
+    'Remote fleet build drawer must not emit dead local conversation:// Open chat link',
+  );
+});
+
+test('Open chat buttons route conversation:// links via window.sidecar.ui.toggleConversation and handle host/standalone/Needs You edge cases', () => {
+  const script = extractInlineScript(html);
+  const { document, FakeNode } = createFakeDom();
+
+  const fns = [
+    'el',
+    'extractConversationId',
+    'isEmbeddedInHostFrame',
+    'openConversationLink',
+    'handleConversationLinkClick',
+    'renderNeedsYouStrip',
+  ].map((name) => extractFunctionSource(script, name));
+
+  const toggledCalls = [];
+  const postedMessages = [];
+  const feedbackCalls = [];
+  const copiedTexts = [];
+  const openedDrawers = [];
+
+  const needsYouStrip = new FakeNode('section');
+  const needsYouMain = new FakeNode('div');
+  const needsYouActions = new FakeNode('div');
+
+  const fakeParent = {
+    postMessage(msg, targetOrigin) {
+      postedMessages.push({ msg, targetOrigin });
+    },
+  };
+  const fakeWindow = {
+    parent: fakeParent,
+    sidecar: {
+      ui: {
+        toggleConversation(convId) {
+          toggledCalls.push(convId);
+        },
+      },
+    },
+  };
+
+  const sandbox = {
+    document,
+    window: fakeWindow,
+    navigator: {
+      clipboard: {
+        writeText(txt) {
+          copiedTexts.push(txt);
+          return Promise.resolve();
+        },
+      },
+    },
+    needsYouStrip,
+    needsYouMain,
+    needsYouActions,
+    currentView: null,
+    showFeedback(msg, isErr) {
+      feedbackCalls.push({ msg, isErr: Boolean(isErr) });
+    },
+    openProposalDrawer(id) {
+      openedDrawers.push(id);
+    },
+    setActiveFlowStage() {},
+    renderView() {},
+  };
+  vm.runInNewContext(fns.join('\n'), sandbox);
+
+  // 1. Delegated click on Needs You "Open waiting chat" skips remote fleet build and opens local waiting human chat
+  sandbox.renderNeedsYouStrip(
+    {
+      summary: { liveCollisionCount: 0 },
+      streams: [
+        {
+          id: 'build:spec_remote',
+          kind: 'fleet_job',
+          status: 'building',
+          phase: 'needs_you',
+          conversationId: 'f8e008c1-8fa1-4892-9faa-b6b8a3215076',
+          chatUrl: '',
+          isRemoteConversation: true,
+          title: 'Remote Fleet Review Build',
+        },
+        {
+          id: 'session:a90690f8-fdd4-4353-955b-41c019415ca6',
+          kind: 'human_chat',
+          status: 'active',
+          phase: 'needs_you',
+          conversationId: 'a90690f8-fdd4-4353-955b-41c019415ca6',
+          chatUrl: 'conversation://a90690f8-fdd4-4353-955b-41c019415ca6',
+          title: 'Fix chart layout',
+        },
+      ],
+    },
+    { activeProposals: [] },
+  );
+  const waitingLink = needsYouActions.querySelector('a');
+  assert.ok(waitingLink, 'Needs You strip must render Open waiting chat link for local waiting chat');
+  assert.equal(waitingLink.textContent, 'Open waiting chat');
+  assert.equal(waitingLink.href, 'conversation://a90690f8-fdd4-4353-955b-41c019415ca6');
+
+  let prevented = false;
+  const handled = sandbox.handleConversationLinkClick({
+    button: 0,
+    defaultPrevented: false,
+    target: { closest: (sel) => (sel === 'a[href^="conversation://"]' ? waitingLink : null) },
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(handled, true);
+  assert.equal(prevented, true, 'Must preventDefault so iframe does not attempt broken custom-scheme navigation');
+  assert.deepEqual(toggledCalls, ['a90690f8-fdd4-4353-955b-41c019415ca6']);
+
+  // 1b. Double-clicking the same chat button within 350ms is debounced so toggle-conversation does not immediately close it
+  const dblHandled = sandbox.handleConversationLinkClick({
+    button: 0,
+    defaultPrevented: false,
+    target: { closest: (sel) => (sel === 'a[href^="conversation://"]' ? waitingLink : null) },
+    preventDefault() {},
+  });
+  assert.equal(dblHandled, true);
+  assert.deepEqual(toggledCalls, ['a90690f8-fdd4-4353-955b-41c019415ca6']);
+  // Clicking a different chat ID immediately still opens without waiting for debounce
+  assert.equal(sandbox.openConversationLink('conversation://11111111-2222-3333-4444-555555555555'), true);
+  assert.deepEqual(toggledCalls, [
+    'a90690f8-fdd4-4353-955b-41c019415ca6',
+    '11111111-2222-3333-4444-555555555555',
+  ]);
+
+  // 2. Fallback to window.parent.postMessage when window.sidecar.ui.toggleConversation is absent in host iframe
+  fakeWindow.sidecar = null;
+  const postHandled = sandbox.openConversationLink('conversation://5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e');
+  assert.equal(postHandled, true);
+  assert.equal(postedMessages.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(postedMessages[0])), {
+    msg: {
+      type: 'toggle-conversation',
+      payload: { conversationId: '5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e' },
+    },
+    targetOrigin: '*',
+  });
+
+  // 3. Rejects unsafe / traversal / non-ID URLs
+  assert.equal(sandbox.openConversationLink('conversation://../../etc/passwd'), false);
+  assert.equal(sandbox.openConversationLink('javascript:alert(1)'), false);
+  assert.equal(postedMessages.length, 1);
+
+  // 4. Standalone browser mode (window.parent === window) copies ID, shows helpful hint, and does NOT post self-message
+  fakeWindow.parent = fakeWindow;
+  const standaloneToggles = [];
+  fakeWindow.sidecar = { ui: { toggleConversation(id) { standaloneToggles.push(id); } } };
+  const standaloneOpened = sandbox.openConversationLink('conversation://5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e');
+  assert.equal(standaloneOpened, false);
+  assert.deepEqual(standaloneToggles, [], 'Standalone mode must not self-post toggle-conversation');
+  assert.deepEqual(copiedTexts, ['5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e']);
+  assert.ok(feedbackCalls.some((f) => /Copied chat ID/i.test(f.msg)));
+
+  // 5. Needs You falls back to Inspect review when ONLY remote fleet builds need attention
+  sandbox.renderNeedsYouStrip(
+    {
+      summary: { liveCollisionCount: 0 },
+      streams: [
+        {
+          id: 'build:spec_remote',
+          kind: 'fleet_job',
+          status: 'building',
+          phase: 'needs_you',
+          conversationId: 'f8e008c1-8fa1-4892-9faa-b6b8a3215076',
+          chatUrl: '',
+          isRemoteConversation: true,
+          title: 'Remote Fleet Review Build',
+        },
+      ],
+    },
+    {
+      activeProposals: [
+        {
+          id: 'spec_remote',
+          status: 'building',
+          build: { autoVerifyStatus: 'needs_attention' },
+        },
+      ],
+    },
+  );
+  const inspectBtn = needsYouActions.querySelector('button');
+  assert.ok(inspectBtn, 'Must show Inspect review when no local waiting chat is openable');
+  assert.equal(inspectBtn.textContent, 'Inspect review');
+  inspectBtn.listeners.get('click')[0]();
+  assert.deepEqual(openedDrawers, ['spec_remote']);
+
+  // 6. Verify document click listener registration exists in ui/index.html
+  assert.match(script, /document\.addEventListener\('click',\s*handleConversationLinkClick\)/);
+  assert.doesNotMatch(script, /window\.location\.href\s*=\s*res\.chatUrl/);
 });
 
 test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface status notices at top, and route modal feedback inside <dialog>', () => {
@@ -876,6 +1110,7 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
     'formatElapsedDuration',
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
+    'isRemoteBuilderConversation',
     'resolveBuilderChatUrl',
     'resolveDiscussionChatUrl',
     'persistGuidanceDrafts',

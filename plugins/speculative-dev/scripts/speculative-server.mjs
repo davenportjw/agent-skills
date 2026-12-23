@@ -2604,7 +2604,13 @@ export function createSpeculativeServer(options = {}) {
           branch,
           baseCommit: proposal.build?.baseCommit || '',
         });
-        if (existingConvId && body.forceNew !== true) {
+        const isRemoteFleetConv = Boolean(
+          existingConvId &&
+            proposal.build?.executor === 'fleet' &&
+            proposal.build?.conversationLocal !== true &&
+            proposal.handoffState?.conversationId !== existingConvId,
+        );
+        if (existingConvId && !isRemoteFleetConv && body.forceNew !== true) {
           sendJson(res, 200, {
             ok: true,
             mode: 'existing_chat',
@@ -2665,7 +2671,7 @@ export function createSpeculativeServer(options = {}) {
                             conversationId: newConvId,
                             summary: takeoverBrief.summary,
                           },
-                          build: { ...(p.build || {}), conversationId: newConvId },
+                          build: { ...(p.build || {}), conversationId: newConvId, conversationLocal: true },
                         }
                       : p,
                   );
@@ -4750,7 +4756,7 @@ export function createSpeculativeServer(options = {}) {
           'sidecar_sdk',
           'preload.js',
         );
-        let js = `window.sidecar = window.sidecar || { ui: { toggleAuxPane(r) { window.parent.postMessage({ type: 'toggle-aux-pane', payload: r }, '*'); } } };`;
+        let js = `window.sidecar = window.sidecar || { ui: { toggleAuxPane(r) { window.parent.postMessage({ type: 'toggle-aux-pane', payload: r }, '*'); }, toggleConversation(conversationId, options) { const payload = options && typeof options === 'object' ? { conversationId, ...options } : { conversationId }; window.parent.postMessage({ type: 'toggle-conversation', payload }, '*'); } } };`;
         try {
           if (fs.existsSync(sdkPreload)) {
             js = fs.readFileSync(sdkPreload, 'utf8');

@@ -2936,7 +2936,8 @@
       color: var(--ui-muted);
     }
 
-    button.compact-btn {
+    button.compact-btn,
+    a.btn-link.compact-btn {
       padding: 3px 9px;
       min-block-size: 26px;
       font-size: 11.5px;
@@ -7924,8 +7925,11 @@
           return { label: 'Needs review', cls: 'pill building' };
         }
         const ds = proposal.build?.dispatchStatus;
+        const isRunning =
+          ds === 'dispatched' ||
+          String(proposal.build?.builderRunState || '').toUpperCase() === 'RUN_STATE_RUNNING';
         return {
-          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
+          label: isRunning ? 'Building' : 'Worktree ready',
           cls: 'pill building',
         };
       }
@@ -8992,12 +8996,24 @@
       return b.recoveryState === 'interrupted_on_restart' || b.holdKind === 'restart_interrupted';
     }
 
+    function isRemoteBuilderConversation(proposal) {
+      const b = proposal?.build;
+      if (!b) return false;
+      const convId = String(b.conversationId || '').trim();
+      if (!convId) return false;
+      if (b.executor !== 'fleet') return false;
+      if (b.conversationLocal === true) return false;
+      if (proposal?.handoffState?.conversationId === convId) return false;
+      return true;
+    }
+
     function resolveBuilderChatUrl(proposal) {
       const convId = String(proposal?.build?.conversationId || '').trim();
-      if (convId && SAFE_UI_CONVERSATION_ID_RE.test(convId)) {
-        return `conversation://${convId}`;
+      if (!convId || !SAFE_UI_CONVERSATION_ID_RE.test(convId)) return '';
+      if (typeof isRemoteBuilderConversation === 'function' && isRemoteBuilderConversation(proposal)) {
+        return '';
       }
-      return '';
+      return `conversation://${convId}`;
     }
 
     function resolveDiscussionChatUrl(proposal) {
@@ -9071,19 +9087,127 @@
       return entry;
     }
 
-    function openConversationLink(chatUrl) {
-      const url = String(chatUrl || '').trim();
-      if (!url || !url.startsWith('conversation://')) return;
+    function extractConversationId(chatUrlOrId) {
+      const raw = String(chatUrlOrId || '').trim();
+      if (!raw) return '';
+      const convId = raw.startsWith('conversation://')
+        ? raw.slice('conversation://'.length).trim()
+        : raw;
+      if (!convId || convId.includes('..')) return '';
+      return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{3,159}$/.test(convId) ? convId : '';
+    }
+
+    function isEmbeddedInHostFrame() {
       try {
-        const link = document.createElement('a');
-        link.href = url;
-        link.style.display = 'none';
-        document.body.append(link);
-        link.click();
-        link.remove();
+        return Boolean(window.parent && window.parent !== window);
       } catch {
-        // Ignore in headless/non-navigation environments; visible link remains in drawer.
+        return true;
       }
+    }
+
+    function openConversationLink(chatUrl, { isRemote = false, workerName = '' } = {}) {
+      const url = String(chatUrl || '').trim();
+      if (isRemote) {
+        if (typeof showFeedback === 'function') {
+          showFeedback(
+            `Chat ran on remote worker ${workerName || 'fleet'} — use Take over or Inspect to work in this local worktree.`,
+          );
+        }
+        return false;
+      }
+      const convId = extractConversationId(url);
+      if (!convId) return false;
+      const inHostFrame = isEmbeddedInHostFrame();
+      const sidecarToggle =
+        typeof window.sidecar?.ui?.toggleConversation === 'function'
+          ? window.sidecar.ui.toggleConversation.bind(window.sidecar.ui)
+          : null;
+
+      if (inHostFrame) {
+        const nowMs = Date.now();
+        const prev = openConversationLink._lastToggle || null;
+        if (prev && prev.id === convId && nowMs - prev.atMs < 350) {
+          return true;
+        }
+        try {
+          if (sidecarToggle) {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
+            sidecarToggle(convId);
+            return true;
+          }
+          if (window.parent && typeof window.parent.postMessage === 'function') {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
+            window.parent.postMessage(
+              { type: 'toggle-conversation', payload: { conversationId: convId } },
+              '*',
+            );
+            return true;
+          }
+        } catch {
+          // Fall through if host bridge throws
+        }
+      }
+
+      if (!inHostFrame) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            void navigator.clipboard.writeText(convId).catch(() => {});
+          }
+        } catch {
+          // Clipboard access is optional
+        }
+        if (typeof showFeedback === 'function') {
+          showFeedback(
+            `Copied chat ID (${convId.slice(0, 8)}) — open Speculative Inbox inside the Antigravity side pane to jump directly to chats.`,
+          );
+        }
+      }
+      return false;
+    }
+
+    function handleConversationLinkClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      if (typeof ev.button === 'number' && ev.button !== 0) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : rawTarget && rawTarget.tagName === 'A'
+            ? rawTarget
+            : null;
+      if (!anchor) return false;
+      const href =
+        (typeof anchor.getAttribute === 'function' ? anchor.getAttribute('href') : '') ||
+        String(anchor.href || '');
+      if (!href.startsWith('conversation://')) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      openConversationLink(href, {
+        isRemote:
+          typeof anchor.getAttribute === 'function' &&
+          anchor.getAttribute('data-remote-conversation') === 'true',
+        workerName:
+          (typeof anchor.getAttribute === 'function' &&
+            anchor.getAttribute('data-worker-name')) ||
+          '',
+      });
+      return true;
+    }
+
+    function handleConversationLinkAuxClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : null;
+      if (!anchor) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      return true;
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('click', handleConversationLinkClick);
+      document.addEventListener('auxclick', handleConversationLinkAuxClick);
     }
 
     function buildProposalGuidanceSection(proposal, view = currentView) {
@@ -10558,11 +10682,9 @@
         });
         if (res.view) renderView(res.view);
         if (res.chatUrl) {
-          showFeedback(`Opened takeover chat for "${stream.title}".`);
-          try {
-            window.location.href = res.chatUrl;
-          } catch {
-            // ignore non-navigable custom scheme in headless tests
+          const opened = openConversationLink(res.chatUrl);
+          if (opened) {
+            showFeedback(`Opened takeover chat for "${stream.title}".`);
           }
         } else if (res.handoffCommand) {
           showFeedback(`Take over in worktree: ${res.handoffCommand}`);
@@ -10689,12 +10811,17 @@
         });
         acts.push(btnReady);
       }
-      if (needsInput.length > 0 && needsInput[0].chatUrl) {
+      const waitingChat =
+        needsInput.find((s) => s.kind === 'human_chat' && s.chatUrl && !s.isRemoteConversation) ||
+        needsInput.find((s) => s.chatUrl && !s.isRemoteConversation) ||
+        null;
+      if (waitingChat) {
         acts.push(
           el('a', {
-            className: 'session-chip session-link',
-            href: needsInput[0].chatUrl,
+            className: 'btn-link compact-btn',
+            href: waitingChat.chatUrl,
             textContent: 'Open waiting chat',
+            title: waitingChat.title ? `Open waiting chat: ${waitingChat.title}` : 'Open waiting chat',
           }),
         );
       } else if (attentionBuilds.length > 0) {
@@ -10938,7 +11065,7 @@
       if (stream.chatUrl) {
         actionNodes.push(
           el('a', {
-            className: 'session-chip session-link',
+            className: 'btn-link compact-btn',
             href: stream.chatUrl,
             textContent: 'Open chat',
             'aria-label': `Open chat for ${stream.title}`,
@@ -11599,9 +11726,24 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Builder chat' }),
                 el('a', {
-                  className: 'session-chip session-link',
+                  className: 'btn-link compact-btn',
                   href: chatUrl,
                   textContent: 'Open chat',
+                }),
+              ]),
+            );
+          } else if (
+            typeof isRemoteBuilderConversation === 'function' &&
+            isRemoteBuilderConversation(proposal)
+          ) {
+            const workerLabel = String(proposal.build?.fleetWorker || 'remote worker').trim();
+            telNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('span', { textContent: 'Builder chat' }),
+                el('span', {
+                  className: 'session-chip',
+                  title: `Build ran on remote fleet worker ${workerLabel} (${proposal.build.conversationId}); use Take over to open a local chat in this worktree.`,
+                  textContent: `Remote · ${workerLabel}`,
                 }),
               ]),
             );
@@ -11611,7 +11753,7 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Discussion' }),
                 el('a', {
-                  className: 'session-chip session-link discussion-chip',
+                  className: 'btn-link compact-btn',
                   href: discussionChatUrl,
                   textContent: 'Open discussion',
                 }),
@@ -13559,6 +13701,7 @@
 
     function renderView(view) {
       if (!view) return;
+      pendingPointerRenderView = null;
       currentView = view;
       if (maybeAutoReloadForUiHash(view?.ambient?.uiHash, view?.ambient?.serverBootId)) {
         return;
@@ -15549,8 +15692,10 @@
           }
         } else if (action === 'discuss') {
           if (res.chatUrl) {
-            openConversationLink(res.chatUrl);
-            showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+            const opened = openConversationLink(res.chatUrl);
+            if (opened) {
+              showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+            }
           } else {
             showFeedback('Discussion chat ready');
           }
@@ -16749,6 +16894,43 @@
     let pollController = null;
     let pollStopped = false;
     let errorBackoffMs = 3000;
+    let pointerPressed = false;
+    let pointerReleaseTimer = null;
+    let pendingPointerRenderView = null;
+
+    function flushPendingPointerRender() {
+      if (pointerPressed || !pendingPointerRenderView) return;
+      const nextView = pendingPointerRenderView;
+      pendingPointerRenderView = null;
+      renderView(nextView);
+    }
+
+    function clearPointerPressed() {
+      if (!pointerPressed) return;
+      pointerPressed = false;
+      clearTimeout(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+      if (pendingPointerRenderView) {
+        setTimeout(flushPendingPointerRender, 0);
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener(
+        'pointerdown',
+        () => {
+          pointerPressed = true;
+          clearTimeout(pointerReleaseTimer);
+          pointerReleaseTimer = setTimeout(clearPointerPressed, 1500);
+        },
+        true,
+      );
+      document.addEventListener('pointerup', clearPointerPressed, true);
+      document.addEventListener('pointercancel', clearPointerPressed, true);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', clearPointerPressed);
+    }
 
     function nextPollDelayMs() {
       if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
@@ -16811,7 +16993,12 @@
           lastEtag = etagHeader;
         }
         if (!data?.unchanged) {
-          renderView(data);
+          if (pointerPressed) {
+            pendingPointerRenderView = data;
+          } else {
+            pendingPointerRenderView = null;
+            renderView(data);
+          }
         }
         errorBackoffMs = 3000;
         updateSyncStatus(true, data?.unchanged ? currentView : data);
