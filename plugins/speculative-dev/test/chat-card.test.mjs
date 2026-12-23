@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
 import {
   VALID_CHAT_VIEWS,
   buildMissionControlChatSummary,
@@ -524,7 +525,7 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
     assert.doesNotMatch(html, /<script>alert/i);
     assert.match(html, /role="tablist"/);
     assert.match(html, new RegExp(`id="tab-${view}"[^>]*aria-selected="true"`));
-    assert.match(html, /border-block-end:\s*2px solid var\(--primary\)/);
+    assert.match(html, /border-block-end:\s*2px solid var\(--primary,\s*currentColor\)/);
     // All 6 tabpanels are embedded so tapping any tab works client-side with zero round-trips
     for (const other of VALID_CHAT_VIEWS) {
       assert.match(html, new RegExp(`id="panel-${other}"`));
@@ -561,16 +562,9 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
   assert.match(multiRepoRes.html, /<select id="repo-filter"/);
   assert.ok(multiRepoRes.html.includes('data-repo-item="alpha"'));
   assert.ok(multiRepoRes.html.includes('data-repo-item="beta"'));
-  assert.deepEqual(multiRepoRes.summary.repoCounts.alpha, {
-    liveHuman: 1,
-    liveAi: 0,
-    building: 0,
-    ready: 0,
-    queued: 0,
-    inbox: 1,
-    backlogOpen: 0,
-    trainReady: 0,
-  });
+  assert.equal(multiRepoRes.summary.repoCounts.alpha.liveHuman, 1);
+  assert.equal(multiRepoRes.summary.repoCounts.alpha.inbox, 1);
+  assert.equal(multiRepoRes.summary.repoCounts.alpha.trainText, '0 ready');
 
   // Screen-specific interactive input flow checks
   const inboxRes = writeChatCard({ view: 'inbox', ...fixture });
@@ -640,4 +634,250 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
   assert.match(settingsRes.html, /::-moz-progress-bar/);
   assert.ok(settingsRes.html.includes('180k / 400k'));
   assert.ok(settingsRes.html.includes('42k / 200k'));
+});
+
+test('inline script tab clicks, keyboard navigation, and client-side repo filter stay 100% consistent with counts, renumbering, and +N more', () => {
+  const alphaInbox = Array.from({ length: 6 }, (_, i) => ({
+    id: `a_in_${i + 1}`,
+    title: `Alpha Idea ${i + 1}`,
+    repoName: 'alpha',
+    status: 'proposed',
+    ideaSize: 'S',
+    decision: { confidence: 0.95 - i * 0.01 },
+  }));
+  const gammaInbox = Array.from({ length: 13 }, (_, i) => ({
+    id: `g_in_${i + 1}`,
+    title: `Gamma Filler ${i + 1}`,
+    repoName: 'gamma',
+    status: 'proposed',
+    ideaSize: 'S',
+    decision: { confidence: 0.85 - i * 0.01 },
+  }));
+  const betaInbox = [
+    {
+      id: 'b_in_1',
+      title: 'Beta Deeply Ranked Idea',
+      repoName: 'beta',
+      status: 'proposed',
+      ideaSize: 'XS',
+      decision: { confidence: 0.6 },
+    },
+  ];
+  const protoInbox = [
+    {
+      id: 'p_proto_1',
+      title: 'Proto Repo Idea',
+      repoName: '__proto__',
+      status: 'proposed',
+      ideaSize: 'XS',
+      decision: { confidence: 0.55 },
+    },
+  ];
+
+  const card = writeChatCard({
+    view: 'overview',
+    state: {
+      mode: 'auto-budget',
+      proposals: [
+        ...alphaInbox,
+        ...gammaInbox,
+        ...betaInbox,
+        ...protoInbox,
+        { id: 'a_st_1', title: 'Stale A1', repoName: 'alpha', status: 'stale' },
+        { id: 'a_st_2', title: 'Stale A2', repoName: 'alpha', status: 'stale' },
+        { id: 'b_st_1', title: 'Stale B1', repoName: 'beta', status: 'stale' },
+        { id: 'b_q_1', title: 'Beta Queued Item', repoName: 'beta', status: 'queued' },
+      ],
+    },
+    monitor: {
+      streams: [],
+      collisions: [
+        { id: 'col_a', isLive: false, repoName: 'alpha' },
+      ],
+    },
+    mergeTrain: {
+      config: { autoHeal: true },
+      items: [
+        { proposalId: 'tr_a1', title: 'Alpha Ready Branch', repoName: 'alpha', status: 'clean' },
+      ],
+    },
+    workGraph: {
+      nodes: Array.from({ length: 6 }, (_, i) => ({
+        id: `wn_a_${i + 1}`,
+        title: `Alpha Backlog ${i + 1}`,
+        repoName: 'alpha',
+        primarySource: 'doc',
+        sourceKinds: ['doc'],
+        files: [`docs/a${i + 1}.md`],
+        status: 'open',
+      })),
+    },
+  });
+
+  // Verify balanced per-repo slice included Beta's #20-ranked idea AND __proto__'s idea
+  assert.ok(card.html.includes('Beta Deeply Ranked Idea'), 'deeply ranked repo item must be embedded');
+  assert.ok(card.html.includes('Proto Repo Idea'), '__proto__ repo item must be embedded safely');
+
+  // Lightweight deterministic DOM harness executing the actual extracted inline <script>
+  const scriptMatches = [...card.html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  const jsonTag = scriptMatches.find((m) => /id="card-counts-data"/.test(m[1]));
+  const inlineJsTag = scriptMatches.find((m) => !/src=/.test(m[1]) && !/application\/json/.test(m[1]));
+  assert.ok(jsonTag && inlineJsTag, 'expected embedded JSON data and inline script');
+
+  function parseAttrs(str) {
+    const attrs = {};
+    for (const m of str.matchAll(/([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g)) {
+      attrs[m[1]] = m[2] !== undefined ? m[2] : '';
+    }
+    return attrs;
+  }
+
+  const elementsById = new Map();
+  const makeEl = (tag, attrs = {}, text = '') => {
+    const listeners = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      hidden: Object.prototype.hasOwnProperty.call(attrs, 'hidden'),
+      tabIndex: attrs.tabindex !== undefined ? Number(attrs.tabindex) : 0,
+      textContent: text,
+      value: '',
+      focused: false,
+      children: [],
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'tabindex') this.tabIndex = Number(v); },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+      dispatch(ev, payload = {}) {
+        const event = { key: '', preventDefault() {}, ...payload };
+        for (const fn of listeners[ev] || []) fn(event);
+      },
+      focus() { this.focused = true; },
+      scrollIntoView() {},
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (matchesSel(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    if (attrs.id) elementsById.set(attrs.id, el);
+    return el;
+  };
+  const matchesSel = (el, sel) => {
+    for (const m of sel.matchAll(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g)) {
+      const val = el.getAttribute(m[1]);
+      if (val === null) return false;
+      if (m[2] !== undefined && val !== m[2]) return false;
+    }
+    return true;
+  };
+
+  const root = makeEl('body');
+  elementsById.set('card-counts-data', makeEl('script', { id: 'card-counts-data' }, jsonTag[2]));
+  for (const id of [
+    'card-view-title', 'repo-filter', 'count-you', 'count-ai', 'count-ready', 'count-queued',
+    'count-inbox', 'count-backlog', 'count-human-live', 'count-ai-running', 'count-board-active',
+    'count-board-rq', 'footer-train-text', 'footer-deferred-wrap', 'footer-deferred-text',
+    'inbox-feedback-banner', 'overview-needs-you', 'overview-needs-you-text',
+  ]) {
+    const m = card.html.match(new RegExp(`<([a-z]+)\\b([^>]*\\bid="${id}"[^>]*)>([^<]*)`, 'i'));
+    if (m) root.children.push(makeEl(m[1], parseAttrs(m[2]), m[3]));
+  }
+  for (const m of card.html.matchAll(/<button\b([^>]*role="tab"[^>]*)>/gi)) {
+    root.children.push(makeEl('button', parseAttrs(m[1])));
+  }
+  for (const m of card.html.matchAll(/<div\b([^>]*role="tabpanel"[^>]*)>/gi)) {
+    root.children.push(makeEl('div', parseAttrs(m[1])));
+  }
+  for (const m of card.html.matchAll(/<section\b([^>]*data-filter-section="([^"]+)"[^>]*)>([\s\S]*?)<\/section>/gi)) {
+    const sec = makeEl('section', parseAttrs(m[1]));
+    const inner = m[3];
+    for (const rm of inner.matchAll(/<div\b([^>]*data-repo-item="([^"]*)"[^>]*)>([\s\S]*?)(?=<div\b[^>]*data-repo-item=|<p\b[^>]*data-filter-empty=|$)/gi)) {
+      const row = makeEl('div', parseAttrs(rm[1]));
+      const numM = rm[3].match(/<span\b([^>]*data-row-num="1"[^>]*)>([^<]*)<\/span>/i);
+      if (numM) row.children.push(makeEl('span', parseAttrs(numM[1]), numM[2]));
+      sec.children.push(row);
+    }
+    const emptyM = inner.match(/<p\b([^>]*data-filter-empty="1"[^>]*)>([^<]*)<\/p>/i);
+    if (emptyM) sec.children.push(makeEl('p', parseAttrs(emptyM[1]), emptyM[2]));
+    const moreM = inner.match(/<p\b([^>]*data-more-footer="1"[^>]*)>([^<]*)<\/p>/i);
+    if (moreM) sec.children.push(makeEl('p', parseAttrs(moreM[1]), moreM[2]));
+    root.children.push(sec);
+  }
+
+  const fakeDoc = {
+    getElementById: (id) => elementsById.get(id) || null,
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+  };
+  vm.runInNewContext(inlineJsTag[2], { document: fakeDoc });
+
+  // 1. Click through tabs & verify aria-selected, panel visibility, tabindex, and header title
+  const inboxTab = elementsById.get('tab-inbox');
+  const overviewPanel = elementsById.get('panel-overview');
+  const inboxPanel = elementsById.get('panel-inbox');
+  inboxTab.dispatch('click');
+  assert.equal(inboxTab.getAttribute('aria-selected'), 'true');
+  assert.equal(overviewPanel.hidden, true);
+  assert.equal(inboxPanel.hidden, false);
+  assert.equal(inboxPanel.getAttribute('tabindex'), '0');
+  assert.equal(elementsById.get('card-view-title').textContent, 'Inbox & Triage');
+
+  // 2. Keyboard End -> Settings, ArrowRight wraps -> Mission Control
+  inboxTab.dispatch('keydown', { key: 'End' });
+  assert.equal(elementsById.get('tab-settings').getAttribute('aria-selected'), 'true');
+  assert.equal(elementsById.get('card-view-title').textContent, 'Settings & Budget');
+  elementsById.get('tab-settings').dispatch('keydown', { key: 'ArrowRight' });
+  assert.equal(elementsById.get('tab-overview').getAttribute('aria-selected'), 'true');
+
+  // 3. Repo filter: beta (whose 1 Inbox idea was globally ranked #20!) -> shows row "1. ", hides empty, updates stale & train & deferred
+  const repoSel = elementsById.get('repo-filter');
+  const inboxSec = root.querySelectorAll('[data-filter-section="inbox"]')[0];
+  const backlogSec = root.querySelectorAll('[data-filter-section="backlog"]')[0];
+  repoSel.value = 'beta';
+  repoSel.dispatch('change');
+  assert.equal(elementsById.get('count-inbox').textContent, '1');
+  assert.equal(elementsById.get('count-queued').textContent, '1');
+  assert.equal(elementsById.get('inbox-feedback-banner').textContent, '1 stale awaiting review');
+  assert.equal(elementsById.get('footer-train-text').textContent, '0 ready');
+  assert.equal(elementsById.get('footer-deferred-wrap').hidden, true);
+  const betaInboxVisible = inboxSec.querySelectorAll('[data-repo-item]').filter((r) => !r.hidden);
+  assert.equal(betaInboxVisible.length, 1);
+  assert.equal(betaInboxVisible[0].querySelector('[data-row-num]').textContent, '1. ');
+  assert.equal(inboxSec.querySelector('[data-filter-empty]').hidden, true);
+  assert.equal(backlogSec.querySelector('[data-filter-empty]').hidden, false);
+
+  // 4. Repo filter: alpha (6 inbox + 6 backlog + 1 clean train + 1 deferred) -> shows 4 numbered 1..4 AND "+2 more"
+  repoSel.value = 'alpha';
+  repoSel.dispatch('change');
+  assert.equal(elementsById.get('count-inbox').textContent, '6');
+  assert.equal(elementsById.get('inbox-feedback-banner').textContent, '2 stale awaiting review');
+  assert.equal(elementsById.get('footer-train-text').textContent, '1 clean');
+  assert.equal(elementsById.get('footer-deferred-wrap').hidden, false);
+  assert.equal(elementsById.get('footer-deferred-text').textContent, '1 queued auto-deferred');
+  const alphaInboxVisible = inboxSec.querySelectorAll('[data-repo-item]').filter((r) => !r.hidden);
+  assert.equal(alphaInboxVisible.length, 4);
+  assert.deepEqual(alphaInboxVisible.map((r) => r.querySelector('[data-row-num]').textContent), ['1. ', '2. ', '3. ', '4. ']);
+  assert.equal(inboxSec.querySelector('[data-more-footer]').hidden, false);
+  assert.equal(inboxSec.querySelector('[data-more-footer]').textContent, '+2 more in Inbox');
+  assert.equal(backlogSec.querySelector('[data-more-footer]').hidden, false);
+  assert.equal(backlogSec.querySelector('[data-more-footer]').textContent, '+2 more open work nodes');
+
+  // 5. Hostile __proto__ repo name resolves cleanly via hasOwnProperty
+  repoSel.value = '__proto__';
+  repoSel.dispatch('change');
+  assert.equal(elementsById.get('count-inbox').textContent, '1');
+  assert.equal(inboxSec.querySelectorAll('[data-repo-item]').filter((r) => !r.hidden).length, 1);
+
+  // 6. Reset back to All repos restores full totals & +N more
+  repoSel.value = '';
+  repoSel.dispatch('change');
+  assert.equal(elementsById.get('count-inbox').textContent, '21');
+  assert.equal(inboxSec.querySelector('[data-more-footer]').textContent, '+17 more in Inbox');
 });

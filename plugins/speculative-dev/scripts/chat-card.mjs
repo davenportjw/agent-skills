@@ -148,6 +148,37 @@ function safeJsonForScript(obj) {
     .replace(/\u2029/g, '\\u2029');
 }
 
+/**
+ * Selects the top `defaultCap` global items PLUS up to `perRepoCap` items for
+ * every repo in `allowedRepoKeys` (preserving global order and marking which
+ * items are shown by default vs revealed when filtering by a specific repo).
+ */
+function collectPerRepoBalancedSlice(allItems = [], defaultCap = 4, perRepoCap = defaultCap, allowedRepoKeys = new Set()) {
+  const result = [];
+  const seen = new Set();
+  const perRepoCount = new Map();
+
+  for (let i = 0; i < allItems.length; i += 1) {
+    const item = allItems[i];
+    if (!item) continue;
+    const isDefault = i < defaultCap;
+    const rKey = String(item.repoName || '').trim().toLowerCase();
+    const curRepoCnt = rKey ? (perRepoCount.get(rKey) || 0) : 0;
+    const neededForRepo = Boolean(rKey && allowedRepoKeys.has(rKey) && curRepoCnt < perRepoCap);
+    if (!isDefault && !neededForRepo) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    if (rKey) perRepoCount.set(rKey, curRepoCnt + 1);
+    result.push({ item, isDefault });
+  }
+  return result;
+}
+
+function formatTrainSummaryText({ totalReady = 0, cleanCount = 0, needsHealCount = 0, needsAuditCount = 0, conflictedCount = 0 } = {}) {
+  if (totalReady <= 0) return '0 ready';
+  return `${cleanCount} clean${needsHealCount ? ` · ${needsHealCount} rebase` : ''}${needsAuditCount ? ` · ${needsAuditCount} audit` : ''}${conflictedCount ? ` · ${conflictedCount} conflict` : ''}`;
+}
+
 function formatCompactCount(n) {
   const num = Math.max(0, Number(n || 0));
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
@@ -401,7 +432,123 @@ export function buildMissionControlChatSummary({
     needsYouItems.push(`${trainConflicted + trainNeedsAudit} blocked in train`);
   }
 
-  const inboxItems = inboxProposals.slice(0, 12).map((p) => ({
+  // Aggregate exact per-repo counts & status text for instant client-side repo filtering
+  const repoCountsMap = new Map();
+  const ensureRepoBucket = (rawName) => {
+    const label = String(rawName || '').trim();
+    if (!label) return null;
+    const key = label.toLowerCase();
+    if (!repoCountsMap.has(key)) {
+      repoCountsMap.set(key, {
+        key,
+        label,
+        liveHuman: 0,
+        recentHuman: 0,
+        liveAi: 0,
+        waitingStreams: 0,
+        liveCollisions: 0,
+        deferredOverlaps: 0,
+        building: 0,
+        attention: 0,
+        ready: 0,
+        queued: 0,
+        inbox: 0,
+        stale: 0,
+        pendingFeedback: 0,
+        backlogOpen: 0,
+        trainReady: 0,
+        trainClean: 0,
+        trainNeedsHeal: 0,
+        trainNeedsAudit: 0,
+        trainConflicted: 0,
+      });
+    }
+    return repoCountsMap.get(key);
+  };
+  const bumpRepo = (rawName, field) => {
+    const b = ensureRepoBucket(rawName);
+    if (b) b[field] += 1;
+  };
+  for (const s of liveHuman) bumpRepo(s.repoName, 'liveHuman');
+  for (const s of recentHuman) bumpRepo(s.repoName, 'recentHuman');
+  for (const s of liveAi) bumpRepo(s.repoName, 'liveAi');
+  for (const s of waitingStreams) bumpRepo(s.repoName, 'waitingStreams');
+  for (const col of liveCollisions) bumpRepo(col.repoName, 'liveCollisions');
+  for (const col of allCollisions.filter((x) => x.isLive === false)) bumpRepo(col.repoName, 'deferredOverlaps');
+  for (const p of buildingProposals) bumpRepo(p.repoName, 'building');
+  for (const p of attentionBuilds) bumpRepo(p.repoName, 'attention');
+  for (const p of readyProposals) bumpRepo(p.repoName, 'ready');
+  for (const p of queuedProposals) bumpRepo(p.repoName, 'queued');
+  for (const p of inboxProposals) bumpRepo(p.repoName, 'inbox');
+  for (const p of staleProposals) bumpRepo(p.repoName, 'stale');
+  for (const blk of pendingFeedbackBlocks) {
+    const seenRepos = new Set();
+    for (const it of blk.items || []) {
+      const rName = String(it?.repoName || '').trim();
+      if (rName && !seenRepos.has(rName.toLowerCase())) {
+        seenRepos.add(rName.toLowerCase());
+        bumpRepo(rName, 'pendingFeedback');
+      }
+    }
+  }
+  for (const n of openWorkNodes) bumpRepo(n.repoName, 'backlogOpen');
+  for (const t of trainItems) {
+    const b = ensureRepoBucket(t.repoName);
+    if (!b) continue;
+    b.trainReady += 1;
+    if (t.status === 'clean' || t.status === 'already_merged') b.trainClean += 1;
+    else if (t.status === 'needs_heal' || t.status === 'checks_stale') b.trainNeedsHeal += 1;
+    else if (t.status === 'needs_audit') b.trainNeedsAudit += 1;
+    else if (t.status === 'conflicted') b.trainConflicted += 1;
+  }
+
+  const filterRepos = Array.from(repoCountsMap.values())
+    .sort((a, b) => {
+      const scoreA = a.liveHuman * 4 + a.liveAi * 4 + a.building * 3 + a.ready * 3 + a.inbox + a.backlogOpen;
+      const scoreB = b.liveHuman * 4 + b.liveAi * 4 + b.building * 3 + b.ready * 3 + b.inbox + b.backlogOpen;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return a.label.localeCompare(b.label);
+    })
+    .slice(0, 12);
+  const allowedRepoKeys = new Set(filterRepos.map((r) => r.key));
+  const repoCountsEntries = [];
+  for (const r of filterRepos) {
+    const rNeedsYou = [];
+    if (r.waitingStreams > 0) rNeedsYou.push(`${r.waitingStreams} waiting for input`);
+    if (r.liveCollisions > 0) rNeedsYou.push(`${r.liveCollisions} live file conflict${r.liveCollisions === 1 ? '' : 's'}`);
+    if (r.trainClean + r.trainNeedsHeal > 0) rNeedsYou.push(`${r.trainClean + r.trainNeedsHeal} ready to merge`);
+    if (r.attention > 0) rNeedsYou.push(r.attention === 1 ? '1 build needs review' : `${r.attention} builds need review`);
+    if (r.trainConflicted + r.trainNeedsAudit > 0) rNeedsYou.push(`${r.trainConflicted + r.trainNeedsAudit} blocked in train`);
+    repoCountsEntries.push([
+      r.key,
+      {
+        liveHuman: r.liveHuman,
+        recentHuman: r.recentHuman,
+        liveAi: r.liveAi,
+        liveCollisions: r.liveCollisions,
+        deferredOverlaps: r.deferredOverlaps,
+        building: r.building,
+        ready: r.ready,
+        queued: r.queued,
+        inbox: r.inbox,
+        stale: r.stale,
+        pendingFeedback: r.pendingFeedback,
+        backlogOpen: r.backlogOpen,
+        trainReady: r.trainReady,
+        trainText: formatTrainSummaryText({
+          totalReady: r.trainReady,
+          cleanCount: r.trainClean,
+          needsHealCount: r.trainNeedsHeal,
+          needsAuditCount: r.trainNeedsAudit,
+          conflictedCount: r.trainConflicted,
+        }),
+        needsYouText: rNeedsYou.join(' · '),
+      },
+    ]);
+  }
+  const repoCounts = Object.assign(Object.create(null), Object.fromEntries(repoCountsEntries));
+
+  const mapInboxItem = (p, isDefault) => ({
     id: p.id,
     title: p.title || p.id,
     repoName: p.repoName || '',
@@ -411,9 +558,13 @@ export function buildMissionControlChatSummary({
     files: Array.isArray(p.files) ? p.files.slice(0, 4) : [],
     sourceKind: p.sourceKind || '',
     pinned: Boolean(p.pinned),
-  }));
+    isDefault,
+  });
+  const inboxItems = collectPerRepoBalancedSlice(inboxProposals, 4, 4, allowedRepoKeys).map(({ item, isDefault }) =>
+    mapInboxItem(item, isDefault),
+  );
 
-  const boardActiveItems = buildingProposals.slice(0, 8).map((p) => {
+  const boardActiveItems = collectPerRepoBalancedSlice(buildingProposals, 3, 3, allowedRepoKeys).map(({ item: p, isDefault }) => {
     const notes = Array.isArray(p.build?.steeringNotes) ? p.build.steeringNotes : [];
     const lastNote = notes.length > 0 ? String(notes[notes.length - 1]?.text || '') : '';
     const needsAttention =
@@ -434,27 +585,30 @@ export function buildMissionControlChatSummary({
           '',
       ).trim(),
       lastSteeringNote: lastNote,
+      isDefault,
     };
   });
 
-  const boardReadyItems = readyProposals.slice(0, 6).map((p) => ({
+  const boardReadyItems = collectPerRepoBalancedSlice(readyProposals, 2, 2, allowedRepoKeys).map(({ item: p, isDefault }) => ({
     id: p.id,
     title: p.title || p.id,
     repoName: p.repoName || '',
     branch: p.build?.branch || '',
     diffLines: Number(p.build?.diffLines || 0),
     crossReviewApproved: p.build?.crossReviewStatus === 'approved',
+    isDefault,
   }));
 
-  const boardQueuedItems = queuedProposals.slice(0, 8).map((p) => ({
+  const boardQueuedItems = collectPerRepoBalancedSlice(queuedProposals, 2, 2, allowedRepoKeys).map(({ item: p, isDefault }) => ({
     id: p.id,
     title: p.title || p.id,
     repoName: p.repoName || '',
     deferredReason: String(p.queue?.deferredReason || p.queue?.reason || '').trim(),
     forTomorrow: Boolean(p.queue?.forTomorrow),
+    isDefault,
   }));
 
-  const trainDisplayItems = trainItems.slice(0, 8).map((it) => ({
+  const trainDisplayItems = collectPerRepoBalancedSlice(trainItems, 4, 4, allowedRepoKeys).map(({ item: it, isDefault }) => ({
     proposalId: it.proposalId,
     title: it.title || it.proposalId,
     repoName: it.repoName || '',
@@ -464,9 +618,10 @@ export function buildMissionControlChatSummary({
     diffLines: Number(it.diffLines || 0),
     canHeal: Boolean(it.canHeal),
     reason: String(it.reason || it.conflictSummary || '').trim(),
+    isDefault,
   }));
 
-  const backlogDisplayItems = openWorkNodes.slice(0, 12).map((n) => {
+  const backlogDisplayItems = collectPerRepoBalancedSlice(openWorkNodes, 4, 4, allowedRepoKeys).map(({ item: n, isDefault }) => {
     const meta = extractWorkNodeMeta(n);
     return {
       id: n.id,
@@ -477,61 +632,33 @@ export function buildMissionControlChatSummary({
       priority: Number(n.priority || 2),
       file: meta.file,
       symbol: meta.symbol,
+      isDefault,
     };
   });
 
-  // Aggregate exact per-repo counts for instant client-side repo filtering inside the embed
-  const repoCountsMap = new Map();
-  const bumpRepo = (rawName, field) => {
-    const label = String(rawName || '').trim();
-    if (!label) return;
-    const key = label.toLowerCase();
-    if (!repoCountsMap.has(key)) {
-      repoCountsMap.set(key, {
-        key,
-        label,
-        liveHuman: 0,
-        liveAi: 0,
-        building: 0,
-        ready: 0,
-        queued: 0,
-        inbox: 0,
-        backlogOpen: 0,
-        trainReady: 0,
-      });
-    }
-    repoCountsMap.get(key)[field] += 1;
-  };
-  for (const s of liveHuman) bumpRepo(s.repoName, 'liveHuman');
-  for (const s of liveAi) bumpRepo(s.repoName, 'liveAi');
-  for (const p of buildingProposals) bumpRepo(p.repoName, 'building');
-  for (const p of readyProposals) bumpRepo(p.repoName, 'ready');
-  for (const p of queuedProposals) bumpRepo(p.repoName, 'queued');
-  for (const p of inboxProposals) bumpRepo(p.repoName, 'inbox');
-  for (const n of openWorkNodes) bumpRepo(n.repoName, 'backlogOpen');
-  for (const t of trainItems) bumpRepo(t.repoName, 'trainReady');
+  const liveHumanBalanced = collectPerRepoBalancedSlice(liveHuman, 2, 2, allowedRepoKeys).map(({ item: s, isDefault }) => ({
+    id: s.id,
+    title: s.title,
+    repoName: s.repoName || '',
+    phase: s.phase,
+    toolName: s.toolName || '',
+    needsYouReason: s.needsYouReason || '',
+    isDefault,
+  }));
 
-  const filterRepos = Array.from(repoCountsMap.values())
-    .sort((a, b) => {
-      const scoreA = a.liveHuman * 4 + a.liveAi * 4 + a.building * 3 + a.ready * 3 + a.inbox + a.backlogOpen;
-      const scoreB = b.liveHuman * 4 + b.liveAi * 4 + b.building * 3 + b.ready * 3 + b.inbox + b.backlogOpen;
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      return a.label.localeCompare(b.label);
-    })
-    .slice(0, 12);
-  const repoCounts = {};
-  for (const r of filterRepos) {
-    repoCounts[r.key] = {
-      liveHuman: r.liveHuman,
-      liveAi: r.liveAi,
-      building: r.building,
-      ready: r.ready,
-      queued: r.queued,
-      inbox: r.inbox,
-      backlogOpen: r.backlogOpen,
-      trainReady: r.trainReady,
-    };
-  }
+  const liveAiBalanced = collectPerRepoBalancedSlice(liveAi, 3, 3, allowedRepoKeys).map(({ item: s, isDefault }) => ({
+    id: s.id,
+    kind: s.kind,
+    title: s.title,
+    repoName: s.repoName || '',
+    swarmName: s.swarmName || '',
+    workerName: s.workerName || '',
+    phase: s.phase,
+    proposalId: s.proposalId || '',
+    lastSteeringNote: s.lastSteeringNote || '',
+    canSteer: Boolean(s.canSteer),
+    isDefault,
+  }));
 
   const settingsSummary = {
     mode: state.mode || config.mode || 'propose',
@@ -600,26 +727,8 @@ export function buildMissionControlChatSummary({
       backlogOpen: openWorkNodes.length,
     },
     needsYou: needsYouItems,
-    liveHuman: liveHuman.slice(0, 8).map((s) => ({
-      id: s.id,
-      title: s.title,
-      repoName: s.repoName || '',
-      phase: s.phase,
-      toolName: s.toolName || '',
-      needsYouReason: s.needsYouReason || '',
-    })),
-    liveAi: liveAi.slice(0, 8).map((s) => ({
-      id: s.id,
-      kind: s.kind,
-      title: s.title,
-      repoName: s.repoName || '',
-      swarmName: s.swarmName || '',
-      workerName: s.workerName || '',
-      phase: s.phase,
-      proposalId: s.proposalId || '',
-      lastSteeringNote: s.lastSteeringNote || '',
-      canSteer: Boolean(s.canSteer),
-    })),
+    liveHuman: liveHumanBalanced,
+    liveAi: liveAiBalanced,
     inbox: {
       total: inboxProposals.length,
       items: inboxItems,
@@ -1359,8 +1468,10 @@ function renderOverviewBody(s) {
   const hasUrgent = c.liveCollisions > 0 || s.needsYou.length > 0;
   const humanDefaultCap = 2;
   const aiDefaultCap = 3;
-  const humanMore = Math.max(0, c.liveHuman - Math.min(humanDefaultCap, s.liveHuman.length));
-  const aiMore = Math.max(0, c.liveAi - Math.min(aiDefaultCap, s.liveAi.length));
+  const defaultHumanShown = s.liveHuman.filter((x) => x.isDefault !== false).length;
+  const defaultAiShown = s.liveAi.filter((x) => x.isDefault !== false).length;
+  const humanMore = Math.max(0, c.liveHuman - defaultHumanShown);
+  const aiMore = Math.max(0, c.liveAi - defaultAiShown);
 
   const renderHumanRows = () => {
     if (s.liveHuman.length === 0) {
@@ -1376,7 +1487,8 @@ function renderOverviewBody(s) {
         const repoPart = st.repoName
           ? `<span class="font-mono text-[var(--muted-foreground)]">${escapeHtml(truncateText(st.repoName, 18))}</span>`
           : '';
-        const hiddenAttr = idx >= humanDefaultCap ? ' data-overflow-row="1" hidden' : '';
+        const isOverflow = st.isDefault === false || (st.isDefault === undefined && idx >= humanDefaultCap);
+        const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
         return `
           <div data-repo-item="${repoAttr(st.repoName)}"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
             <div class="flex items-center justify-between gap-2 text-xs">
@@ -1390,9 +1502,8 @@ function renderOverviewBody(s) {
     const footerParts = [];
     if (humanMore > 0) footerParts.push(`+${humanMore} live`);
     if (c.recentHuman > 0) footerParts.push(`${c.recentHuman} recent`);
-    const foot = footerParts.length
-      ? `<p data-more-footer="1" class="text-xs text-[var(--muted-foreground)] pt-1">${escapeHtml(footerParts.join(' · '))}</p>`
-      : '';
+    const footHidden = footerParts.length === 0 ? ' hidden' : '';
+    const foot = `<p data-more-footer="1"${footHidden} class="text-xs text-[var(--muted-foreground)] pt-1">${escapeHtml(footerParts.join(' · '))}</p>`;
     return `${items}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)]">No active human chats in this repo.</p>${foot}`;
   };
 
@@ -1412,7 +1523,8 @@ function renderOverviewBody(s) {
         const noteHtml = st.lastSteeringNote
           ? `<div class="text-xs text-[var(--warning)] truncate mt-0.5">Note: ${escapeHtml(truncateText(st.lastSteeringNote, 40))}</div>`
           : '';
-        const hiddenAttr = idx >= aiDefaultCap ? ' data-overflow-row="1" hidden' : '';
+        const isOverflow = st.isDefault === false || (st.isDefault === undefined && idx >= aiDefaultCap);
+        const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
         return `
           <div data-repo-item="${repoAttr(st.repoName)}"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
             <div class="flex items-center justify-between gap-2 text-xs">
@@ -1424,18 +1536,15 @@ function renderOverviewBody(s) {
           </div>`;
       })
       .join('');
-    const foot = aiMore > 0
-      ? `<p data-more-footer="1" class="text-xs text-[var(--muted-foreground)] pt-1">+${aiMore} more AI agent${aiMore === 1 ? '' : 's'} running</p>`
-      : '';
+    const footHidden = aiMore <= 0 ? ' hidden' : '';
+    const foot = `<p data-more-footer="1"${footHidden} class="text-xs text-[var(--muted-foreground)] pt-1">${aiMore > 0 ? `+${aiMore} more AI agent${aiMore === 1 ? '' : 's'} running` : ''}</p>`;
     return `${items}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)]">No AI agents running in this repo.</p>${foot}`;
   };
 
-  const needsYouBanner = hasUrgent
-    ? `<div class="px-2.5 py-1.5 rounded-md border border-[var(--card-border)] bg-[var(--card)] flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-        <span class="font-semibold ${c.liveCollisions > 0 ? 'text-[var(--error)]' : 'text-[var(--warning)]'}">Needs you</span>
-        <span class="text-[var(--foreground)]">${escapeHtml(s.needsYou.join(' · '))}</span>
-      </div>`
-    : '';
+  const needsYouBanner = `<div id="overview-needs-you"${hasUrgent ? '' : ' hidden'} class="px-2.5 py-1.5 rounded-md border border-[var(--card-border)] bg-[var(--card)] flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+        <span id="overview-needs-you-label" class="font-semibold ${c.liveCollisions > 0 ? 'text-[var(--error)]' : 'text-[var(--warning)]'}">Needs you</span>
+        <span id="overview-needs-you-text" class="text-[var(--foreground)]">${escapeHtml(s.needsYou.join(' · '))}</span>
+      </div>`;
 
   return `
     <div class="space-y-2.5 min-w-0">
@@ -1464,21 +1573,23 @@ function renderInboxBody(s) {
   const c = s.counts;
   const defaultCap = 4;
   const items = s.inbox.items;
-  const more = Math.max(0, s.inbox.total - Math.min(defaultCap, items.length));
+  const defaultShown = items.filter((x) => x.isDefault !== false).length;
+  const more = Math.max(0, s.inbox.total - defaultShown);
 
-  const feedbackNotice =
-    c.pendingFeedback > 0 || c.stale > 0
-      ? `<div class="px-2.5 py-1 rounded-md border border-[var(--card-border)] bg-[var(--card)] text-xs text-[var(--muted-foreground)]">
-          ${c.pendingFeedback > 0 ? `<strong class="text-[var(--warning)]">${c.pendingFeedback}</strong> discard block${c.pendingFeedback === 1 ? '' : 's'} awaiting feedback` : ''}
-          ${c.pendingFeedback > 0 && c.stale > 0 ? ' · ' : ''}
-          ${c.stale > 0 ? `<strong>${c.stale}</strong> stale awaiting review` : ''}
-        </div>`
-      : '';
+  const feedbackParts = [];
+  if (c.pendingFeedback > 0) {
+    feedbackParts.push(`${c.pendingFeedback} discard block${c.pendingFeedback === 1 ? '' : 's'} awaiting feedback`);
+  }
+  if (c.stale > 0) {
+    feedbackParts.push(`${c.stale} stale awaiting review`);
+  }
+  const feedbackNotice = `<div id="inbox-feedback-banner"${feedbackParts.length === 0 ? ' hidden' : ''} class="px-2.5 py-1 rounded-md border border-[var(--card-border)] bg-[var(--card)] text-xs text-[var(--muted-foreground)]">${escapeHtml(feedbackParts.join(' · '))}</div>`;
 
   if (items.length === 0) {
     return `<div class="space-y-2 min-w-0">${feedbackNotice}<p class="text-xs text-[var(--muted-foreground)] py-2">Inbox is clear — run a scan or promote items from the Backlog.</p></div>`;
   }
 
+  let defaultRank = 0;
   const rows = items
     .map((p, idx) => {
       const meta = [p.repoName ? truncateText(p.repoName, 16) : '', p.confidence || ''].filter(Boolean).join(' · ');
@@ -1493,11 +1604,13 @@ function renderInboxBody(s) {
               <p class="pt-1 leading-snug">${escapeHtml(detailBits.join(' — '))}</p>
             </details>`
           : '';
-      const hiddenAttr = idx >= defaultCap ? ' data-overflow-row="1" hidden' : '';
+      const isOverflow = p.isDefault === false || (p.isDefault === undefined && idx >= defaultCap);
+      if (!isOverflow) defaultRank += 1;
+      const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
       return `
         <div data-repo-item="${repoAttr(p.repoName)}"${hiddenAttr} class="py-1.5 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
           <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="font-medium text-[var(--foreground)] truncate">${idx + 1}. ${escapeHtml(truncateMiddle(p.title, 46))}</span>
+            <span class="font-medium text-[var(--foreground)] truncate"><span data-row-num="1">${isOverflow ? idx + 1 : defaultRank}. </span>${escapeHtml(truncateMiddle(p.title, 46))}</span>
             <span class="shrink-0 flex items-center gap-1.5">
               <span class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)] font-mono text-[var(--foreground)]">${escapeHtml(p.size)}</span>
               ${p.confidence ? `<span class="tabular-nums text-[var(--primary)] font-medium">${escapeHtml(p.confidence)}</span>` : ''}
@@ -1509,9 +1622,7 @@ function renderInboxBody(s) {
     })
     .join('');
 
-  const foot = more > 0
-    ? `<p data-more-footer="1" class="text-xs text-[var(--muted-foreground)] pt-1">+${more} more in Inbox</p>`
-    : '';
+  const foot = `<p data-more-footer="1"${more <= 0 ? ' hidden' : ''} class="text-xs text-[var(--muted-foreground)] pt-1">${more > 0 ? `+${more} more in Inbox` : ''}</p>`;
   return `<div class="space-y-2 min-w-0">${feedbackNotice}<section data-filter-section="inbox" data-section-limit="${defaultCap}" aria-label="Top Inbox ideas" class="min-w-0">${rows}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)] py-2">No Inbox ideas for this repo.</p>${foot}</section></div>`;
 }
 
@@ -1543,7 +1654,8 @@ function renderBoardBody(s) {
                     <p class="pt-1 leading-snug">${escapeHtml(extraBits.join(' · '))}</p>
                   </details>`
                 : '';
-            const hiddenAttr = idx >= activeCap ? ' data-overflow-row="1" hidden' : '';
+            const isOverflow = b.isDefault === false || (b.isDefault === undefined && idx >= activeCap);
+            const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
             return `
               <div data-repo-item="${repoAttr(b.repoName)}"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
                 <div class="flex items-center justify-between gap-2 text-xs">
@@ -1554,14 +1666,15 @@ function renderBoardBody(s) {
                 ${detailsHtml}
               </div>`;
           })
-          .join('')}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)]">No active builds in this repo.</p>`;
+          .join('')}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)]">No active builds in this repo.</p><p data-more-footer="1"${Math.max(0, s.counts.building - active.filter((x) => x.isDefault !== false).length) <= 0 ? ' hidden' : ''} class="text-xs text-[var(--muted-foreground)] pt-1">${Math.max(0, s.counts.building - active.filter((x) => x.isDefault !== false).length) > 0 ? `+${Math.max(0, s.counts.building - active.filter((x) => x.isDefault !== false).length)} more running` : ''}</p>`;
 
   const rightRows = () => {
     const parts = [];
     ready.forEach((r, idx) => {
-      const hiddenAttr = idx >= readyCap ? ' data-overflow-row="1" hidden' : '';
+      const isOverflow = r.isDefault === false || (r.isDefault === undefined && idx >= readyCap);
+      const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
       parts.push(`
-        <div data-repo-item="${repoAttr(r.repoName)}"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+        <div data-repo-item="${repoAttr(r.repoName)}" data-rq-kind="ready"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
           <div class="flex items-center justify-between gap-2 text-xs">
             <span class="font-medium text-[var(--foreground)] truncate">${escapeHtml(truncateText(r.title, 38))}</span>
             <span class="shrink-0 font-medium text-[var(--success)]">Ready</span>
@@ -1572,9 +1685,10 @@ function renderBoardBody(s) {
     queued.forEach((q, idx) => {
       const badge = q.forTomorrow ? 'Tomorrow' : q.deferredReason ? 'Deferred' : 'Queued';
       const tone = q.deferredReason ? 'warning' : 'muted';
-      const hiddenAttr = idx >= queuedCap ? ' data-overflow-row="1" hidden' : '';
+      const isOverflow = q.isDefault === false || (q.isDefault === undefined && idx >= queuedCap);
+      const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
       parts.push(`
-        <div data-repo-item="${repoAttr(q.repoName)}"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+        <div data-repo-item="${repoAttr(q.repoName)}" data-rq-kind="queued"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
           <div class="flex items-center justify-between gap-2 text-xs">
             <span class="font-medium text-[var(--foreground)] truncate">${escapeHtml(truncateText(q.title, 38))}</span>
             <span class="shrink-0 font-medium ${toneTextClass(tone)}">${badge}</span>
@@ -1585,12 +1699,12 @@ function renderBoardBody(s) {
     if (parts.length === 0) {
       return '<p class="text-xs text-[var(--muted-foreground)]">No ready or queued branches.</p>';
     }
-    const extraReady = Math.max(0, s.counts.ready - Math.min(readyCap, ready.length));
-    const extraQueued = Math.max(0, s.counts.queued - Math.min(queuedCap, queued.length));
+    const extraReady = Math.max(0, s.counts.ready - ready.filter((x) => x.isDefault !== false).length);
+    const extraQueued = Math.max(0, s.counts.queued - queued.filter((x) => x.isDefault !== false).length);
     const moreBits = [];
     if (extraReady > 0) moreBits.push(`+${extraReady} ready`);
     if (extraQueued > 0) moreBits.push(`+${extraQueued} queued`);
-    return `${parts.join('')}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)]">No ready or queued branches in this repo.</p>${moreBits.length ? `<p data-more-footer="1" class="text-xs text-[var(--muted-foreground)] pt-1">${escapeHtml(moreBits.join(' · '))}</p>` : ''}`;
+    return `${parts.join('')}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)]">No ready or queued branches in this repo.</p><p data-more-footer="1"${moreBits.length === 0 ? ' hidden' : ''} class="text-xs text-[var(--muted-foreground)] pt-1">${escapeHtml(moreBits.join(' · '))}</p>`;
   };
 
   return `
@@ -1618,6 +1732,7 @@ function renderTrainBody(s) {
   if (items.length === 0) {
     return '<p class="text-xs text-[var(--muted-foreground)] py-2">No ready branches waiting in the Merge Train.</p>';
   }
+  let defaultRank = 0;
   const rows = items
     .map((it, idx) => {
       const badge = formatTrainStatusBadge(it.status);
@@ -1632,11 +1747,13 @@ function renderTrainBody(s) {
             <p class="pt-1 leading-snug">${escapeHtml(truncateText(it.reason, 130))}</p>
           </details>`
         : '';
-      const hiddenAttr = idx >= defaultCap ? ' data-overflow-row="1" hidden' : '';
+      const isOverflow = it.isDefault === false || (it.isDefault === undefined && idx >= defaultCap);
+      if (!isOverflow) defaultRank += 1;
+      const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
       return `
         <div data-repo-item="${repoAttr(it.repoName)}"${hiddenAttr} class="py-1.5 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
           <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="font-medium text-[var(--foreground)] truncate">${idx + 1}. ${escapeHtml(truncateMiddle(it.title, 44))}</span>
+            <span class="font-medium text-[var(--foreground)] truncate"><span data-row-num="1">${isOverflow ? idx + 1 : defaultRank}. </span>${escapeHtml(truncateMiddle(it.title, 44))}</span>
             <span class="shrink-0 font-medium ${toneTextClass(badge.tone)}">${escapeHtml(badge.label)}</span>
           </div>
           <div class="text-xs text-[var(--muted-foreground)] mt-0.5 truncate font-mono">${escapeHtml(subBits.join(' · '))}</div>
@@ -1644,8 +1761,8 @@ function renderTrainBody(s) {
         </div>`;
     })
     .join('');
-  const more = Math.max(0, s.mergeTrain.totalReady - Math.min(defaultCap, items.length));
-  const foot = more > 0 ? `<p data-more-footer="1" class="text-xs text-[var(--muted-foreground)] pt-1">+${more} more in train</p>` : '';
+  const more = Math.max(0, s.mergeTrain.totalReady - items.filter((x) => x.isDefault !== false).length);
+  const foot = `<p data-more-footer="1"${more <= 0 ? ' hidden' : ''} class="text-xs text-[var(--muted-foreground)] pt-1">${more > 0 ? `+${more} more in train` : ''}</p>`;
   return `<section data-filter-section="train" data-section-limit="${defaultCap}" aria-label="Merge train branches" class="min-w-0">${rows}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)] py-2">No merge train branches in this repo.</p>${foot}</section>`;
 }
 
@@ -1668,15 +1785,18 @@ function renderBacklogBody(s) {
     return `<div class="space-y-2 min-w-0">${waveBanner}<p class="text-xs text-[var(--muted-foreground)] py-2">Federated backlog is clear across watched repos.</p></div>`;
   }
 
+  let defaultRank = 0;
   const rows = nodes
     .map((n, idx) => {
       // Do not duplicate source label in subtitle; show repo + file path cleanly
       const sub = [n.repoName, n.file ? truncateMiddle(n.file, 34) : ''].filter(Boolean).join(' · ');
-      const hiddenAttr = idx >= defaultCap ? ' data-overflow-row="1" hidden' : '';
+      const isOverflow = n.isDefault === false || (n.isDefault === undefined && idx >= defaultCap);
+      if (!isOverflow) defaultRank += 1;
+      const hiddenAttr = isOverflow ? ' data-overflow-row="1" hidden' : '';
       return `
         <div data-repo-item="${repoAttr(n.repoName)}"${hiddenAttr} class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
           <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="font-medium text-[var(--foreground)] truncate">${idx + 1}. ${escapeHtml(truncateMiddle(n.title, 46))}</span>
+            <span class="font-medium text-[var(--foreground)] truncate"><span data-row-num="1">${isOverflow ? idx + 1 : defaultRank}. </span>${escapeHtml(truncateMiddle(n.title, 46))}</span>
             <span class="shrink-0 px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)] text-[var(--muted-foreground)]">${escapeHtml(n.source)}</span>
           </div>
           ${sub ? `<div class="text-xs text-[var(--muted-foreground)] mt-0.5 truncate font-mono">${escapeHtml(sub)}</div>` : ''}
@@ -1684,8 +1804,8 @@ function renderBacklogBody(s) {
     })
     .join('');
 
-  const more = Math.max(0, s.backlog.totalOpen - Math.min(defaultCap, nodes.length));
-  const foot = more > 0 ? `<p data-more-footer="1" class="text-xs text-[var(--muted-foreground)] pt-1">+${more} more open work nodes</p>` : '';
+  const more = Math.max(0, s.backlog.totalOpen - nodes.filter((x) => x.isDefault !== false).length);
+  const foot = `<p data-more-footer="1"${more <= 0 ? ' hidden' : ''} class="text-xs text-[var(--muted-foreground)] pt-1">${more > 0 ? `+${more} more open work nodes` : ''}</p>`;
   return `<div class="space-y-2 min-w-0">${waveBanner}<section data-filter-section="backlog" data-section-limit="${defaultCap}" aria-label="Federated backlog items" class="min-w-0">${rows}<p data-filter-empty="1" hidden class="text-xs text-[var(--muted-foreground)] py-2">No open backlog items in this repo.</p>${foot}</section></div>`;
 }
 
@@ -1765,9 +1885,7 @@ export function renderChatCardHtml(summaryInput = {}) {
         ? 'bg-[var(--warning)]'
         : 'bg-[var(--success)]';
 
-  const trainText = s.mergeTrain.totalReady > 0
-    ? `${s.mergeTrain.cleanCount} clean${s.mergeTrain.needsHealCount ? ` · ${s.mergeTrain.needsHealCount} rebase` : ''}${s.mergeTrain.needsAuditCount ? ` · ${s.mergeTrain.needsAuditCount} audit` : ''}${s.mergeTrain.conflictedCount ? ` · ${s.mergeTrain.conflictedCount} conflict` : ''}`
-    : '0 ready';
+  const trainText = formatTrainSummaryText(s.mergeTrain);
   const waveText = s.wave1.count > 0
     ? `${s.wave1.count} item${s.wave1.count === 1 ? '' : 's'}${s.wave1.canLaunchNow ? ' runnable' : ' queued'}`
     : s.wave1.slotsFull
@@ -1785,8 +1903,9 @@ export function renderChatCardHtml(summaryInput = {}) {
 
   const panelsHtml = panels
     .map((p) => {
-      const hiddenAttr = p.id === view ? '' : ' hidden';
-      return `<div id="panel-${p.id}" role="tabpanel" aria-labelledby="tab-${p.id}" data-panel="${p.id}"${hiddenAttr}>${p.html}</div>`;
+      const isInitial = p.id === view;
+      const attrs = isInitial ? ' tabindex="0"' : ' hidden';
+      return `<div id="panel-${p.id}" role="tabpanel" aria-labelledby="tab-${p.id}" data-panel="${p.id}"${attrs}>${p.html}</div>`;
     })
     .join('\n    ');
 
@@ -1805,12 +1924,20 @@ export function renderChatCardHtml(summaryInput = {}) {
     titles: VIEW_TITLES,
     totals: {
       liveHuman: c.liveHuman,
+      recentHuman: c.recentHuman,
       liveAi: c.liveAi,
+      liveCollisions: c.liveCollisions,
+      deferredOverlaps: c.deferredOverlaps,
       building: c.building,
       ready: c.ready,
       queued: c.queued,
       inbox: c.inbox,
+      stale: c.stale,
+      pendingFeedback: c.pendingFeedback,
       backlogOpen: c.backlogOpen,
+      trainReady: s.mergeTrain.totalReady,
+      trainText,
+      needsYouText: s.needsYou.join(' · '),
     },
     repos: s.repoCounts || {},
   };
@@ -1839,7 +1966,7 @@ export function renderChatCardHtml(summaryInput = {}) {
       content: "";
       position: absolute;
       inset: auto 0 0;
-      border-block-end: 2px solid var(--primary);
+      border-block-end: 2px solid var(--primary, currentColor);
     }
     progress.spec-meter {
       appearance: none;
@@ -1885,10 +2012,10 @@ export function renderChatCardHtml(summaryInput = {}) {
     ${panelsHtml}
 
     <div class="pt-2 border-t border-[var(--card-border)] flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--muted-foreground)]">
-      <span><strong class="text-[var(--foreground)]">Merge train:</strong> ${escapeHtml(trainText)}</span>
+      <span><strong class="text-[var(--foreground)]">Merge train:</strong> <span id="footer-train-text">${escapeHtml(trainText)}</span></span>
       <span><strong class="text-[var(--foreground)]">Wave 1:</strong> ${escapeHtml(waveText)}</span>
       <span><strong class="text-[var(--foreground)]">Backlog:</strong> <span id="count-backlog">${c.backlogOpen}</span> open</span>
-      ${c.deferredOverlaps > 0 ? `<span>${c.deferredOverlaps} queued auto-deferred</span>` : ''}
+      <span id="footer-deferred-wrap"${c.deferredOverlaps > 0 ? '' : ' hidden'}><span id="footer-deferred-text">${c.deferredOverlaps > 0 ? `${c.deferredOverlaps} queued auto-deferred` : ''}</span></span>
       <span class="ml-auto font-mono">${escapeHtml(s.mode)}</span>
     </div>
   </div>
@@ -1909,16 +2036,19 @@ export function renderChatCardHtml(summaryInput = {}) {
           t.setAttribute('aria-selected', on ? 'true' : 'false');
           t.tabIndex = on ? 0 : -1;
           if (on) {
-            if (focusTab) t.focus();
+            if (focusTab && typeof t.focus === 'function') t.focus();
             if (typeof t.scrollIntoView === 'function') {
               try { t.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) {}
             }
           }
         });
         panels.forEach(function (p) {
-          p.hidden = p.getAttribute('data-panel') !== nextId;
+          var isOn = p.getAttribute('data-panel') === nextId;
+          p.hidden = !isOn;
+          if (isOn) p.setAttribute('tabindex', '0');
+          else p.removeAttribute('tabindex');
         });
-        if (titleEl && meta.titles && meta.titles[nextId]) {
+        if (titleEl && meta.titles && Object.prototype.hasOwnProperty.call(meta.titles, nextId)) {
           titleEl.textContent = meta.titles[nextId];
         }
       }
@@ -1946,46 +2076,131 @@ export function renderChatCardHtml(summaryInput = {}) {
         if (el) el.textContent = String(val);
       }
 
+      function lookupRepoCounts(key) {
+        if (!key || !meta.repos || !Object.prototype.hasOwnProperty.call(meta.repos, key)) {
+          return meta.totals || {};
+        }
+        return meta.repos[key];
+      }
+
+      function updateSectionMoreFooter(sec, secName, shown, counts, shownReady, shownQueued) {
+        var moreEl = sec.querySelector('[data-more-footer]');
+        if (!moreEl) return;
+        var text = '';
+        if (secName === 'human') {
+          var remH = Math.max(0, (counts.liveHuman || 0) - shown);
+          var parts = [];
+          if (remH > 0) parts.push('+' + remH + ' live');
+          if ((counts.recentHuman || 0) > 0) parts.push(counts.recentHuman + ' recent');
+          text = parts.join(' · ');
+        } else if (secName === 'ai') {
+          var remA = Math.max(0, (counts.liveAi || 0) - shown);
+          if (remA > 0) text = '+' + remA + ' more AI agent' + (remA === 1 ? '' : 's') + ' running';
+        } else if (secName === 'inbox') {
+          var remI = Math.max(0, (counts.inbox || 0) - shown);
+          if (remI > 0) text = '+' + remI + ' more in Inbox';
+        } else if (secName === 'board-active') {
+          var remB = Math.max(0, (counts.building || 0) - shown);
+          if (remB > 0) text = '+' + remB + ' more running';
+        } else if (secName === 'board-rq') {
+          var remR = Math.max(0, (counts.ready || 0) - shownReady);
+          var remQ = Math.max(0, (counts.queued || 0) - shownQueued);
+          var rqParts = [];
+          if (remR > 0) rqParts.push('+' + remR + ' ready');
+          if (remQ > 0) rqParts.push('+' + remQ + ' queued');
+          text = rqParts.join(' · ');
+        } else if (secName === 'train') {
+          var remT = Math.max(0, (counts.trainReady || 0) - shown);
+          if (remT > 0) text = '+' + remT + ' more in train';
+        } else if (secName === 'backlog') {
+          var remW = Math.max(0, (counts.backlogOpen || 0) - shown);
+          if (remW > 0) text = '+' + remW + ' more open work nodes';
+        }
+        moreEl.textContent = text;
+        moreEl.hidden = !text;
+      }
+
       function applyRepoFilter(repoKey) {
         var key = String(repoKey || '').trim().toLowerCase();
+        var counts = lookupRepoCounts(key);
         var sections = Array.prototype.slice.call(document.querySelectorAll('[data-filter-section]'));
         sections.forEach(function (sec) {
+          var secName = sec.getAttribute('data-filter-section') || '';
           var limit = Math.max(1, parseInt(sec.getAttribute('data-section-limit') || '4', 10) || 4);
           var rows = Array.prototype.slice.call(sec.querySelectorAll('[data-repo-item]'));
           var shown = 0;
+          var shownReady = 0;
+          var shownQueued = 0;
           rows.forEach(function (row) {
+            var visible = false;
             if (!key) {
-              var isOverflow = row.getAttribute('data-overflow-row') === '1';
-              row.hidden = isOverflow;
-              if (!isOverflow) shown += 1;
+              visible = row.getAttribute('data-overflow-row') !== '1';
             } else {
               var matches = (row.getAttribute('data-repo-item') || '') === key;
-              if (matches && shown < limit) {
-                row.hidden = false;
-                shown += 1;
-              } else {
-                row.hidden = true;
+              if (matches) {
+                if (secName === 'board-rq') {
+                  var kind = row.getAttribute('data-rq-kind') || '';
+                  if (kind === 'ready' && shownReady < 2) visible = true;
+                  else if (kind === 'queued' && shownQueued < 2) visible = true;
+                } else if (shown < limit) {
+                  visible = true;
+                }
               }
+            }
+            row.hidden = !visible;
+            if (visible) {
+              shown += 1;
+              var rqKind = row.getAttribute('data-rq-kind') || '';
+              if (rqKind === 'ready') shownReady += 1;
+              else if (rqKind === 'queued') shownQueued += 1;
+              var numEl = row.querySelector('[data-row-num]');
+              if (numEl) numEl.textContent = shown + '. ';
             }
           });
           var emptyEl = sec.querySelector('[data-filter-empty]');
           if (emptyEl) emptyEl.hidden = !(key && shown === 0);
-          var moreEl = sec.querySelector('[data-more-footer]');
-          if (moreEl) moreEl.hidden = Boolean(key);
+          updateSectionMoreFooter(sec, secName, shown, counts, shownReady, shownQueued);
         });
 
-        var counts = key && meta.repos && meta.repos[key] ? meta.repos[key] : meta.totals;
-        if (counts) {
-          setText('count-you', counts.liveHuman ?? 0);
-          setText('count-ai', counts.liveAi ?? 0);
-          setText('count-ready', counts.ready ?? 0);
-          setText('count-queued', counts.queued ?? 0);
-          setText('count-inbox', counts.inbox ?? 0);
-          setText('count-backlog', counts.backlogOpen ?? 0);
-          setText('count-human-live', (counts.liveHuman ?? 0) + ' live');
-          setText('count-ai-running', (counts.liveAi ?? 0) + ' running');
-          setText('count-board-active', (counts.building ?? 0) + ' running');
-          setText('count-board-rq', (counts.ready ?? 0) + ' ready · ' + (counts.queued ?? 0) + ' queued');
+        setText('count-you', counts.liveHuman || 0);
+        setText('count-ai', counts.liveAi || 0);
+        setText('count-ready', counts.ready || 0);
+        setText('count-queued', counts.queued || 0);
+        setText('count-inbox', counts.inbox || 0);
+        setText('count-backlog', counts.backlogOpen || 0);
+        setText('count-human-live', (counts.liveHuman || 0) + ' live');
+        setText('count-ai-running', (counts.liveAi || 0) + ' running');
+        setText('count-board-active', (counts.building || 0) + ' running');
+        setText('count-board-rq', (counts.ready || 0) + ' ready · ' + (counts.queued || 0) + ' queued');
+        setText('footer-train-text', counts.trainText || '0 ready');
+
+        var defWrap = document.getElementById('footer-deferred-wrap');
+        var defText = document.getElementById('footer-deferred-text');
+        if (defWrap && defText) {
+          var defCnt = counts.deferredOverlaps || 0;
+          defText.textContent = defCnt > 0 ? defCnt + ' queued auto-deferred' : '';
+          defWrap.hidden = defCnt <= 0;
+        }
+
+        var fbBanner = document.getElementById('inbox-feedback-banner');
+        if (fbBanner) {
+          var fbParts = [];
+          if ((counts.pendingFeedback || 0) > 0) {
+            fbParts.push(counts.pendingFeedback + ' discard block' + (counts.pendingFeedback === 1 ? '' : 's') + ' awaiting feedback');
+          }
+          if ((counts.stale || 0) > 0) {
+            fbParts.push(counts.stale + ' stale awaiting review');
+          }
+          fbBanner.textContent = fbParts.join(' · ');
+          fbBanner.hidden = fbParts.length === 0;
+        }
+
+        var nyWrap = document.getElementById('overview-needs-you');
+        var nyText = document.getElementById('overview-needs-you-text');
+        if (nyWrap && nyText) {
+          var txt = counts.needsYouText || '';
+          nyText.textContent = txt;
+          nyWrap.hidden = !txt;
         }
       }
 
