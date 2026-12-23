@@ -310,6 +310,7 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'formatElapsedDuration',
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
+    'isRemoteBuilderConversation',
     'resolveBuilderChatUrl',
     'resolveDiscussionChatUrl',
     'persistGuidanceDrafts',
@@ -393,6 +394,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'formatElapsedDuration',
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
+    'isRemoteBuilderConversation',
     'resolveBuilderChatUrl',
     'resolveDiscussionChatUrl',
     'persistGuidanceDrafts',
@@ -417,6 +419,9 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'buildLiveBuildStrip',
     'buildProposalActions',
     'buildProposalStatusNotices',
+    'ensureProposalFleetLogsState',
+    'formatFleetStepTime',
+    'buildDrawerFleetSection',
     'renderQueuedRow',
     'renderProposalCard',
     'renderProposalDrawer',
@@ -455,6 +460,10 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     PROPOSAL_GUIDANCE_MAX_LEN: 2000,
     GUIDANCE_DRAFTS_STORAGE_KEY: 'speculative_dev_guidance_drafts_v1',
     proposalGuidanceState: new Map(),
+    proposalReviseTargetState: new Map(),
+    proposalFleetLogsState: new Map(),
+    syncFleetLogsPollTimer: () => {},
+    fetchProposalFleetLogs: () => Promise.resolve(null),
     proposalDrawer,
     drawerHeaderMeta,
     drawerTitle,
@@ -693,6 +702,71 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   assert.match(drawerBody.textContent, /Request changes/);
   assert.match(drawerBody.textContent, /Technical notes & scoring/);
   assert.equal(openedDrawerId, '');
+
+  // 6b. Detail Drawer for a Fleet-built proposal renders Remote builder chip, Fleet worker/job row,
+  // collapsible Fleet activity log, and Run on Auto / Fleet / Local target selector in Request changes
+  const fleetView = {
+    executor: { mode: 'hybrid' },
+    budget: { maxConcurrentBuilds: 2, runningBuilds: 1, tokensRemaining: 100000 },
+  };
+  sandbox.proposalGuidanceState.set('spec_fleet_ui', {
+    text: 'Trim diff under 1200 lines',
+    open: true,
+    dirty: true,
+    fallbackPrompt: '',
+  });
+  sandbox.renderProposalDrawer(
+    {
+      id: 'spec_fleet_ui',
+      status: 'building',
+      title: 'Live Repo-Snapshot Provenance Cards',
+      repoName: 'davenporter-site',
+      ideaSize: 'L',
+      impactSummary: 'Render live repo provenance cards on essays.',
+      build: {
+        executor: 'fleet',
+        fleetJobId: 'job-20261223-abc123',
+        fleetWorker: 'jason-mini-pc-debian',
+        fleetTurnCount: 2,
+        fleetRemoteRetained: true,
+        conversationId: 'f8e008c1-8fa1-4892-9faa-b6b8a3215076',
+        conversationLocal: false,
+        branch: 'spec/provenance-cards',
+        worktreePath: '/tmp/wt/provenance-cards',
+        fleetRecentSteps: [
+          {
+            timestamp: '2026-12-23T15:00:00Z',
+            event: 'step_update',
+            stepType: 'tool',
+            state: 'DONE',
+            toolName: 'run_command',
+            summary: 'uv run pytest passed',
+          },
+        ],
+      },
+    },
+    fleetView,
+  );
+  assert.match(drawerBody.textContent, /Remote · jason-mini-pc-debian/);
+  assert.match(drawerBody.textContent, /Fleet · jason-mini-pc-debian/);
+  assert.match(drawerBody.textContent, /job-20261223-abc123/);
+  assert.match(drawerBody.textContent, /Fleet activity/);
+  assert.match(drawerBody.textContent, /uv run pytest passed/);
+  assert.match(drawerBody.textContent, /Continues warm job job-20261223-abc123 on jason-mini-pc-debian/);
+  const fleetChip = drawerBody.querySelector('[data-revise-target="fleet"]');
+  const localChip = drawerBody.querySelector('[data-revise-target="local"]');
+  assert.ok(fleetChip && localChip, 'Request changes must render Fleet and Local target chips');
+  localChip.listeners.get('click')[0]();
+  assert.equal(localChip.getAttribute('aria-pressed'), 'true');
+  assert.equal(fleetChip.getAttribute('aria-pressed'), 'false');
+  const reviseBtn = drawerBody.querySelector('[data-action="revise-proposal"]');
+  assert.ok(reviseBtn);
+  reviseBtn.listeners.get('click')[0]();
+  assert.deepEqual(JSON.parse(JSON.stringify(actionCalls.at(-1))), {
+    id: 'spec_fleet_ui',
+    action: 'revise',
+    payload: { instructions: 'Trim diff under 1200 lines', executorTarget: 'local' },
+  });
 
   // 7. Detail Drawer for proposed card renders Modify before building, Discuss, and dynamic Build with changes
   sandbox.proposalGuidanceState.set('spec_mod_1', {

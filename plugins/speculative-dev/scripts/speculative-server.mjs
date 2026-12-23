@@ -33,7 +33,7 @@ import {
   resolveVertexAdcToken,
 } from './decisions-client.mjs';
 import { VALID_CROSS_REVIEW_TIERS } from './cross-review-gate.mjs';
-import { probeFleetJobs } from './fleet-executor.mjs';
+import { fetchFleetBuildLogs, normalizeExecutorConfig, probeFleetJobs } from './fleet-executor.mjs';
 import { findGitRootFast, hasUserTurnFast, scanBrainActivity } from './harvester.mjs';
 import { resolveAgyModelSlug } from './ideator.mjs';
 import {
@@ -1075,6 +1075,7 @@ export function createSpeculativeServer(options = {}) {
     fetchImpl: options.fetchImpl,
     agyExecImpl: options.agyExecImpl,
     existsSyncImpl: options.existsSyncImpl,
+    fleetExecImpl: options.fleetExecImpl,
     ideator: options.ideator,
     brainDir: options.brainDir,
     brainDirs: options.brainDirs,
@@ -1625,6 +1626,8 @@ export function createSpeculativeServer(options = {}) {
       userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')
         ? userRaw.mode
         : state.mode;
+    const remoteTtlMs =
+      Math.max(1, Number(normalizeExecutorConfig(config.executor).remoteCleanupTtlHours || 12)) * 3600_000;
     const hasRelevant = state.proposals.some(
       (p) =>
         p.status === 'queued' ||
@@ -1632,6 +1635,12 @@ export function createSpeculativeServer(options = {}) {
           p.build?.executor === 'fleet' &&
           p.build?.fleetJobId &&
           !p.build?.fleetCollectedAt) ||
+        (p.build?.fleetJobId &&
+          p.build?.fleetRemoteRetained === true &&
+          !p.build?.fleetRemoteCleanedAt &&
+          (['adopted', 'steered', 'discarded', 'flushed_red', 'expired'].includes(p.status) ||
+            (p.build?.fleetCollectedAt &&
+              effectiveNowMs - Date.parse(p.build.fleetCollectedAt) >= remoteTtlMs))) ||
         (p.status === 'building' &&
           p.build?.conversationId &&
           p.build?.recoveryState !== 'interrupted_on_restart' &&
@@ -2053,6 +2062,53 @@ export function createSpeculativeServer(options = {}) {
           return;
         }
         sendJson(res, 200, { ok: true, mergeTrain, ...mergeTrain });
+        return;
+      }
+
+      const fleetLogsMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/fleet-logs$/);
+      if ((req.method === 'GET' || req.method === 'HEAD') && fleetLogsMatch) {
+        let proposalId;
+        try {
+          proposalId = decodeURIComponent(fleetLogsMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Malformed proposal ID encoding.' });
+          return;
+        }
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const state = readState(statePath);
+        const proposal = (state.proposals || []).find((p) => p && p.id === proposalId);
+        if (!proposal) {
+          sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` });
+          return;
+        }
+        if (!proposal.build?.fleetJobId) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'NO_FLEET_JOB',
+            error: `Proposal "${proposalId}" has no agy-fleet job.`,
+          });
+          return;
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        const includeRawEvents =
+          url.searchParams.get('raw') === '1' || url.searchParams.get('raw') === 'true';
+        const logsRes = await fetchFleetBuildLogs(proposal.build, config.executor, {
+          ...runnerOpts,
+          includeRawEvents,
+        });
+        sendJson(res, logsRes.ok ? 200 : 502, {
+          ...logsRes,
+          proposalId,
+          fleetRemoteRetained: proposal.build.fleetRemoteRetained !== false && !proposal.build.fleetRemoteCleanedAt,
+        });
         return;
       }
 
@@ -2604,7 +2660,13 @@ export function createSpeculativeServer(options = {}) {
           branch,
           baseCommit: proposal.build?.baseCommit || '',
         });
-        if (existingConvId && body.forceNew !== true) {
+        const isRemoteFleetConv = Boolean(
+          existingConvId &&
+            proposal.build?.executor === 'fleet' &&
+            proposal.build?.conversationLocal !== true &&
+            proposal.handoffState?.conversationId !== existingConvId,
+        );
+        if (existingConvId && !isRemoteFleetConv && body.forceNew !== true) {
           sendJson(res, 200, {
             ok: true,
             mode: 'existing_chat',
@@ -2665,7 +2727,7 @@ export function createSpeculativeServer(options = {}) {
                             conversationId: newConvId,
                             summary: takeoverBrief.summary,
                           },
-                          build: { ...(p.build || {}), conversationId: newConvId },
+                          build: { ...(p.build || {}), conversationId: newConvId, conversationLocal: true },
                         }
                       : p,
                   );
@@ -2822,15 +2884,25 @@ export function createSpeculativeServer(options = {}) {
               return updatedProposal;
             });
             writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
+            const isFleetRunning = Boolean(
+              updatedProposal?.build?.executor === 'fleet' &&
+                updatedProposal?.build?.fleetJobId &&
+                !updatedProposal?.build?.fleetCollectedAt,
+            );
             return {
               ok: true,
               proposal: updatedProposal,
               steeringNote: steeringEntry,
               briefUpdated,
-              deliveryMode: 'saved_to_brief_and_guidance',
-              chatUrl: updatedProposal?.build?.conversationId
-                ? `conversation://${updatedProposal.build.conversationId}`
-                : '',
+              isFleetRunning,
+              deliveryMode: isFleetRunning
+                ? 'queued_for_next_fleet_turn'
+                : 'saved_to_brief_and_guidance',
+              chatUrl:
+                updatedProposal?.build?.conversationId &&
+                !(updatedProposal.build.executor === 'fleet' && updatedProposal.build.conversationLocal !== true)
+                  ? `conversation://${updatedProposal.build.conversationId}`
+                  : '',
             };
           }),
         );
@@ -4048,6 +4120,20 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          let executorTarget = '';
+          if (body.executorTarget !== undefined || body.executorPreference !== undefined) {
+            const rawTarget = body.executorTarget ?? body.executorPreference;
+            const normTarget = typeof rawTarget === 'string' ? rawTarget.trim().toLowerCase() : '';
+            if (!VALID_EXECUTOR_PREFERENCES.has(normTarget)) {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_EXECUTOR_TARGET',
+                error: 'executorTarget must be one of: auto, local, fleet.',
+              });
+              return;
+            }
+            executorTarget = normTarget;
+          }
           if (activeVerifications.has(proposalId)) {
             sendJson(res, 409, {
               ok: false,
@@ -4082,6 +4168,7 @@ export function createSpeculativeServer(options = {}) {
               ...runnerOpts,
               force: body.force === true,
               ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+              ...(executorTarget ? { executorTarget } : {}),
               requireInstructions: action === 'revise',
               dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
             });
@@ -4125,6 +4212,12 @@ export function createSpeculativeServer(options = {}) {
             dispatched: Boolean(result.dispatched),
             dispatchStatus: result.dispatchStatus || '',
             dispatchError: result.dispatchError || '',
+            executor: result.executor || 'local',
+            ...(result.fleetMode ? { fleetMode: result.fleetMode } : {}),
+            ...(result.fleetJobId ? { fleetJobId: result.fleetJobId } : {}),
+            ...(result.fleetWorker ? { fleetWorker: result.fleetWorker } : {}),
+            ...(result.fleetTurnCount ? { fleetTurnCount: result.fleetTurnCount } : {}),
+            ...(result.fleetRoutingReason ? { fleetRoutingReason: result.fleetRoutingReason } : {}),
             conversationId: result.conversationId || '',
             branch: result.branch || '',
             worktreePath: result.worktreePath || '',
