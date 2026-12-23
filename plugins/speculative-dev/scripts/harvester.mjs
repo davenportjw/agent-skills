@@ -1883,6 +1883,7 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
         'TODO.md',
         'TASKS.md',
         'BACKLOG.md',
+        'docs/BACKLOG.md',
         'docs/planning',
         'docs/cards',
         'docs/design',

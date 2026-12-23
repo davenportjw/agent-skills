@@ -5703,6 +5703,181 @@
       font-size: 11px;
       color: var(--ui-muted);
     }
+
+    .wg-add-panel {
+      margin-bottom: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .wg-add-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .wg-add-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .wg-add-form {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .wg-add-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 130px;
+      gap: 10px;
+    }
+
+    @media (max-width: 520px) {
+      .wg-add-row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .wg-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .wg-field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-fg);
+    }
+
+    .wg-field input,
+    .wg-field select {
+      font: inherit;
+      font-size: 12.5px;
+      padding: 6px 9px;
+      min-block-size: 32px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-fg);
+      box-sizing: border-box;
+      width: 100%;
+    }
+
+    .wg-field input:focus-visible,
+    .wg-field select:focus-visible {
+      outline: 2px solid var(--ui-accent);
+      outline-offset: 1px;
+    }
+
+    .wg-field input:is(:user-invalid, [aria-invalid="true"]) {
+      border-color: var(--err-light, #c5221f);
+    }
+
+    .wg-field-error {
+      font-size: 11.5px;
+      color: var(--err-light, #c5221f);
+    }
+
+    .wg-target-fieldset {
+      border: 0;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .wg-target-fieldset legend {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-fg);
+      padding: 0;
+      margin-bottom: 2px;
+    }
+
+    .wg-target-radios {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .wg-radio-option {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      font-size: 12px;
+      color: var(--ui-fg);
+      cursor: pointer;
+    }
+
+    .wg-radio-option:has(input:checked) {
+      border-color: var(--ui-accent);
+      background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-card));
+      color: var(--ui-accent);
+      font-weight: 600;
+    }
+
+    .wg-radio-option input[type="radio"] {
+      margin: 0;
+      accent-color: var(--ui-accent);
+    }
+
+    .wg-radio-option label {
+      cursor: pointer;
+    }
+
+    .wg-target-hint {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.4;
+    }
+
+    .wg-target-hint[data-tone="warn"] {
+      color: var(--ui-warn);
+      font-weight: 500;
+    }
+
+    .wg-add-more {
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      background: var(--ui-bg);
+      padding: 6px 10px;
+    }
+
+    .wg-add-more > summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--ui-muted);
+      font-weight: 500;
+    }
+
+    .wg-add-more-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .wg-add-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
   </style>
 </head>
 <body>
@@ -6021,10 +6196,93 @@
           <span id="wg-header-sub" class="wg-header-sub">Deduplicated work across markdown checklists, cross-reviews, AST hubs, intent drift, and code TODOs.</span>
         </div>
         <div class="wg-header-actions">
+          <button id="btn-wg-toggle-add" class="compact-btn primary" type="button" aria-expanded="false" aria-controls="wg-add-panel">Add item</button>
           <button id="btn-wg-launch-wave" class="compact-btn" type="button" title="Launch Wave 1 conflict-free items in parallel up to available build slots" hidden>Run wave</button>
           <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
         </div>
       </div>
+
+      <section id="wg-add-panel" class="wg-add-panel" aria-labelledby="wg-add-heading" hidden>
+        <div class="wg-add-head">
+          <h3 id="wg-add-heading" class="wg-add-title">Add backlog item</h3>
+        </div>
+        <form id="wg-add-form" class="wg-add-form" method="post" action="/api/work-graph/add" aria-labelledby="wg-add-heading" novalidate>
+          <div class="wg-field">
+            <label for="wg-add-title">Title <span aria-hidden="true">*</span></label>
+            <input id="wg-add-title" name="title" type="text" required minlength="4" maxlength="140" placeholder="e.g. Add retry backoff to webhook worker" enterkeyhint="done" aria-invalid="false" data-error="wg-add-title-error">
+            <div id="wg-add-title-error" class="wg-field-error" hidden>Enter a title of at least 4 characters.</div>
+          </div>
+
+          <div class="wg-add-row">
+            <div class="wg-field">
+              <label for="wg-add-repo">Repository</label>
+              <select id="wg-add-repo" name="repoPath" required></select>
+            </div>
+            <div class="wg-field">
+              <label for="wg-add-priority">Priority</label>
+              <select id="wg-add-priority" name="priority">
+                <option value="1">P1 High</option>
+                <option value="2" selected>P2 Normal</option>
+                <option value="3">P3 Later</option>
+              </select>
+            </div>
+          </div>
+
+          <fieldset class="wg-target-fieldset">
+            <legend>Save to</legend>
+            <div class="wg-target-radios">
+              <div class="wg-radio-option">
+                <input id="wg-target-manifest" type="radio" name="writeToRepo" value="manifest" checked>
+                <label for="wg-target-manifest">Repo JSON</label>
+              </div>
+              <div class="wg-radio-option">
+                <input id="wg-target-markdown" type="radio" name="writeToRepo" value="markdown">
+                <label for="wg-target-markdown">Markdown</label>
+              </div>
+              <div class="wg-radio-option">
+                <input id="wg-target-both" type="radio" name="writeToRepo" value="both">
+                <label for="wg-target-both">Both</label>
+              </div>
+              <div class="wg-radio-option">
+                <input id="wg-target-local" type="radio" name="writeToRepo" value="local">
+                <label for="wg-target-local">Local only</label>
+              </div>
+            </div>
+            <p id="wg-add-target-hint" class="wg-target-hint" aria-live="polite">Writes .speculative/backlog.json — commit to share across agents &amp; machines.</p>
+          </fieldset>
+
+          <div id="wg-add-md-field" class="wg-field" hidden>
+            <label for="wg-add-md-file">Markdown file</label>
+            <input id="wg-add-md-file" name="markdownFile" type="text" list="wg-add-md-list" placeholder="docs/BACKLOG.md" maxlength="180" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="wg-add-target-hint">
+            <datalist id="wg-add-md-list"></datalist>
+          </div>
+
+          <details id="wg-add-more" class="wg-add-more">
+            <summary>Notes, files &amp; dependency (optional)</summary>
+            <div class="wg-add-more-body">
+              <div class="wg-field">
+                <label for="wg-add-notes">Notes</label>
+                <input id="wg-add-notes" name="technicalNotes" type="text" maxlength="420" placeholder="What's new vs existing code, acceptance criteria, verification...">
+              </div>
+              <div class="wg-field">
+                <label for="wg-add-files">Target files (comma-separated)</label>
+                <input id="wg-add-files" name="files" type="text" maxlength="260" placeholder="e.g. src/auth.mjs, test/auth.test.mjs" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+              <div class="wg-field">
+                <label for="wg-add-depends">Depends on</label>
+                <select id="wg-add-depends" name="dependsOn">
+                  <option value="">No prerequisite (ready now)</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <div class="wg-add-actions">
+            <button id="btn-wg-save-item" class="primary" type="submit">Save item</button>
+            <button id="btn-wg-cancel-add" class="ghost-btn" type="button">Cancel</button>
+          </div>
+        </form>
+      </section>
 
       <details id="dag-waves-section" class="panel dag-waves-panel" data-detail-key="dag-waves" hidden>
         <summary id="dag-waves-summary">Execution waves</summary>
@@ -6044,7 +6302,7 @@
       </div>
 
       <ul id="wg-node-list" class="wg-node-list" role="list" aria-label="Open federated backlog items"></ul>
-      <div id="wg-empty-state" class="empty-state" hidden>No open backlog items match this filter. Watch a repo under Settings or switch filters.</div>
+      <div id="wg-empty-state" class="empty-state" hidden>No open backlog items match this filter. Click Add item above, watch a repo under Settings, or switch filters.</div>
 
       <details id="wg-closed-section" class="panel" data-detail-key="wg-closed" style="margin-top: 12px;" hidden>
         <summary id="wg-closed-summary">Recently closed (0)</summary>
@@ -6190,6 +6448,12 @@
                 <option value="1">P1 High</option>
                 <option value="2" selected>P2 Normal</option>
                 <option value="3">P3 Later</option>
+              </select>
+              <select id="backlog-add-target" name="writeToRepo" aria-label="Where to save backlog item">
+                <option value="manifest" selected>Repo (.speculative/backlog.json)</option>
+                <option value="markdown">Repo Markdown (docs/BACKLOG.md)</option>
+                <option value="both">Both (JSON + Markdown)</option>
+                <option value="local">Local only</option>
               </select>
               <button id="btn-add-backlog-item" type="submit">Add item</button>
             </form>
@@ -6625,6 +6889,22 @@
     const btnBackInbox = document.getElementById('btn-back-inbox');
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const btnReconcileBacklogMenu = document.getElementById('btn-reconcile-backlog-menu');
+    const btnWgToggleAdd = document.getElementById('btn-wg-toggle-add');
+    const wgAddPanel = document.getElementById('wg-add-panel');
+    const wgAddForm = document.getElementById('wg-add-form');
+    const wgAddTitle = document.getElementById('wg-add-title');
+    const wgAddTitleError = document.getElementById('wg-add-title-error');
+    const wgAddRepo = document.getElementById('wg-add-repo');
+    const wgAddPriority = document.getElementById('wg-add-priority');
+    const wgAddMdField = document.getElementById('wg-add-md-field');
+    const wgAddMdFile = document.getElementById('wg-add-md-file');
+    const wgAddMdList = document.getElementById('wg-add-md-list');
+    const wgAddTargetHint = document.getElementById('wg-add-target-hint');
+    const wgAddNotes = document.getElementById('wg-add-notes');
+    const wgAddFiles = document.getElementById('wg-add-files');
+    const wgAddDepends = document.getElementById('wg-add-depends');
+    const btnWgSaveItem = document.getElementById('btn-wg-save-item');
+    const btnWgCancelAdd = document.getElementById('btn-wg-cancel-add');
     const btnWgLaunchWave = document.getElementById('btn-wg-launch-wave');
     const btnWgReconcile = document.getElementById('btn-wg-reconcile');
     const dagWavesSection = document.getElementById('dag-waves-section');
@@ -6759,6 +7039,7 @@
     const backlogAddRepo = document.getElementById('backlog-add-repo');
     const backlogAddDepends = document.getElementById('backlog-add-depends');
     const backlogAddPriority = document.getElementById('backlog-add-priority');
+    const backlogAddTarget = document.getElementById('backlog-add-target');
     const tournamentsList = document.getElementById('tournaments-list');
     const proposalsList = document.getElementById('proposals-list');
     const discardBlocksSection = document.getElementById('discard-blocks-section');
@@ -7631,6 +7912,16 @@
           return true;
         }
       }
+      if (wgAddPanel && !wgAddPanel.hidden) {
+        if (
+          wgAddTitle?.value.trim() ||
+          wgAddNotes?.value.trim() ||
+          wgAddFiles?.value.trim() ||
+          (activeEl && wgAddPanel.contains(activeEl))
+        ) {
+          return true;
+        }
+      }
       if (discardDialog?.open || clearProposalsDialog?.open) return true;
       for (const draft of discardFeedbackDrafts.values()) {
         if (draft && (String(draft.reasonId || '').trim() || String(draft.note || '').trim())) {
@@ -7757,7 +8048,7 @@
       });
     }
 
-    for (const formEl of [memoryAddForm, projectRegisterForm, backlogAddForm, discardBlocksSection]) {
+    for (const formEl of [memoryAddForm, projectRegisterForm, backlogAddForm, wgAddForm, discardBlocksSection]) {
       if (!formEl) continue;
       formEl.addEventListener('focusout', () => {
         setTimeout(flushPendingUiReload, 0);
@@ -14931,6 +15222,278 @@
       }
     }
 
+    function getSelectedWgWriteTarget() {
+      if (!wgAddForm) return 'manifest';
+      const checked = wgAddForm.querySelector('input[name="writeToRepo"]:checked');
+      return checked ? checked.value : 'manifest';
+    }
+
+    function formatRepoWriteFeedback(repoName, res) {
+      const writes = Array.isArray(res?.repoWrites) ? res.repoWrites : [];
+      if (writes.length === 0) {
+        return `Added backlog item to ${repoName || 'project'} (local only).`;
+      }
+      const paths = writes.map((w) => (w.kind === 'markdown' && w.line ? `${w.relPath}:${w.line}` : w.relPath));
+      const ignored = writes.filter((w) => w.ignored).map((w) => w.relPath);
+      const base = `Saved to ${paths.join(' + ')} in ${repoName || 'repo'}`;
+      if (ignored.length > 0) {
+        return `${base} (note: ${ignored.join(', ')} is gitignored — unignore to share via git).`;
+      }
+      return `${base} — commit to share across agents & machines.`;
+    }
+
+    function collectWgAddRepos(view = currentView) {
+      const byPath = new Map();
+      const addRepo = (entry) => {
+        if (!entry || !entry.repoPath) return;
+        const prev = byPath.get(entry.repoPath);
+        byPath.set(entry.repoPath, {
+          repoPath: entry.repoPath,
+          repoName: entry.repoName || prev?.repoName || entry.repoPath.split('/').pop() || 'repo',
+          backlogTargets: entry.backlogTargets || prev?.backlogTargets || null,
+          items: Array.isArray(entry.items) ? entry.items : prev?.items || [],
+        });
+      };
+      for (const r of Array.isArray(view?.workGraph?.repos) ? view.workGraph.repos : []) addRepo(r);
+      for (const r of Array.isArray(view?.backlog?.registeredRepos) ? view.backlog.registeredRepos : []) addRepo(r);
+      for (const d of Array.isArray(discoveredRepos) ? discoveredRepos : []) {
+        if (!d.ignored) addRepo({ repoPath: d.repoPath, repoName: d.repoName });
+      }
+      return Array.from(byPath.values());
+    }
+
+    function updateWgAddDependsOptions(view = currentView) {
+      if (!wgAddDepends || !wgAddRepo) return;
+      const repos = Array.isArray(view?.backlog?.registeredRepos) ? view.backlog.registeredRepos : [];
+      const target = repos.find((r) => r.repoPath === wgAddRepo.value);
+      const prevDep = wgAddDepends.value;
+      wgAddDepends.replaceChildren(el('option', { value: '', textContent: 'No prerequisite (ready now)' }));
+      if (target && Array.isArray(target.items)) {
+        for (const item of target.items) {
+          if (item.effectiveStatus === 'dismissed' || item.effectiveStatus === 'done') continue;
+          wgAddDepends.append(
+            el('option', {
+              value: item.key,
+              textContent: `After: ${item.title.slice(0, 48)}`,
+            }),
+          );
+        }
+      }
+      if (prevDep && Array.from(wgAddDepends.options).some((o) => o.value === prevDep)) {
+        wgAddDepends.value = prevDep;
+      }
+    }
+
+    function updateWgAddTargetHint(view = currentView) {
+      if (!wgAddTargetHint) return;
+      const target = getSelectedWgWriteTarget();
+      const showMd = target === 'markdown' || target === 'both';
+      if (wgAddMdField) wgAddMdField.hidden = !showMd;
+
+      const repos = collectWgAddRepos(view);
+      const selected = repos.find((r) => r.repoPath === wgAddRepo?.value) || repos[0] || null;
+      const bt = selected?.backlogTargets || null;
+      const mdDefault = bt?.defaultMarkdownPath || 'docs/BACKLOG.md';
+      if (wgAddMdFile) {
+        wgAddMdFile.placeholder = mdDefault;
+      }
+      if (wgAddMdList) {
+        const candidates = Array.isArray(bt?.markdownCandidates) && bt.markdownCandidates.length > 0
+          ? bt.markdownCandidates
+          : [{ relPath: 'docs/BACKLOG.md' }, { relPath: 'ROADMAP.md' }];
+        wgAddMdList.replaceChildren(
+          ...candidates.map((c) => el('option', { value: c.relPath })),
+        );
+      }
+      const chosenMd = (wgAddMdFile?.value || '').trim() || mdDefault;
+
+      const isSessionStartMd = /^(?:docs\/)?backlog\.md$/i.test(chosenMd);
+      let tone = 'neutral';
+      let msg = '';
+      if (target === 'manifest') {
+        if (bt?.manifestIgnored) {
+          tone = 'warn';
+          msg = 'Writes .speculative/backlog.json — currently gitignored (unignore to share via git).';
+        } else if (bt?.manifestTracked) {
+          msg = 'Updates checked-in .speculative/backlog.json — coding agents discover this automatically via SessionStart.';
+        } else {
+          msg = 'Writes .speculative/backlog.json — commit this file to share across agents & machines.';
+        }
+      } else if (target === 'markdown') {
+        msg = isSessionStartMd
+          ? `Appends "- [ ] ..." to ${chosenMd} — auto-checked off on merge and surfaced to agents via SessionStart.`
+          : `Appends "- [ ] ..." to ${chosenMd} — auto-checked off on merge (for SessionStart auto-discovery, use .speculative/backlog.json or docs/BACKLOG.md).`;
+      } else if (target === 'both') {
+        if (bt?.manifestIgnored) {
+          tone = 'warn';
+          msg = `Writes .speculative/backlog.json (gitignored) and appends "- [ ] ..." to ${chosenMd}.`;
+        } else {
+          msg = `Writes .speculative/backlog.json and appends "- [ ] ..." to ${chosenMd} — commit both to share.`;
+        }
+      } else {
+        msg = 'Saved locally in Speculative Dev state on this machine (leaves repository files untouched).';
+      }
+      wgAddTargetHint.textContent = msg;
+      if (tone === 'warn') wgAddTargetHint.setAttribute('data-tone', 'warn');
+      else wgAddTargetHint.removeAttribute('data-tone');
+    }
+
+    function populateWgAddRepoControls(view = currentView, { preferActiveFilter = false } = {}) {
+      if (!wgAddRepo) return;
+      const repos = collectWgAddRepos(view);
+      const prevVal = wgAddRepo.value;
+      wgAddRepo.replaceChildren();
+      if (repos.length === 0) {
+        wgAddRepo.append(el('option', { value: '', textContent: 'Watch a repository under Settings first' }));
+        if (btnWgSaveItem) btnWgSaveItem.disabled = true;
+      } else {
+        for (const r of repos) {
+          wgAddRepo.append(el('option', { value: r.repoPath, textContent: r.repoName }));
+        }
+        if (btnWgSaveItem) btnWgSaveItem.disabled = false;
+        if (preferActiveFilter && activeWgRepoFilter) {
+          const byFilter = repos.find((r) => r.repoName === activeWgRepoFilter);
+          if (byFilter) wgAddRepo.value = byFilter.repoPath;
+        } else if (prevVal && repos.some((r) => r.repoPath === prevVal)) {
+          wgAddRepo.value = prevVal;
+        }
+      }
+      updateWgAddDependsOptions(view);
+      updateWgAddTargetHint(view);
+    }
+
+    function syncWgTitleValidity(showError = false) {
+      if (!wgAddTitle || !wgAddTitleError) return true;
+      const clean = wgAddTitle.value.trim();
+      const valid = clean.length >= 4;
+      if (!valid && showError) {
+        wgAddTitle.setAttribute('aria-invalid', 'true');
+        wgAddTitle.setAttribute('aria-describedby', 'wg-add-title-error');
+        wgAddTitleError.hidden = false;
+      } else {
+        wgAddTitle.setAttribute('aria-invalid', 'false');
+        wgAddTitle.removeAttribute('aria-describedby');
+        wgAddTitleError.hidden = true;
+      }
+      return valid;
+    }
+
+    function setWgAddOpen(open) {
+      if (!wgAddPanel || !btnWgToggleAdd) return;
+      const next = Boolean(open);
+      wgAddPanel.hidden = !next;
+      btnWgToggleAdd.setAttribute('aria-expanded', String(next));
+      btnWgToggleAdd.classList.toggle('primary', !next);
+      btnWgToggleAdd.textContent = next ? 'Close' : 'Add item';
+      if (next) {
+        if (collectWgAddRepos(currentView).length === 0 && typeof loadDiscoveredRepos === 'function') {
+          void loadDiscoveredRepos(false).then(() => populateWgAddRepoControls(currentView, { preferActiveFilter: true }));
+        }
+        populateWgAddRepoControls(currentView, { preferActiveFilter: true });
+        syncWgTitleValidity(false);
+        if (wgAddTitle) wgAddTitle.focus();
+      } else {
+        syncWgTitleValidity(false);
+        flushPendingUiReload();
+      }
+    }
+
+    if (btnWgToggleAdd) {
+      btnWgToggleAdd.addEventListener('click', () => {
+        setWgAddOpen(wgAddPanel?.hidden !== false);
+      });
+    }
+    if (btnWgCancelAdd) {
+      btnWgCancelAdd.addEventListener('click', () => {
+        setWgAddOpen(false);
+        btnWgToggleAdd?.focus();
+      });
+    }
+    if (wgAddTitle) {
+      let wgTitleEdited = false;
+      wgAddTitle.addEventListener('input', () => {
+        wgTitleEdited = true;
+        if (wgAddTitle.getAttribute('aria-invalid') === 'true') {
+          syncWgTitleValidity(true);
+        }
+      });
+      wgAddTitle.addEventListener('blur', () => {
+        if (wgTitleEdited) syncWgTitleValidity(true);
+      });
+    }
+    if (wgAddRepo) {
+      wgAddRepo.addEventListener('change', () => {
+        if (wgAddMdFile) wgAddMdFile.value = '';
+        updateWgAddDependsOptions(currentView);
+        updateWgAddTargetHint(currentView);
+      });
+    }
+    if (wgAddMdFile) {
+      wgAddMdFile.addEventListener('input', () => updateWgAddTargetHint(currentView));
+    }
+    if (wgAddForm) {
+      wgAddForm.addEventListener('change', (ev) => {
+        if (ev.target && ev.target.name === 'writeToRepo') {
+          updateWgAddTargetHint(currentView);
+        }
+      });
+      wgAddForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!syncWgTitleValidity(true)) {
+          wgAddTitle?.focus();
+          return;
+        }
+        const repoPath = wgAddRepo?.value || '';
+        if (!repoPath) {
+          showFeedback('Select or watch a repository first.', true);
+          wgAddRepo?.focus();
+          return;
+        }
+        const writeToRepo = getSelectedWgWriteTarget();
+        const markdownFile = wgAddMdFile ? wgAddMdFile.value.trim() : '';
+        const technicalNotes = wgAddNotes ? wgAddNotes.value.trim() : '';
+        const files = wgAddFiles
+          ? wgAddFiles.value
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        const dep = wgAddDepends ? wgAddDepends.value.trim() : '';
+        if (btnWgSaveItem) btnWgSaveItem.disabled = true;
+        try {
+          const res = await postJson('/api/work-graph/add', {
+            repoPath,
+            title: wgAddTitle.value.trim(),
+            priority: Number(wgAddPriority?.value || 2),
+            writeToRepo,
+            ...(markdownFile && (writeToRepo === 'markdown' || writeToRepo === 'both') ? { markdownFile } : {}),
+            ...(technicalNotes ? { technicalNotes } : {}),
+            ...(files.length > 0 ? { files } : {}),
+            ...(dep ? { dependsOn: [dep] } : {}),
+            autoWatch: true,
+          });
+          wgAddTitle.value = '';
+          if (wgAddNotes) wgAddNotes.value = '';
+          if (wgAddFiles) wgAddFiles.value = '';
+          if (wgAddDepends) wgAddDepends.value = '';
+          setWgAddOpen(false);
+          if (res.view) renderView(res.view);
+          flushPendingUiReload();
+          if (!uiReloadTriggered) {
+            showFeedback(formatRepoWriteFeedback(res.repo?.name, res));
+          }
+          if (typeof window.scrollTo === 'function') {
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }
+          btnWgToggleAdd?.focus({ preventScroll: true });
+        } catch (err) {
+          showFeedback(err.message || 'Failed to add backlog item', true);
+        } finally {
+          if (btnWgSaveItem) btnWgSaveItem.disabled = false;
+        }
+      });
+    }
+
     if (btnWgLaunchWave) {
       btnWgLaunchWave.addEventListener('click', () => runLaunchExecutionWave(btnWgLaunchWave));
     }
@@ -15143,6 +15706,24 @@
                 }),
               );
             }
+            const seenRepoLocs = new Set(Array.isArray(node.files) ? node.files : []);
+            const locCandidates = Array.isArray(node.repoLocations) && node.repoLocations.length > 0
+              ? node.repoLocations
+              : (Array.isArray(node.sources) ? node.sources : [])
+                  .filter((s) => s && (s.kind === 'manifest' || s.kind === 'doc') && s.file)
+                  .map((s) => (s.kind === 'doc' && Number(s.line) > 0 ? `${s.file}:${s.line}` : s.file));
+            for (const loc of locCandidates) {
+              const baseFile = String(loc || '').replace(/:\d+$/, '');
+              if (!loc || seenRepoLocs.has(loc) || seenRepoLocs.has(baseFile)) continue;
+              seenRepoLocs.add(loc);
+              metaPills.push(
+                el('span', {
+                  className: 'monitor-footprint-chip mono',
+                  title: `Stored in repository file ${loc}`,
+                  textContent: loc,
+                }),
+              );
+            }
 
             const actionBtns = [];
             if (node.status === 'in_inbox' && node.linkedProposal?.id) {
@@ -15220,11 +15801,17 @@
                   const res = await postJson('/api/work-graph/close', { nodeId: node.id });
                   if (res.view) renderView(res.view);
                   const mdCount = Array.isArray(res.markdownCheckedOff) ? res.markdownCheckedOff.length : 0;
+                  const mfCount = Array.isArray(res.manifestUpdated) ? res.manifestUpdated.length : 0;
                   const dirtyCount = Array.isArray(res.skippedDirtyFiles) ? res.skippedDirtyFiles.length : 0;
+                  const wbWarnings = Array.isArray(res.writeBackWarnings) ? res.writeBackWarnings : [];
                   let msg = `Closed "${node.title}".`;
+                  if (mfCount > 0) msg += ' Updated .speculative/backlog.json.';
                   if (mdCount > 0) msg += ` Checked off ${mdCount} markdown item${mdCount === 1 ? '' : 's'}.`;
-                  if (dirtyCount > 0) msg += ` Skipped ${dirtyCount} dirty markdown file${dirtyCount === 1 ? '' : 's'}.`;
-                  showFeedback(msg);
+                  if (dirtyCount > 0) msg += ` Skipped ${dirtyCount} dirty repo file${dirtyCount === 1 ? '' : 's'}.`;
+                  if (wbWarnings.length > 0) {
+                    msg += ` Could not update ${wbWarnings.map((w) => w.file).join(', ')} (${wbWarnings[0].code || 'check file'}).`;
+                  }
+                  showFeedback(msg, wbWarnings.length > 0);
                 } catch (err) {
                   showFeedback(err.message || 'Failed to close item', true);
                   doneBtn.disabled = false;
@@ -15232,6 +15819,31 @@
               });
               actionBtns.push(doneBtn);
             }
+
+            let cleanNotes = typeof node.displayNotes === 'string' ? node.displayNotes.trim() : '';
+            if (!cleanNotes && node.technicalNotes) {
+              const seenNotes = new Set();
+              const rawNotesLines = [];
+              for (const rawLine of String(node.technicalNotes || '').split('\n')) {
+                const cleaned = rawLine.replace(/^what'?s new:\s*/i, '').trim();
+                if (!cleaned || /^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(cleaned)) continue;
+                const normKey = cleaned.toLowerCase();
+                if (seenNotes.has(normKey)) continue;
+                seenNotes.add(normKey);
+                rawNotesLines.push(cleaned);
+              }
+              cleanNotes = rawNotesLines.join(' · ').slice(0, 260);
+            }
+            const rawSummary = String(node.summary || '').trim();
+            const isBoilerplateSummary =
+              /^From\s+\S+\.md(?:\s+\([^)]+\))?$/i.test(rawSummary) ||
+              /^Open checklist item in\s+\S+\.md$/i.test(rawSummary);
+            const hasManifestSource =
+              Array.isArray(node.sourceKinds) && node.sourceKinds.includes('manifest');
+            const cardSubtitle =
+              rawSummary && !isBoilerplateSummary
+                ? rawSummary
+                : cleanNotes || (hasManifestSource && isBoilerplateSummary ? '' : rawSummary);
 
             return el(
               'li',
@@ -15243,7 +15855,7 @@
                 el('div', { className: 'wg-node-top' }, [
                   el('div', { className: 'wg-node-title-wrap' }, [
                     el('h3', { className: 'wg-node-title', textContent: node.title }),
-                    ...(node.summary ? [el('p', { className: 'wg-node-summary', textContent: node.summary })] : []),
+                    ...(cardSubtitle ? [el('p', { className: 'wg-node-summary', textContent: cardSubtitle })] : []),
                   ]),
                   el('div', { className: 'wg-node-actions' }, actionBtns),
                 ]),
@@ -15295,6 +15907,9 @@
             if (Array.isArray(rec.markdownCheckedOff) && rec.markdownCheckedOff.length > 0) {
               metaParts.push(`checked off ${rec.markdownCheckedOff.map((m) => m.relPath).join(', ')}`);
             }
+            if (Array.isArray(rec.manifestUpdated) && rec.manifestUpdated.length > 0) {
+              metaParts.push(`updated ${rec.manifestUpdated.map((m) => m.relPath).join(', ')}`);
+            }
             if (rec.reason) metaParts.push(rec.reason);
             const rowChildren = [
               el('div', { className: 'wg-closed-main' }, [
@@ -15313,7 +15928,14 @@
                 try {
                   const res = await postJson('/api/work-graph/reopen', { nodeId: rec.nodeId });
                   if (res.view) renderView(res.view);
-                  showFeedback(`Reopened "${rec.title || rec.nodeId}".`);
+                  const parts = [`Reopened "${rec.title || rec.nodeId}".`];
+                  if (Array.isArray(res.manifestReopened) && res.manifestReopened.length > 0) {
+                    parts.push('Updated .speculative/backlog.json.');
+                  }
+                  if (Array.isArray(res.markdownReopened) && res.markdownReopened.length > 0) {
+                    parts.push(`Unchecked ${res.markdownReopened.length} markdown item${res.markdownReopened.length === 1 ? '' : 's'}.`);
+                  }
+                  showFeedback(parts.join(' '));
                 } catch (err) {
                   showFeedback(err.message || 'Failed to reopen item', true);
                   reopenBtn.disabled = false;
@@ -15329,6 +15951,9 @@
 
       if (typeof renderDagWaves === 'function') {
         renderDagWaves(view);
+      }
+      if (wgAddPanel && !wgAddPanel.hidden) {
+        populateWgAddRepoControls(view, { preferActiveFilter: false });
       }
     }
 
@@ -16793,6 +17418,7 @@
       btn.disabled = true;
       try {
         const dep = backlogAddDepends.value.trim();
+        const writeToRepo = backlogAddTarget ? backlogAddTarget.value : 'manifest';
         const res = await postJson('/api/projects/items', {
           repoPath,
           title,
@@ -16800,6 +17426,7 @@
           dependsOn: dep ? [dep] : [],
           priority: Number(backlogAddPriority.value || 2),
           pinned: true,
+          writeToRepo,
         });
         backlogItemTitle.value = '';
         if (backlogItemNotes) backlogItemNotes.value = '';
@@ -16807,7 +17434,7 @@
         if (res.view) renderView(res.view);
         flushPendingUiReload();
         if (!uiReloadTriggered) {
-          showFeedback(`Added backlog item to ${res.repo?.name || 'project'}`);
+          showFeedback(formatRepoWriteFeedback(res.repo?.name, res));
         }
       } catch (err) {
         showFeedback(err.message || 'Failed to add backlog item', true);

@@ -130,16 +130,18 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory pin <ruleId>
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs memory forget <ruleId>
 
-# Watch quiet projects and manage dependency-ordered backlogs (idle backfill)
+# Watch quiet projects and manage repo-backed dependency-ordered backlogs (defaults to writing checked-in .speculative/backlog.json)
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects discover
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects add ~/Github/turflight
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects sync turflight
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog list turflight
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Next deliverable" --depends prereq-key --priority 1
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Next deliverable" --write-repo manifest|markdown|both|local [--markdown-file docs/BACKLOG.md] [--files a,b] --depends prereq-key --priority 1
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog done turflight <itemId>
 
+# Shared repo backlog discovery: coding agents check `<repo>/.speculative/backlog.json` first, then `docs/BACKLOG.md` / `BACKLOG.md` / `ROADMAP.md`.
 # Federated Backlog across markdown checklists, .speculative/backlog.json, cross-review debt, AST hubs, intent drift & TODOs
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph list [--repo <name>] [--source doc|review|ast|intent|backlog|todo]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph add <repo> "Shared deliverable" [--write-repo manifest|markdown|both|local] [--markdown-file docs/BACKLOG.md] [--priority 1|2|3]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph promote <nodeId> [--build]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph close <nodeId> [--no-markdown]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph reopen <nodeId>

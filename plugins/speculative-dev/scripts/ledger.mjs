@@ -545,6 +545,17 @@ export function normalizeFederatedClosureState(raw = {}) {
                 text: typeof x.text === 'string' ? x.text.slice(0, 180) : '',
               }))
           : [],
+        manifestUpdated: Array.isArray(val.manifestUpdated)
+          ? val.manifestUpdated
+              .filter((x) => x && typeof x === 'object' && typeof x.relPath === 'string')
+              .slice(0, 8)
+              .map((x) => ({
+                relPath: String(x.relPath).slice(0, 160),
+                key: typeof x.key === 'string' ? x.key.slice(0, 80) : '',
+                title: typeof x.title === 'string' ? x.title.slice(0, 160) : '',
+                status: typeof x.status === 'string' ? x.status.slice(0, 24) : 'done',
+              }))
+          : [],
       },
     ]);
   }
@@ -4151,6 +4162,7 @@ export function addBacklogItemInState(state, repoPath, repoName, input = {}, opt
       lastIdeatorContextHash: '',
     },
     item: existingIdx >= 0 ? nextItems[existingIdx] : item,
+    updated: existingIdx >= 0,
     code: 'OK',
   };
 }
