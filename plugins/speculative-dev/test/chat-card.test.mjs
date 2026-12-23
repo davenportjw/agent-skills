@@ -322,7 +322,9 @@ test('CLI monitor, note, handoff, and chat-card commands work end-to-end with ze
       assert.equal(vJson.ok, true);
       assert.equal(vJson.view, v);
       assert.ok(Array.isArray(vJson.askQuestionFlow?.questions) && vJson.askQuestionFlow.questions.length >= 1);
-      assert.match(vJson.html, /aria-current="page"/);
+      assert.match(vJson.html, /role="tablist"/);
+      assert.match(vJson.html, new RegExp(`id="tab-${v}"[^>]*aria-selected="true"`));
+      assert.match(vJson.html, new RegExp(`id="panel-${v}"[^>]*role="tabpanel"`));
     }
 
     const badViewErr = [];
@@ -512,7 +514,7 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
     assert.equal(res.ok, true);
     assert.equal(res.view, view);
     const html = res.html;
-    // Universal Generative UI + XSS + nav guarantees across every screen
+    // Universal Generative UI + XSS + interactive 6-tab guarantees across every screen
     assert.match(html, /https:\/\/www\.gstatic\.com\/antigravity\/web\/dev\/tailwindcss\.min\.js/);
     assert.match(html, /bg-transparent text-\[var\(--foreground\)\]/);
     assert.doesNotMatch(html, /\b(?:h-screen|min-h-screen|100vh)\b/);
@@ -520,8 +522,16 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
     assert.doesNotMatch(html, /\b(?:bg-slate-|bg-gray-|text-white|bg-white|bg-black)\b/);
     assert.doesNotMatch(html, /:root\s*\{/);
     assert.doesNotMatch(html, /<script>alert/i);
-    assert.match(html, /aria-current="page"/);
-    assert.match(html, /border-b-2 border-b-\[var\(--primary\)\]/);
+    assert.match(html, /role="tablist"/);
+    assert.match(html, new RegExp(`id="tab-${view}"[^>]*aria-selected="true"`));
+    assert.match(html, /border-block-end:\s*2px solid var\(--primary\)/);
+    // All 6 tabpanels are embedded so tapping any tab works client-side with zero round-trips
+    for (const other of VALID_CHAT_VIEWS) {
+      assert.match(html, new RegExp(`id="panel-${other}"`));
+      if (other !== view) {
+        assert.match(html, new RegExp(`id="panel-${other}"[^>]*hidden`));
+      }
+    }
     assert.ok(Array.isArray(res.askQuestionFlow.questions) && res.askQuestionFlow.questions.length >= 1);
     // Ensure no raw angle brackets leak into ask_question option strings
     for (const q of res.askQuestionFlow.questions) {
@@ -530,6 +540,37 @@ test('all 6 key screen chat cards obey Generative UI & Modern Web Guidance rules
       }
     }
   }
+
+  // Multi-repo fixture renders interactive client-side #repo-filter select with exact per-repo counts
+  const multiRepoRes = writeChatCard({
+    view: 'overview',
+    state: {
+      proposals: [
+        { id: 'p1', title: 'Alpha idea', repoName: 'alpha', status: 'proposed', ideaSize: 'S' },
+        { id: 'p2', title: 'Beta idea', repoName: 'beta', status: 'proposed', ideaSize: 'XS' },
+      ],
+    },
+    monitor: {
+      streams: [
+        { id: 'h1', kind: 'human_chat', driver: 'human', isLive: true, phase: 'thinking', title: 'Alpha chat', repoName: 'alpha' },
+        { id: 'h2', kind: 'human_chat', driver: 'human', isLive: true, phase: 'thinking', title: 'Beta chat', repoName: 'beta' },
+      ],
+      collisions: [],
+    },
+  });
+  assert.match(multiRepoRes.html, /<select id="repo-filter"/);
+  assert.ok(multiRepoRes.html.includes('data-repo-item="alpha"'));
+  assert.ok(multiRepoRes.html.includes('data-repo-item="beta"'));
+  assert.deepEqual(multiRepoRes.summary.repoCounts.alpha, {
+    liveHuman: 1,
+    liveAi: 0,
+    building: 0,
+    ready: 0,
+    queued: 0,
+    inbox: 1,
+    backlogOpen: 0,
+    trainReady: 0,
+  });
 
   // Screen-specific interactive input flow checks
   const inboxRes = writeChatCard({ view: 'inbox', ...fixture });
