@@ -8817,7 +8817,7 @@
             type: 'button',
             className: 'compact-btn',
             textContent: 'Hold build',
-            title: 'Move this colliding queued build back to Inbox',
+            title: `Hold queued build: ${stream.title}`,
             'aria-label': `Hold colliding build ${stream.title}`,
           });
           btnHoldStream.addEventListener('click', () => handleHoldCollision(holdCol, btnHoldStream));

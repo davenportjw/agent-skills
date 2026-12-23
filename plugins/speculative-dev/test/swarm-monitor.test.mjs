@@ -392,12 +392,12 @@ test('detectStreamCollisions spots direct file, semantic AST caller/callee, and 
         initiator: 'swarm',
       },
     ]);
-    for (const col of qbCols.collisions) {
-      if (col.streamIds.includes('build:p_queued')) {
-        assert.match(col.summary, /^Overlapping target /);
-        assert.match(col.recommendation, /^Queued build "Queued build" targets a file another stream is editing/);
-        assert.doesNotMatch(col.recommendation, /Two active streams edit/);
-      }
+    const queuedCols = qbCols.collisions.filter((c) => c.streamIds.includes('build:p_queued'));
+    assert.equal(queuedCols.length, 2, 'Expected both queued-vs-building and queued-vs-swarm collisions');
+    for (const col of queuedCols) {
+      assert.match(col.summary, /^Overlapping target /);
+      assert.match(col.recommendation, /^Queued build "Queued build" targets a file another stream is editing/);
+      assert.doesNotMatch(col.recommendation, /Two active streams edit/);
     }
 
     // Self-review filter catches # ROLE BANNER and INDEPENDENT VERIFIER in any title/summary/input field
