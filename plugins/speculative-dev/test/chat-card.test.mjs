@@ -265,6 +265,44 @@ test('CLI monitor, note, handoff, and chat-card commands work end-to-end with ze
     const emptyHtml = renderMissionControlCardHtml(emptySummary);
     assert.ok(emptyHtml.includes('No active human chats.'));
     assert.ok(emptyHtml.includes('No AI agents running right now.'));
+
+    // 8. Opus review fixes: singular grammar ("1 build needs review"), no train double-count, and --repo filters activeRepos
+    const auditSummary = buildMissionControlChatSummary({
+      repo: 'alpha',
+      state: {
+        proposals: [
+          { id: 'p_att', title: 'Needs attention', status: 'building', repoName: 'alpha', build: { autoVerifyStatus: 'needs_attention' } },
+        ],
+      },
+      monitor: {
+        streams: [],
+        collisions: [],
+        summary: {
+          activeRepos: [
+            { repoName: 'alpha', humanCount: 1, aiCount: 1 },
+            { repoName: 'beta', humanCount: 2, aiCount: 0 },
+          ],
+        },
+      },
+      mergeTrain: {
+        config: { autoHeal: true },
+        items: [
+          { proposalId: 'p_clean', title: 'Clean', repoName: 'alpha', status: 'clean' },
+          { proposalId: 'p_conf', title: 'Conflicted', repoName: 'alpha', status: 'conflicted' },
+          { proposalId: 'p_aud', title: 'Needs audit', repoName: 'alpha', status: 'needs_audit' },
+        ],
+      },
+    });
+    assert.ok(auditSummary.needsYou.includes('1 build needs review'));
+    assert.ok(auditSummary.needsYou.includes('1 ready to merge'));
+    assert.ok(auditSummary.needsYou.includes('2 blocked in train'));
+    assert.deepEqual(auditSummary.activeRepos.map((r) => r.repoName), ['alpha']);
+
+    const noMatchSummary = buildMissionControlChatSummary({
+      repo: 'zzz-none',
+      monitor: { streams: [], collisions: [], summary: { activeRepos: [{ repoName: 'alpha', humanCount: 1, aiCount: 0 }] } },
+    });
+    assert.deepEqual(noMatchSummary.activeRepos, []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

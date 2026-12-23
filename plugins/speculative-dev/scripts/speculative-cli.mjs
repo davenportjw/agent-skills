@@ -3528,6 +3528,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           ok: true,
           proposalId,
           title: updatedProposal?.title || proposalId,
+          executor: updatedProposal?.build?.executor || 'local',
           steeringNote: entry,
           briefUpdated,
           deliveryMode: 'saved_to_brief_and_guidance',
@@ -3542,9 +3543,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags.json) {
       out(JSON.stringify(res, null, 2));
     } else {
-      out(
-        `Saved guidance note for "${res.title}" (${res.proposalId}) — ${res.briefUpdated ? 'appended to worktree brief and ' : ''}queued for next resume/revision.`,
-      );
+      const fleetHint =
+        res.executor === 'fleet'
+          ? 'saved locally (remote fleet worker sees it on next resume/revision).'
+          : `${res.briefUpdated ? 'appended to worktree brief and ' : ''}queued for next resume/revision.`;
+      out(`Saved guidance note for "${res.title}" (${res.proposalId}) — ${fleetHint}`);
     }
     return 0;
   }

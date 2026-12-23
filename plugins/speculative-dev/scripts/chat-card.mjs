@@ -148,11 +148,16 @@ export function buildMissionControlChatSummary({
   if (liveCollisions.length > 0) {
     needsYouItems.push(`${liveCollisions.length} live file conflict${liveCollisions.length === 1 ? '' : 's'}`);
   }
-  if (trainItems.length > 0) {
-    needsYouItems.push(`${trainItems.length} ready to merge`);
+  const trainReadyUnblocked = trainClean + trainNeedsHeal;
+  if (trainReadyUnblocked > 0) {
+    needsYouItems.push(`${trainReadyUnblocked} ready to merge`);
   }
   if (attentionBuilds.length > 0) {
-    needsYouItems.push(`${attentionBuilds.length} build${attentionBuilds.length === 1 ? '' : 's'} need review`);
+    needsYouItems.push(
+      attentionBuilds.length === 1
+        ? '1 build needs review'
+        : `${attentionBuilds.length} builds need review`,
+    );
   }
   if (trainConflicted + trainNeedsAudit > 0) {
     needsYouItems.push(`${trainConflicted + trainNeedsAudit} blocked in train`);
@@ -291,7 +296,7 @@ export function buildMissionControlChatSummary({
       availabilityReason: wave1Reason,
     },
     activeRepos: Array.isArray(monitor?.summary?.activeRepos)
-      ? monitor.summary.activeRepos.slice(0, 5)
+      ? monitor.summary.activeRepos.filter((r) => r && matchesRepoFilter(r, repoFilter)).slice(0, 5)
       : [],
     suggestedActions: suggestedActions.slice(0, 5),
   };
