@@ -12344,7 +12344,7 @@
     function collectDoneItems(view = currentView, options = {}) {
       const repoFilter = String(options.repoFilter || '').trim();
       const sizeFilter = String(options.sizeFilter || 'ALL').trim().toUpperCase();
-      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 30;
+      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 50;
       const resolved = Array.isArray(view?.resolvedProposals) ? view.resolvedProposals : [];
       const rawCompleted = Array.isArray(view?.completedProposals)
         ? view.completedProposals
@@ -12374,7 +12374,18 @@
         seen.add(p.id);
         failed.push(p);
       }
-      const items = [...completed, ...failed];
+      const doneTimestamp = (p) => {
+        const raw =
+          p?.resolvedAt ||
+          p?.build?.flushedAt ||
+          p?.build?.verifiedAt ||
+          p?.updatedAt ||
+          p?.createdAt ||
+          '';
+        const ms = Date.parse(raw);
+        return Number.isFinite(ms) ? ms : 0;
+      };
+      const items = [...completed, ...failed].sort((a, b) => doneTimestamp(b) - doneTimestamp(a));
       return {
         completed,
         failed,

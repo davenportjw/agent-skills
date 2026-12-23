@@ -5154,7 +5154,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     (p) => p.build?.recoveryState === 'interrupted_on_restart',
   ).length;
   const flushedRedCount = allFlushedRedProposals.length;
-  const doneVisibleFailedCount = Math.min(failedProposals.length, 30);
+  const doneVisibleFailedCount = Math.min(failedProposals.length, 50);
   const doneCount = completedProposals.length + doneVisibleFailedCount;
   return {
     mode: state.mode,

@@ -2316,7 +2316,7 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
         ok: false,
         outcome: 'needs_attention',
         holdKind: 'uncovered_tests',
-        reason: `Verification needs review: changed test file(s) could not be automatically executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); worktree preserved — run tests manually or click Verify anyway.`,
+        reason: `Changed test file(s) could not be automatically executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); worktree preserved — run tests manually or click Verify anyway.`,
         uncoveredTestFiles,
         diffLines,
         maxDiffLines,
@@ -2767,6 +2767,27 @@ function buildVerificationChildEnv(options = {}) {
   return childEnv;
 }
 
+function formatConciseCommandFailureDetail(res, tail) {
+  if (res.error) return res.error.message;
+  const lines = String(tail || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const signalLine =
+    lines.find((l) => /\b(?:FAILED|FAIL|AssertionError|panicked|error\[E\d+\]|Error:)/i.test(l)) ||
+    lines[lines.length - 1] ||
+    '';
+  if (!signalLine) return `exit code ${res.status}`;
+  const MAX = 160;
+  let snippet = signalLine;
+  if (snippet.length > MAX) {
+    const cut = snippet.slice(0, MAX);
+    const lastSpace = cut.lastIndexOf(' ');
+    snippet = `${(lastSpace > 80 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+  }
+  return `exit code ${res.status} — ${snippet}`;
+}
+
 export function verifyAndGateWorktree(worktreePath, options = {}) {
   const prep = prepareWorktreeVerification(worktreePath, options);
   if (prep.earlyResult) return prep.earlyResult;
@@ -2787,9 +2808,7 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
       const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
       lastTail = tail;
       if (res.error || res.status !== 0) {
-        const errDetail = res.error
-          ? res.error.message
-          : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+        const errDetail = formatConciseCommandFailureDetail(res, tail);
         if (ctx.preserveOnFailure) {
           return {
             ok: false,
@@ -2881,9 +2900,7 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
       const tail = combinedOutput.split(/\r?\n/).slice(-12).join('\n');
       lastTail = tail;
       if (res.error || res.status !== 0) {
-        const errDetail = res.error
-          ? res.error.message
-          : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+        const errDetail = formatConciseCommandFailureDetail(res, tail);
         if (ctx.preserveOnFailure) {
           return {
             ok: false,

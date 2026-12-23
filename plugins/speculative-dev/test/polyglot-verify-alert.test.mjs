@@ -231,18 +231,21 @@ test('uncoveredTestFiles and failing checks preserve worktree as needs_attention
     assert.equal(heldUncovered.outcome, 'needs_attention');
     assert.equal(heldUncovered.holdKind, 'uncovered_tests');
     assert.equal(heldUncovered.flushed, false);
+    assert.doesNotMatch(heldUncovered.reason, /^Verification needs review:/i);
     assert.equal(fs.existsSync(launch.worktreePath), true, 'Worktree must be preserved on uncoveredTestFiles');
 
     // 2. flushWorktreeForProposal with a failing test command preserves worktree as test_failed alert
     const heldFail = flushWorktreeForProposal('spec_uncovered_1', {
       ...opts,
-      testCommand: 'node -e "console.error(\'boom\'); process.exit(1)"',
+      testCommand: 'node -e "console.log(\'compiling...\'); console.error(\'AssertionError: expected 1 == 2\'); process.exit(1)"',
     });
     assert.equal(heldFail.ok, false);
     assert.equal(heldFail.outcome, 'needs_attention');
     assert.equal(heldFail.proposal.status, 'building');
     assert.equal(heldFail.proposal.build.autoVerifyStatus, 'needs_attention');
     assert.equal(heldFail.proposal.build.holdKind, 'test_failed');
+    assert.doesNotMatch(heldFail.verification.reason, /\n/, 'test_failed notice reason should stay single-line');
+    assert.match(heldFail.verification.reason, /AssertionError: expected 1 == 2/);
     assert.equal(fs.existsSync(launch.worktreePath), true, 'Worktree must be preserved when checks fail');
 
     // 3. Re-running with ignoreUncoveredTests + passing command promotes cleanly to ready_branch
@@ -259,10 +262,10 @@ test('uncoveredTestFiles and failing checks preserve worktree as needs_attention
   }
 });
 
-test('buildViewPayload surfaces up to 50 failedProposals and counts up to 30 in done', () => {
+test('buildViewPayload surfaces up to 50 failedProposals and counts up to 50 in done', () => {
   const now = new Date('2026-12-23T12:00:00Z');
   const state = emptyState(now);
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     state.proposals.push({
       id: `spec_f_${i}`,
       title: `Failed check ${i}`,
@@ -273,7 +276,7 @@ test('buildViewPayload surfaces up to 50 failedProposals and counts up to 30 in 
     });
   }
   const view = buildViewPayload(state, loadConfig(), { GEMINI_NO_KEYRING: '1' }, { now });
-  assert.equal(view.failedProposals.length, 20);
-  assert.equal(view.counts.flushedRed, 20);
-  assert.equal(view.counts.done, 20);
+  assert.equal(view.failedProposals.length, 40);
+  assert.equal(view.counts.flushedRed, 40);
+  assert.equal(view.counts.done, 40);
 });
