@@ -238,6 +238,15 @@ test('buildViewPayload recovers previously evicted adopted & flushed_red history
   );
   assert.equal(clearedMalformed.completedProposals.length, 0, 'Malformed/missing timestamps must not survive proposalsClearedAt');
 
+  // buildViewPayload handles null entries in state.proposals without throwing
+  const nullGuardedView = buildViewPayload(
+    { ...state, proposals: [null, undefined, makeCandidate(1, { id: 'spec_null_ok', status: 'proposed' })], history: [] },
+    config,
+    { GEMINI_NO_KEYRING: '1' },
+    { now },
+  );
+  assert.equal(nullGuardedView.activeProposals.length, 1);
+
   // counts.completed always stays <= counts.done and matches returned completedProposals length
   const manyAdoptedProps = [];
   for (let i = 0; i < 35; i++) {
@@ -366,6 +375,7 @@ test('adoptProposal and pruneOrphanedReadyBranchesInState persist rich merge met
     const orphanHist = pruned.state.history.find((h) => h.id === 'spec_orphan_done');
     assert.equal(orphanHist.merged, true);
     assert.equal(orphanHist.mergedIntoBranch, 'main');
+    assert.equal(orphanHist.mergeCommit, undefined, 'Must not store branch headCommit as mergeCommit when no merge commit is recorded');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

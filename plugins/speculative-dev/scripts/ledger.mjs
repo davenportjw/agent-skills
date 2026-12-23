@@ -1398,7 +1398,9 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
   const maxConcurrentBuilds = Number.isFinite(maxConcurrentRaw)
     ? Math.max(1, Math.min(16, Math.round(maxConcurrentRaw)))
     : 2;
-  const proposals = Array.isArray(state.proposals) ? state.proposals : [];
+  const proposals = (Array.isArray(state?.proposals) ? state.proposals : []).filter(
+    (p) => p && typeof p === 'object',
+  );
   const runningBuilds = proposals.filter((p) => p.status === 'building').length;
   const queuedBuilds = proposals.filter((p) => p.status === 'queued').length;
   const concurrentSlotsRemaining = Math.max(0, maxConcurrentBuilds - runningBuilds);
@@ -2425,7 +2427,9 @@ export function archiveDeletedBranchProposals(state, branchCheckOrMap, options =
 export function clearProposalsInState(state, options = {}) {
   const now = options.now instanceof Date ? options.now : new Date();
   const nowIso = now.toISOString();
-  const proposals = Array.isArray(state.proposals) ? state.proposals : [];
+  const proposals = (Array.isArray(state?.proposals) ? state.proposals : []).filter(
+    (p) => p && typeof p === 'object',
+  );
   let activeCleared = 0;
   let staleCleared = 0;
   let resolvedCleared = 0;
@@ -2919,7 +2923,7 @@ export function pruneOrphanedReadyBranchesInState(state, orphanedEntries = [], o
         merged: true,
         alreadyMergedExternally: true,
         mergedIntoBranch,
-        mergeCommit: String(prop.build?.mergeReadiness?.headCommit || prop.build?.headCommit || '').trim(),
+        mergeCommit: String(info.mergeCommit || prop.build?.mergeReadiness?.mergeCommit || '').trim(),
       });
       if (resolved.proposal) {
         const nextProps = resolved.state.proposals.map((p) =>
@@ -4651,7 +4655,10 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     }
     return next;
   };
-  const rawActiveProposals = state.proposals.filter((p) => {
+  const safeStateProposals = (Array.isArray(state?.proposals) ? state.proposals : []).filter(
+    (p) => p && typeof p === 'object',
+  );
+  const rawActiveProposals = safeStateProposals.filter((p) => {
     if (!['proposed', 'queued', 'building', 'ready_branch'].includes(p.status)) return false;
     if (p.status === 'proposed' && isRepoIgnored(p, preferences.ignoreRepos)) return false;
     return true;
@@ -4701,7 +4708,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
         : budget.concurrentSlotsRemaining <= 0
           ? `Waiting for a free build slot (${budget.runningBuilds}/${budget.maxConcurrentBuilds} running)`
           : 'Ready to launch next queued build';
-  const allStaleProposals = state.proposals
+  const allStaleProposals = safeStateProposals
     .filter((p) => p.status === 'stale' && !isRepoIgnored(p, preferences.ignoreRepos))
     .map(sanitizeProposalForView);
   const staleProposals = allStaleProposals.slice(0, 20);
@@ -4719,7 +4726,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     return Number.isFinite(ms) ? ms : 0;
   };
   const proposalIdsInState = new Set(
-    state.proposals.filter((p) => p && p.id).map((p) => p.id),
+    safeStateProposals.filter((p) => p.id).map((p) => p.id),
   );
   const clearedAtMs = state.proposalsClearedAt ? Date.parse(state.proposalsClearedAt) : NaN;
   const restoredDiscardItemKeys = new Set();
@@ -4805,7 +4812,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     });
   }
   const allTerminalProposals = [
-    ...state.proposals.filter((p) => p && TERMINAL_PROPOSAL_STATUSES.has(p.status)),
+    ...safeStateProposals.filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status)),
     ...recoveredHistoryProposals,
   ];
   const allCompletedProposals = allTerminalProposals
@@ -4830,8 +4837,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     .slice(0, 25)
     .map(sanitizeProposalForView);
   const linkedSessionIds = new Set();
-  for (const p of state.proposals) {
-    if (!p || TERMINAL_PROPOSAL_STATUSES.has(p.status)) continue;
+  for (const p of safeStateProposals) {
+    if (TERMINAL_PROPOSAL_STATUSES.has(p.status)) continue;
     if (p.sourceSessionId) linkedSessionIds.add(String(p.sourceSessionId).slice(0, 8));
     if (p.conversationId) linkedSessionIds.add(String(p.conversationId).slice(0, 8));
     if (Array.isArray(p.linkedSessionIds)) {
@@ -4958,7 +4965,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     }
   }
   const repoNamesSet = new Set();
-  for (const p of state.proposals) {
+  for (const p of safeStateProposals) {
     if (p.repoName) repoNamesSet.add(p.repoName);
   }
   for (const r of preferences.focusRepos) repoNamesSet.add(r);
@@ -5047,7 +5054,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   }
   const pendingFeedbackBlocks = discardBlocks.length;
   const pendingFeedbackItems = discardBlocks.reduce((sum, blk) => sum + blk.pendingCount, 0);
-  const tournaments = buildTournamentMatrices(state.proposals);
+  const tournaments = buildTournamentMatrices(safeStateProposals);
   const adcAuthErrorProposal = activeProposals.find(
     (p) => p.decisionStatus === 'auth_error' && isAdcReauthError(p.decisionError),
   );

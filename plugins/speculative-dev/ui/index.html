@@ -3738,7 +3738,7 @@
       font-weight: 500;
     }
 
-    button.stage-pill:hover:not(:disabled) {
+    button.stage-pill:hover:not(:disabled):not([aria-pressed="true"]) {
       background: var(--ui-subtle);
       color: var(--ui-fg);
     }
@@ -12608,7 +12608,7 @@
               const btnAllDone = el('button', {
                 type: 'button',
                 className: 'compact-btn done-col-more-btn',
-                textContent: `Show all ${col.items.length} finished`,
+                textContent: `Show all ${col.items.length} in Done`,
               });
               btnAllDone.addEventListener('click', () => {
                 setActiveFlowStage('done');
