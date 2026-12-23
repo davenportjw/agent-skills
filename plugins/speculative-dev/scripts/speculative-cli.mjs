@@ -92,7 +92,7 @@ import {
 } from './merge-train.mjs';
 import { buildMonitorSnapshot, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
 import { findGitRootFast } from './fast-utils.mjs';
-import { writeMissionControlCard } from './chat-card.mjs';
+import { VALID_CHAT_VIEWS, normalizeChatView, writeChatCard } from './chat-card.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -695,7 +695,8 @@ function usageText() {
     '  note|steer <id> "<text>"                       Attach a guidance note to an active building worktree (carried across resume/revise)',
     '  handoff "<title>" [--repo <dir>] [--branch <b>] [--files a,b] [--conv <id>] [--notes "..."] [--executor auto|local|fleet] [--build]',
     '                                                 Hand off a human chat / workstream into the Inbox as a tracked human_handoff item',
-    '  chat-card [--out <path>] [--repo <r>]          Render a compact mobile-friendly <agent-embed> Mission Control HTML card + suggested actions',
+    '  chat-card [overview|inbox|board|train|backlog|settings] [--view <v>] [--out <path>] [--repo <r>]',
+    '                                                 Render a compact mobile-friendly <agent-embed> screen card + ask_question flow',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  clear                                          Clear all proposals & scan caches (useful when testing)',
@@ -3703,6 +3704,18 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   }
 
   if (command === 'chat-card') {
+    if (flags.view === true) {
+      const msg = `Missing value for --view. Expected one of: ${VALID_CHAT_VIEWS.join(', ')}.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_VIEW', error: msg, validViews: VALID_CHAT_VIEWS }) : msg);
+      return 1;
+    }
+    const rawView = String(typeof flags.view === 'string' ? flags.view : args[0] || 'overview').trim();
+    const view = normalizeChatView(rawView, { strict: true });
+    if (!view) {
+      const msg = `Invalid chat-card view "${rawView}". Expected one of: ${VALID_CHAT_VIEWS.join(', ')}.`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_VIEW', error: msg, validViews: VALID_CHAT_VIEWS }) : msg);
+      return 1;
+    }
     const config = loadConfig({ userConfigPath });
     const state = readState(statePath);
     const monitor = await resolveMonitorForCli(state, config);
@@ -3710,8 +3723,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const scheduler = buildDagSchedule({ state, config, monitor, workGraph });
     const mergeTrain = buildMergeTrainSnapshot({ state, config, repo: flags.repo || '' });
     const outPath = typeof flags.out === 'string' && flags.out.trim() ? flags.out.trim() : '';
-    const card = writeMissionControlCard({
+    const card = writeChatCard({
       outputPath: outPath,
+      view,
       state,
       config,
       monitor,
@@ -3725,9 +3739,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         JSON.stringify(
           {
             ok: true,
+            view: card.view,
             path: card.path,
             summary: card.summary,
             suggestedActions: card.suggestedActions,
+            askQuestionFlow: card.askQuestionFlow,
             ...(outPath ? {} : { html: card.html }),
           },
           null,
@@ -3735,7 +3751,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         ),
       );
     } else if (card.path) {
-      out(`Wrote Mission Control chat card to ${card.path}`);
+      out(`Wrote Speculative ${card.view} chat card to ${card.path}`);
       for (const act of card.suggestedActions) {
         out(`  - ${act.label} (${act.command})`);
       }
