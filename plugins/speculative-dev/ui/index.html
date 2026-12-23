@@ -5910,11 +5910,15 @@
                 <input id="gate-merge-tests" name="requireTestsPassed" type="checkbox" checked>
                 Require passing automated tests
               </label>
+              <label for="gate-merge-cross-review" title="All branches require opposite-family cross-model review before Merge; this keeps Stage-2 auto-merge aligned.">
+                <input id="gate-merge-cross-review" name="requireCrossReview" type="checkbox" checked>
+                Require cross-model review for auto-merge
+              </label>
             </div>
             <div class="budget-actions-row">
               <button id="btn-save-autoship" type="submit">Save gates</button>
               <span id="autoship-save-status" class="token-meter-breakdown" role="status" aria-live="polite"></span>
-              <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready branch for 1-click Adopt.</span>
+              <span class="token-meter-breakdown">Branches that miss auto-merge gates wait in Ready to Merge; branches without an approved cross-model review stay in Building.</span>
             </div>
           </form>
         </div>
@@ -6342,6 +6346,7 @@
     const gateMergeDiff = document.getElementById('gate-merge-diff');
     const gateMergeCleanTree = document.getElementById('gate-merge-clean-tree');
     const gateMergeTests = document.getElementById('gate-merge-tests');
+    const gateMergeCrossReview = document.getElementById('gate-merge-cross-review');
     const syncDot = document.getElementById('sync-dot');
     const syncLabel = document.getElementById('sync-label');
     const modeSummary = document.getElementById('mode-summary');
@@ -7394,6 +7399,41 @@
       return Array.isArray(serverList) && serverList.includes(proposalId);
     }
 
+    function isProposalReviewing(proposalId, view = currentView) {
+      if (!proposalId) return false;
+      if (hasInFlightProposalAction(proposalId, 'review')) return true;
+      const serverList = view?.ambient?.reviewingProposalIds;
+      return Array.isArray(serverList) && serverList.includes(proposalId);
+    }
+
+    function isCrossReviewNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return typeof b.holdKind === 'string' && b.holdKind.startsWith('cross_review_');
+    }
+
+    function isCrossReviewReworkNeedsAttention(proposal) {
+      return isCrossReviewNeedsAttention(proposal) && proposal.build?.holdKind === 'cross_review_rework';
+    }
+
+    function needsCrossReviewBeforeMerge(proposal, view = currentView) {
+      if (!proposal || proposal.status !== 'ready_branch') return false;
+      if (view?.crossReview?.required === false) return false;
+      const cr = proposal.build?.crossReview;
+      return !(cr && cr.ok === true && String(cr.verdict || '').toUpperCase() === 'APPROVED');
+    }
+
+    function formatShortVerifierName(cr) {
+      if (!cr) return '';
+      const raw = String(cr.verifierModel || cr.verifierFamily || '').trim();
+      if (!raw) return 'opposite model';
+      if (/opus/i.test(raw)) return 'Opus';
+      if (/gemini/i.test(raw)) return 'Gemini';
+      return raw;
+    }
+
     function isRiskCapNeedsAttention(proposal) {
       if (!proposal || proposal.status !== 'building') return false;
       const b = proposal.build;
@@ -7447,11 +7487,23 @@
         if (hasInFlightProposalAction(proposal.id, 'adopt')) {
           return { label: 'Merging', cls: 'pill verifying' };
         }
+        if (isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running') {
+          return { label: 'Reviewing', cls: 'pill verifying' };
+        }
+        if (needsCrossReviewBeforeMerge(proposal, view)) {
+          return { label: 'Review required', cls: 'pill building' };
+        }
         return { label: 'Ready to merge', cls: 'pill ready' };
       }
       if (proposal.status === 'building') {
+        if (isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running') {
+          return { label: 'Reviewing', cls: 'pill verifying' };
+        }
         if (isProposalVerifying(proposal.id, view)) {
           return { label: 'Checking', cls: 'pill verifying' };
+        }
+        if (isCrossReviewNeedsAttention(proposal)) {
+          return { label: 'Cross-review needed', cls: 'pill building' };
         }
         const ds = proposal.build?.dispatchStatus;
         return {
@@ -8868,6 +8920,7 @@
 
     function buildLiveBuildStrip(proposal, view = currentView) {
       const b = proposal.build || {};
+      const reviewingNow = isProposalReviewing(proposal.id, view) || b.crossReview?.status === 'running';
       const verifyingNow = isProposalVerifying(proposal.id, view);
       const interrupted = isBuildInterruptedOnRestart(proposal);
       const recovery = String(b.recoveryState || '');
@@ -8880,6 +8933,12 @@
           ? `Fleet · ${b.fleetWorker || 'remote'}`
           : 'Local';
 
+      if (reviewingNow) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'verifying' }, [
+          el('span', { className: 'live-dot is-accent is-running', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Running cross-model review…' }),
+        ]);
+      }
       if (verifyingNow) {
         return el('div', { className: 'build-live-strip', 'data-state': 'verifying' }, [
           el('span', { className: 'live-dot is-accent is-running', 'aria-hidden': 'true' }),
@@ -8905,9 +8964,14 @@
         ]);
       }
       if (needsAttention) {
+        const isCrHold = isCrossReviewNeedsAttention(proposal);
         return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
           el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
-          el('span', { textContent: 'Needs review · worktree preserved' }),
+          el('span', {
+            textContent: isCrHold
+              ? 'Needs cross-model review · worktree preserved'
+              : 'Needs review · worktree preserved',
+          }),
         ]);
       }
       if (emptyDiff) {
@@ -9057,13 +9121,30 @@
         }
         primaryButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
+        const reviewingNow =
+          isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running';
+        const crossReviewHeld = isCrossReviewNeedsAttention(proposal);
+        const crossReviewRework = isCrossReviewReworkNeedsAttention(proposal);
         const riskCapHeld = isRiskCapNeedsAttention(proposal);
         const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
         const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
 
-        if (verifyingNow) {
+        if (reviewingNow) {
+          const btnReviewBusy = el(
+            'button',
+            {
+              className: 'primary is-busy',
+              type: 'button',
+              disabled: true,
+              'aria-busy': 'true',
+              title: 'Running opposite-family cross-model review',
+            },
+            [createInlineSpinner(), 'Reviewing...'],
+          );
+          primaryButtons.push(btnReviewBusy);
+        } else if (verifyingNow) {
           const btnVerify = el(
             'button',
             {
@@ -9076,6 +9157,55 @@
             [createInlineSpinner(), 'Checking...'],
           );
           primaryButtons.push(btnVerify);
+        } else if (crossReviewHeld) {
+          const btnReview = el('button', {
+            className: 'primary',
+            type: 'button',
+            'data-action': 'run-cross-review',
+            'aria-describedby': noticeId,
+            title: 'Run opposite-family cross-model review and verify branch',
+            textContent: 'Run review',
+          });
+          btnReview.addEventListener('click', () => runProposalAction(proposal.id, 'review', btnReview));
+          primaryButtons.push(btnReview);
+          if (crossReviewRework) {
+            const cr = proposal.build?.crossReview || {};
+            const reworkPrompt = [
+              `Fix all blocking findings from cross-model review ${cr.reviewId || ''}${cr.verifierModel ? ` (${cr.verifierModel})` : ''}:`,
+              cr.blockingFindings || (cr.reviewMd ? `See ${cr.reviewMd}` : 'Inspect the latest cross-review report and address every blocking finding.'),
+              'Re-run targeted tests, commit fixes, and re-run cross-model review until APPROVED.',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+            const isFixing = isActionBusy('revise');
+            const btnFix = el(
+              'button',
+              {
+                type: 'button',
+                className: isFixing ? 'is-busy' : '',
+                'data-action': 'fix-cross-review',
+                title: 'Dispatch builder to fix the cross-model review blocking findings',
+                ...(isFixing ? { disabled: true, 'aria-busy': 'true' } : { textContent: 'Fix findings' }),
+              },
+              isFixing ? [createInlineSpinner(), 'Starting...'] : [],
+            );
+            if (!isFixing) {
+              btnFix.addEventListener('click', () =>
+                runProposalAction(proposal.id, 'revise', btnFix, { instructions: reworkPrompt }),
+              );
+            }
+            primaryButtons.push(btnFix);
+          }
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
         } else if (interrupted) {
           const isResuming = isActionBusy('resume');
           const btnResume = el(
@@ -9176,15 +9306,47 @@
       } else if (proposal.status === 'ready_branch') {
         const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
         const isMerging = isActionBusy('adopt');
+        const isReviewing = isProposalReviewing(proposal.id, view);
+        const unreviewedReady = needsCrossReviewBeforeMerge(proposal, view);
         const targetBranchName =
           proposal.build?.mergeRot?.baseBranch ||
           proposal.build?.mergeReadiness?.baseBranch ||
           proposal.build?.baseBranch ||
           'base branch';
+        if (unreviewedReady) {
+          const btnReviewReady = el(
+            'button',
+            {
+              className: isReviewing ? 'primary is-busy' : 'primary',
+              type: 'button',
+              'data-action': 'run-cross-review',
+              ...(isReviewing
+                ? { disabled: true, 'aria-busy': 'true' }
+                : {
+                    textContent: 'Run review',
+                    title: 'Run mandatory opposite-family cross-model review before merging',
+                  }),
+            },
+            isReviewing ? [createInlineSpinner(), 'Reviewing...'] : [],
+          );
+          if (!isReviewing) {
+            btnReviewReady.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'review', btnReviewReady),
+            );
+          }
+          primaryButtons.push(btnReviewReady);
+        }
         const btnMerge = el(
           'button',
           {
-            className: isConflicted ? (isMerging ? 'is-busy' : '') : isMerging ? 'primary is-busy' : 'primary',
+            className:
+              isConflicted || unreviewedReady
+                ? isMerging
+                  ? 'is-busy'
+                  : ''
+                : isMerging
+                  ? 'primary is-busy'
+                  : 'primary',
             type: 'button',
             ...(isMerging
               ? { disabled: true, 'aria-busy': 'true' }
@@ -9194,14 +9356,20 @@
                     disabled: true,
                     title: 'Resolve merge conflicts or discard this branch before merging',
                   }
-                : {
-                    textContent: 'Merge',
-                    title: `Merge into ${targetBranchName}, clean up temporary branch, and mark complete`,
-                  }),
+                : unreviewedReady
+                  ? {
+                      textContent: 'Merge',
+                      disabled: true,
+                      title: 'Complete an APPROVED opposite-family cross-model review before merging',
+                    }
+                  : {
+                      textContent: 'Merge',
+                      title: `Merge into ${targetBranchName}, clean up temporary branch, and mark complete`,
+                    }),
           },
           isMerging ? [createInlineSpinner(), 'Merging...'] : [],
         );
-        if (!isMerging && !isConflicted) {
+        if (!isMerging && !isConflicted && !unreviewedReady) {
           btnMerge.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnMerge));
         }
         primaryButtons.push(btnMerge);
@@ -9307,7 +9475,20 @@
           }),
         );
       }
-      if (verifyingNow) {
+      const reviewingNow =
+        isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running';
+      if (reviewingNow) {
+        nodes.push(
+          el('p', {
+            id: cardNoticeId,
+            className: 'queue-note info',
+            role: 'status',
+            'aria-live': 'polite',
+            'data-review-status': 'reviewing',
+            textContent: 'Running opposite-family cross-model review before marking branch ready...',
+          }),
+        );
+      } else if (verifyingNow) {
         nodes.push(
           el('p', {
             id: cardNoticeId,
@@ -9358,12 +9539,41 @@
         proposal.build?.autoVerifyStatus === 'needs_attention' &&
         !isBuildInterruptedOnRestart(proposal)
       ) {
+        const isCrHold = isCrossReviewNeedsAttention(proposal);
+        const cr = proposal.build?.crossReview || null;
+        const crShort = cr ? formatShortVerifierName(cr) : 'Opposite model';
+        const noticeText = isCrHold
+          ? cr?.status === 'rework_requested'
+            ? `${crShort} requested changes${cr.round > 1 ? ` (round ${cr.round})` : ''}. Fix the findings or re-run cross-model review.`
+            : cr?.status === 'stale'
+              ? 'Branch changed after cross-model review. Re-run review on the latest commit.'
+              : cr?.status === 'proof_missing'
+                ? `${crShort} approved without live product proof. Re-run cross-model review.`
+                : cr?.status === 'invalid_bundle'
+                  ? 'Cross-model review bundle could not be verified. Run a fresh cross-model review.'
+                  : cr?.status === 'same_family_violation'
+                    ? 'Review must come from an opposite-family frontier model. Run cross-model review.'
+                    : cr?.status === 'blocked'
+                      ? `Cross-model review could not complete (${crShort}). Worktree preserved — retry when ready.`
+                      : 'Cross-model review required before marking this branch ready to merge.'
+          : `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`;
         nodes.push(
           el('p', {
             id: cardNoticeId,
             className: 'queue-note error',
             role: 'status',
-            textContent: `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`,
+            textContent: noticeText,
+          }),
+        );
+      } else if (needsCrossReviewBeforeMerge(proposal, view)) {
+        nodes.push(
+          el('p', {
+            id: cardNoticeId,
+            className: 'queue-note error',
+            role: 'status',
+            'data-cross-review-notice': 'required',
+            textContent:
+              'Cross-model review required before merging. Run an opposite-family review to unlock Merge.',
           }),
         );
       } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
@@ -10045,9 +10255,17 @@
           );
         } else if (mr?.clean) {
           const nCommits = Number(mr.commitsAhead ?? 1);
+          const cr = proposal.build?.crossReview || null;
+          const crLabel =
+            cr?.ok && String(cr.verdict || '').toUpperCase() === 'APPROVED'
+              ? `${formatShortVerifierName(cr)} approved${cr.round > 1 ? ` (r${cr.round})` : ''}`
+              : view?.crossReview?.required !== false
+                ? 'Cross-review required'
+                : '';
           const mergeSummary = [
             `Clean to merge into ${targetBranch}`,
             `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
+            crLabel,
             behindPart,
           ]
             .filter(Boolean)
@@ -10285,6 +10503,57 @@
                 }),
               ]),
             );
+          }
+          if (proposal.build?.crossReview) {
+            const cr = proposal.build.crossReview;
+            const crVerdict = cr.status === 'running' ? 'Running…' : cr.verdict || cr.status || 'Unknown';
+            const crLineage =
+              cr.authorFamily && (cr.verifierModel || cr.verifierFamily)
+                ? `${cr.authorFamily} → ${cr.verifierModel || cr.verifierFamily}`
+                : cr.verifierModel || cr.verifierFamily || '';
+            const crSummary = [
+              crVerdict,
+              crLineage,
+              cr.round ? `r${cr.round}` : '',
+              cr.verdict ? (cr.productUsed ? 'live proof' : 'no live proof') : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            telNodes.push(
+              el('div', { className: 'drawer-path-row', 'data-cross-review-summary': 'true' }, [
+                el('span', { textContent: 'Cross-review' }),
+                el('span', { className: 'mono', textContent: crSummary }),
+              ]),
+            );
+            if (cr.reviewMd) {
+              const crMdId = `drawer-cr-md-${safeDomId(proposal.id)}`;
+              telNodes.push(
+                el('div', { className: 'drawer-path-row' }, [
+                  el('code', {
+                    id: crMdId,
+                    className: 'drawer-path-code mono',
+                    textContent: cr.reviewMd,
+                    title: cr.reviewMd,
+                  }),
+                  el('button', {
+                    type: 'button',
+                    className: 'compact-btn',
+                    command: '--copy',
+                    commandfor: crMdId,
+                    textContent: 'Copy review',
+                  }),
+                ]),
+              );
+            }
+            if (cr.blockingFindings) {
+              telNodes.push(
+                el('pre', {
+                  className: 'setup-cmd-box',
+                  'data-cross-review-findings': 'true',
+                  textContent: cr.blockingFindings,
+                }),
+              );
+            }
           }
           if (proposal.status === 'building' || proposal.status === 'ready_branch') {
             const takeOverRowChildren = [
@@ -12161,6 +12430,9 @@
         if (gateMergeTests) {
           gateMergeTests.checked = ship.requireTestsPassed !== false;
         }
+        if (gateMergeCrossReview) {
+          gateMergeCrossReview.checked = ship.requireCrossReview !== false;
+        }
       }
       if (autoshipPanelSummary) {
         const mergeTag = effMerge === 'off' ? 'Auto-merge off' : `Auto-merge ${effMerge}`;
@@ -12175,10 +12447,10 @@
             'Paused in Propose-only mode. Slide Auto-build to XS or S to build verified spec/* branches automatically.';
         } else if (effMerge === 'off') {
           autoshipPolicySummary.textContent =
-            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees. Verified branches wait for 1-click Adopt.`;
+            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees.${view.crossReview?.required !== false ? ' Opposite-family cross-model review required before Merge.' : ' Verified branches wait for 1-click Merge.'}`;
         } else {
           autoshipPolicySummary.textContent =
-            `Auto-building up to ${effBuild}; auto-merging green branches up to ${effMerge} (P >= ${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax <= ${ship.autoMergeMaxReviewTax ?? 0.85}, <= ${ship.autoMergeMaxDiffLines ?? 100}L${ship.requireCleanPrimaryTree !== false ? ', clean primary tree' : ''}${ship.requireTestsPassed !== false ? ', passing tests' : ''}).`;
+            `Auto-building up to ${effBuild}; auto-merging green branches up to ${effMerge} (P >= ${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax <= ${ship.autoMergeMaxReviewTax ?? 0.85}, <= ${ship.autoMergeMaxDiffLines ?? 100}L${ship.requireCleanPrimaryTree !== false ? ', clean primary tree' : ''}${ship.requireTestsPassed !== false ? ', passing tests' : ''}${ship.requireCrossReview !== false ? ', cross-model review' : ''}).`;
         }
       }
 
@@ -13912,8 +14184,15 @@
         const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, payload);
         removeInFlightProposalAction(proposalId, action);
         let verifyDetail = '';
-        if (action === 'verify' && !res.ok && (res.outcome === 'empty_diff' || res.outcome === 'needs_attention')) {
-          verifyDetail = res.verification?.reason || 'Branch needs review before verifying.';
+        if (
+          (action === 'verify' || action === 'review') &&
+          !res.ok &&
+          (res.outcome === 'empty_diff' || res.outcome === 'needs_attention')
+        ) {
+          verifyDetail =
+            res.crossReview?.reason ||
+            res.verification?.reason ||
+            'Branch needs review before verifying.';
           if (
             res.outcome === 'empty_diff' &&
             res.proposal?.build?.builderRunState === 'RUN_STATE_RUNNING' &&
@@ -14043,11 +14322,37 @@
             } else {
               clearFeedback();
             }
+          } else if (res.outcome === 'rework_dispatched') {
+            showFeedback(
+              `Cross-model review requested rework — dispatched builder fix round ${res.reworkRound ?? 1}`,
+            );
           } else {
             showFeedback(
               `Checks failed: ${res.verification?.reason || 'checks failed'}${drainSuffix}`,
               true,
             );
+          }
+        } else if (action === 'review') {
+          const cr = res.crossReview || res.verification?.crossReview || null;
+          const drainSuffix =
+            res.drainedCount > 0
+              ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+              : '';
+          if (res.ok && cr?.ok) {
+            showFeedback(
+              `Cross-model review approved (${formatShortVerifierName(cr)})${drainSuffix}`,
+            );
+          } else if (res.outcome === 'needs_attention') {
+            const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
+              (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
+            );
+            if (!cardVisible) {
+              showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
+            } else {
+              clearFeedback();
+            }
+          } else {
+            showFeedback(cr?.reason || 'Cross-model review did not pass.', true);
           }
         } else if (action === 'adopt') {
           const drainSuffix =
@@ -14104,8 +14409,11 @@
         }
       } catch (err) {
         removeInFlightProposalAction(proposalId, action);
-        if (err?.code === 'VERIFY_IN_PROGRESS') {
-          const busyMsg = 'Checks are already running — waiting for tests to finish...';
+        if (err?.code === 'VERIFY_IN_PROGRESS' || err?.code === 'REVIEW_IN_PROGRESS') {
+          const busyMsg =
+            err.code === 'REVIEW_IN_PROGRESS'
+              ? 'Cross-model review is already running — waiting for verdict...'
+              : 'Checks are already running — waiting for tests to finish...';
           if (err.view) {
             renderView(err.view);
           } else {
@@ -14487,6 +14795,7 @@
             autoMergeMaxDiffLines: Number(gateMergeDiff?.value ?? 100),
             requireCleanPrimaryTree: Boolean(gateMergeCleanTree?.checked),
             requireTestsPassed: Boolean(gateMergeTests?.checked),
+            requireCrossReview: Boolean(gateMergeCrossReview?.checked),
           };
           if (settingsSlidersTouched) {
             const bIdx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(settingsAutoBuildSlider?.value) || 0)));

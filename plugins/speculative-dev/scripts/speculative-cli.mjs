@@ -19,7 +19,9 @@
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
  *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]
- *                                                  Run diff-cap, test & merge-readiness checks (guards active builders/tasks) & drain queue
+ *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue
+ *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]
+ *                                                  Run opposite-family cross-model review on a speculative worktree
  *   merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]
  *                                                  Merge checked branch into target branch, remove worktree/spec branch, mark complete & drain queue (use --no-merge to record completion only)
  *   discard <id> [--reason "..."] [--no-drain]     Discard proposal, remove worktree & drain queue
@@ -102,6 +104,7 @@ import {
   restoreDiscardBlockItem,
   restoreProposal,
   resumeSpeculativeBuild,
+  runCrossReviewForProposal,
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
@@ -314,7 +317,7 @@ function printStatus(view, { groupByBranch = false } = {}) {
   const shipMerge = ship.effectiveAutoMergeMaxSize || 'off';
   const lines = [
     `Speculative Dev (${view.mode}${view.executor?.mode && view.executor.mode !== 'local' ? ` · executor: ${view.executor.mode}` : ''})`,
-    `Autoship: auto-build ${shipBuild === 'off' ? 'off' : `up to ${shipBuild}`} (P>=${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax<=${view.policy?.maxAutoReviewTax ?? 1.25}), auto-merge ${shipMerge === 'off' ? 'off' : `up to ${shipMerge} (P>=${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax<=${ship.autoMergeMaxReviewTax ?? 0.85}, <=${ship.autoMergeMaxDiffLines ?? 100}L)`}`,
+    `Autoship: auto-build ${shipBuild === 'off' ? 'off' : `up to ${shipBuild}`} (P>=${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax<=${view.policy?.maxAutoReviewTax ?? 1.25}), auto-merge ${shipMerge === 'off' ? 'off' : `up to ${shipMerge} (P>=${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax<=${ship.autoMergeMaxReviewTax ?? 0.85}, <=${ship.autoMergeMaxDiffLines ?? 100}L)`}, cross-review ${view.crossReview?.required === false ? 'optional' : `required (${view.crossReview?.autoRun === false ? 'manual' : 'auto-run'})`}`,
     `Decisions API: ${view.decisionsConfigured ? `${view.decisionsModel}${sourceLabel}` : view.decisionsAuthError || `not configured (run "auth set --verify" to store in Keychain service "${serviceName}" or set GEMINI_API_KEY)`}`,
     `Daily budget: builds today ${b.buildsUsed ?? 0} (${runningCount}/${maxConcurrent} running${queuedCount > 0 ? `, ${queuedCount} queued` : ''}), ideation ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24}, AGY tokens ${formatTokensApprox(agyTokTotal)}/${formatTokensApprox(agyTokCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (${agyBreakdown}), Decisions API ${formatTokensApprox(decTokTotal)}/${formatTokensApprox(decTokCap)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls${b.decisionCallsRemaining <= 0 ? ' [call cap reached]' : ''}), overflow ${b.tokenLimitOverflow || 'drop'}, scan interval ${b.scanCooldownMinutes ?? 15}m, validity check ${b.validityCheckMinutes ?? 10}m, diff caps XS≤150/S≤300/M≤700/L≤2500`,
     `Inbox: ${view.counts.readyBranches} ready, ${view.counts.building} building, ${queuedCount} queued, ${view.counts.proposed} proposed, ${view.counts.stale ?? 0} stale${(view.counts.pendingFeedbackItems ?? 0) > 0 ? `, ${view.counts.pendingFeedbackItems} awaiting feedback` : ''}`,
@@ -403,13 +406,25 @@ function printStatus(view, { groupByBranch = false } = {}) {
           lines.push(`${indent}  ${noteLabel}: ${techNotes}`);
         }
         if (p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention') {
-          const fixAction =
-            Number(p.build?.mergeReadiness?.commitsAhead ?? 0) > 0
-              ? 'remove/rewrite in commit'
-              : 'fix in worktree';
+          const isCrHold = String(p.build?.holdKind || '').startsWith('cross_review_');
+          const fixAction = isCrHold
+            ? `run: speculative-cli.mjs review ${p.id}`
+            : `${Number(p.build?.mergeReadiness?.commitsAhead ?? 0) > 0 ? 'remove/rewrite in commit' : 'fix in worktree'}, then run: speculative-cli.mjs verify ${p.id}`;
           lines.push(
-            `${indent}  Needs review: ${p.build.verifyReason || 'Worktree has files needing manual review.'} (${fixAction}, then run: speculative-cli.mjs verify ${p.id})`,
+            `${indent}  Needs review: ${p.build.verifyReason || 'Worktree has files needing manual review.'} (${fixAction})`,
           );
+        }
+        if ((p.status === 'ready_branch' || p.status === 'building') && p.build?.crossReview) {
+          const cr = p.build.crossReview;
+          const lineage =
+            cr.authorFamily && (cr.verifierModel || cr.verifierFamily)
+              ? `${cr.authorFamily} -> ${cr.verifierModel || cr.verifierFamily}`
+              : cr.verifierModel || cr.verifierFamily || '';
+          const roundTag = cr.round ? `r${cr.round}` : '';
+          const prodTag = cr.verdict ? `prod=${cr.productUsed ? 'YES' : 'NO'}` : '';
+          const meta = [lineage, roundTag, prodTag, cr.reviewId].filter(Boolean).join(' · ');
+          const statusWord = cr.status === 'running' ? 'RUNNING' : cr.verdict || String(cr.status || 'unknown').toUpperCase();
+          lines.push(`${indent}  Cross-review: ${statusWord}${meta ? ` (${meta})` : ''}`);
         }
         if (p.status === 'ready_branch' && p.build?.branch) {
           const mr = p.build.mergeReadiness;
@@ -578,6 +593,7 @@ function usageText() {
     '  mode [propose|auto-budget]                     Show or switch operating mode',
     '  autoship [off|XS|S|M] [--merge off|XS|S] [--min-confidence N] [--max-tax N]',
     '           [--merge-confidence N] [--merge-tax N] [--merge-max-diff N] [--require-clean-tree|--allow-dirty-tree]',
+    '           [--require-cross-review|--allow-unreviewed]',
     '                                                 Show or configure two-stage autoship size ceilings & gates',
     '  executor [local|hybrid|fleet] [--os linux] [--pack name] [--tags a,b] [--no-fallback]',
     '                                                 Show or configure local vs agy-fleet build executor',
@@ -594,7 +610,9 @@ function usageText() {
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
     '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]',
-    '                                                 Run diff-cap, test & merge-readiness checks (guards active builders/tasks; --force/--no-ast-risk/--ignore-diff-cap override) & drain queue',
+    '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue',
+    '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]',
+    '                                                 Run opposite-family cross-model review on a speculative worktree',
     '  merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]',
     '                                                 Merge checked branch into target branch, clean up worktree & spec/* branch, mark complete & drain queue (--no-merge or --force records completion without merging)',
     '  discard <id> [--reason "..."] [--no-drain]     Discard proposal, clean up worktree & drain queue',
@@ -644,6 +662,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     agyExecImpl: io.agyExecImpl,
     existsSyncImpl: io.existsSyncImpl,
     readKeychainImpl: io.readKeychainImpl,
+    crossReviewImpl: io.crossReviewImpl,
+    requireCrossReview: io.requireCrossReview,
+    globalLedgerPath: io.globalLedgerPath,
     resolveAdcTokenImpl: io.resolveAdcTokenImpl,
   };
 
@@ -808,6 +829,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           forceKeychain: true,
           fetchImpl: io.fetchImpl,
           readKeychainImpl: io.readKeychainImpl,
+    crossReviewImpl: io.crossReviewImpl,
+    requireCrossReview: io.requireCrossReview,
+    globalLedgerPath: io.globalLedgerPath,
           execFileSyncImpl: io.execFileSyncImpl,
           platform: io.platform,
         });
@@ -1173,6 +1197,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     else if (flags['allow-dirty-tree']) patch.requireCleanPrimaryTree = false;
     if (flags['require-tests']) patch.requireTestsPassed = true;
     else if (flags['allow-untested']) patch.requireTestsPassed = false;
+    if (flags['require-cross-review']) patch.requireCrossReview = true;
+    else if (flags['allow-unreviewed']) patch.requireCrossReview = false;
 
     if (Object.keys(patch).length === 0) {
       const { view } = getView();
@@ -1181,7 +1207,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ mode: view.mode, autoship: s, policy: view.policy }, null, 2)
-            : `Autoship (${view.mode}): auto-build=${s.effectiveAutoBuildMaxSize || 'off'} (P>=${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax<=${view.policy?.maxAutoReviewTax ?? 1.25}), auto-merge=${s.effectiveAutoMergeMaxSize || 'off'} (P>=${formatPct(s.autoMergeMinConfidence ?? 0.85)}, tax<=${s.autoMergeMaxReviewTax ?? 0.85}, <=${s.autoMergeMaxDiffLines ?? 100}L, cleanTree=${s.requireCleanPrimaryTree !== false}, tests=${s.requireTestsPassed !== false})`,
+            : `Autoship (${view.mode}): auto-build=${s.effectiveAutoBuildMaxSize || 'off'} (P>=${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax<=${view.policy?.maxAutoReviewTax ?? 1.25}), auto-merge=${s.effectiveAutoMergeMaxSize || 'off'} (P>=${formatPct(s.autoMergeMinConfidence ?? 0.85)}, tax<=${s.autoMergeMaxReviewTax ?? 0.85}, <=${s.autoMergeMaxDiffLines ?? 100}L, cleanTree=${s.requireCleanPrimaryTree !== false}, tests=${s.requireTestsPassed !== false}, crossReview=${s.requireCrossReview !== false})`,
         );
       }
       return 0;
@@ -2038,6 +2064,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           : res.ok && mr?.headCommit
             ? `\nCommit: ${String(mr.headCommit).slice(0, 7)} (${mr.commitsAhead ?? 1} commit${(mr.commitsAhead ?? 1) === 1 ? '' : 's'} ahead of ${mr.baseBranch || 'base'})`
             : '';
+      const cr = res.crossReview || res.verification?.crossReview || null;
+      const crNote = cr?.verdict
+        ? `\nCross-review: ${cr.verdict} (${cr.authorFamily || '?'} -> ${cr.verifierModel || cr.verifierFamily || '?'}${cr.reviewId ? ` · ${cr.reviewId}` : ''})`
+        : '';
       out(
         flags.json
           ? JSON.stringify(
@@ -2052,6 +2082,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                     }
                   : {}),
                 ...(res.autoMergeReason ? { autoMergeReason: res.autoMergeReason } : {}),
+                ...(cr ? { crossReview: cr } : {}),
+                ...(res.reworkRound ? { reworkRound: res.reworkRound } : {}),
                 verification: res.verification,
                 mergeReadiness: mr,
                 drainedCount,
@@ -2059,7 +2091,67 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               null,
               2,
             )
-          : `${res.outcome}: ${res.verification.reason}${shaNote}${drainNote}`,
+          : `${res.outcome}: ${res.verification.reason}${shaNote}${crNote}${drainNote}`,
+      );
+    }
+    return res.ok ? 0 : 1;
+  }
+
+  if (command === 'review') {
+    const id = args[0];
+    if (!id) {
+      errOut('Missing proposal id. Usage: speculative-cli.mjs review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force]');
+      return 1;
+    }
+    const res = await runCrossReviewForProposal(id, {
+      ...runnerOpts,
+      guardActiveBuilder: true,
+      force: Boolean(flags.force),
+      ...(typeof flags.tier === 'string' && flags.tier.trim() ? { tier: flags.tier.trim() } : {}),
+      ...(typeof flags.parent === 'string' && flags.parent.trim() ? { parentReviewId: flags.parent.trim() } : {}),
+      ...(flags['no-verify'] ? { verifyAfter: false } : {}),
+    });
+    if (
+      res.code === 'NOT_FOUND' ||
+      res.code === 'NO_WORKTREE' ||
+      res.code === 'ALREADY_RESOLVED' ||
+      res.code === 'BUILDER_ACTIVE'
+    ) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    let drainedCount = 0;
+    if (
+      !flags['no-drain'] &&
+      (res.outcome === 'ready_branch' || res.outcome === 'flushed_red' || res.outcome === 'auto_merged')
+    ) {
+      const drain = await drainBuildQueue({
+        ...runnerOpts,
+        dispatchConversation: flags['no-dispatch'] ? false : undefined,
+      });
+      drainedCount = drain.launchedCount;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (!flags.quiet) {
+      const cr = res.crossReview || res.verification?.crossReview || null;
+      const reportLine = cr?.reviewMd ? `\nReport: ${cr.reviewMd}` : '';
+      const lineage = cr
+        ? `${cr.authorFamily || '?'} -> ${cr.verifierModel || cr.verifierFamily || '?'} (${cr.verdict || cr.status || 'unknown'}${cr.reviewId ? ` · ${cr.reviewId}` : ''})`
+        : res.verification?.reason || res.outcome;
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: Boolean(res.ok),
+                outcome: res.outcome,
+                crossReview: cr,
+                ...(res.verification ? { verification: res.verification } : {}),
+                drainedCount,
+              },
+              null,
+              2,
+            )
+          : `review (${res.outcome}): ${lineage}${reportLine}`,
       );
     }
     return res.ok ? 0 : 1;
@@ -2078,7 +2170,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       ...(flags['no-merge'] ? { merge: false } : {}),
     });
     if (!res.ok) {
-      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      const errMsg =
+        res.code === 'CROSS_REVIEW_REQUIRED'
+          ? `${res.error}\nNext: speculative-cli.mjs review ${id}`
+          : res.error;
+      errOut(flags.json ? JSON.stringify(res, null, 2) : errMsg);
       return 1;
     }
     let drainedCount = 0;

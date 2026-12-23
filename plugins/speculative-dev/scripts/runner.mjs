@@ -24,6 +24,18 @@ import {
   verifyTargetedTestCommandForRepo,
 } from './ast-graph-bridge.mjs';
 import {
+  VALID_CROSS_REVIEW_TIERS,
+  buildCrossReviewBuilderInstruction,
+  buildCrossReviewReworkInstructions,
+  inferBuildAuthorFamily,
+  inferBuildAuthorModel,
+  inspectWorktreeCrossReview,
+  isCrossReviewHoldKind,
+  normalizeCrossReviewConfig,
+  runWorktreeCrossReviewAsync,
+  shouldEnforceCrossReviewGate,
+} from './cross-review-gate.mjs';
+import {
   IDEA_SIZE_RANK,
   SIZE_TIER_MAX_DIFF_LINES,
   evaluateAutoMergeEligibility,
@@ -553,9 +565,11 @@ function ensureWorktreesExcluded(gitCommonDir) {
   const lines = existing.split(/\r?\n/);
   const hasWorktreesRule = lines.some((line) => /^\s*\/?\.worktrees\/?\s*$/.test(line));
   const hasBriefRule = lines.some((line) => /^\s*\/?\.speculative-brief\.md\s*$/.test(line));
+  const hasCrossReviewsRule = lines.some((line) => /^\s*\/?\.cross-reviews\/?\s*$/.test(line));
   const missingRules = [];
   if (!hasWorktreesRule) missingRules.push('.worktrees/');
   if (!hasBriefRule) missingRules.push(BRIEF_FILENAME);
+  if (!hasCrossReviewsRule) missingRules.push('.cross-reviews/');
   if (missingRules.length > 0) {
     const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
     fs.writeFileSync(excludePath, `${existing}${prefix}${missingRules.join('\n')}\n`, 'utf8');
@@ -2273,7 +2287,10 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     }
 
     // Remove untracked ephemeral junk (e.g. .DS_Store, .ast-graph/) safely inside the worktree
+    // (preserve .cross-reviews/ audit bundles, which are excluded via .git/info/exclude and never staged).
     for (const rel of Array.from(snap.untrackedPaths)) {
+      const normRel = normalizeRelRepoPath(rel);
+      if (normRel === '.cross-reviews' || normRel.startsWith('.cross-reviews/')) continue;
       if (isEphemeralRepoFile(rel)) {
         safeRemoveWorktreeRelPath(worktreePath, rel);
       }
@@ -2780,6 +2797,7 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     }
   }
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
+  const crossReviewInstruction = buildCrossReviewBuilderInstruction(proposal, worktreeInfo, config);
   return [
     `Speculative task: ${proposal.title}`,
     `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
@@ -2812,8 +2830,9 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     filesLine.trim(),
     testLine.trim(),
     'Test & hygiene rules: prefer targeted test commands for touched files over full repo suites that may mutate unrelated generated files (e.g. `.import`, build caches), and immediately revert any unrelated files dirtied by tests (`git checkout -- <file>`). Never commit `.speculative-brief.md` or ephemeral tool artifacts (`.ast-graph/`, `.cross-reviews/`, `.DS_Store`).',
+    crossReviewInstruction,
     proposal.evidence ? `Grounded evidence:\n${proposal.evidence}` : '',
-    `Deliverable (clean to merge): implement the scoped change cleanly in the isolated worktree, verify tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, verify \`git status --short\` is completely empty and \`${worktreeInfo.branch}\` merges cleanly into \`${baseBranchLabel}\`, and summarize the commit and diff.`,
+    `Deliverable (clean to merge): implement the scoped change cleanly in the isolated worktree, verify tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, run the mandatory opposite-family cross-model review with \`--diff-base ${worktreeInfo.baseCommit || baseBranchLabel}\` and address all findings until APPROVED, verify \`git status --short\` is completely empty and \`${worktreeInfo.branch}\` merges cleanly into \`${baseBranchLabel}\`, and summarize the commit, diff, and cross-review verdict.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2830,6 +2849,7 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
   const sizeMeta = getIdeaSizeMeta(ideaSize);
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
+  const crossReviewInstruction = buildCrossReviewBuilderInstruction(proposal, worktreeInfo, config);
   const content = [
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
@@ -2847,6 +2867,9 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
     '',
     '## Worktree Isolation Rules (Highest Priority)',
     `Do NOT merge this branch into \`${baseBranchLabel}\` (or \`main\`), do NOT switch branches, and do NOT delete or recreate the worktree — this overrides any general git worktree auto-merge rule. Leave your clean commits on \`${worktreeInfo.branch}\` inside \`${worktreeInfo.worktreePath}\` so Speculative Dev can verify and present/merge them.`,
+    ...(crossReviewInstruction
+      ? ['', '## Mandatory Cross-Model Review', crossReviewInstruction]
+      : []),
     ...(sanitizeUserInstructions(proposal.userInstructions || '')
       ? [
           '',
@@ -3236,6 +3259,14 @@ export function updateSpeculativeAutoship(patch = {}, options = {}) {
     }
     autoshipPatch.requireTestsPassed = patch.requireTestsPassed;
   }
+  if (patch.requireCrossReview !== undefined) {
+    if (typeof patch.requireCrossReview !== 'boolean') {
+      throw new Error(
+        `Invalid requireCrossReview: ${patch.requireCrossReview} (expected boolean)`,
+      );
+    }
+    autoshipPatch.requireCrossReview = patch.requireCrossReview;
+  }
 
   saveUserConfig(
     {
@@ -3488,11 +3519,67 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     harvesterPatch.rotSweepMinutes = Math.round(mins);
   }
 
+  const crossReviewPatch = {};
+  if (patch.crossReview && typeof patch.crossReview === 'object' && !Array.isArray(patch.crossReview)) {
+    const cr = patch.crossReview;
+    if (cr.required !== undefined) {
+      if (typeof cr.required !== 'boolean') {
+        throw new Error(`Invalid crossReview.required: ${cr.required} (expected boolean)`);
+      }
+      crossReviewPatch.required = cr.required;
+    }
+    if (cr.autoRun !== undefined) {
+      if (typeof cr.autoRun !== 'boolean') {
+        throw new Error(`Invalid crossReview.autoRun: ${cr.autoRun} (expected boolean)`);
+      }
+      crossReviewPatch.autoRun = cr.autoRun;
+    }
+    if (cr.requireProductProof !== undefined) {
+      if (typeof cr.requireProductProof !== 'boolean') {
+        throw new Error(
+          `Invalid crossReview.requireProductProof: ${cr.requireProductProof} (expected boolean)`,
+        );
+      }
+      crossReviewPatch.requireProductProof = cr.requireProductProof;
+    }
+    if (cr.tier !== undefined) {
+      const t = String(cr.tier || '').trim().toLowerCase();
+      if (!VALID_CROSS_REVIEW_TIERS.includes(t)) {
+        throw new Error(
+          `Invalid crossReview.tier "${cr.tier}" (expected ${VALID_CROSS_REVIEW_TIERS.join(', ')})`,
+        );
+      }
+      crossReviewPatch.tier = t;
+    }
+    if (cr.maxAutoReworkRounds !== undefined) {
+      const n = parseStrictNumeric(cr.maxAutoReworkRounds);
+      if (!Number.isFinite(n) || n < 0 || n > 3) {
+        throw new Error(
+          `Invalid crossReview.maxAutoReworkRounds: ${cr.maxAutoReworkRounds} (expected 0..3)`,
+        );
+      }
+      crossReviewPatch.maxAutoReworkRounds = Math.round(n);
+    }
+    if (cr.timeoutSeconds !== undefined) {
+      const n = parseStrictNumeric(cr.timeoutSeconds);
+      if (!Number.isFinite(n) || n < 60 || n > 1800) {
+        throw new Error(
+          `Invalid crossReview.timeoutSeconds: ${cr.timeoutSeconds} (expected 60..1800)`,
+        );
+      }
+      crossReviewPatch.timeoutSeconds = Math.round(n);
+    }
+    if (typeof cr.scriptPath === 'string' && cr.scriptPath.trim()) {
+      crossReviewPatch.scriptPath = cr.scriptPath.trim();
+    }
+  }
+
   saveUserConfig(
     {
       budget: sanitized,
       ...(Object.keys(harvesterPatch).length > 0 ? { harvester: harvesterPatch } : {}),
       ...(Object.keys(executorPatch).length > 0 ? { executor: executorPatch } : {}),
+      ...(Object.keys(crossReviewPatch).length > 0 ? { crossReview: crossReviewPatch } : {}),
     },
     userConfigPath,
   );
@@ -4565,6 +4652,8 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       delete nextGate.droppedByTokenLimit;
       delete nextGate.deferredByTokenLimit;
     }
+    const authorModel = inferBuildAuthorModel(effectiveProposal, null, config);
+    const authorFamily = inferBuildAuthorFamily(effectiveProposal, { authorModel }, config);
     const reservedProposal = {
       ...effectiveProposal,
       ...(nextGate ? { gate: nextGate } : {}),
@@ -4577,6 +4666,8 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
         baseBranch: worktreeInfo.baseBranch,
         baseCommit: worktreeInfo.baseCommit,
         briefPath,
+        authorModel,
+        authorFamily,
         dispatchStatus: 'dispatching',
         dispatchError: '',
         conversationId: '',
@@ -4661,6 +4752,12 @@ export async function launchSpeculativeBuild(proposalId, options = {}) {
       executorMeta = {
         executor: 'fleet',
         executorPreference: executorPref,
+        ...(executorCfg.model
+          ? {
+              authorModel: executorCfg.model,
+              authorFamily: inferBuildAuthorFamily(reservedProposal, { authorModel: executorCfg.model }, config),
+            }
+          : {}),
         fleetJobId: fleetRes.fleetJobId,
         fleetWorker: fleetRes.fleetWorker,
         fleetSyncMode: fleetRes.fleetSyncMode,
@@ -6595,7 +6692,7 @@ export async function reconcileBuildsOnStartup(options = {}) {
   });
 }
 
-function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext = {}) {
+export function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext = {}) {
   const ideaSize = normalizeIdeaSize(proposal.ideaSize) || inferIdeaSize(proposal);
   const maxDiff = resolveMaxDiffLinesForSize(ideaSize);
   const verifyCmd = resolveSafeTestCommand(
@@ -6638,7 +6735,8 @@ function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, gitContext
     verifyCmd
       ? `Verification command: ${verifyCmd}`
       : 'Verification: run targeted tests for touched files.',
-    `Deliverable (clean to merge): ${isRevision ? 'apply the requested modifications cleanly' : 'finish the scoped implementation'} inside \`${worktreeInfo.worktreePath}\`, verify targeted tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, ensure \`git status --short\` is empty (excluding \`.speculative-brief.md\`), and do NOT merge into \`${baseBranchLabel}\`.`,
+    buildCrossReviewBuilderInstruction(proposal, worktreeInfo, config),
+    `Deliverable (clean to merge): ${isRevision ? 'apply the requested modifications cleanly' : 'finish the scoped implementation'} inside \`${worktreeInfo.worktreePath}\`, verify targeted tests pass, commit your scoped changes onto \`${worktreeInfo.branch}\`, run the mandatory opposite-family cross-model review with \`--diff-base ${worktreeInfo.baseCommit || baseBranchLabel}\` until APPROVED, ensure \`git status --short\` is empty (excluding \`.speculative-brief.md\`), and do NOT merge into \`${baseBranchLabel}\`.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -6933,11 +7031,17 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       builderRunState: dispatch.dispatched ? 'RUN_STATE_RUNNING' : curBuild.builderRunState || '',
     };
     if (isReadyBranchRevision || cleanInstructions) {
+      if (curBuild.crossReview?.reviewId) {
+        nextBuild.lastCrossReviewId = curBuild.crossReview.reviewId;
+      }
       delete nextBuild.mergeReadiness;
       delete nextBuild.mergeRot;
       delete nextBuild.verifiedAt;
       delete nextBuild.headCommit;
       delete nextBuild.verification;
+      if (isReadyBranchRevision || !options._isCrossReviewRework) {
+        delete nextBuild.crossReview;
+      }
       if (cleanInstructions) {
         nextBuild.lastRevisionInstructions = cleanInstructions;
         nextBuild.lastRevisedAt = nowIso;
@@ -7609,12 +7713,14 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         // file guard triggers needs_attention (commits are already collected locally for review).
         const holdKind = verRes?.verification?.holdKind || verRes?.proposal?.build?.holdKind || '';
         const isPreservedReviewHold =
-          verRes?.outcome === 'needs_attention' &&
-          verRes.verification?.flushed === false &&
-          (holdKind === 'ast_risk_cap' ||
-            holdKind === 'diff_cap' ||
-            holdKind === 'sensitive' ||
-            Boolean(verRes.verification?.structuralRisk));
+          verRes?.outcome === 'rework_dispatched' ||
+          (verRes?.outcome === 'needs_attention' &&
+            verRes.verification?.flushed === false &&
+            (holdKind === 'ast_risk_cap' ||
+              holdKind === 'diff_cap' ||
+              holdKind === 'sensitive' ||
+              isCrossReviewHoldKind(holdKind) ||
+              Boolean(verRes.verification?.structuralRisk)));
         if (isPreservedReviewHold) {
           changed = true;
           continue;
@@ -7956,7 +8062,8 @@ export async function pollActiveBuildsAndDrain(options = {}) {
         verRes.outcome === 'ready_branch' ||
         verRes.outcome === 'flushed_red' ||
         verRes.outcome === 'auto_merged' ||
-        verRes.outcome === 'adopted'
+        verRes.outcome === 'adopted' ||
+        verRes.outcome === 'rework_dispatched'
       ) {
         changed = true;
         verified.push({
@@ -7997,6 +8104,9 @@ export async function pollActiveBuildsAndDrain(options = {}) {
                     verifyReason: verRes.verification?.reason || '',
                     mergeReadiness: verRes.verification?.mergeReadiness || null,
                     structuralRisk: verRes.verification?.structuralRisk || null,
+                    ...(verRes.verification?.crossReview
+                      ? { crossReview: verRes.verification.crossReview }
+                      : {}),
                   }
                 : {
                     holdKind: '',
@@ -8398,6 +8508,26 @@ function tryAutoMergeVerifiedBranch(
   }
 
   const autoship = normalizeAutoshipConfig(config.autoship || {});
+  if (autoship.requireCrossReview) {
+    const cr = verification?.crossReview || proposal?.build?.crossReview || null;
+    const headCommit = String(verification?.mergeReadiness?.headCommit || '').trim();
+    const crApproved = Boolean(
+      cr &&
+        cr.ok === true &&
+        String(cr.verdict || '').toUpperCase() === 'APPROVED' &&
+        cr.productProofWarning !== true &&
+        cr.sameFamilyViolation !== true &&
+        cr.repoMutated !== true &&
+        (!headCommit || !cr.headCommit || cr.headCommit === headCommit),
+    );
+    if (!crApproved) {
+      return {
+        merged: false,
+        status: 'held',
+        reason: 'Held: auto-merge requires an APPROVED opposite-family cross-model review for the verified commit.',
+      };
+    }
+  }
   const primarySnap = snapshotWorktreeDirtyState(repoRoot);
   if (!primarySnap.ok) {
     return {
@@ -8509,6 +8639,7 @@ function tryAutoMergeVerifiedBranch(
     autoMergeReason: elig.reason,
     ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
     ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
+    ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
   };
 
   const preResolveProposals = [...state.proposals];
@@ -8630,6 +8761,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         verifyReason: verification.reason,
         mergeReadiness: verification.mergeReadiness || null,
         structuralRisk: verification.structuralRisk || null,
+        ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
       },
     };
     const nextProposals = [...state.proposals];
@@ -8639,6 +8771,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       ok: false,
       outcome: 'needs_attention',
       verification,
+      ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
       proposal: updated,
       state: saved,
       view: buildViewPayload(saved, config, options.env, authOpts(options)),
@@ -8696,6 +8829,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
           : {}),
         mergeReadiness: verification.mergeReadiness || null,
         structuralRisk: verification.structuralRisk || null,
+        ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
       },
     };
     const nextProposals = [...state.proposals];
@@ -8706,6 +8840,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       outcome: 'ready_branch',
       autoMerged: false,
       ...(autoMergeAttempt ? { autoMergeReason: autoMergeAttempt.reason } : {}),
+      ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
       verification,
       proposal: updated,
       state: saved,
@@ -8733,6 +8868,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
             autoVerifyDeferredReason: '',
             ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
             ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
+            ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
           },
         }
       : p,
@@ -8916,6 +9052,235 @@ function buildActiveBuilderGuardResponse(state, config, statePath, proposalId, a
   };
 }
 
+function applyCrossReviewTokensToState(state, proposalId, tokensUsed, crossReview, nowIso) {
+  const delta = Math.max(0, Math.round(Number(tokensUsed || 0)));
+  const proposals = (state.proposals || []).map((p) => {
+    if (!p || p.id !== proposalId) return p;
+    const curBuild = p.build || {};
+    return {
+      ...p,
+      build: {
+        ...curBuild,
+        ...(crossReview ? { crossReview } : {}),
+        ...(delta > 0
+          ? {
+              crossReviewTokensUsed: Number(curBuild.crossReviewTokensUsed || 0) + delta,
+              tokensUsed: Number(curBuild.tokensUsed || 0) + delta,
+            }
+          : {}),
+      },
+    };
+  });
+  return {
+    ...state,
+    updatedAt: nowIso || state.updatedAt,
+    proposals,
+    ...(delta > 0
+      ? {
+          dailyUsage: {
+            ...state.dailyUsage,
+            buildTokensUsed: Number(state.dailyUsage?.buildTokensUsed || 0) + delta,
+            tokensUsed: Number(state.dailyUsage?.tokensUsed || 0) + delta,
+          },
+          stats: {
+            ...state.stats,
+            lifetimeAgyTokensUsed: Number(state.stats?.lifetimeAgyTokensUsed || 0) + delta,
+            lifetimeTokensUsed: Number(state.stats?.lifetimeTokensUsed || 0) + delta,
+          },
+        }
+      : {}),
+  };
+}
+
+function applyCrossReviewGateSync(worktreePath, proposal, build, config, verification, options = {}) {
+  if (!verification?.ok) return verification;
+  const crCfg = normalizeCrossReviewConfig(config?.crossReview);
+  const enforced = shouldEnforceCrossReviewGate(config, options, { worktreePath, proposal });
+  const headCommit = String(verification.mergeReadiness?.headCommit || '').trim();
+  const authorFamily = inferBuildAuthorFamily(proposal, build, config);
+  const inspected = inspectWorktreeCrossReview(worktreePath, {
+    headCommit,
+    baseCommit: build?.baseCommit || '',
+    authorFamily,
+    launchedAt: build?.launchedAt,
+    requireProductProof: crCfg.requireProductProof,
+    globalLedgerPath: options.globalLedgerPath,
+  });
+  if (inspected.ok) {
+    return {
+      ...verification,
+      crossReview: { ...inspected, source: inspected.source || 'builder' },
+    };
+  }
+  if (!enforced) {
+    return verification;
+  }
+  return {
+    ...verification,
+    ok: false,
+    outcome: 'needs_attention',
+    holdKind: inspected.holdKind || 'cross_review_required',
+    reason: inspected.reason,
+    flushed: false,
+    crossReview: inspected,
+  };
+}
+
+async function applyCrossReviewGateAsync(
+  proposalId,
+  worktreePath,
+  proposal,
+  build,
+  config,
+  verification,
+  plan,
+  options = {},
+) {
+  if (!verification?.ok) {
+    return { verification, tokensUsed: 0 };
+  }
+  const crCfg = normalizeCrossReviewConfig(config?.crossReview);
+  const enforced = shouldEnforceCrossReviewGate(config, options, { worktreePath, proposal });
+  const headCommit = String(verification.mergeReadiness?.headCommit || '').trim();
+  const authorFamily = inferBuildAuthorFamily(proposal, build, config);
+  const authorModel = inferBuildAuthorModel(proposal, build, config);
+  const inspected = inspectWorktreeCrossReview(worktreePath, {
+    headCommit,
+    baseCommit: build?.baseCommit || '',
+    authorFamily,
+    launchedAt: build?.launchedAt,
+    requireProductProof: crCfg.requireProductProof,
+    globalLedgerPath: options.globalLedgerPath,
+  });
+
+  if (inspected.ok && options.forceCrossReview !== true) {
+    return {
+      verification: {
+        ...verification,
+        crossReview: { ...inspected, source: inspected.source || 'builder' },
+      },
+      tokensUsed: 0,
+    };
+  }
+  if (!enforced && options.forceCrossReview !== true) {
+    return { verification, tokensUsed: 0 };
+  }
+
+  const shouldAutoRun =
+    options.forceCrossReview === true ||
+    (crCfg.autoRun !== false && options.autoRunCrossReview !== false);
+  if (!shouldAutoRun) {
+    return {
+      verification: {
+        ...verification,
+        ok: false,
+        outcome: 'needs_attention',
+        holdKind: inspected.holdKind || 'cross_review_required',
+        reason: inspected.reason,
+        flushed: false,
+        crossReview: inspected,
+      },
+      tokensUsed: 0,
+    };
+  }
+
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  const activeReviews = options.activeReviews instanceof Set ? options.activeReviews : null;
+  const notifyReviewChange =
+    typeof options.onReviewChange === 'function'
+      ? () => {
+          try {
+            options.onReviewChange();
+          } catch {
+            // best-effort observer notification
+          }
+        }
+      : null;
+
+  const startedAt = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  activeReviews?.add(proposalId);
+  await withStateMutationLock(statePath, () => {
+    const cur = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+    const idx = cur.state.proposals.findIndex((p) => p.id === proposalId);
+    if (idx === -1 || TERMINAL_STATUSES.has(cur.state.proposals[idx].status)) return;
+    const nextProposals = [...cur.state.proposals];
+    const prevBuild = nextProposals[idx].build || {};
+    nextProposals[idx] = {
+      ...nextProposals[idx],
+      build: {
+        ...prevBuild,
+        crossReview: {
+          ...(prevBuild.crossReview || {}),
+          status: 'running',
+          startedAt,
+          authorFamily,
+          authorModel,
+          headCommit,
+        },
+      },
+    };
+    writeState({ ...cur.state, proposals: nextProposals }, statePath);
+  });
+  notifyReviewChange?.();
+
+  const parentReviewId =
+    options.parentReviewId ||
+    ((inspected.status === 'rework_requested' || inspected.status === 'proof_missing') &&
+    inspected.reviewId
+      ? inspected.reviewId
+      : build?.lastCrossReviewId || '');
+
+  let runRes;
+  try {
+    runRes = await runWorktreeCrossReviewAsync(worktreePath, proposal, build, config, {
+      ...options,
+      authorFamily,
+      authorModel,
+      baseCommit: build?.baseCommit || '',
+      headCommit,
+      parentReviewId,
+      testCmd: Array.isArray(plan?.commands) && plan.commands.length > 0 ? plan.commands[0] : '',
+    });
+  } finally {
+    activeReviews?.delete(proposalId);
+    notifyReviewChange?.();
+  }
+
+  const review = runRes.review || {
+    ok: false,
+    status: 'blocked',
+    holdKind: 'cross_review_blocked',
+    reason: runRes.error || 'Cross-model review failed.',
+    authorFamily,
+    authorModel,
+    headCommit,
+    source: 'runner',
+  };
+
+  if (runRes.ok && review.ok) {
+    return {
+      verification: {
+        ...verification,
+        crossReview: review,
+      },
+      tokensUsed: runRes.tokensUsed || 0,
+    };
+  }
+
+  return {
+    verification: {
+      ...verification,
+      ok: false,
+      outcome: 'needs_attention',
+      holdKind: review.holdKind || 'cross_review_blocked',
+      reason: review.reason || runRes.error || 'Cross-model review did not approve this branch.',
+      flushed: false,
+      crossReview: review,
+    },
+    tokensUsed: runRes.tokensUsed || 0,
+  };
+}
+
 /**
  * Verifies a proposal's isolated worktree via `verifyAndGateWorktree` (Silent Flush).
  * Updates proposal to `ready_branch` when green, keeps `building` on empty diff,
@@ -9031,7 +9396,15 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
   const syncedState = synced.state;
   const syncedProp = synced.proposal || proposal;
   const syncedBuild = syncedProp.build || build;
-  if (verification.outcome === 'empty_diff' && synced.changed) {
+  const gatedVerification = applyCrossReviewGateSync(
+    build.worktreePath,
+    syncedProp,
+    syncedBuild,
+    config,
+    verification,
+    options,
+  );
+  if (gatedVerification.outcome === 'empty_diff' && synced.changed) {
     writeState(syncedState, statePath);
   }
   return finalizeProposalVerification(
@@ -9042,7 +9415,7 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     idx,
     syncedProp,
     syncedBuild,
-    verification,
+    gatedVerification,
     options,
   );
 }
@@ -9370,7 +9743,24 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     env: options.env,
   });
 
-  // Re-read latest state in case concurrent actions happened while tests ran
+  let crossReviewTokensUsed = 0;
+  let postReviewVerification = verification;
+  if (verification.ok) {
+    const crGate = await applyCrossReviewGateAsync(
+      proposalId,
+      activeBuild.worktreePath,
+      proposal,
+      activeBuild,
+      config,
+      verification,
+      plan,
+      options,
+    );
+    postReviewVerification = crGate.verification;
+    crossReviewTokensUsed = crGate.tokensUsed || 0;
+  }
+
+  // Re-read latest state in case concurrent actions happened while tests or cross-review ran
   const fresh = loadSyncedStateAndConfig(options);
   const freshIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
   if (freshIdx === -1) {
@@ -9385,11 +9775,22 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     };
   }
   const synced = syncBuildTranscriptTokens(fresh.state, proposalId, options);
-  const syncedState = synced.state;
-  const syncedProp = synced.proposal || freshProp;
+  const nowIsoForCr = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  const stateWithCrTokens =
+    crossReviewTokensUsed > 0 || postReviewVerification.crossReview
+      ? applyCrossReviewTokensToState(
+          synced.state,
+          proposalId,
+          crossReviewTokensUsed,
+          postReviewVerification.crossReview,
+          nowIsoForCr,
+        )
+      : synced.state;
+  const syncedState = stateWithCrTokens;
+  const syncedProp = syncedState.proposals.find((p) => p.id === proposalId) || synced.proposal || freshProp;
   const syncedBuild = syncedProp.build || activeBuild;
-  let effectiveVerification = verification;
-  if (collectedRemoteNow && verification.outcome === 'empty_diff') {
+  let effectiveVerification = postReviewVerification;
+  if (collectedRemoteNow && postReviewVerification.outcome === 'empty_diff') {
     const remoteEmptyReason = `Remote fleet job ${activeBuild.fleetJobId} finished with no code changes; flushed worktree.`;
     if (isSpeculativeWorktreePath(activeBuild.worktreePath)) {
       removeSpeculativeWorktree(
@@ -9399,17 +9800,17 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
       );
     }
     effectiveVerification = {
-      ...verification,
+      ...postReviewVerification,
       ok: false,
       outcome: 'flushed_red',
       reason: remoteEmptyReason,
       flushed: true,
     };
   }
-  if (effectiveVerification.outcome === 'empty_diff' && synced.changed) {
+  if (effectiveVerification.outcome === 'empty_diff' && (synced.changed || crossReviewTokensUsed > 0)) {
     writeState(syncedState, fresh.statePath);
   }
-  return finalizeProposalVerification(
+  const finalized = finalizeProposalVerification(
     syncedState,
     fresh.config,
     fresh.statePath,
@@ -9420,6 +9821,254 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     effectiveVerification,
     options,
   );
+
+  // Bounded automatic rework dispatch when cross-model review returns REWORK_REQUESTED.
+  const crCfg = normalizeCrossReviewConfig(fresh.config?.crossReview);
+  const priorReworkAttempts = Math.max(0, Number(syncedBuild.crossReviewReworkAttempts || 0));
+  if (
+    finalized.outcome === 'needs_attention' &&
+    effectiveVerification.holdKind === 'cross_review_rework' &&
+    options.autoRework !== false &&
+    crCfg.maxAutoReworkRounds > 0 &&
+    priorReworkAttempts < crCfg.maxAutoReworkRounds &&
+    resolveAntigravityLsCredentials(options, { allowExplicitFlag: true }).allowed
+  ) {
+    const curBudget = getBudgetSnapshot(finalized.state, fresh.config, {
+      now: options.now || new Date(),
+    });
+    if (!curBudget.tokenLimitReached) {
+      const reworkInstructions = buildCrossReviewReworkInstructions(
+        effectiveVerification.crossReview,
+        {
+          worktreePath: activeBuild.worktreePath,
+          branch: activeBuild.branch,
+          baseCommit: activeBuild.baseCommit,
+        },
+        fresh.config,
+      );
+      const reworkRes = await resumeSpeculativeBuild(proposalId, {
+        ...options,
+        force: true,
+        instructions: reworkInstructions,
+        _isCrossReviewRework: true,
+      });
+      if (reworkRes.ok && reworkRes.dispatched) {
+        const nextAttempts = priorReworkAttempts + 1;
+        let savedReworkState = reworkRes.state;
+        await withStateMutationLock(fresh.statePath, () => {
+          const after = loadSyncedStateAndConfig(options);
+          const idxAfter = after.state.proposals.findIndex((p) => p.id === proposalId);
+          if (idxAfter === -1) return;
+          const nextProposals = [...after.state.proposals];
+          nextProposals[idxAfter] = {
+            ...nextProposals[idxAfter],
+            build: {
+              ...(nextProposals[idxAfter].build || {}),
+              crossReviewReworkAttempts: nextAttempts,
+              lastCrossReviewId:
+                effectiveVerification.crossReview?.reviewId ||
+                nextProposals[idxAfter].build?.lastCrossReviewId ||
+                '',
+              crossReview: effectiveVerification.crossReview,
+            },
+          };
+          savedReworkState = writeState({ ...after.state, proposals: nextProposals }, fresh.statePath);
+        });
+        const updatedProp =
+          savedReworkState.proposals.find((p) => p.id === proposalId) || reworkRes.proposal;
+        return {
+          ok: false,
+          outcome: 'rework_dispatched',
+          reworkRound: nextAttempts,
+          maxAutoReworkRounds: crCfg.maxAutoReworkRounds,
+          conversationId: reworkRes.conversationId || '',
+          crossReview: effectiveVerification.crossReview,
+          verification: effectiveVerification,
+          proposal: updatedProp,
+          state: savedReworkState,
+          view: buildViewPayload(savedReworkState, fresh.config, options.env, authOpts(options)),
+        };
+      }
+    }
+  }
+
+  return finalized;
+}
+
+/**
+ * Explicitly runs (or re-runs) an opposite-family cross-model review on a `building`
+ * or `ready_branch` speculative worktree. On `building` proposals with `verifyAfter !== false`,
+ * delegates through `flushWorktreeForProposalAsync` so tests, clean commit, cross-review,
+ * and promotion run atomically. On `ready_branch` proposals, runs `cross-review.mjs` directly
+ * and demotes back to `building` (`needs_attention`) if the verdict is not APPROVED.
+ */
+export async function runCrossReviewForProposal(proposalId, options = {}) {
+  const { state, config, statePath } = loadSyncedStateAndConfig(options);
+  const idx = state.proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const proposal = state.proposals[idx];
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return {
+      ok: false,
+      code: 'ALREADY_RESOLVED',
+      error: `Proposal "${proposalId}" is already ${proposal.status}.`,
+    };
+  }
+  const build = proposal.build;
+  if (!build || !build.worktreePath) {
+    return {
+      ok: false,
+      code: 'NO_WORKTREE',
+      error: `Proposal "${proposalId}" has no isolated worktree to review.`,
+    };
+  }
+  if (!fs.existsSync(build.worktreePath)) {
+    return {
+      ok: false,
+      code: 'NO_WORKTREE',
+      error: `Worktree does not exist: ${build.worktreePath}`,
+    };
+  }
+
+  if (proposal.status === 'building' && options.verifyAfter !== false) {
+    return flushWorktreeForProposalAsync(proposalId, {
+      ...options,
+      requireCrossReview: true,
+      autoRunCrossReview: true,
+      forceCrossReview: options.forceCrossReview !== false,
+      autoRework: options.autoRework ?? false,
+    });
+  }
+
+  if (options.guardActiveBuilder === true && options.force !== true) {
+    const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
+    if (activeCheck.active) {
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        return buildActiveBuilderGuardResponse(
+          fresh.state,
+          fresh.config,
+          fresh.statePath,
+          proposalId,
+          activeCheck,
+          options,
+        );
+      });
+    }
+  }
+
+  const headRes = runGitSpawn(build.worktreePath, ['rev-parse', 'HEAD']);
+  const headCommit =
+    headRes.status === 0
+      ? String(headRes.stdout || '').trim()
+      : String(build.mergeReadiness?.headCommit || '').trim();
+  const worktreeChangedFiles = listWorktreeChangedFiles(build.worktreePath, build.baseCommit || '');
+  const effectiveTargetFiles = Array.from(
+    new Set([...(Array.isArray(proposal.files) ? proposal.files : []), ...worktreeChangedFiles]),
+  );
+  const plan = resolveVerificationPlan(
+    build.repoRoot || proposal.repoPath,
+    proposal.testHint,
+    proposal.targetedTestCommand,
+    effectiveTargetFiles,
+    build.worktreePath,
+    worktreeChangedFiles,
+  );
+
+  const syntheticVer = {
+    ok: true,
+    diffLines: Number(build.diffLines || 0),
+    testExitCode: build.testExitCode ?? 0,
+    mergeReadiness: {
+      ...(build.mergeReadiness || {}),
+      headCommit,
+    },
+  };
+  const crGate = await applyCrossReviewGateAsync(
+    proposalId,
+    build.worktreePath,
+    proposal,
+    build,
+    config,
+    syntheticVer,
+    plan,
+    {
+      ...options,
+      requireCrossReview: true,
+      autoRunCrossReview: true,
+      forceCrossReview: true,
+    },
+  );
+  const review = crGate.verification.crossReview;
+  const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+
+  return withStateMutationLock(statePath, () => {
+    const fresh = loadSyncedStateAndConfig(options);
+    const curIdx = fresh.state.proposals.findIndex((p) => p.id === proposalId);
+    if (curIdx === -1) {
+      return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+    }
+    const curProp = fresh.state.proposals[curIdx];
+    if (TERMINAL_STATUSES.has(curProp.status)) {
+      return {
+        ok: false,
+        code: 'ALREADY_RESOLVED',
+        error: `Proposal "${proposalId}" is already ${curProp.status}.`,
+      };
+    }
+    let nextState = applyCrossReviewTokensToState(
+      fresh.state,
+      proposalId,
+      crGate.tokensUsed || 0,
+      review,
+      nowIso,
+    );
+    const nextProposals = nextState.proposals.map((p) => {
+      if (p.id !== proposalId) return p;
+      const prevBuild = p.build || {};
+      if (review?.ok) {
+        return {
+          ...p,
+          updatedAt: nowIso,
+          build: {
+            ...prevBuild,
+            crossReview: review,
+            ...(isCrossReviewHoldKind(prevBuild.holdKind)
+              ? { holdKind: '', autoVerifyStatus: '', verifyReason: review.reason || '' }
+              : {}),
+          },
+        };
+      }
+      return {
+        ...p,
+        status: 'building',
+        updatedAt: nowIso,
+        build: {
+          ...prevBuild,
+          crossReview: review,
+          autoVerifyStatus: 'needs_attention',
+          autoVerifyDeferredReason: '',
+          holdKind: review?.holdKind || 'cross_review_blocked',
+          lastVerifyOutcome: 'needs_attention',
+          lastVerifyAt: nowIso,
+          verifyReason: review?.reason || 'Cross-model review did not approve this branch.',
+        },
+      };
+    });
+    const saved = writeState({ ...nextState, proposals: nextProposals }, statePath);
+    const updatedProp = saved.proposals.find((p) => p.id === proposalId) || curProp;
+    return {
+      ok: Boolean(review?.ok),
+      outcome: review?.ok ? updatedProp.status : 'needs_attention',
+      crossReview: review,
+      tokensUsed: crGate.tokensUsed || 0,
+      proposal: updatedProp,
+      state: saved,
+      view: buildViewPayload(saved, fresh.config, options.env, authOpts(options)),
+    };
+  });
 }
 
 function canonicalPath(targetPath) {
@@ -9893,6 +10542,77 @@ export function adoptProposal(proposalId, options = {}) {
     }
   }
 
+  let verifiedCrossReview = existing.build?.crossReview || null;
+  if (
+    options.force !== true &&
+    !alreadyMerged &&
+    shouldEnforceCrossReviewGate(config, options, {
+      worktreePath: existing.build?.worktreePath || '',
+      proposal: existing,
+    })
+  ) {
+    const crCfg = normalizeCrossReviewConfig(config?.crossReview);
+    const liveHead = String(liveMergeReadiness?.headCommit || checkedHead || '').trim();
+    const authorFamily = inferBuildAuthorFamily(existing, existing.build, config);
+    const diskReview = existing.build?.worktreePath
+      ? inspectWorktreeCrossReview(existing.build.worktreePath, {
+          headCommit: liveHead,
+          baseCommit: existing.build.baseCommit || '',
+          authorFamily,
+          launchedAt: existing.build.launchedAt,
+          requireProductProof: crCfg.requireProductProof,
+          globalLedgerPath: options.globalLedgerPath,
+        })
+      : null;
+
+    // Require a live, verified disk bundle + global ledger corroboration covering the exact branch tip
+    // (never allow a state.json-only crossReview record to bypass missing disk proof).
+    if (diskReview?.ok) {
+      verifiedCrossReview = diskReview;
+    } else {
+      const failureReview = diskReview || {
+        ok: false,
+        status: 'missing',
+        holdKind: 'cross_review_required',
+        reason: 'Cross-model review required: run an opposite-family review before merging.',
+        headCommit: liveHead,
+      };
+      const nowDemote = (options.now instanceof Date ? options.now : new Date()).toISOString();
+      const demotedProposals = state.proposals.map((p) =>
+        p.id === proposalId
+          ? {
+              ...p,
+              status: 'building',
+              updatedAt: nowDemote,
+              build: {
+                ...(p.build || {}),
+                autoVerifyStatus: 'needs_attention',
+                autoVerifyDeferredReason: '',
+                holdKind: failureReview.holdKind || 'cross_review_required',
+                lastVerifyOutcome: 'needs_attention',
+                lastVerifyAt: nowDemote,
+                verifyReason: failureReview.reason,
+                crossReview: failureReview,
+                ...(liveMergeReadiness ? { mergeReadiness: liveMergeReadiness } : {}),
+              },
+            }
+          : p,
+      );
+      const savedDemoted = writeState({ ...state, proposals: demotedProposals }, statePath);
+      const updatedProp = savedDemoted.proposals.find((p) => p.id === proposalId) || existing;
+      return {
+        ok: false,
+        code: 'CROSS_REVIEW_REQUIRED',
+        error: failureReview.reason,
+        crossReview: failureReview,
+        mergeReadiness: liveMergeReadiness,
+        proposal: updatedProp,
+        state: savedDemoted,
+        view: buildViewPayload(savedDemoted, config, options.env, authOpts(options)),
+      };
+    }
+  }
+
   if (shouldAutoMerge && !alreadyMerged) {
     const mergeRes = mergeSpeculativeBranchIntoTarget(
       adoptRepoRoot,
@@ -10004,6 +10724,7 @@ export function adoptProposal(proposalId, options = {}) {
       ...proposal,
       build: {
         ...proposal.build,
+        ...(verifiedCrossReview ? { crossReview: verifiedCrossReview } : {}),
         ...(liveMergeReadiness ? { mergeReadiness: liveMergeReadiness } : {}),
         ...(merged || alreadyMerged
           ? {
