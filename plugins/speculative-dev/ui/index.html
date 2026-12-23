@@ -7848,7 +7848,7 @@
           );
         }
       }
-      if (prov.kind === 'code') {
+      if (prov.kind === 'code' && !proposal.historyRecovered) {
         provBoxChildren.push(
           el('div', { className: 'provenance-detail-line' }, [
             el('span', { className: 'provenance-detail-label', textContent: 'Origin:' }),
@@ -7912,6 +7912,14 @@
         const g = proposal.gate || {};
         const sizeId = resolveIdeaSize(proposal);
         const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
+        const hasReviewTax =
+          d.reviewTax !== null &&
+          d.reviewTax !== undefined &&
+          d.reviewTax !== '' &&
+          Number.isFinite(Number(d.reviewTax));
+        const reviewTaxText = hasReviewTax
+          ? `${Number(d.reviewTax).toFixed(2)} / 3 · ${formatReviewTaxBucket(d.reviewTax).detail}`
+          : 'n/a';
         const kv = el('div', { className: 'kv-grid' }, [
           el('div', { className: 'kv-item' }, [
             el('span', { className: 'kv-label', textContent: 'Idea size' }),
@@ -7931,7 +7939,7 @@
             el('span', { className: 'kv-label', textContent: 'Review tax (0–3)' }),
             el('span', {
               className: 'kv-val',
-              textContent: `${Number(d.reviewTax).toFixed(2)} / 3 · ${formatReviewTaxBucket(d.reviewTax).detail}`,
+              textContent: reviewTaxText,
             }),
           ]),
           el('div', { className: 'kv-item' }, [
@@ -7982,8 +7990,10 @@
       if (proposal.build?.branch) {
         const lines = [
           `Branch: ${proposal.build.branch}${proposal.build.baseBranch ? ` (from ${proposal.build.baseBranch})` : ''}`,
-          `Worktree: ${proposal.build.worktreePath}`,
         ];
+        if (proposal.build.worktreePath) {
+          lines.push(`Worktree: ${proposal.build.worktreePath}`);
+        }
         if (typeof proposal.build.diffLines === 'number') {
           lines.push(`Diff size: ${proposal.build.diffLines} lines`);
         }
@@ -9993,14 +10003,23 @@
       const originLabel = formatOriginLabel(proposal);
 
       if (drawerHeaderMeta) {
+        const showSizePill = Boolean(
+          proposal.ideaSize ||
+            !proposal.historyRecovered ||
+            (proposal.decision && Number.isFinite(Number(proposal.decision.reviewTax))),
+        );
         const metaNodes = [
           el('span', { className: badge.cls, textContent: badge.label }),
-          el('span', {
-            className: sizeMeta.cls,
-            textContent: `${sizeMeta.id} · ${sizeMeta.label}`,
-            title: sizeMeta.scope,
-          }),
         ];
+        if (showSizePill) {
+          metaNodes.push(
+            el('span', {
+              className: sizeMeta.cls,
+              textContent: `${sizeMeta.id} · ${sizeMeta.label}`,
+              title: sizeMeta.scope,
+            }),
+          );
+        }
         if (repoName) {
           const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
           dot.style.setProperty('--repo-hue', String(getRepoColorHue(repoName)));
@@ -10167,7 +10186,7 @@
           );
         }
 
-        const provRow = buildCardProvenanceRow(proposal);
+        const provRow = proposal.historyRecovered ? null : buildCardProvenanceRow(proposal);
         if (provRow) {
           bodyNodes.push(provRow);
         }

@@ -743,4 +743,39 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   sandbox.renderProposalDrawer(mockViewForDone.failedProposals[0]);
   assert.match(drawerHeaderMeta.textContent, /Failed checks/);
   assert.match(drawerBody.textContent, /Verification failed closed on Godot test file/);
+
+  // 9. buildDecisionBreakdown must never render "NaN / 3" or "Worktree: undefined" on partial/history-recovered Done items
+  const bdStart = script.indexOf('function buildDecisionBreakdown(');
+  const bdEnd = script.indexOf('\n    }\n', bdStart);
+  assert.ok(bdStart >= 0 && bdEnd > bdStart, 'Expected buildDecisionBreakdown in ui/index.html');
+  const breakdownFn = script.slice(bdStart, bdEnd + 6);
+  const breakdownSandbox = {
+    document,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Boolean,
+    Object,
+    IDEA_SIZE_META: sandbox.IDEA_SIZE_META,
+    el: sandbox.el,
+    formatPct: sandbox.formatPct,
+    formatReviewTaxBucket: sandbox.formatReviewTaxBucket,
+    resolveIdeaSize: sandbox.resolveIdeaSize,
+    resolveUiProvenance: () => ({ kind: 'code', codeSource: 'Repository code', sessions: [] }),
+    buildTimeEl: () => null,
+    buildSessionTokenEl: () => new FakeNode('span'),
+  };
+  vm.runInNewContext(breakdownFn, breakdownSandbox);
+  const partialBreakdown = breakdownSandbox.buildDecisionBreakdown({
+    id: 'spec_hist_partial',
+    status: 'adopted',
+    historyRecovered: true,
+    decision: { pAdopt: 0.6 },
+    build: { branch: 'spec/merged-no-wt', baseBranch: 'main' },
+  });
+  assert.equal(partialBreakdown.textContent.includes('NaN'), false, 'Missing reviewTax must render n/a, never NaN');
+  assert.equal(partialBreakdown.textContent.includes('Worktree: undefined'), false, 'Missing worktreePath must be omitted');
+  assert.equal(partialBreakdown.textContent.includes('Code only'), false, 'History-recovered entries without sessions must not fabricate Code only origin');
 });

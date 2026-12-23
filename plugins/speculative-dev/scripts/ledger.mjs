@@ -4739,8 +4739,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     if (h.validityItemKind === 'backlog') continue;
     if (proposalIdsInState.has(h.id) || seenRecoveredIds.has(h.id)) continue;
     if (h.discardBlockId && restoredDiscardItemKeys.has(`${h.discardBlockId}:${h.id}`)) continue;
-    const hMs = h.at ? Date.parse(h.at) : NaN;
-    if (Number.isFinite(clearedAtMs) && Number.isFinite(hMs) && hMs <= clearedAtMs) continue;
+    const validAtIso = parseValidIsoTimestamp(h.at) || null;
+    const hMs = validAtIso ? Date.parse(validAtIso) : NaN;
+    if (Number.isFinite(clearedAtMs) && (!Number.isFinite(hMs) || hMs <= clearedAtMs)) continue;
     seenRecoveredIds.add(h.id);
     const reasonText = String(h.reason || '').trim();
     const inferredMerged = Boolean(
@@ -4749,9 +4750,11 @@ export function buildViewPayload(state, config, env = process.env, options = {})
         h.alreadyMergedExternally ||
         (h.outcome === 'adopted' && /\bmerged\b/i.test(reasonText)),
     );
-    const inferredTargetBranch =
+    const rawTargetBranch =
       String(h.mergedIntoBranch || h.baseBranch || '').trim() ||
       (reasonText.match(/\bmerged\s+into\s+([A-Za-z0-9._/-]+)/i)?.[1] || '');
+    const inferredTargetBranch =
+      rawTargetBranch && /^[A-Za-z0-9._/-]+$/.test(rawTargetBranch) ? rawTargetBranch : '';
     const inferredCommit =
       String(h.mergeCommit || '').trim() ||
       (reasonText.match(/\(([0-9a-f]{7,40})\)/i)?.[1] || '');
@@ -4767,12 +4770,12 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ...(inferredBranch ? { branch: inferredBranch } : {}),
       ...(h.baseBranch ? { baseBranch: h.baseBranch } : {}),
       ...(inferredMerged ? { merged: true } : {}),
-      ...(h.autoMerged ? { autoMerged: true, autoMergedAt: h.at || null } : {}),
+      ...(h.autoMerged ? { autoMerged: true, autoMergedAt: validAtIso } : {}),
       ...(h.alreadyMergedExternally ? { alreadyMergedExternally: true } : {}),
       ...(inferredTargetBranch ? { mergedIntoBranch: inferredTargetBranch } : {}),
       ...(inferredCommit ? { mergeCommit: inferredCommit } : {}),
-      ...(h.outcome === 'adopted' && h.at ? { mergedAt: h.at } : {}),
-      ...(h.outcome === 'flushed_red' && h.at ? { flushedAt: h.at } : {}),
+      ...(h.outcome === 'adopted' && validAtIso ? { mergedAt: validAtIso } : {}),
+      ...(h.outcome === 'flushed_red' && validAtIso ? { flushedAt: validAtIso } : {}),
       ...(reasonText ? { verifyReason: reasonText } : {}),
       ...(typeof h.diffLines === 'number' && Number.isFinite(h.diffLines) ? { diffLines: h.diffLines } : {}),
       ...(Number(h.tokensUsed || 0) > 0 ? { tokensUsed: Number(h.tokensUsed) } : {}),
@@ -4785,9 +4788,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ...(recoveredIdeaSize ? { ideaSize: recoveredIdeaSize } : {}),
       status: h.outcome,
       resolutionReason: reasonText,
-      resolvedAt: h.at || null,
-      updatedAt: h.at || null,
-      createdAt: h.at || null,
+      resolvedAt: validAtIso,
+      updatedAt: validAtIso,
       rating: h.rating || null,
       historyRecovered: true,
       ...(hasDecisionMeta
@@ -4809,7 +4811,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const allCompletedProposals = allTerminalProposals
     .filter((p) => p && p.status === 'adopted')
     .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
-  const completedProposals = allCompletedProposals.slice(0, 20).map(sanitizeProposalForView);
+  const completedProposals = allCompletedProposals.slice(0, 50).map(sanitizeProposalForView);
   const allFlushedRedProposals = allTerminalProposals
     .filter((p) => p && p.status === 'flushed_red')
     .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
@@ -5158,7 +5160,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       queued: orderedQueue.length,
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
       stale: allStaleProposals.length,
-      completed: allCompletedProposals.length,
+      completed: completedProposals.length,
+      completedTotal: allCompletedProposals.length,
       done: doneCount,
       pendingFeedbackBlocks,
       pendingFeedbackItems,

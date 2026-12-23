@@ -201,9 +201,58 @@ test('buildViewPayload recovers previously evicted adopted & flushed_red history
   assert.equal(view.completedProposals[0].build?.mergedIntoBranch, 'main');
   assert.equal(view.completedProposals[0].build?.mergeCommit, '3a593df');
   assert.equal(view.completedProposals[0].historyRecovered, true);
+  assert.equal(view.completedProposals[0].proposedAt, null, 'History-recovered entries must not fabricate proposedAt from merge time');
   assert.equal(view.completedProposals[1].id, 'spec_hist_adopted_old');
   assert.equal(view.completedProposals[1].build?.merged, true);
   assert.equal(view.completedProposals[1].build?.branch, 'spec/old-merged');
+
+  // Malformed timestamps normalize to null and are excluded by proposalsClearedAt
+  const malformedView = buildViewPayload(
+    {
+      ...state,
+      proposals: [],
+      history: [
+        { id: 'spec_bad_ts', title: 'Bad TS', repoName: 'a', outcome: 'adopted', at: 'not-a-date' },
+      ],
+    },
+    config,
+    { GEMINI_NO_KEYRING: '1' },
+    { now },
+  );
+  assert.equal(malformedView.completedProposals.length, 1);
+  assert.equal(malformedView.completedProposals[0].resolvedAt, null);
+
+  const clearedMalformed = buildViewPayload(
+    {
+      ...state,
+      proposals: [],
+      proposalsClearedAt: '2026-12-23T02:20:00.000Z',
+      history: [
+        { id: 'spec_bad_ts', title: 'Bad TS', repoName: 'a', outcome: 'adopted', at: 'not-a-date' },
+        { id: 'spec_no_ts', title: 'No TS', repoName: 'a', outcome: 'adopted' },
+      ],
+    },
+    config,
+    { GEMINI_NO_KEYRING: '1' },
+    { now: new Date('2026-12-23T02:21:00.000Z') },
+  );
+  assert.equal(clearedMalformed.completedProposals.length, 0, 'Malformed/missing timestamps must not survive proposalsClearedAt');
+
+  // counts.completed always stays <= counts.done and matches returned completedProposals length
+  const manyAdoptedProps = [];
+  for (let i = 0; i < 35; i++) {
+    manyAdoptedProps.push(
+      makeCandidate(600 + i, {
+        id: `spec_cnt_${i}`,
+        status: 'adopted',
+        resolvedAt: new Date(Date.parse('2026-12-20T00:00:00.000Z') + i * 3600_000).toISOString(),
+      }),
+    );
+  }
+  const manyView = buildViewPayload({ ...state, proposals: manyAdoptedProps, history: [] }, config, { GEMINI_NO_KEYRING: '1' }, { now });
+  assert.equal(manyView.completedProposals.length, 35);
+  assert.equal(manyView.counts.completed, 35);
+  assert.equal(manyView.counts.done, 35);
 
   assert.equal(view.failedProposals.length, 2, 'Live + evicted failed checks recovered without duplicate');
   assert.equal(view.failedProposals[0].id, 'spec_fail_live');
