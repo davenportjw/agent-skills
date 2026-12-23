@@ -2006,11 +2006,17 @@ function reconcileExternallyMergedProposalInState(state, proposalId, mergeInfo, 
   if (!prop || TERMINAL_STATUSES.has(prop.status)) {
     return { state, proposal: prop || null, reconciled: false, verifyReason: '' };
   }
-  const baseBranchLabel = mergeInfo?.baseBranch || prop.build?.baseBranch || 'main';
+  const baseBranchLabel = String(mergeInfo?.baseBranch || prop.build?.baseBranch || 'main')
+    .trim()
+    .replace(/^refs\/heads\//, '');
   const verifyReason = `Branch commits already merged into ${baseBranchLabel}; reconciled as adopted.`;
   const resolved = resolveProposalOutcome(state, proposalId, 'adopted', {
     reason: verifyReason,
     now,
+    merged: true,
+    alreadyMergedExternally: true,
+    mergedIntoBranch: baseBranchLabel,
+    mergeCommit: mergeInfo?.mergeCommit || '',
   });
   const nextProposals = resolved.state.proposals.map((p) =>
     p.id === proposalId
@@ -2018,6 +2024,7 @@ function reconcileExternallyMergedProposalInState(state, proposalId, mergeInfo, 
           ...p,
           build: {
             ...(p.build || {}),
+            merged: true,
             alreadyMergedExternally: true,
             mergedAt: nowIso,
             mergedIntoBranch: baseBranchLabel,
@@ -8490,6 +8497,10 @@ function tryAutoMergeVerifiedBranch(
     ...(latencyMs !== null ? { latencyMs } : {}),
     verifyReason: verification.reason,
     autoVerifyDeferredReason: '',
+    merged: true,
+    mergedAt: nowIso,
+    mergedIntoBranch: targetBranch,
+    mergeCommit,
     autoMerged: true,
     autoMergedAt: nowIso,
     autoMergedInto: targetBranch,
@@ -8509,7 +8520,11 @@ function tryAutoMergeVerifiedBranch(
     {
       reason: `Auto-merged into ${targetBranch} (${verification.diffLines}L, size ${elig.ideaSize}, P=${Math.round(elig.effectivePAdopt * 100)}%)`,
       tokensUsed: options.tokensUsed,
+      merged: true,
       autoMerged: true,
+      mergedIntoBranch: targetBranch,
+      mergeCommit,
+      diffLines: verification.diffLines,
       now: nowDate,
     },
   );
@@ -8701,6 +8716,8 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
   const resolved = resolveProposalOutcome(state, proposalId, 'flushed_red', {
     reason: verification.reason,
     tokensUsed: options.tokensUsed,
+    diffLines: verification.diffLines,
+    now: options.now,
   });
   const flushedProposals = resolved.state.proposals.map((p) =>
     p.id === proposalId
@@ -9964,9 +9981,22 @@ export function adoptProposal(proposalId, options = {}) {
 
   const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
   const synced = syncBuildTranscriptTokens(state, proposalId, options);
+  const shortMergeSha = mergeCommit ? mergeCommit.slice(0, 7) : '';
+  const adoptReason =
+    options.reason ||
+    (alreadyMerged
+      ? `Already merged into ${mergedIntoBranch || 'base branch'}${shortMergeSha ? ` (${shortMergeSha})` : ''}`
+      : merged
+        ? `Merged into ${mergedIntoBranch || 'base branch'}${shortMergeSha ? ` (${shortMergeSha})` : ''}`
+        : '');
   let { state: nextState, proposal } = resolveProposalOutcome(synced.state, proposalId, 'adopted', {
-    reason: options.reason || '',
+    reason: adoptReason,
     tokensUsed: options.tokensUsed,
+    merged: Boolean(merged || alreadyMerged),
+    alreadyMergedExternally: Boolean(alreadyMerged),
+    mergedIntoBranch,
+    mergeCommit,
+    diffLines: liveMergeReadiness?.committedDiffLines ?? existing.build?.diffLines,
     now: options.now,
   });
   if (proposal?.build) {
