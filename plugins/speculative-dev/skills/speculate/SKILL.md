@@ -157,9 +157,24 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-train heal <proposalId> [--force]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs audit <proposalId> [--tier ui|api|cli|lib] [--force]
 
+# Mobile & Chat Mission Control (live Human vs AI streams, guidance notes, chat handoff, and inline <agent-embed> cards)
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs monitor [--repo <name>] [--live-only] [--json]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs note <proposalId> "<guidance note for next resume/revision>"
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs handoff "<title>" [--repo <dir>] [--branch <b>] [--files a,b] [--build]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs chat-card --out <artifactDir>/mission-control.html [--repo <name>] --json
+
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
 
 # Start the local sidecar daemon manually on http://127.0.0.1:4778
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs serve
 ```
+
+## Chat & Mobile Mission Control UI (`<agent-embed>` + `ask_question`)
+
+When the user asks for `/speculate`, Mission Control, Inbox status, live Human vs. AI streams, or Merge Train status directly in chat — especially on **mobile** where the Right Auxiliary Pane sidecar is unavailable — render an interactive inline chat flow:
+
+1. Run `node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs chat-card --json` (optionally `--repo <name>`) to get `{ summary, suggestedActions, html }`.
+2. Save `html` to `<artifactDir>/mission-control.html` using `write_file` with `ArtifactMetadata: { UserFacing: true, RequestFeedback: false, Summary: "Compact Speculative Mission Control widget" }`.
+3. Present `<agent-embed src="file:///<artifactDir>/mission-control.html"></agent-embed>` inside a native `ask_question` card whose `options` are the 1-tap `suggestedActions` labels (plus `"Done / close"`).
+4. When the user taps an action on desktop or mobile, execute the corresponding `speculative-cli.mjs` command immediately (e.g. `merge-train run`, `schedule launch-wave`, `note <id> "..."`, `work-graph list`) and render the updated summary or refreshed card.
