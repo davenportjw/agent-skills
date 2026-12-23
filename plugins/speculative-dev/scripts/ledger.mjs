@@ -4890,7 +4890,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const allFlushedRedProposals = allTerminalProposals
     .filter((p) => p && p.status === 'flushed_red')
     .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
-  const failedProposals = allFlushedRedProposals.slice(0, 12).map(sanitizeProposalForView);
+  const failedProposals = allFlushedRedProposals.slice(0, 50).map(sanitizeProposalForView);
   const substantiveResolved = allTerminalProposals
     .filter((p) => p && p.status !== 'expired')
     .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
@@ -5154,7 +5154,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     (p) => p.build?.recoveryState === 'interrupted_on_restart',
   ).length;
   const flushedRedCount = allFlushedRedProposals.length;
-  const doneVisibleFailedCount = Math.min(failedProposals.length, 6);
+  const doneVisibleFailedCount = Math.min(failedProposals.length, 30);
   const doneCount = completedProposals.length + doneVisibleFailedCount;
   return {
     mode: state.mode,

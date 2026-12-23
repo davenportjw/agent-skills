@@ -40,10 +40,17 @@ const ALLOWED_TARGETED_PREFIXES = [
   'pytest ',
   'go test ',
   'cargo test ',
+  'node tools/run-godot-bounded.mjs ',
+  'godot --headless ',
 ];
+
+const SAFE_GODOT_RES_RE = /^res:\/\/[a-zA-Z0-9._/@-]+\.gd$/;
 
 const IGNORED_PATH_RE =
   /(?:^|\/)(?:\.git|\.worktrees|\.ast-graph|\.intent-graph|\.cross-reviews|\.wrangler|\.next|\.nuxt|\.svelte-kit|\.vite|\.cache|\.turbo|node_modules|dist|dist-release|build|out|target|vendor|coverage|tmp|__pycache__|\.venv|venv|\.pytest_cache|__mocks__)(?:\/|$)|(?:\.min|\.bundle)\.js$|functionsWorker-[^/]+\.js$/i;
+
+const NON_EXECUTABLE_TEST_ASSET_RE =
+  /\.(?:uid|import|tres|tscn|png|jpe?g|webp|svg|wav|ogg|mp3|ttf|otf|woff2?|json|jsonl|ya?ml|toml|md|txt|csv|snap|lock|bin|glb|gltf|obj|blend|stl|3mf)$/i;
 
 const TEST_PATH_RE =
   /(?:^|\/)(?:__tests__|tests?|specs?)(?:\/|$)|\.(?:test|spec)\.[^./]+$|_test\.[^./]+$|(?:^|\/)test_[^/]+\.py$|(?:Test|Spec)\.(?:java|kt|cs|swift|rb|php)$/i;
@@ -69,7 +76,9 @@ export function isIgnoredArtifactPath(relPath) {
 
 export function isTestFilePath(relPath) {
   if (typeof relPath !== 'string' || !relPath.trim()) return false;
-  return TEST_PATH_RE.test(relPath.replace(/\\/g, '/'));
+  const normalized = relPath.replace(/\\/g, '/');
+  if (NON_EXECUTABLE_TEST_ASSET_RE.test(normalized)) return false;
+  return TEST_PATH_RE.test(normalized);
 }
 
 export function getFileLanguageFamily(relPath) {
@@ -78,6 +87,7 @@ export function getFileLanguageFamily(relPath) {
   if (/\.py$/.test(clean)) return 'python';
   if (/\.rs$/.test(clean)) return 'rust';
   if (/\.go$/.test(clean)) return 'go';
+  if (/\.gd$/.test(clean)) return 'godot';
   if (/\.(?:java|kt|kts)$/.test(clean)) return 'jvm';
   if (/\.(?:c|cc|cpp|cxx|h|hh|hpp)$/.test(clean)) return 'c_cpp';
   if (/\.rb$/.test(clean)) return 'ruby';
@@ -167,12 +177,27 @@ export function isSafeTargetedTestCommand(cmd) {
   const rest = trimmed.slice(matchedPrefix.length).trim();
   if (!rest) return false;
   const tokens = rest.split(/\s+/);
-  if (tokens.length === 0 || tokens.length > 10) return false;
-  const safeFlags = new Set(['-q', '-p', '--test', '--']);
-  for (const tok of tokens) {
+  const isGodotCmd =
+    matchedPrefix === 'node tools/run-godot-bounded.mjs ' ||
+    matchedPrefix === 'godot --headless ';
+  if (tokens.length === 0 || tokens.length > (isGodotCmd ? 14 : 10)) return false;
+  const safeFlags = isGodotCmd
+    ? new Set(['--timeout', '--headless', '--path', '-s', '--script', '--quit', '--'])
+    : new Set(['-q', '-p', '--test', '--lib', '--']);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : '';
     if (safeFlags.has(tok)) continue;
-    if (tok === './...') continue;
-    if (tok.startsWith('./') && tok.endsWith('/...')) {
+    if (isGodotCmd && prev === '--timeout') {
+      if (!/^\d{1,4}$/.test(tok) || Number(tok) <= 0) return false;
+      continue;
+    }
+    if (isGodotCmd && (prev === '-s' || prev === '--script')) {
+      if (tok.includes('..') || !SAFE_GODOT_RES_RE.test(tok)) return false;
+      continue;
+    }
+    if (!isGodotCmd && tok === './...') continue;
+    if (!isGodotCmd && tok.startsWith('./') && tok.endsWith('/...')) {
       const inner = tok.slice(2, -4);
       if (!inner || inner.includes('..') || !SAFE_REL_FILE_RE.test(inner)) return false;
       continue;
@@ -182,6 +207,143 @@ export function isSafeTargetedTestCommand(cmd) {
     }
   }
   return true;
+}
+
+function findNearestCargoPackage(repoPath, relFilePath) {
+  if (!repoPath || !relFilePath) return null;
+  try {
+    const repoReal = fs.realpathSync(repoPath);
+    let dir = path.dirname(path.resolve(repoReal, relFilePath));
+    for (let depth = 0; depth < 12; depth += 1) {
+      if (!dir.startsWith(repoReal)) break;
+      const tomlPath = path.join(dir, 'Cargo.toml');
+      if (fs.existsSync(tomlPath)) {
+        const text = readTextPrefixSafe(tomlPath, 4096);
+        const pkgSection = text.match(/\[package\][\s\S]*?(?=\n\[|$)/);
+        if (pkgSection) {
+          const nameMatch = pkgSection[0].match(/^\s*name\s*=\s*["']([a-zA-Z0-9._-]+)["']/m);
+          if (nameMatch && nameMatch[1]) {
+            const relCrateDir = path.relative(repoReal, dir).replace(/\\/g, '/');
+            return {
+              crateDir: dir,
+              relCrateDir: relCrateDir === '.' ? '' : relCrateDir,
+              packageName: nameMatch[1],
+            };
+          }
+        }
+      }
+      if (dir === repoReal) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function findNearestGodotProject(repoPath, relFilePath) {
+  if (!repoPath || !relFilePath) return null;
+  try {
+    const repoReal = fs.realpathSync(repoPath);
+    const absFile = path.resolve(repoReal, relFilePath);
+    let dir = path.dirname(absFile);
+    for (let depth = 0; depth < 12; depth += 1) {
+      if (!dir.startsWith(repoReal)) break;
+      if (fs.existsSync(path.join(dir, 'project.godot'))) {
+        const relProjectDir = path.relative(repoReal, dir).replace(/\\/g, '/');
+        const relScript = path.relative(dir, absFile).replace(/\\/g, '/');
+        if (!relScript || relScript.startsWith('..')) return null;
+        return {
+          projectDir: dir,
+          relProjectDir: relProjectDir || '.',
+          resScriptPath: `res://${relScript}`,
+          relScript,
+        };
+      }
+      if (dir === repoReal) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function isRunnableGodotTestScript(absFilePath) {
+  const header = readTextPrefixSafe(absFilePath, 2048);
+  return /^\s*extends\s+(?:SceneTree|MainLoop)\b/m.test(header);
+}
+
+function hasSystemGodotBinary() {
+  const candidates = [
+    process.env.GODOT_BIN,
+    '/opt/homebrew/bin/godot',
+    '/usr/local/bin/godot',
+    '/Applications/Godot.app/Contents/MacOS/Godot',
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) return true;
+    } catch {
+      // ignore
+    }
+  }
+  const pathEnv = String(process.env.PATH || '');
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    try {
+      if (fs.existsSync(path.join(dir, 'godot'))) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function detectGodotTestRunner(repoPath) {
+  if (!repoPath) return '';
+  if (fs.existsSync(path.join(repoPath, 'tools', 'run-godot-bounded.mjs'))) {
+    return 'bounded';
+  }
+  if (hasSystemGodotBinary()) {
+    return 'godot';
+  }
+  return '';
+}
+
+function buildGodotTestCommand(repoPath, relFilePath) {
+  const runner = detectGodotTestRunner(repoPath);
+  if (!runner) return '';
+  const proj = findNearestGodotProject(repoPath, relFilePath);
+  if (!proj || !SAFE_GODOT_RES_RE.test(proj.resScriptPath)) return '';
+  const absFile = path.join(repoPath, relFilePath);
+  if (!isRunnableGodotTestScript(absFile)) return '';
+  const pathArg = proj.relProjectDir || '.';
+  if (runner === 'bounded') {
+    return `node tools/run-godot-bounded.mjs --timeout 90 -- --headless --path ${pathArg} -s ${proj.resScriptPath}`;
+  }
+  return `godot --headless --path ${pathArg} -s ${proj.resScriptPath}`;
+}
+
+function parseGodotCommandDetails(cmd) {
+  const tokens = String(cmd || '').trim().split(/\s+/);
+  let projectDir = '';
+  let scriptRes = '';
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] === '--path' && tokens[i + 1]) {
+      projectDir = tokens[i + 1];
+    } else if ((tokens[i] === '-s' || tokens[i] === '--script') && tokens[i + 1]) {
+      scriptRes = tokens[i + 1];
+    }
+  }
+  if (!projectDir || !scriptRes || !SAFE_GODOT_RES_RE.test(scriptRes)) return null;
+  const relFromProj = scriptRes.slice('res://'.length);
+  const relRepoPath = projectDir === '.' ? relFromProj : `${projectDir.replace(/\/+$/, '')}/${relFromProj}`;
+  return { projectDir, scriptRes, relRepoPath };
 }
 
 function hasLocalNodeBin(repoPath, binName) {
@@ -361,6 +523,35 @@ export function verifyTargetedTestCommandForRepo(repoPath, cmd, targetFiles = []
   if (trimmed.startsWith('cargo test ')) {
     return !hasRepo || fs.existsSync(path.join(repoPath, 'Cargo.toml'));
   }
+  if (trimmed.startsWith('node tools/run-godot-bounded.mjs ')) {
+    const details = parseGodotCommandDetails(trimmed);
+    if (!details || !isTestFilePath(details.relRepoPath) || isIgnoredArtifactPath(details.relRepoPath)) {
+      return false;
+    }
+    if (hasRepo) {
+      if (!fs.existsSync(path.join(repoPath, 'tools', 'run-godot-bounded.mjs'))) return false;
+      if (!fs.existsSync(path.join(repoPath, details.projectDir, 'project.godot'))) return false;
+      if (!isSafeRepoRelPath(details.relRepoPath, repoPath)) return false;
+    }
+    if (targetTestFiles.length > 0 && !targetTestFiles.every((tf) => tf === details.relRepoPath)) {
+      return false;
+    }
+    return true;
+  }
+  if (trimmed.startsWith('godot --headless ')) {
+    const details = parseGodotCommandDetails(trimmed);
+    if (!details || !isTestFilePath(details.relRepoPath) || isIgnoredArtifactPath(details.relRepoPath)) {
+      return false;
+    }
+    if (hasRepo) {
+      if (!fs.existsSync(path.join(repoPath, details.projectDir, 'project.godot'))) return false;
+      if (!isSafeRepoRelPath(details.relRepoPath, repoPath)) return false;
+    }
+    if (targetTestFiles.length > 0 && !targetTestFiles.every((tf) => tf === details.relRepoPath)) {
+      return false;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -461,16 +652,74 @@ export function buildTargetedTestCommand(repoPath, coveringTestFiles = [], manif
 
   const rsFiles = validFiles.filter((f) => f.endsWith('.rs'));
   if (rsFiles.length > 0 && fs.existsSync(path.join(repoPath, 'Cargo.toml'))) {
-    const testStems = rsFiles
-      .filter((f) => /^tests\/[a-zA-Z0-9_-]+\.rs$/.test(f))
-      .map((f) => path.basename(f, '.rs'));
-    if (testStems.length === 1) {
-      const cmd = `cargo test --test ${testStems[0]}`;
+    const single = buildRustTargetedCommands(repoPath, rsFiles);
+    if (single.commands.length === 1 && rsFiles.every((f) => single.coveredFiles.has(f))) {
+      const cmd = single.commands[0];
       return verifyTargetedTestCommandForRepo(repoPath, cmd, targetFiles) ? cmd : '';
     }
   }
 
+  const gdFiles = validFiles.filter((f) => f.endsWith('.gd'));
+  if (gdFiles.length === 1) {
+    const cmd = buildGodotTestCommand(repoPath, gdFiles[0]);
+    if (cmd && verifyTargetedTestCommandForRepo(repoPath, cmd, targetFiles)) {
+      return cmd;
+    }
+  }
+
   return '';
+}
+
+function buildRustTargetedCommands(repoPath, rsFiles) {
+  const commands = [];
+  const coveredFiles = new Set();
+  const seen = new Set();
+  const libCrates = new Map(); // packageName ('' = root) -> files[]
+
+  for (const f of rsFiles) {
+    if (/^tests\/[a-zA-Z0-9_-]+\.rs$/.test(f)) {
+      const stem = path.basename(f, '.rs');
+      const cmd = `cargo test --test ${stem}`;
+      if (!seen.has(cmd)) {
+        seen.add(cmd);
+        commands.push(cmd);
+      }
+      coveredFiles.add(f);
+      continue;
+    }
+    const pkg = findNearestCargoPackage(repoPath, f);
+    if (!pkg) continue;
+    const relInCrate = pkg.relCrateDir ? f.slice(pkg.relCrateDir.length + 1) : f;
+    if (/^tests\/[a-zA-Z0-9_-]+\.rs$/.test(relInCrate)) {
+      const stem = path.basename(relInCrate, '.rs');
+      const cmd = pkg.relCrateDir
+        ? `cargo test -p ${pkg.packageName} --test ${stem}`
+        : `cargo test --test ${stem}`;
+      if (!seen.has(cmd)) {
+        seen.add(cmd);
+        commands.push(cmd);
+      }
+      coveredFiles.add(f);
+      continue;
+    }
+    // Unit test file inside crate src/ (e.g. crates/sim-core/src/..._test.rs or tests/mod.rs)
+    if (/^src\//.test(relInCrate)) {
+      const key = pkg.relCrateDir ? pkg.packageName : '';
+      if (!libCrates.has(key)) libCrates.set(key, []);
+      libCrates.get(key).push(f);
+    }
+  }
+
+  for (const [pkgName, files] of libCrates.entries()) {
+    const cmd = pkgName ? `cargo test -p ${pkgName} --lib` : 'cargo test --lib';
+    if (!seen.has(cmd)) {
+      seen.add(cmd);
+      commands.push(cmd);
+    }
+    for (const f of files) coveredFiles.add(f);
+  }
+
+  return { commands, coveredFiles };
 }
 
 /**
@@ -567,13 +816,29 @@ export function buildTargetedTestCommandsBatched(repoPath, testFiles = []) {
     }
   }
 
-  // 4. Rust root integration test files
+  // 4. Rust root & Cargo workspace crate integration/unit test files
   const rsFiles = valid.filter((f) => f.endsWith('.rs'));
   if (rsFiles.length > 0 && fs.existsSync(path.join(repoPath, 'Cargo.toml'))) {
-    for (const f of rsFiles) {
-      if (!/^tests\/[a-zA-Z0-9_-]+\.rs$/.test(f)) continue;
-      const stem = path.basename(f, '.rs');
-      pushBatch(`cargo test --test ${stem}`, [f]);
+    const rustBatched = buildRustTargetedCommands(repoPath, rsFiles);
+    for (const cmd of rustBatched.commands) {
+      const coveredForCmd = [];
+      for (const f of rustBatched.coveredFiles) {
+        if (cmd.includes(`--test ${path.basename(f, '.rs')}`) || cmd.endsWith('--lib')) {
+          coveredForCmd.push(f);
+        }
+      }
+      pushBatch(cmd, coveredForCmd.length > 0 ? coveredForCmd : Array.from(rustBatched.coveredFiles));
+    }
+  }
+
+  // 5. Godot SceneTree/MainLoop test scripts (.gd)
+  const gdFiles = valid.filter((f) => f.endsWith('.gd'));
+  if (gdFiles.length > 0) {
+    for (const f of gdFiles) {
+      const cmd = buildGodotTestCommand(repoPath, f);
+      if (cmd) {
+        pushBatch(cmd, [f]);
+      }
     }
   }
 

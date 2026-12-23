@@ -1065,23 +1065,29 @@ export function inspectRepoContext(repoPath) {
   };
 }
 
-export function detectTestCommand(repoPath) {
+export function detectTestCommands(repoPath) {
+  if (!repoPath || !fs.existsSync(repoPath)) return [];
+  const commands = [];
   if (fs.existsSync(path.join(repoPath, 'pyproject.toml')) || fs.existsSync(path.join(repoPath, 'pytest.ini'))) {
-    return 'uv run pytest -q';
+    commands.push('uv run pytest -q');
   }
   if (fs.existsSync(path.join(repoPath, 'package.json'))) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8'));
       if (pkg?.scripts?.test && !String(pkg.scripts.test).includes('no test specified')) {
-        return 'npm test';
+        commands.push('npm test');
       }
     } catch {
       // ignore
     }
   }
-  if (fs.existsSync(path.join(repoPath, 'go.mod'))) return 'go test ./...';
-  if (fs.existsSync(path.join(repoPath, 'Cargo.toml'))) return 'cargo test';
-  return '';
+  if (fs.existsSync(path.join(repoPath, 'go.mod'))) commands.push('go test ./...');
+  if (fs.existsSync(path.join(repoPath, 'Cargo.toml'))) commands.push('cargo test');
+  return commands;
+}
+
+export function detectTestCommand(repoPath) {
+  return detectTestCommands(repoPath)[0] || '';
 }
 
 function runGitLines(cwd, args) {

@@ -85,6 +85,7 @@ import {
   collectRepoRoadmapDocs,
   computeLegacyTruncatedFingerprints,
   detectTestCommand,
+  detectTestCommands,
   discoverLocalRepos,
   discoverRecentTranscripts,
   expandTildePath,
@@ -318,7 +319,19 @@ function extractTestFilesFromCommand(cmd) {
   if (!isSafeTargetedTestCommand(cmd)) return [];
   const trimmed = cmd.trim();
   const tokens = trimmed.split(/\s+/);
-  return tokens.filter((t) => !t.startsWith('-') && isTestFilePath(t));
+  const found = tokens.filter((t) => !t.startsWith('-') && isTestFilePath(t));
+  let godotPath = '';
+  let godotScript = '';
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] === '--path' && tokens[i + 1]) godotPath = tokens[i + 1];
+    if ((tokens[i] === '-s' || tokens[i] === '--script') && tokens[i + 1]) godotScript = tokens[i + 1];
+  }
+  if (godotPath && godotScript.startsWith('res://')) {
+    const relFromProj = godotScript.slice('res://'.length);
+    const relRepo = godotPath === '.' ? relFromProj : `${godotPath.replace(/\/+$/, '')}/${relFromProj}`;
+    if (isTestFilePath(relRepo) && !found.includes(relRepo)) found.push(relRepo);
+  }
+  return found;
 }
 
 export function resolveSafeTestCommand(
@@ -439,19 +452,58 @@ export function resolveVerificationPlan(
     }
   }
 
-  let fullSuiteCmd = '';
-  const detected = effectiveRoot ? detectTestCommand(effectiveRoot) : '';
-  if (detected && SAFE_HTTP_TEST_COMMANDS.has(detected)) {
-    fullSuiteCmd = detected;
-    pushCmd(detected);
-  } else if (proposalTestHint && SAFE_HTTP_TEST_COMMANDS.has(proposalTestHint.trim())) {
-    fullSuiteCmd = proposalTestHint.trim();
-    pushCmd(fullSuiteCmd);
-  }
-
-  // Fail-closed audit: every existing changed/created test file in the worktree MUST be covered
-  // by either a validated targeted batch command or a matching full suite command.
+  const fullSuiteCmds = [];
+  const detectedSuites = effectiveRoot
+    ? detectTestCommands(effectiveRoot).filter((c) => SAFE_HTTP_TEST_COMMANDS.has(c))
+    : [];
   const auditSource = Array.isArray(changedWorktreeFiles) ? changedWorktreeFiles : [];
+  const changedLangs = new Set(
+    auditSource.map((f) => getFileLanguageFamily(f)).filter((l) => l !== 'other'),
+  );
+  const suiteMatchesLang = (cmd, lang) => {
+    if (cmd === 'npm test') return lang === 'js_ts';
+    if (cmd === 'uv run pytest -q') return lang === 'python';
+    if (cmd === 'go test ./...') return lang === 'go';
+    if (cmd === 'cargo test') return lang === 'rust';
+    return false;
+  };
+  if (detectedSuites.length > 1 && changedLangs.size > 0) {
+    // Polyglot repo (e.g. package.json + Cargo.toml): run every matching root suite for changed
+    // languages instead of only the first manifest (and skip unrelated suites when targeted tests ran).
+    for (const suite of detectedSuites) {
+      const relevant = Array.from(changedLangs).some((lang) => suiteMatchesLang(suite, lang));
+      if (!relevant) continue;
+      // If targeted cargo test commands already cover every changed Rust test file, still run
+      // cargo test only when Rust source changed outside targeted integration tests or uncovered.
+      if (suite === 'cargo test' && commands.some((c) => c.startsWith('cargo test '))) {
+        const hasUncoveredRsTest = auditSource.some(
+          (f) =>
+            f &&
+            f.endsWith('.rs') &&
+            isTestFilePath(f) &&
+            !coveredFiles.has(String(f).trim().replace(/^\.\//, '')),
+        );
+        if (!hasUncoveredRsTest) continue;
+      }
+      fullSuiteCmds.push(suite);
+      pushCmd(suite);
+    }
+    if (commands.length === 0 && detectedSuites.length > 0) {
+      fullSuiteCmds.push(detectedSuites[0]);
+      pushCmd(detectedSuites[0]);
+    }
+  } else if (detectedSuites.length > 0) {
+    fullSuiteCmds.push(detectedSuites[0]);
+    pushCmd(detectedSuites[0]);
+  } else if (proposalTestHint && SAFE_HTTP_TEST_COMMANDS.has(proposalTestHint.trim())) {
+    const hint = proposalTestHint.trim();
+    fullSuiteCmds.push(hint);
+    pushCmd(hint);
+  }
+  const fullSuiteCmd = fullSuiteCmds[0] || '';
+
+  // Audit: every existing changed/created test file in the worktree MUST be covered
+  // by either a validated targeted batch command or a matching full suite command.
   const uncoveredTestFiles = [];
   for (const raw of auditSource) {
     const clean = String(raw || '').trim().replace(/^\.\//, '');
@@ -459,11 +511,11 @@ export function resolveVerificationPlan(
     // Deleted test files don't exist to run
     if (effectiveRoot && !fs.existsSync(path.join(effectiveRoot, clean))) continue;
     if (coveredFiles.has(clean)) continue;
-    if (doesFullSuiteCoverTestFile(effectiveRoot, fullSuiteCmd, clean)) continue;
+    if (fullSuiteCmds.some((suite) => doesFullSuiteCoverTestFile(effectiveRoot, suite, clean))) continue;
     uncoveredTestFiles.push(clean);
   }
 
-  return { commands, uncoveredTestFiles, fullSuiteCmd };
+  return { commands, uncoveredTestFiles, fullSuiteCmd, fullSuiteCmds };
 }
 
 /**
@@ -2077,7 +2129,11 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
   const testCommands = rawCommands
     .map((c) => (typeof c === 'string' ? c.trim() : ''))
     .filter(Boolean);
-  const testTimeoutMs = Number(options.testTimeoutMs ?? 120000);
+  const hasSlowPolyglotRunner = testCommands.some(
+    (c) => c.startsWith('cargo test') || c.includes('run-godot-bounded') || c.startsWith('godot '),
+  );
+  const testTimeoutMs = Number(options.testTimeoutMs ?? (hasSlowPolyglotRunner ? 240000 : 120000));
+  const preserveOnFailure = options.preserveOnFailure === true;
 
   if (!worktreePath || !fs.existsSync(worktreePath)) {
     return {
@@ -2111,6 +2167,19 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
 
   const inProgressGitOp = detectInProgressGitOp(worktreePath);
   if (inProgressGitOp) {
+    if (preserveOnFailure) {
+      return {
+        earlyResult: {
+          ok: false,
+          outcome: 'needs_attention',
+          holdKind: 'merge_conflict',
+          reason: `Worktree has an in-progress git ${inProgressGitOp} and needs review; worktree preserved.`,
+          diffLines: 0,
+          maxDiffLines,
+          flushed: false,
+        },
+      };
+    }
     return {
       earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, {
         reason: `Worktree has an in-progress git ${inProgressGitOp} and cannot merge cleanly; flushed worktree.`,
@@ -2121,6 +2190,19 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
   }
 
   if (headBranch === 'HEAD') {
+    if (preserveOnFailure) {
+      return {
+        earlyResult: {
+          ok: false,
+          outcome: 'needs_attention',
+          holdKind: 'verification_failed',
+          reason: 'Worktree is in detached HEAD state and needs review; worktree preserved.',
+          diffLines: 0,
+          maxDiffLines,
+          flushed: false,
+        },
+      };
+    }
     return {
       earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, {
         reason: 'Worktree is in detached HEAD state and cannot merge cleanly; flushed worktree.',
@@ -2168,6 +2250,21 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
     }
   }
   if (structuralRisk?.blocked) {
+    if (preserveOnFailure) {
+      return {
+        earlyResult: {
+          ok: false,
+          outcome: 'needs_attention',
+          holdKind: 'ast_risk_blocked',
+          reason: `${structuralRisk.reason}; worktree preserved for review. Add covering tests before verifying.`,
+          diffLines,
+          maxDiffLines,
+          baseMaxDiffLines,
+          flushed: false,
+          structuralRisk,
+        },
+      };
+    }
     return { earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, { reason: `${structuralRisk.reason}; flushed worktree.`, diffLines, maxDiffLines, structuralRisk }) };
   }
   const ignoreDiffCap = options.ignoreDiffCap === true;
@@ -2202,15 +2299,32 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
   const uncoveredTestFiles = Array.isArray(options.uncoveredTestFiles)
     ? options.uncoveredTestFiles.filter(Boolean)
     : [];
-  if (uncoveredTestFiles.length > 0) {
+  if (uncoveredTestFiles.length > 0 && options.ignoreUncoveredTests !== true) {
+    if (options.flushOnUncoveredTests === true) {
+      return {
+        earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, {
+          reason: `Verification failed closed: changed test file(s) could not be safely executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); flushed worktree.`,
+          diffLines,
+          maxDiffLines,
+          testExitCode: 1,
+          testOutput: '',
+        }),
+      };
+    }
     return {
-      earlyResult: flushWorktreeResult(repoRoot, worktreePath, branch, {
-        reason: `Verification failed closed: changed test file(s) could not be safely executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); flushed worktree.`,
+      earlyResult: {
+        ok: false,
+        outcome: 'needs_attention',
+        holdKind: 'uncovered_tests',
+        reason: `Verification needs review: changed test file(s) could not be automatically executed (${uncoveredTestFiles.slice(0, 4).join(', ')}); worktree preserved — run tests manually or click Verify anyway.`,
+        uncoveredTestFiles,
         diffLines,
         maxDiffLines,
-        testExitCode: 1,
+        baseMaxDiffLines,
+        testExitCode: null,
         testOutput: '',
-      }),
+        flushed: false,
+      },
     };
   }
 
@@ -2227,6 +2341,7 @@ function prepareWorktreeVerification(worktreePath, options = {}) {
       diffCapHoldKind,
       ideaSize,
       ignoreDiffCap,
+      preserveOnFailure,
       testCommands,
       testTimeoutMs,
       diffLines,
@@ -2248,6 +2363,7 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
     diffCapHoldKind,
     ideaSize,
     ignoreDiffCap,
+    preserveOnFailure,
     testCommands,
     diffLines,
     preSnapshot,
@@ -2263,6 +2379,19 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
 
   let snap = snapshotWorktreeDirtyState(worktreePath);
   if (snap.unmergedPaths.size > 0) {
+    if (preserveOnFailure) {
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        holdKind: 'merge_conflict',
+        reason: `Worktree has unresolved merge conflicts (${Array.from(snap.unmergedPaths).slice(0, 4).join(', ')}); worktree preserved for review.`,
+        diffLines,
+        maxDiffLines,
+        testExitCode,
+        testOutput,
+        flushed: false,
+      };
+    }
     return flushWorktreeResult(repoRoot, worktreePath, branch, {
       reason: `Worktree has unresolved merge conflicts (${Array.from(snap.unmergedPaths).slice(0, 4).join(', ')}); flushed worktree.`,
       diffLines,
@@ -2545,6 +2674,22 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
         ...(structuralRisk ? { structuralRisk } : {}),
       };
     }
+    if (preserveOnFailure) {
+      const holdKind = readiness.mergeable === false || readiness.hasConflictMarkers ? 'merge_conflict' : 'verification_failed';
+      return {
+        ok: false,
+        outcome: 'needs_attention',
+        holdKind,
+        reason: `${readiness.reason}; worktree preserved for review.`,
+        diffLines: readiness.committedDiffLines || diffLines,
+        maxDiffLines,
+        testExitCode,
+        testOutput,
+        flushed: false,
+        mergeReadiness,
+        ...(structuralRisk ? { structuralRisk } : {}),
+      };
+    }
     return flushWorktreeResult(repoRoot, worktreePath, branch, {
       reason: `${readiness.reason}; flushed worktree.`,
       diffLines: readiness.committedDiffLines || diffLines,
@@ -2645,6 +2790,19 @@ export function verifyAndGateWorktree(worktreePath, options = {}) {
         const errDetail = res.error
           ? res.error.message
           : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+        if (ctx.preserveOnFailure) {
+          return {
+            ok: false,
+            outcome: 'needs_attention',
+            holdKind: 'test_failed',
+            reason: `Verification command failed (${cmd}: ${errDetail}); worktree preserved for review.`,
+            diffLines: ctx.diffLines,
+            maxDiffLines: ctx.maxDiffLines,
+            testExitCode: res.status ?? 1,
+            testOutput: tail,
+            flushed: false,
+          };
+        }
         return flushWorktreeResult(ctx.repoRoot, worktreePath, ctx.branch, {
           reason: `Verification command failed (${cmd}: ${errDetail}); flushed worktree.`,
           diffLines: ctx.diffLines,
@@ -2726,6 +2884,19 @@ export async function verifyAndGateWorktreeAsync(worktreePath, options = {}) {
         const errDetail = res.error
           ? res.error.message
           : `exit code ${res.status}${tail ? `: ${tail.slice(0, 240)}` : ''}`;
+        if (ctx.preserveOnFailure) {
+          return {
+            ok: false,
+            outcome: 'needs_attention',
+            holdKind: 'test_failed',
+            reason: `Verification command failed (${cmd}: ${errDetail}); worktree preserved for review.`,
+            diffLines: ctx.diffLines,
+            maxDiffLines: ctx.maxDiffLines,
+            testExitCode: res.status ?? 1,
+            testOutput: tail,
+            flushed: false,
+          };
+        }
         return flushWorktreeResult(ctx.repoRoot, worktreePath, ctx.branch, {
           reason: `Verification command failed (${cmd}: ${errDetail}); flushed worktree.`,
           diffLines: ctx.diffLines,
@@ -3412,6 +3583,14 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
       throw new Error(`Invalid budget value for astRiskGate: ${patch.astRiskGate} (expected boolean)`);
     }
     sanitized.astRiskGate = patch.astRiskGate;
+  }
+  if (patch.preserveOnVerificationFailure !== undefined) {
+    if (typeof patch.preserveOnVerificationFailure !== 'boolean') {
+      throw new Error(
+        `Invalid budget value for preserveOnVerificationFailure: ${patch.preserveOnVerificationFailure} (expected boolean)`,
+      );
+    }
+    sanitized.preserveOnVerificationFailure = patch.preserveOnVerificationFailure;
   }
 
   const executorPatch = {};
@@ -7766,8 +7945,13 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           (verRes?.outcome === 'needs_attention' &&
             verRes.verification?.flushed === false &&
             (holdKind === 'ast_risk_cap' ||
+              holdKind === 'ast_risk_blocked' ||
               holdKind === 'diff_cap' ||
               holdKind === 'sensitive' ||
+              holdKind === 'uncovered_tests' ||
+              holdKind === 'test_failed' ||
+              holdKind === 'merge_conflict' ||
+              holdKind === 'verification_failed' ||
               isCrossReviewHoldKind(holdKind) ||
               Boolean(verRes.verification?.structuralRisk)));
         if (isPreservedReviewHold) {
@@ -8827,7 +9011,15 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       Boolean(verifiedHeadCommit) &&
       (options.ignoreAstRiskCap === true ||
         options.ignoreDiffCap === true ||
-        Boolean(prevCapOverride?.ignoreAstRiskCap || prevCapOverride?.ignoreDiffCap));
+        options.ignoreUncoveredTests === true ||
+        Boolean(
+          prevCapOverride?.ignoreAstRiskCap ||
+            prevCapOverride?.ignoreDiffCap ||
+            prevCapOverride?.ignoreUncoveredTests,
+        ));
+    const nextIgnoreUncovered = Boolean(
+      options.ignoreUncoveredTests === true || prevCapOverride?.ignoreUncoveredTests,
+    );
     const nextCapOverride = preserveCapOverride
       ? {
           commit: verifiedHeadCommit,
@@ -8837,6 +9029,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
           ignoreDiffCap: Boolean(
             options.ignoreDiffCap === true || prevCapOverride?.ignoreDiffCap,
           ),
+          ...(nextIgnoreUncovered ? { ignoreUncoveredTests: true } : {}),
         }
       : null;
     const updated = {
@@ -8902,11 +9095,15 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       verification.mergeReadiness?.headCommit || build.mergeReadiness?.headCommit || '',
     ).trim();
     const readyCapOverride =
-      readyHeadCommit && (options.ignoreAstRiskCap === true || options.ignoreDiffCap === true)
+      readyHeadCommit &&
+      (options.ignoreAstRiskCap === true ||
+        options.ignoreDiffCap === true ||
+        options.ignoreUncoveredTests === true)
         ? {
             commit: readyHeadCommit,
             ignoreAstRiskCap: options.ignoreAstRiskCap === true,
             ignoreDiffCap: options.ignoreDiffCap === true,
+            ...(options.ignoreUncoveredTests === true ? { ignoreUncoveredTests: true } : {}),
           }
         : null;
     const updated = {
@@ -9501,6 +9698,9 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
     ignoreAstRiskCap: options.ignoreAstRiskCap === true,
     ignoreDiffCap: options.ignoreDiffCap === true,
+    ignoreUncoveredTests: options.ignoreUncoveredTests === true,
+    preserveOnFailure:
+      options.preserveOnFailure ?? (config.budget?.preserveOnVerificationFailure !== false),
     env: options.env,
   });
 
@@ -9852,6 +10052,9 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     astRiskGate: options.astRiskGate ?? config.budget?.astRiskGate,
     ignoreAstRiskCap: options.ignoreAstRiskCap === true,
     ignoreDiffCap: options.ignoreDiffCap === true,
+    ignoreUncoveredTests: options.ignoreUncoveredTests === true,
+    preserveOnFailure:
+      options.preserveOnFailure ?? (config.budget?.preserveOnVerificationFailure !== false),
     env: options.env,
   });
 
@@ -10047,6 +10250,7 @@ export async function runCrossReviewForProposal(proposalId, options = {}) {
   if (proposal.status === 'building' && options.verifyAfter !== false) {
     let reuseIgnoreAstRiskCap = false;
     let reuseIgnoreDiffCap = false;
+    let reuseIgnoreUncoveredTests = false;
     const savedOverride = build.acceptedCapOverride;
     if (
       isCrossReviewHoldKind(build.holdKind) &&
@@ -10071,6 +10275,7 @@ export async function runCrossReviewForProposal(proposalId, options = {}) {
       if (liveHead && liveHead === savedOverride.commit.trim() && !hasDirtyCodeEdits) {
         reuseIgnoreAstRiskCap = savedOverride.ignoreAstRiskCap === true;
         reuseIgnoreDiffCap = savedOverride.ignoreDiffCap === true;
+        reuseIgnoreUncoveredTests = savedOverride.ignoreUncoveredTests === true;
       }
     }
     return flushWorktreeForProposalAsync(proposalId, {
@@ -10084,6 +10289,9 @@ export async function runCrossReviewForProposal(proposalId, options = {}) {
         : {}),
       ...(options.ignoreDiffCap === undefined && reuseIgnoreDiffCap
         ? { ignoreDiffCap: true }
+        : {}),
+      ...(options.ignoreUncoveredTests === undefined && reuseIgnoreUncoveredTests
+        ? { ignoreUncoveredTests: true }
         : {}),
     });
   }

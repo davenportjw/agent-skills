@@ -320,6 +320,9 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
+    'isUncoveredTestsNeedsAttention',
+    'isAstRiskBlockedNeedsAttention',
+    'isTestFailedNeedsAttention',
   ].map((name) => extractFunctionSource(script, name));
 
   const sandbox = {
@@ -423,6 +426,9 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
+    'isUncoveredTestsNeedsAttention',
+    'isAstRiskBlockedNeedsAttention',
+    'isTestFailedNeedsAttention',
     'isProposalReviewing',
     'isCrossReviewNeedsAttention',
     'isCrossReviewReworkNeedsAttention',
@@ -1120,6 +1126,9 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
     'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
+    'isUncoveredTestsNeedsAttention',
+    'isAstRiskBlockedNeedsAttention',
+    'isTestFailedNeedsAttention',
     'isProposalReviewing',
     'isCrossReviewNeedsAttention',
     'isCrossReviewReworkNeedsAttention',

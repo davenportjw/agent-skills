@@ -2079,6 +2079,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
       ...(flags['ignore-diff-cap'] ? { ignoreDiffCap: true } : {}),
+      ...(flags['ignore-uncovered-tests'] ? { ignoreUncoveredTests: true } : {}),
       testCommand: flags['test-cmd'] !== undefined ? String(flags['test-cmd']) : undefined,
       maxDiffLines: flags['max-diff'] !== undefined ? Number(flags['max-diff']) : undefined,
     });
