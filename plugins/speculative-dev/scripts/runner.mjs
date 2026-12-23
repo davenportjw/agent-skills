@@ -503,6 +503,47 @@ function authOpts(options = {}) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function scheduleFleetCleanupAndPersist(proposalId, build, config, options = {}) {
+  const jobId = String(build?.fleetJobId || '').trim();
+  if (!jobId) return Promise.resolve({ ok: false, skipped: true });
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  return (async () => {
+    let cleanRes;
+    try {
+      cleanRes = await cleanupFleetBuild(build, config?.executor, options);
+    } catch (err) {
+      cleanRes = { ok: false, error: err?.message || 'cleanup failed' };
+    }
+    if (!cleanRes?.ok) {
+      return cleanRes || { ok: false };
+    }
+    const cleanedAt = (options.now instanceof Date ? options.now : new Date()).toISOString();
+    try {
+      await withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+        const idx = fresh.state.proposals.findIndex((p) => p && p.id === proposalId);
+        if (idx === -1) return;
+        const curB = fresh.state.proposals[idx].build || {};
+        if (curB.fleetJobId !== jobId) return;
+        if (curB.fleetRemoteRetained === false && curB.fleetRemoteCleanedAt) return;
+        const nextProposals = [...fresh.state.proposals];
+        nextProposals[idx] = {
+          ...nextProposals[idx],
+          build: {
+            ...curB,
+            fleetRemoteRetained: false,
+            fleetRemoteCleanedAt: cleanedAt,
+          },
+        };
+        writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+      });
+    } catch {
+      // non-fatal persistence failure after remote cleanup succeeded
+    }
+    return { ...cleanRes, cleanedAt };
+  })();
+}
+
 function loadSyncedStateAndConfig(options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
   const config = loadConfig({ userConfigPath, defaultsPath });
@@ -7220,8 +7261,21 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
     };
   }
 
+  let failedSupersededCleanup = null;
   if (supersededFleetBuild) {
-    void cleanupFleetBuild(supersededFleetBuild, config.executor, options).catch(() => {});
+    let cleanOldRes;
+    try {
+      cleanOldRes = await cleanupFleetBuild(supersededFleetBuild, config.executor, options);
+    } catch {
+      cleanOldRes = { ok: false };
+    }
+    if (!cleanOldRes?.ok && supersededFleetBuild.fleetJobId) {
+      failedSupersededCleanup = {
+        jobId: supersededFleetBuild.fleetJobId,
+        worker: supersededFleetBuild.fleetWorker || '',
+        queuedAt: nowIso,
+      };
+    }
   }
 
   return withStateMutationLock(statePath, () => {
@@ -7299,12 +7353,25 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       prevFleetJobIds.push(curBuild.fleetJobId);
     }
 
+    const prevPendingCleanups = Array.isArray(curBuild.pendingRemoteCleanups)
+      ? [...curBuild.pendingRemoteCleanups]
+      : [];
+    if (
+      failedSupersededCleanup &&
+      !prevPendingCleanups.some((c) => c && c.jobId === failedSupersededCleanup.jobId)
+    ) {
+      prevPendingCleanups.push(failedSupersededCleanup);
+    }
+
     const isFleetResume = resumeExecutorMeta.executor === 'fleet' && dispatch.dispatched;
     const nextBuild = {
       ...curBuild,
       briefPath,
       handoffCommand,
       executor: resumeExecutorMeta.executor,
+      ...(prevPendingCleanups.length > 0
+        ? { pendingRemoteCleanups: prevPendingCleanups.slice(-10) }
+        : {}),
       ...(resumeExecutorMeta.authorModel ? { authorModel: resumeExecutorMeta.authorModel } : {}),
       ...(resumeExecutorMeta.authorFamily ? { authorFamily: resumeExecutorMeta.authorFamily } : {}),
       ...(resumeExecutorMeta.fleetRoutingReason
@@ -8097,8 +8164,10 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           flushedReason =
             verRes.verification?.reason ||
             `Remote fleet job ${prop.build.fleetJobId} finished with ${verRes.outcome.replace('_', ' ')}.`;
+          let remoteCleanedOk = Boolean(colRes.cleanedRemote);
           if (colRes.remoteRetained) {
-            await cleanupFleetBuild(prop.build, config.executor, options);
+            const cleanRes = await cleanupFleetBuild(prop.build, config.executor, options);
+            remoteCleanedOk = Boolean(cleanRes?.ok);
           }
           await withStateMutationLock(statePath, () => {
             const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
@@ -8114,8 +8183,8 @@ export async function pollActiveBuildsAndDrain(options = {}) {
                     ...p,
                     build: {
                       ...(p.build || {}),
-                      fleetRemoteRetained: false,
-                      fleetRemoteCleanedAt: now.toISOString(),
+                      fleetRemoteRetained: !remoteCleanedOk,
+                      ...(remoteCleanedOk ? { fleetRemoteCleanedAt: now.toISOString() } : { fleetRemoteCleanedAt: '' }),
                     },
                   }
                 : p,
@@ -8195,7 +8264,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     }
   }
 
-  // 1b. Sweep retained remote fleet worktrees for terminal proposals or proposals past remoteCleanupTtlHours.
+  // 1b. Sweep retained remote fleet worktrees for terminal proposals, superseded jobs, or proposals past remoteCleanupTtlHours.
   const executorCfgForSweep = normalizeExecutorConfig(config.executor);
   const remoteCleanupTtlMs = Math.max(1, Number(executorCfgForSweep.remoteCleanupTtlHours || 12)) * 3600_000;
   const staleRemoteProps = (Array.isArray(state.proposals) ? state.proposals : []).filter((p) => {
@@ -8222,6 +8291,43 @@ export async function pollActiveBuildsAndDrain(options = {}) {
             ...curB,
             fleetRemoteRetained: false,
             fleetRemoteCleanedAt: now.toISOString(),
+          },
+        };
+        writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+        state = { ...fresh.state, proposals: nextProposals };
+        changed = true;
+      });
+    }
+  }
+  const propsWithPendingCleanups = (Array.isArray(state.proposals) ? state.proposals : []).filter(
+    (p) => Array.isArray(p?.build?.pendingRemoteCleanups) && p.build.pendingRemoteCleanups.length > 0,
+  );
+  for (const prop of propsWithPendingCleanups) {
+    const cleanedIds = new Set();
+    for (const entry of prop.build.pendingRemoteCleanups) {
+      if (!entry?.jobId) continue;
+      const cleanRes = await cleanupFleetBuild(
+        { fleetJobId: entry.jobId, fleetWorker: entry.worker || '' },
+        config.executor,
+        options,
+      );
+      if (cleanRes.ok) cleanedIds.add(entry.jobId);
+    }
+    if (cleanedIds.size > 0) {
+      await withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+        const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id);
+        if (idx === -1) return;
+        const curB = fresh.state.proposals[idx].build || {};
+        const remaining = (curB.pendingRemoteCleanups || []).filter(
+          (e) => e && e.jobId && !cleanedIds.has(e.jobId),
+        );
+        const nextProposals = [...fresh.state.proposals];
+        nextProposals[idx] = {
+          ...nextProposals[idx],
+          build: {
+            ...curB,
+            pendingRemoteCleanups: remaining,
           },
         };
         writeState({ ...fresh.state, proposals: nextProposals }, statePath);
@@ -9074,16 +9180,13 @@ function tryAutoMergeVerifiedBranch(
     autoMergedCommit: mergeCommit,
     autoMergeStatus: 'merged',
     autoMergeReason: elig.reason,
-    ...(build.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt
-      ? { fleetRemoteRetained: false, fleetRemoteCleanedAt: nowIso }
-      : {}),
     ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
     ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
     ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
   };
-  if (build.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt) {
-    void cleanupFleetBuild(build, config.executor, options).catch(() => {});
-  }
+  const shouldCleanAutoMergedFleet = Boolean(
+    build.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt,
+  );
 
   const preResolveProposals = [...state.proposals];
   preResolveProposals[idx] = { ...proposal, build: enrichedBuild };
@@ -9126,6 +9229,9 @@ function tryAutoMergeVerifiedBranch(
     // non-fatal post-merge closure
   }
   const saved = writeState(nextState, statePath);
+  const fleetCleanupPromise = shouldCleanAutoMergedFleet
+    ? scheduleFleetCleanupAndPersist(proposalId, build, config, options)
+    : null;
   const updated = saved.proposals.find((p) => p.id === proposalId) || resolved.proposal;
   return {
     merged: true,
@@ -9136,6 +9242,7 @@ function tryAutoMergeVerifiedBranch(
       mergeCommit,
       targetBranch,
       verification,
+      ...(fleetCleanupPromise ? { fleetCleanupPromise } : {}),
       proposal: updated,
       state: saved,
       view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now: nowDate }),
@@ -9298,9 +9405,9 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
     now: options.now,
   });
   const nowFlushIso = (options.now || new Date()).toISOString();
-  if (build?.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt) {
-    void cleanupFleetBuild(build, config.executor, options).catch(() => {});
-  }
+  const shouldCleanFlushedFleet = Boolean(
+    build?.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt,
+  );
   const flushedProposals = resolved.state.proposals.map((p) =>
     p.id === proposalId
       ? {
@@ -9313,9 +9420,6 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
             lastVerifyAt: nowFlushIso,
             verifyReason: verification.reason,
             autoVerifyDeferredReason: '',
-            ...(p.build?.fleetJobId && p.build.fleetRemoteRetained !== false && !p.build.fleetRemoteCleanedAt
-              ? { fleetRemoteRetained: false, fleetRemoteCleanedAt: nowFlushIso }
-              : {}),
             ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
             ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
             ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
@@ -9324,10 +9428,14 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       : p,
   );
   const saved = writeState({ ...resolved.state, proposals: flushedProposals }, statePath);
+  const fleetCleanupPromise = shouldCleanFlushedFleet
+    ? scheduleFleetCleanupAndPersist(proposalId, build, config, options)
+    : null;
   const updated = saved.proposals.find((p) => p.id === proposalId);
   return {
     ok: false,
     outcome: 'flushed_red',
+    ...(fleetCleanupPromise ? { fleetCleanupPromise } : {}),
     verification,
     proposal: updated,
     state: saved,
@@ -10252,10 +10360,20 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
   const syncedProp = syncedState.proposals.find((p) => p.id === proposalId) || synced.proposal || freshProp;
   const syncedBuild = syncedProp.build || activeBuild;
   let effectiveVerification = postReviewVerification;
+  let syncedBuildForFinalize = syncedBuild;
   if (collectedRemoteNow && postReviewVerification.outcome === 'empty_diff') {
     const remoteEmptyReason = `Remote fleet job ${activeBuild.fleetJobId} finished with no code changes; flushed worktree.`;
+    let remoteCleanedOk = Boolean(activeBuild.fleetRemoteCleanedAt);
     if (activeBuild.fleetRemoteRetained) {
-      await cleanupFleetBuild(activeBuild, config.executor, options);
+      const cleanRes = await cleanupFleetBuild(activeBuild, config.executor, options);
+      remoteCleanedOk = Boolean(cleanRes?.ok);
+    }
+    if (remoteCleanedOk) {
+      syncedBuildForFinalize = {
+        ...syncedBuild,
+        fleetRemoteRetained: false,
+        fleetRemoteCleanedAt: nowIsoForCr,
+      };
     }
     if (isSpeculativeWorktreePath(activeBuild.worktreePath)) {
       removeSpeculativeWorktree(
@@ -10282,7 +10400,7 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     proposalId,
     freshIdx,
     syncedProp,
-    syncedBuild,
+    syncedBuildForFinalize,
     effectiveVerification,
     options,
   );
@@ -11225,7 +11343,7 @@ export function adoptProposal(proposalId, options = {}) {
       build: {
         ...proposal.build,
         ...(shouldCleanupAdoptedFleet
-          ? { fleetRemoteRetained: false, fleetRemoteCleanedAt: nowIso }
+          ? { fleetRemoteRetained: true, fleetRemoteCleanedAt: '' }
           : {}),
         ...(verifiedCrossReview ? { crossReview: verifiedCrossReview } : {}),
         ...(liveMergeReadiness ? { mergeReadiness: liveMergeReadiness } : {}),
@@ -11245,9 +11363,6 @@ export function adoptProposal(proposalId, options = {}) {
       ...nextState,
       proposals: nextState.proposals.map((p) => (p.id === proposalId ? proposal : p)),
     };
-  }
-  if (shouldCleanupAdoptedFleet) {
-    void cleanupFleetBuild(existing.build, config.executor, options).catch(() => {});
   }
   if (proposal?.backlogItemId && proposal?.repoPath) {
     const upd = updateBacklogItemInState(nextState, proposal.repoPath, proposal.backlogItemId, {
@@ -11288,6 +11403,9 @@ export function adoptProposal(proposalId, options = {}) {
     }
   }
   const saved = writeState(nextState, statePath);
+  const fleetCleanupPromise = shouldCleanupAdoptedFleet
+    ? scheduleFleetCleanupAndPersist(proposalId, existing.build, config, options)
+    : null;
   const repoRoot = proposal.build?.repoRoot || proposal.repoPath || '';
   const branch = proposal.build?.branch || '';
   const worktreePath = proposal.build?.worktreePath || '';
@@ -11316,6 +11434,7 @@ export function adoptProposal(proposalId, options = {}) {
     mergedIntoBranch,
     mergeMethod,
     cleanedWorktree,
+    ...(fleetCleanupPromise ? { fleetCleanupPromise } : {}),
     ...(federatedClosure ? { federatedClosure } : {}),
     ...(mergeWarning ? { mergeWarning } : {}),
     mergeReadiness: liveMergeReadiness,
@@ -11345,7 +11464,6 @@ export function discardProposal(proposalId, options = {}) {
   // Persist terminal `discarded` status BEFORE removing the worktree/branch so a concurrent
   // background orphan-prune poll can never observe a half-removed `ready_branch` and mark it expired.
   const synced = syncBuildTranscriptTokens(state, proposalId, options);
-  const nowDiscardIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
   const shouldCleanDiscardedFleet = Boolean(
     existing.build?.fleetJobId &&
       (existing.build.executor === 'fleet' || existing.build.fleetRemoteRetained === true) &&
@@ -11361,14 +11479,16 @@ export function discardProposal(proposalId, options = {}) {
       now: options.now,
     },
   );
+  // Keep fleetRemoteRetained: true until cleanupFleetBuild actually confirms ok so
+  // offline/failed cleanups are retried automatically by the terminal sweep.
   const proposal =
     shouldCleanDiscardedFleet && resolvedDiscardProp?.build
       ? {
           ...resolvedDiscardProp,
           build: {
             ...resolvedDiscardProp.build,
-            fleetRemoteRetained: false,
-            fleetRemoteCleanedAt: nowDiscardIso,
+            fleetRemoteRetained: true,
+            fleetRemoteCleanedAt: '',
           },
         }
       : resolvedDiscardProp;
@@ -11390,13 +11510,14 @@ export function discardProposal(proposalId, options = {}) {
     );
     cleanedWorktree = res.removed;
   }
-  if (shouldCleanDiscardedFleet) {
-    void cleanupFleetBuild(existing.build, config.executor, options).catch(() => {});
-  }
+  const fleetCleanupPromise = shouldCleanDiscardedFleet
+    ? scheduleFleetCleanupAndPersist(proposalId, existing.build, config, options)
+    : null;
   return {
     ok: true,
     proposal,
     cleanedWorktree,
+    ...(fleetCleanupPromise ? { fleetCleanupPromise } : {}),
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
@@ -11564,6 +11685,7 @@ export function dismissAllStaleProposals(options = {}) {
 export function clearAllProposals(options = {}) {
   const { state: initialState, config, statePath } = loadSyncedStateAndConfig(options);
   let cleanedWorktrees = 0;
+  const pendingFleetCleanups = [];
   for (const existing of initialState.proposals || []) {
     if (
       !TERMINAL_STATUSES.has(existing.status) &&
@@ -11582,11 +11704,15 @@ export function clearAllProposals(options = {}) {
       existing.build.fleetRemoteRetained !== false &&
       !existing.build.fleetRemoteCleanedAt
     ) {
-      void cleanupFleetBuild(existing.build, config.executor, options).catch(() => {});
+      pendingFleetCleanups.push(
+        cleanupFleetBuild(existing.build, config.executor, options).catch(() => ({ ok: false })),
+      );
     }
   }
   const cleared = clearProposalsInState(initialState, { now: options.now });
   const saved = writeState(cleared.state, statePath);
+  const fleetCleanupPromise =
+    pendingFleetCleanups.length > 0 ? Promise.all(pendingFleetCleanups) : null;
   return {
     ok: true,
     clearedCount: cleared.clearedCount,
@@ -11595,6 +11721,7 @@ export function clearAllProposals(options = {}) {
     resolvedCleared: cleared.resolvedCleared,
     droppedCleared: cleared.droppedCleared,
     cleanedWorktrees,
+    ...(fleetCleanupPromise ? { fleetCleanupPromise } : {}),
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };

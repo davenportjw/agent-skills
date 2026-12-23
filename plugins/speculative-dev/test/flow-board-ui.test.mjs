@@ -282,6 +282,8 @@ test('localStorage persistence migrates legacy sessionStorage keys cleanly witho
     removeItem: (k) => map.delete(k),
   });
 
+  let fleetLogFetchCount = 0;
+  let lastFleetLogFetchOpts = null;
   const sandbox = {
     window: {
       localStorage: makeStorage(localStore),
@@ -322,6 +324,8 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'isDiffCapNeedsAttention',
   ].map((name) => extractFunctionSource(script, name));
 
+  let fleetLogFetchCount = 0;
+  let lastFleetLogFetchOpts = null;
   const sandbox = {
     SAFE_UI_CONVERSATION_ID_RE: /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,80}$/,
   };
@@ -436,6 +440,8 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   const drawerFooter = new FakeNode('div');
   const proposalDrawer = new FakeNode('dialog');
 
+  let fleetLogFetchCount = 0;
+  let lastFleetLogFetchOpts = null;
   const sandbox = {
     document,
     Date,
@@ -463,7 +469,11 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     proposalReviseTargetState: new Map(),
     proposalFleetLogsState: new Map(),
     syncFleetLogsPollTimer: () => {},
-    fetchProposalFleetLogs: () => Promise.resolve(null),
+    fetchProposalFleetLogs: (_id, opts) => {
+      fleetLogFetchCount += 1;
+      lastFleetLogFetchOpts = opts || null;
+      return Promise.resolve(null);
+    },
     proposalDrawer,
     drawerHeaderMeta,
     drawerTitle,
@@ -767,6 +777,47 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     action: 'revise',
     payload: { instructions: 'Trim diff under 1200 lines', executorTarget: 'local' },
   });
+
+  // 6c. Regression: programmatic open on re-render MUST NOT trigger toggle fetch storm, and error state renders cleanly
+  sandbox.proposalFleetLogsState.set('spec_fleet_ui', {
+    open: true,
+    loading: false,
+    data: null,
+    error: 'Could not reach remote fleet worker.',
+    fetchedAt: Date.now(),
+    lastErrorAt: Date.now(),
+    jobId: 'job-20261223-abc123',
+  });
+  fleetLogFetchCount = 0;
+  sandbox.renderProposalDrawer(
+    {
+      id: 'spec_fleet_ui',
+      status: 'building',
+      title: 'Live Repo-Snapshot Provenance Cards',
+      repoName: 'davenporter-site',
+      ideaSize: 'L',
+      build: {
+        executor: 'fleet',
+        fleetJobId: 'job-20261223-abc123',
+        fleetWorker: 'jason-mini-pc-debian',
+        fleetRemoteRetained: true,
+      },
+    },
+    fleetView,
+  );
+  const fleetDetails = drawerBody.querySelector('[data-fleet-logs-for="spec_fleet_ui"]');
+  assert.ok(fleetDetails, 'Must render Fleet activity <details>');
+  assert.match(fleetDetails.textContent, /Could not reach remote fleet worker/);
+  // Simulate browser firing toggle event on programmatically-opened <details open>
+  fleetDetails.open = true;
+  fleetDetails.listeners.get('toggle')[0]();
+  assert.equal(fleetLogFetchCount, 0, 'Programmatic re-render toggle must NOT trigger refetch storm');
+  // Explicit Refresh click bypasses cache with fresh:true
+  const refreshBtn = fleetDetails.querySelector('[data-action="refresh-fleet-logs"]');
+  assert.ok(refreshBtn, 'Must render Refresh button');
+  refreshBtn.listeners.get('click')[0]();
+  assert.equal(fleetLogFetchCount, 1);
+  assert.equal(lastFleetLogFetchOpts?.fresh, true);
 
   // 7. Detail Drawer for proposed card renders Modify before building, Discuss, and dynamic Build with changes
   sandbox.proposalGuidanceState.set('spec_mod_1', {

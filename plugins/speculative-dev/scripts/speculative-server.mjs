@@ -1067,6 +1067,10 @@ export function createSpeculativeServer(options = {}) {
   }, 25000);
   keepaliveTimer.unref?.();
 
+  const fleetLogsCache = new Map();
+  const fleetLogsInFlight = new Map();
+  const FLEET_LOGS_CACHE_TTL_MS = 2500;
+
   const runnerOpts = {
     statePath,
     userConfigPath,
@@ -1641,6 +1645,7 @@ export function createSpeculativeServer(options = {}) {
           (['adopted', 'steered', 'discarded', 'flushed_red', 'expired'].includes(p.status) ||
             (p.build?.fleetCollectedAt &&
               effectiveNowMs - Date.parse(p.build.fleetCollectedAt) >= remoteTtlMs))) ||
+        (Array.isArray(p.build?.pendingRemoteCleanups) && p.build.pendingRemoteCleanups.length > 0) ||
         (p.status === 'building' &&
           p.build?.conversationId &&
           p.build?.recoveryState !== 'interrupted_on_restart' &&
@@ -2100,10 +2105,41 @@ export function createSpeculativeServer(options = {}) {
         }
         const includeRawEvents =
           url.searchParams.get('raw') === '1' || url.searchParams.get('raw') === 'true';
-        const logsRes = await fetchFleetBuildLogs(proposal.build, config.executor, {
-          ...runnerOpts,
-          includeRawEvents,
-        });
+        const forceFresh =
+          url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true';
+        const cacheKey = `${proposal.build.fleetJobId}:${includeRawEvents ? 'raw' : 'summary'}`;
+        const nowCacheMs = Date.now();
+        let logsRes = null;
+        if (!forceFresh) {
+          const cached = fleetLogsCache.get(cacheKey);
+          if (cached && nowCacheMs - cached.cachedAt < FLEET_LOGS_CACHE_TTL_MS) {
+            logsRes = cached.data;
+          }
+        }
+        if (!logsRes) {
+          let pending = !forceFresh ? fleetLogsInFlight.get(cacheKey) : null;
+          if (!pending) {
+            pending = fetchFleetBuildLogs(proposal.build, config.executor, {
+              ...runnerOpts,
+              includeRawEvents,
+            })
+              .then((resData) => {
+                fleetLogsCache.set(cacheKey, { data: resData, cachedAt: Date.now() });
+                if (fleetLogsCache.size > 64) {
+                  const oldestKey = fleetLogsCache.keys().next().value;
+                  if (oldestKey) fleetLogsCache.delete(oldestKey);
+                }
+                return resData;
+              })
+              .finally(() => {
+                if (fleetLogsInFlight.get(cacheKey) === pending) {
+                  fleetLogsInFlight.delete(cacheKey);
+                }
+              });
+            fleetLogsInFlight.set(cacheKey, pending);
+          }
+          logsRes = await pending;
+        }
         sendJson(res, logsRes.ok ? 200 : 502, {
           ...logsRes,
           proposalId,

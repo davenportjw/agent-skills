@@ -460,20 +460,24 @@ test('hybrid executor dispatches Linux proposals to agy-fleet, polls tokens, col
   }).stdout.trim();
   assert.equal(branches, '');
 
-  // 4. Adopting (merging) the verified branch triggers deferred remote cleanup cleanly.
+  // 4. Adopting (merging) the verified branch triggers deferred remote cleanup cleanly
+  //    and persists fleetRemoteCleanedAt ONLY after cleanupFleetBuild confirms ok.
   const adoptRes = adoptProposal('spec_fleet_1', {
     ...commonOpts,
     requireCrossReview: false,
     now: new Date('2026-12-22T12:04:00Z'),
   });
   assert.equal(adoptRes.ok, true);
-  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(adoptRes.fleetCleanupPromise, 'adoptProposal must expose fleetCleanupPromise for retained fleet jobs');
+  await adoptRes.fleetCleanupPromise;
   assert.ok(
     fleetCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-fleet-123'),
     'adoptProposal must trigger deferred remote cleanup for retained fleet job',
   );
-  assert.equal(adoptRes.proposal.build.fleetRemoteRetained, false);
-  assert.ok(adoptRes.proposal.build.fleetRemoteCleanedAt);
+  const stateAfterAdoptCleanup = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const adoptedAfter = stateAfterAdoptCleanup.proposals.find((p) => p.id === 'spec_fleet_1');
+  assert.equal(adoptedAfter.build.fleetRemoteRetained, false);
+  assert.ok(adoptedAfter.build.fleetRemoteCleanedAt);
 });
 
 test('hybrid executor keeps local-only Godot proposals local and CLI executor command persists settings', async () => {
@@ -1326,6 +1330,24 @@ test('multi-turn fleet interaction: warm continue, fallback re-dispatch with dir
       assert.equal(logsJson.recentSteps.length, 1);
       assert.equal(logsJson.rawEvents.length, 2);
 
+      // Rapid repeat GET hits the short 2.5s server cache without spawning a second agy-fleet status process,
+      // while ?fresh=1 bypasses the cache explicitly.
+      const statusCallsBefore = calls.filter((c) => c[0] === 'status').length;
+      const cachedResp = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/fleet-logs?raw=1`);
+      assert.equal(cachedResp.status, 200);
+      assert.equal(
+        calls.filter((c) => c[0] === 'status').length,
+        statusCallsBefore,
+        'Repeat /fleet-logs GET within 2.5s must serve from cache without spawning agy-fleet status',
+      );
+      const freshResp = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/fleet-logs?raw=1&fresh=1`);
+      assert.equal(freshResp.status, 200);
+      assert.equal(
+        calls.filter((c) => c[0] === 'status').length,
+        statusCallsBefore + 1,
+        '?fresh=1 must bypass /fleet-logs cache',
+      );
+
       // Invalid executorTarget returns 400
       const badRev = await fetch(`${baseUrl}/api/proposals/spec_fleet_multi/revise`, {
         method: 'POST',
@@ -1383,6 +1405,128 @@ test('multi-turn fleet interaction: warm continue, fallback re-dispatch with dir
     assert.equal(sweptProp.build.fleetRemoteRetained, false);
     assert.ok(sweptProp.build.fleetRemoteCleanedAt);
     assert.equal(fs.existsSync(launch.worktreePath), true, 'Local worktree must stay intact after remote TTL cleanup');
+
+    // 8. Offline worker during CLI discard leaves fleetRemoteRetained:true so terminal sweep retries once online,
+    //    and online CLI discard awaits BOTH cancel and cleanup before returning!
+    let cleanupShouldFail = true;
+    const discardCalls = [];
+    const discardFleetExec = async (_bin, args) => {
+      discardCalls.push(args);
+      if (args[0] === 'cleanup' && cleanupShouldFail) {
+        throw new Error('worker offline: connection refused');
+      }
+      return { stdout: 'ok\n', stderr: '' };
+    };
+    const stOffline = emptyState(tsAt(0));
+    stOffline.proposals = [
+      {
+        id: 'spec_offline_disc',
+        slug: 'offline-disc',
+        title: 'Offline discard retry test',
+        status: 'ready_branch',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        build: {
+          executor: 'fleet',
+          fleetJobId: 'job-offline-99',
+          fleetWorker: 'debian-worker-1',
+          fleetRemoteRetained: true,
+          fleetRemoteCleanedAt: '',
+          fleetCollectedAt: tsAt(-2).toISOString(),
+        },
+        createdAt: tsAt(-10).toISOString(),
+        updatedAt: tsAt(-2).toISOString(),
+      },
+      {
+        id: 'spec_online_disc',
+        slug: 'online-disc',
+        title: 'Online CLI discard awaits cleanup',
+        status: 'ready_branch',
+        repoPath: repoDir,
+        repoName: path.basename(repoDir),
+        files: ['index.mjs'],
+        build: {
+          executor: 'fleet',
+          fleetJobId: 'job-online-88',
+          fleetWorker: 'debian-worker-1',
+          fleetRemoteRetained: true,
+          fleetRemoteCleanedAt: '',
+          fleetCollectedAt: tsAt(-2).toISOString(),
+        },
+        createdAt: tsAt(-10).toISOString(),
+        updatedAt: tsAt(-2).toISOString(),
+      },
+    ];
+    writeState(stOffline, statePath);
+
+    // 8a. Offline CLI discard -> cleanup fails -> state MUST keep fleetRemoteRetained:true, fleetRemoteCleanedAt:''
+    const offRc = await runCli(
+      ['discard', 'spec_offline_disc', '--no-drain', '--state', statePath, '--config', userConfigPath],
+      {
+        stdout: () => {},
+        stderr: () => {},
+        notify: false,
+        fleetExecImpl: discardFleetExec,
+        existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+      },
+    );
+    assert.equal(offRc, 0);
+    const afterOffState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const offProp = afterOffState.proposals.find((p) => p.id === 'spec_offline_disc');
+    assert.equal(offProp.status, 'discarded');
+    assert.equal(
+      offProp.build.fleetRemoteRetained,
+      true,
+      'Failed remote cleanup must NOT prematurely mark fleetRemoteRetained=false',
+    );
+    assert.equal(offProp.build.fleetRemoteCleanedAt, '', 'Failed remote cleanup must NOT stamp fleetRemoteCleanedAt');
+
+    // 8b. Worker comes back online -> pollActiveBuildsAndDrain terminal sweep retries and succeeds!
+    cleanupShouldFail = false;
+    discardCalls.length = 0;
+    const retrySweep = await pollActiveBuildsAndDrain({
+      statePath,
+      userConfigPath,
+      drain: false,
+      promoteDeferred: false,
+      now: tsAt(5),
+      fleetExecImpl: discardFleetExec,
+      existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+    });
+    assert.ok(
+      discardCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-offline-99'),
+      'Terminal sweep must retry previously failed remote cleanup once worker returns',
+    );
+    const retriedProp = retrySweep.state.proposals.find((p) => p.id === 'spec_offline_disc');
+    assert.equal(retriedProp.build.fleetRemoteRetained, false);
+    assert.ok(retriedProp.build.fleetRemoteCleanedAt);
+
+    // 8c. Online CLI discard awaits BOTH cancel and cleanup BEFORE runCli resolves!
+    discardCalls.length = 0;
+    const onRc = await runCli(
+      ['discard', 'spec_online_disc', '--no-drain', '--state', statePath, '--config', userConfigPath],
+      {
+        stdout: () => {},
+        stderr: () => {},
+        notify: false,
+        fleetExecImpl: discardFleetExec,
+        existsSyncImpl: (p) => p === '/fake/agy-fleet' || fs.existsSync(p),
+      },
+    );
+    assert.equal(onRc, 0);
+    assert.ok(
+      discardCalls.some((c) => c[0] === 'cancel' && c[1] === 'job-online-88'),
+      'CLI discard must run cancel before exiting',
+    );
+    assert.ok(
+      discardCalls.some((c) => c[0] === 'cleanup' && c[1] === 'job-online-88'),
+      'CLI discard must await cleanup before exiting',
+    );
+    const afterOnState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const onProp = afterOnState.proposals.find((p) => p.id === 'spec_online_disc');
+    assert.equal(onProp.build.fleetRemoteRetained, false);
+    assert.ok(onProp.build.fleetRemoteCleanedAt);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });

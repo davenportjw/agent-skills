@@ -2311,6 +2311,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       ...(flags['no-merge'] ? { merge: false } : {}),
     });
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (!res.ok) {
       const errMsg =
         res.code === 'CROSS_REVIEW_REQUIRED'
@@ -2386,6 +2389,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       return 1;
     }
     const res = discardProposal(id, { ...runnerOpts, reason: flags.reason || '' });
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (!res.ok) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;
@@ -3863,6 +3869,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
   if (command === 'clear') {
     const res = clearAllProposals(runnerOpts);
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
     if (!flags.quiet) {
       out(
