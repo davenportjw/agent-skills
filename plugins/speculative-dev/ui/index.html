@@ -13691,6 +13691,7 @@
 
     function renderView(view) {
       if (!view) return;
+      pendingPointerRenderView = null;
       currentView = view;
       if (maybeAutoReloadForUiHash(view?.ambient?.uiHash, view?.ambient?.serverBootId)) {
         return;
@@ -16883,6 +16884,43 @@
     let pollController = null;
     let pollStopped = false;
     let errorBackoffMs = 3000;
+    let pointerPressed = false;
+    let pointerReleaseTimer = null;
+    let pendingPointerRenderView = null;
+
+    function flushPendingPointerRender() {
+      if (pointerPressed || !pendingPointerRenderView) return;
+      const nextView = pendingPointerRenderView;
+      pendingPointerRenderView = null;
+      renderView(nextView);
+    }
+
+    function clearPointerPressed() {
+      if (!pointerPressed) return;
+      pointerPressed = false;
+      clearTimeout(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+      if (pendingPointerRenderView) {
+        setTimeout(flushPendingPointerRender, 0);
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener(
+        'pointerdown',
+        () => {
+          pointerPressed = true;
+          clearTimeout(pointerReleaseTimer);
+          pointerReleaseTimer = setTimeout(clearPointerPressed, 1500);
+        },
+        true,
+      );
+      document.addEventListener('pointerup', clearPointerPressed, true);
+      document.addEventListener('pointercancel', clearPointerPressed, true);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', clearPointerPressed);
+    }
 
     function nextPollDelayMs() {
       if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
@@ -16945,7 +16983,12 @@
           lastEtag = etagHeader;
         }
         if (!data?.unchanged) {
-          renderView(data);
+          if (pointerPressed) {
+            pendingPointerRenderView = data;
+          } else {
+            pendingPointerRenderView = null;
+            renderView(data);
+          }
         }
         errorBackoffMs = 3000;
         updateSyncStatus(true, data?.unchanged ? currentView : data);

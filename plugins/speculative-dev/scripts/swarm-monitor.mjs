@@ -949,8 +949,14 @@ export function buildMonitorSnapshot({
         ? String(p.build.steeringNotes[p.build.steeringNotes.length - 1]?.text || '').slice(0, 140)
         : '',
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
-      updatedAt: linkedPulse?.updatedAt || p.updatedAt || p.build?.startedAt || nowDate.toISOString(),
-      startedAt: p.build?.startedAt || p.createdAt || nowDate.toISOString(),
+      updatedAt:
+        linkedPulse?.updatedAt ||
+        p.updatedAt ||
+        p.build?.launchedAt ||
+        p.build?.startedAt ||
+        p.createdAt ||
+        '',
+      startedAt: p.build?.startedAt || p.build?.launchedAt || p.createdAt || p.updatedAt || '',
       canTakeOver: Boolean(worktreePath && !localConvId),
       canSteer: p.status === 'building',
       canHandOff: false,
@@ -1108,6 +1114,7 @@ export function buildMonitorSnapshot({
       title,
       pulse,
       sess,
+      lsCreateTime: String(ls?.metadata?.createTime || '').trim(),
       latestMs,
       ageMs,
     });
@@ -1169,8 +1176,13 @@ export function buildMonitorSnapshot({
       chatUrl: `conversation://${cand.convId}`,
       proposalId: '',
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
-      updatedAt: cand.latestMs > 0 ? new Date(cand.latestMs).toISOString() : nowDate.toISOString(),
-      startedAt: cand.sess?.startedAt || cand.pulse?.startedAt || nowDate.toISOString(),
+      updatedAt: cand.latestMs > 0 ? new Date(cand.latestMs).toISOString() : '',
+      startedAt:
+        cand.sess?.startedAt ||
+        cand.pulse?.startedAt ||
+        cand.lsCreateTime ||
+        cand.sess?.observedAt ||
+        (cand.latestMs > 0 ? new Date(cand.latestMs).toISOString() : ''),
       canTakeOver: false,
       canSteer: false,
       canHandOff: !cand.isSwarmOrSubagent && Boolean(cand.repoKey),
@@ -1229,8 +1241,8 @@ export function buildMonitorSnapshot({
       fleetJobId: jobId,
       workerName: String(job.worker_name || job.workerName || '').trim(),
       activeFiles,
-      updatedAt: job.updated_at || job.updatedAt || nowDate.toISOString(),
-      startedAt: job.created_at || job.createdAt || nowDate.toISOString(),
+      updatedAt: job.updated_at || job.updatedAt || job.created_at || job.createdAt || '',
+      startedAt: job.created_at || job.createdAt || job.updated_at || job.updatedAt || '',
       canTakeOver: false,
       canSteer: false,
       canHandOff: false,

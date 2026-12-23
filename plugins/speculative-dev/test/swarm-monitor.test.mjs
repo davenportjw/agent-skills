@@ -1053,6 +1053,17 @@ test('Remote fleet build omits unopenable local chatUrl, allows takeover, and PO
     // /preload.js always exposes toggleConversation
     const preloadText = await fetch(`${baseUrl}/preload.js`).then((r) => r.text());
     assert.match(preloadText, /toggleConversation/);
+
+    // ETag must stay deterministic across repeated monitor snapshot ticks (no moving nowDate fallback on startedAt/updatedAt)
+    const t1 = new Date(now.getTime() + 1_000);
+    const t2 = new Date(now.getTime() + 10_000);
+    const snapA = buildMonitorSnapshot({ state, config: {}, now: t1, includeDirtyGit: false });
+    const snapB = buildMonitorSnapshot({ state, config: {}, now: t2, includeDirtyGit: false });
+    assert.deepEqual(
+      snapA.streams.map((s) => ({ id: s.id, startedAt: s.startedAt, updatedAt: s.updatedAt })),
+      snapB.streams.map((s) => ({ id: s.id, startedAt: s.startedAt, updatedAt: s.updatedAt })),
+      'Stream timestamps must remain deterministic across polls so /api/state ETag does not thrash DOM mid-click',
+    );
   } finally {
     if (srv) await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
