@@ -373,6 +373,7 @@ export function normalizeBacklogConfig(raw = {}) {
       0,
       Math.min(1440, Math.round(Number(src.docRefreshCooldownMinutes ?? 60))),
     ),
+    autoCloseMarkdown: src.autoCloseMarkdown !== false,
   };
 }
 
@@ -488,6 +489,98 @@ export function normalizeBacklogState(raw = {}) {
     };
   }
   return { repos };
+}
+
+export function normalizeFederatedClosureState(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const rawClosed =
+    src.closedNodes && typeof src.closedNodes === 'object' && !Array.isArray(src.closedNodes)
+      ? src.closedNodes
+      : {};
+  const entries = [];
+  for (const [key, val] of Object.entries(rawClosed)) {
+    if (!val || typeof val !== 'object') continue;
+    const nodeId =
+      typeof val.nodeId === 'string' && val.nodeId.trim()
+        ? val.nodeId.trim().slice(0, 64)
+        : String(key || '').slice(0, 64);
+    const repoPath =
+      typeof val.repoPath === 'string' && val.repoPath.trim() ? path.resolve(val.repoPath.trim()) : '';
+    if (!nodeId || !repoPath) continue;
+    entries.push([
+      nodeId,
+      {
+        nodeId,
+        repoPath,
+        repoName:
+          typeof val.repoName === 'string' && val.repoName.trim()
+            ? val.repoName.trim().slice(0, 80)
+            : path.basename(repoPath),
+        title: typeof val.title === 'string' ? val.title.trim().slice(0, 160) : '',
+        closedAt: typeof val.closedAt === 'string' && val.closedAt ? val.closedAt : new Date().toISOString(),
+        closedBy: typeof val.closedBy === 'string' && val.closedBy ? val.closedBy.slice(0, 40) : 'reconcile',
+        commitSha: typeof val.commitSha === 'string' ? val.commitSha.trim().slice(0, 64) : '',
+        commitSubject: typeof val.commitSubject === 'string' ? val.commitSubject.trim().slice(0, 180) : '',
+        proposalId: typeof val.proposalId === 'string' ? val.proposalId.trim().slice(0, 64) : '',
+        reason: typeof val.reason === 'string' ? val.reason.trim().slice(0, 260) : '',
+        sourceRefs: Array.isArray(val.sourceRefs)
+          ? val.sourceRefs.filter((r) => typeof r === 'string' && r.trim()).slice(0, 12)
+          : [],
+        sourceKinds: Array.isArray(val.sourceKinds)
+          ? val.sourceKinds.filter((r) => typeof r === 'string' && r.trim()).slice(0, 8)
+          : [],
+        markdownCheckedOff: Array.isArray(val.markdownCheckedOff)
+          ? val.markdownCheckedOff
+              .filter((x) => x && typeof x === 'object' && typeof x.relPath === 'string')
+              .slice(0, 8)
+              .map((x) => ({
+                relPath: String(x.relPath).slice(0, 160),
+                line: Math.max(0, Math.round(Number(x.line || 0))),
+                text: typeof x.text === 'string' ? x.text.slice(0, 180) : '',
+              }))
+          : [],
+      },
+    ]);
+  }
+  entries.sort((a, b) => String(b[1].closedAt || '').localeCompare(String(a[1].closedAt || '')));
+  const closedNodes = {};
+  for (const [k, v] of entries.slice(0, 200)) {
+    closedNodes[k] = v;
+  }
+
+  const rawReopened =
+    src.reopenedNodes && typeof src.reopenedNodes === 'object' && !Array.isArray(src.reopenedNodes)
+      ? src.reopenedNodes
+      : {};
+  const reopenedNodes = {};
+  for (const [k, v] of Object.entries(rawReopened).slice(0, 80)) {
+    if (!v || typeof v !== 'object') continue;
+    reopenedNodes[String(k || '').slice(0, 64)] = {
+      reopenedAt: typeof v.reopenedAt === 'string' && v.reopenedAt ? v.reopenedAt : new Date().toISOString(),
+      reason: typeof v.reason === 'string' ? v.reason.trim().slice(0, 200) : '',
+    };
+  }
+
+  const rawLastCommits =
+    src.lastCommitByRepo && typeof src.lastCommitByRepo === 'object' && !Array.isArray(src.lastCommitByRepo)
+      ? src.lastCommitByRepo
+      : {};
+  const lastCommitByRepo = {};
+  for (const [rp, sha] of Object.entries(rawLastCommits).slice(0, 40)) {
+    if (typeof rp === 'string' && rp.trim() && typeof sha === 'string' && /^[a-f0-9]{7,64}$/i.test(sha.trim())) {
+      lastCommitByRepo[path.resolve(rp.trim())] = sha.trim();
+    }
+  }
+
+  return {
+    closedNodes,
+    reopenedNodes,
+    lastCommitByRepo,
+    lastReconcileAt:
+      typeof src.lastReconcileAt === 'string' && src.lastReconcileAt.trim() ? src.lastReconcileAt.trim() : null,
+    lastReconcileSummary:
+      typeof src.lastReconcileSummary === 'string' ? src.lastReconcileSummary.trim().slice(0, 260) : '',
+  };
 }
 
 /**
@@ -1058,6 +1151,7 @@ export function emptyState(now = new Date()) {
     ratings: [],
     tasteMemory: normalizeTasteMemory({}, 0),
     backlog: normalizeBacklogState({}),
+    federatedClosure: normalizeFederatedClosureState({}),
     history: [],
   };
 }
@@ -1211,6 +1305,7 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     ratings,
     tasteMemory: normalizeTasteMemory(parsed.tasteMemory, fallbackSignals),
     backlog: normalizeBacklogState(parsed.backlog),
+    federatedClosure: normalizeFederatedClosureState(parsed.federatedClosure),
     daemon: normalizeDaemonState(parsed.daemon),
     history,
   };
@@ -1615,6 +1710,7 @@ export function resolveProposalCodeSource(proposal = {}) {
   const sourceKind = String(proposal?.sourceKind || '').trim();
   const angle = String(proposal?.angle || '').trim();
   if (sourceKind === 'human_handoff') return 'Handed off from chat';
+  if (sourceKind === 'federated_backlog') return 'Federated backlog';
   if (sourceKind === 'repo_todo') return 'TODO/FIXME in code';
   if (sourceKind === 'backlog' || angle === 'roadmap_unblocked') {
     return proposal?.sourceDoc ? `Roadmap (${proposal.sourceDoc})` : 'Project backlog';

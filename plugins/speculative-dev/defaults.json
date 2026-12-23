@@ -88,7 +88,8 @@
     "idleBackfillThreshold": 3,
     "maxUnblockedPerRepo": 2,
     "maxItemsPerRepo": 18,
-    "docRefreshCooldownMinutes": 60
+    "docRefreshCooldownMinutes": 60,
+    "autoCloseMarkdown": true
   },
   "ambientContext": {
     "smartDocs": true,
