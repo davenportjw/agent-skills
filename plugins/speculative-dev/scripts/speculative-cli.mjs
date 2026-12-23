@@ -38,6 +38,7 @@
  *
  * Global flags: --json, --state <path>, --config <path>
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -76,14 +77,22 @@ import {
   reconcileFederatedClosure,
   reopenWorkNodeInState,
 } from './federated-backlog.mjs';
-import { buildDagSchedule, buildTakeoverBrief } from './dag-scheduler.mjs';
+import {
+  buildDagSchedule,
+  buildHandoffContextSnapshot,
+  buildTakeoverBrief,
+  normalizeExecutorPreference,
+} from './dag-scheduler.mjs';
 import {
   buildMergeTrainSnapshot,
   healReadyBranch,
+  isSpecWorktreePath,
   runMergeTrain,
   runProposalCrossAudit,
 } from './merge-train.mjs';
-import { buildMonitorSnapshot } from './swarm-monitor.mjs';
+import { buildMonitorSnapshot, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
+import { findGitRootFast } from './fast-utils.mjs';
+import { writeMissionControlCard } from './chat-card.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -159,6 +168,8 @@ export function parseArgs(argv = []) {
         'dry-run',
         'no-work-nodes',
         'enqueue-overflow',
+        'live-only',
+        'build',
         'help',
       ].includes(key)
     ) {
@@ -179,6 +190,46 @@ export function parseArgs(argv = []) {
     }
   }
   return { command: positional[0] || 'status', args: positional.slice(1), flags };
+}
+
+function fetchDaemonMonitorBestEffort(port, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/monitor',
+        method: 'GET',
+        timeout: timeoutMs,
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (body.length < 512 * 1024) body += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(body);
+            resolve(parsed?.monitor || null);
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
 }
 
 function notifyDaemonBestEffort(port) {
@@ -640,6 +691,11 @@ function usageText() {
     '  merge-train [show [--repo <r>]|run [--repo <r>] [--max N] [--no-heal] [--dry-run]|heal <id> [--force]]',
     '                                                 Inspect AST-ordered merge train, rebase & re-verify drifted branches, or run sequential merges',
     '  audit <id> [--tier ui|api|cli|lib] [--force]   Run on-demand cross-family review (cross-review.mjs) on a ready branch worktree',
+    '  monitor [--repo <r>] [--live-only]             Show live You (Human) vs AI Agents streams and AST collisions',
+    '  note|steer <id> "<text>"                       Attach a guidance note to an active building worktree (carried across resume/revise)',
+    '  handoff "<title>" [--repo <dir>] [--branch <b>] [--files a,b] [--conv <id>] [--notes "..."] [--executor auto|local|fleet] [--build]',
+    '                                                 Hand off a human chat / workstream into the Inbox as a tracked human_handoff item',
+    '  chat-card [--out <path>] [--repo <r>]          Render a compact mobile-friendly <agent-embed> Mission Control HTML card + suggested actions',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  clear                                          Clear all proposals & scan caches (useful when testing)',
@@ -3309,6 +3365,384 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       );
     }
     return res.ok ? 0 : 1;
+  }
+
+  const resolveMonitorForCli = async (state, config) => {
+    const canQueryLiveDaemon =
+      io.fetchMonitor !== false &&
+      !env.NODE_TEST_CONTEXT &&
+      !flags.state &&
+      !flags.config &&
+      !env.SPECULATIVE_DEV_STATE_PATH;
+    if (canQueryLiveDaemon) {
+      const liveMon = await fetchDaemonMonitorBestEffort(config.port || 4778);
+      if (liveMon && Array.isArray(liveMon.streams)) return liveMon;
+    }
+    return buildMonitorSnapshot({
+      state,
+      config,
+      pulses: Array.isArray(io.pulses) ? io.pulses : [],
+      lsConversations: Array.isArray(io.lsConversations) ? io.lsConversations : [],
+      fleetJobs: Array.isArray(io.fleetJobs) ? io.fleetJobs : [],
+      includeDirtyGit: io.includeDirtyGit !== false,
+    });
+  };
+
+  if (command === 'monitor') {
+    const config = loadConfig({ userConfigPath });
+    const state = readState(statePath);
+    const monitor = await resolveMonitorForCli(state, config);
+    const repoFilter = String(flags.repo || '').trim().toLowerCase();
+    const repoFilterBase = repoFilter ? path.basename(repoFilter).toLowerCase() : '';
+    const matchRepo = (s) => {
+      if (!repoFilter) return true;
+      const rn = String(s?.repoName || '').toLowerCase();
+      const rp = String(s?.repoPath || '').toLowerCase();
+      const base = rp ? path.basename(rp).toLowerCase() : '';
+      return (
+        rn === repoFilter ||
+        (repoFilterBase && rn === repoFilterBase) ||
+        base === repoFilter ||
+        (repoFilterBase && base === repoFilterBase) ||
+        rp === repoFilter
+      );
+    };
+    let streams = (monitor.streams || []).filter((s) => s && s.status !== 'queued' && matchRepo(s));
+    if (flags['live-only']) {
+      streams = streams.filter((s) => s.isLive === true);
+    }
+    const humanLive = streams.filter((s) => (s.driver === 'human' || s.kind === 'human_chat') && s.isLive);
+    const humanRecent = streams.filter((s) => (s.driver === 'human' || s.kind === 'human_chat') && !s.isLive);
+    const aiLive = streams.filter((s) => s.driver === 'ai' || s.kind !== 'human_chat');
+    const liveCols = (monitor.collisions || []).filter((c) => c && c.isLive === true && matchRepo(c));
+    const deferredCols = (monitor.collisions || []).filter((c) => c && c.isLive === false && matchRepo(c));
+
+    if (flags.json) {
+      out(
+        JSON.stringify(
+          {
+            ok: true,
+            summary: monitor.summary,
+            humanLive,
+            humanRecent,
+            aiLive,
+            liveCollisions: liveCols,
+            deferredOverlapsCount: deferredCols.length,
+            streams,
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
+
+    out(
+      `Live Monitor: ${humanLive.length} You (human) · ${aiLive.length} AI agents · ${monitor.summary?.queuedBuilds ?? 0} queued · ${liveCols.length} live conflicts${deferredCols.length > 0 ? ` · ${deferredCols.length} queued auto-deferred` : ''}`,
+    );
+    out('');
+    out(`You · Human (${humanLive.length} live${humanRecent.length > 0 ? `, ${humanRecent.length} recent` : ''}):`);
+    if (humanLive.length === 0) out('  (none active)');
+    for (const s of humanLive) {
+      out(`  - [${s.phase}] ${s.repoName || 'workspace'} · ${s.title}`);
+    }
+    out('');
+    out(`AI Agents (${aiLive.length} running):`);
+    if (aiLive.length === 0) out('  (none running)');
+    for (const s of aiLive) {
+      const tag = s.kind === 'swarm_worker' ? (s.swarmName ? `Subagent/${s.swarmName}` : 'Subagent') : s.kind === 'fleet_job' ? 'Fleet' : 'Build';
+      out(`  - [${tag} · ${s.phase}] ${s.repoName || 'workspace'} · ${s.title}${s.proposalId ? ` (${s.proposalId})` : ''}`);
+      if (s.lastSteeringNote) out(`      Note: ${s.lastSteeringNote}`);
+    }
+    if (liveCols.length > 0) {
+      out('');
+      out(`Live Conflicts (${liveCols.length}):`);
+      for (const c of liveCols) {
+        out(`  ! [${c.severity}] ${c.repoName}: ${c.summary} (${(c.streamTitles || []).join(' <-> ')})`);
+      }
+    }
+    return 0;
+  }
+
+  if (command === 'note' || command === 'steer') {
+    const proposalId = String(args[0] || '').trim();
+    const rawNote = (args.slice(1).join(' ') || String(flags.note || flags.text || '')).trim();
+    if (!proposalId || !rawNote) {
+      errOut('Usage: speculative-cli.mjs note <proposalId> "<guidance note>"');
+      return 1;
+    }
+    const noteText = rawNote.replace(/\s+/g, ' ').slice(0, 500);
+    const nowIso = new Date().toISOString();
+    const res = await withStateMutationLock(statePath, () =>
+      withStateFileLock(statePath, () => {
+        const curState = readState(statePath);
+        const target = (curState.proposals || []).find((p) => p && p.id === proposalId);
+        if (!target) {
+          return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+        }
+        if (target.status !== 'building') {
+          return {
+            ok: false,
+            code: 'NOT_BUILDING',
+            error: `Guidance notes can only be attached to active building worktrees (current status: "${target.status}").`,
+          };
+        }
+        const entry = { text: noteText, createdAt: nowIso };
+        const prevNotes = Array.isArray(target.build?.steeringNotes) ? target.build.steeringNotes : [];
+        const nextNotes = [...prevNotes, entry].slice(-12);
+        let briefUpdated = false;
+        const wtPath = String(target.build?.worktreePath || '').trim();
+        if (wtPath && isSpecWorktreePath(wtPath) && fs.existsSync(wtPath)) {
+          try {
+            fs.appendFileSync(
+              path.join(wtPath, '.speculative-brief.md'),
+              `\n\n## Guidance Note (${nowIso})\n${noteText}\n`,
+              'utf8',
+            );
+            briefUpdated = true;
+          } catch {
+            briefUpdated = false;
+          }
+        }
+        const guidanceLines = nextNotes.map((n) => n.text).filter(Boolean);
+        while (guidanceLines.length > 1 && guidanceLines.join('\n').length > 1500) {
+          guidanceLines.shift();
+        }
+        const nextGuidance = guidanceLines.join('\n').slice(0, 1500);
+        let updatedProposal = null;
+        const nextProposals = (curState.proposals || []).map((p) => {
+          if (!p || p.id !== proposalId) return p;
+          updatedProposal = {
+            ...p,
+            userGuidance: nextGuidance,
+            build: {
+              ...(p.build || {}),
+              steeringNotes: nextNotes,
+              lastSteeringAt: nowIso,
+            },
+          };
+          return updatedProposal;
+        });
+        writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
+        return {
+          ok: true,
+          proposalId,
+          title: updatedProposal?.title || proposalId,
+          executor: updatedProposal?.build?.executor || 'local',
+          steeringNote: entry,
+          briefUpdated,
+          deliveryMode: 'saved_to_brief_and_guidance',
+        };
+      }),
+    );
+    if (!res.ok) {
+      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      return 1;
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+    if (flags.json) {
+      out(JSON.stringify(res, null, 2));
+    } else {
+      const fleetHint =
+        res.executor === 'fleet'
+          ? 'saved locally (remote fleet worker sees it on next resume/revision).'
+          : `${res.briefUpdated ? 'appended to worktree brief and ' : ''}queued for next resume/revision.`;
+      out(`Saved guidance note for "${res.title}" (${res.proposalId}) — ${fleetHint}`);
+    }
+    return 0;
+  }
+
+  if (command === 'handoff') {
+    const rawTitle = (args.join(' ') || String(flags.title || '')).trim();
+    if (!rawTitle) {
+      errOut('Usage: speculative-cli.mjs handoff "<title>" [--repo <dir>] [--branch <b>] [--files a,b] [--conv <id>] [--notes "..."] [--build]');
+      return 1;
+    }
+    if (flags.executor !== undefined) {
+      const rawExec = String(flags.executor || '').trim().toLowerCase();
+      if (!['auto', 'local', 'fleet'].includes(rawExec)) {
+        const msg = 'Invalid --executor value. Must be one of: auto, local, fleet.';
+        errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_EXECUTOR_PREFERENCE', error: msg }) : msg);
+        return 1;
+      }
+    }
+    const rawRepo = String(flags.repo || flags.workspace || process.cwd()).trim();
+    const gitRoot = rawRepo && !rawRepo.includes('\0') ? findGitRootFast(path.resolve(rawRepo)) : '';
+    const canonicalRepo = gitRoot ? resolveRepoCanonicalKey(gitRoot) : '';
+    if (!canonicalRepo || !fs.existsSync(canonicalRepo)) {
+      const msg = `Valid git repository path not found: ${rawRepo}`;
+      errOut(flags.json ? JSON.stringify({ ok: false, code: 'INVALID_REPO', error: msg }) : msg);
+      return 1;
+    }
+    const convId = String(flags.conv || flags.conversation || '').trim();
+    const rawFiles = typeof flags.files === 'string' && flags.files.trim()
+      ? flags.files.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const notes = typeof flags.notes === 'string' ? flags.notes.trim().slice(0, 800) : '';
+    const executorPref = normalizeExecutorPreference(flags.executor);
+    const config = loadConfig({ userConfigPath });
+    const curState = readState(statePath);
+    const wgSnap = buildFederatedWorkGraph({ state: curState, config, includeTodos: false });
+    const handoffContext = buildHandoffContextSnapshot({
+      repoPath: canonicalRepo,
+      branch: typeof flags.branch === 'string' ? flags.branch.trim() : '',
+      files: rawFiles,
+      conversationId: convId,
+      notes,
+      workGraph: wgSnap,
+    });
+    const dedupeFingerprint = `handoff:${canonicalRepo}:${convId || 'manual'}:${rawTitle.toLowerCase().slice(0, 48)}`;
+    const persisted = await withStateMutationLock(statePath, () =>
+      withStateFileLock(statePath, () => {
+        const latestState = readState(statePath);
+        const existing = (latestState.proposals || []).find(
+          (p) =>
+            p &&
+            p.sourceKind === 'human_handoff' &&
+            p.fingerprint === dedupeFingerprint &&
+            ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+        );
+        if (existing) return { deduplicated: true, proposal: existing };
+        const nowIso = new Date().toISOString();
+        const repoName = path.basename(canonicalRepo);
+        const proposalId = `prop_handoff_${crypto.randomBytes(4).toString('hex')}`;
+        const newProposal = {
+          id: proposalId,
+          fingerprint: dedupeFingerprint,
+          title: rawTitle.slice(0, 120),
+          rationale: notes || `Handed off from chat${convId ? ` (${convId.slice(0, 8)})` : ''} to finish in an isolated background worktree.`,
+          impactSummary: notes || `Continue and verify work from chat${handoffContext.branch ? ` on ${handoffContext.branch}` : ''} in an isolated worktree.`,
+          technicalNotes:
+            notes ||
+            [
+              handoffContext.targetFiles.length ? `Active files: ${handoffContext.targetFiles.join(', ')}` : '',
+              handoffContext.astSummary ? `AST: ${handoffContext.astSummary}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          sourceKind: 'human_handoff',
+          angle: 'branch_momentum',
+          ideaSize: handoffContext.targetFiles.length > 3 ? 'M' : 'S',
+          repoPath: canonicalRepo,
+          repoName,
+          branchContext: handoffContext.branch,
+          files: handoffContext.targetFiles,
+          targetFiles: handoffContext.targetFiles,
+          ...(handoffContext.targetedTestCommand ? { targetedTestCommand: handoffContext.targetedTestCommand } : {}),
+          ...(handoffContext.linkedWorkNodeId ? { federatedNodeId: handoffContext.linkedWorkNodeId } : {}),
+          executorPreference: executorPref,
+          handoffContext,
+          sourceSessionIds: convId ? [convId] : [],
+          linkedSessionIds: convId ? [convId] : [],
+          status: 'proposed',
+          pinned: true,
+          decisionStatus: 'manual',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        writeState(
+          { ...latestState, proposals: [newProposal, ...(latestState.proposals || [])], updatedAt: nowIso },
+          statePath,
+        );
+        return { deduplicated: false, proposal: newProposal };
+      }),
+    );
+
+    let buildResult = null;
+    const alreadyActive =
+      persisted.deduplicated && ['building', 'ready_branch'].includes(persisted.proposal.status);
+    if (flags.build && !alreadyActive) {
+      buildResult = await launchSpeculativeBuild(persisted.proposal.id, {
+        ...runnerOpts,
+        force: true,
+        enqueueIfBusy: true,
+        queuePriority: 'manual',
+        executorPreference: executorPref,
+        dispatchConversation: flags['no-dispatch'] ? false : io.dispatchConversation,
+      });
+    }
+    if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+    if (buildResult && !buildResult.ok) {
+      const errPayload = {
+        ok: false,
+        code: buildResult.code || 'BUILD_FAILED',
+        error: buildResult.error || 'Failed to launch build after handoff.',
+        deduplicated: persisted.deduplicated,
+        proposal: persisted.proposal,
+        handoffContext,
+      };
+      errOut(flags.json ? JSON.stringify(errPayload, null, 2) : errPayload.error);
+      return 1;
+    }
+    const finalProp = buildResult?.proposal || persisted.proposal;
+    if (flags.json) {
+      out(
+        JSON.stringify(
+          {
+            ok: true,
+            deduplicated: persisted.deduplicated,
+            ...(alreadyActive ? { alreadyActive: true } : {}),
+            proposal: finalProp,
+            handoffContext,
+            ...(buildResult ? { queued: Boolean(buildResult.queued), branch: buildResult.branch || '', worktreePath: buildResult.worktreePath || '' } : {}),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      out(
+        alreadyActive && flags.build
+          ? `Already ${finalProp.status}: ${finalProp.id} (${finalProp.repoName}) — ${finalProp.title}`
+          : buildResult
+            ? `Handed off & ${buildResult.queued ? 'queued' : 'started'} ${finalProp.id} (${finalProp.repoName}): ${finalProp.title}`
+            : `${persisted.deduplicated ? 'Already in Inbox' : 'Handed off to Inbox'}: ${finalProp.id} (${finalProp.repoName}) — ${finalProp.title}`,
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'chat-card') {
+    const config = loadConfig({ userConfigPath });
+    const state = readState(statePath);
+    const monitor = await resolveMonitorForCli(state, config);
+    const workGraph = buildFederatedWorkGraph({ state, config, includeTodos: io.includeTodos !== false });
+    const scheduler = buildDagSchedule({ state, config, monitor, workGraph });
+    const mergeTrain = buildMergeTrainSnapshot({ state, config, repo: flags.repo || '' });
+    const outPath = typeof flags.out === 'string' && flags.out.trim() ? flags.out.trim() : '';
+    const card = writeMissionControlCard({
+      outputPath: outPath,
+      state,
+      config,
+      monitor,
+      mergeTrain,
+      scheduler,
+      workGraph,
+      repo: flags.repo || '',
+    });
+    if (flags.json) {
+      out(
+        JSON.stringify(
+          {
+            ok: true,
+            path: card.path,
+            summary: card.summary,
+            suggestedActions: card.suggestedActions,
+            ...(outPath ? {} : { html: card.html }),
+          },
+          null,
+          2,
+        ),
+      );
+    } else if (card.path) {
+      out(`Wrote Mission Control chat card to ${card.path}`);
+      for (const act of card.suggestedActions) {
+        out(`  - ${act.label} (${act.command})`);
+      }
+    } else {
+      out(card.html);
+    }
+    return 0;
   }
 
   if (command === 'restore') {
