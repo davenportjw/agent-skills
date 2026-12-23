@@ -37,6 +37,7 @@ import {
   preferCompactTranscriptPath,
   readNonDefaultGitBranchFast,
 } from './fast-utils.mjs';
+import { extractTouchedFilesFromToolPayload } from './swarm-monitor.mjs';
 
 let ledgerModPromise = null;
 function loadLedger() {
@@ -58,6 +59,16 @@ const ACTIVE_HOOK_EVENTS = new Set([
   'user-prompt-submit',
   'userpromptsubmit',
   'turn-started',
+]);
+
+const MONITOR_TOOL_EVENTS = new Set([
+  'pre-tool-use',
+  'pretooluse',
+  'post-tool-use',
+  'posttooluse',
+  'permission-request',
+  'permissionrequest',
+  'notification',
 ]);
 
 const ABNORMAL_STOP_REASONS = new Set([
@@ -154,12 +165,29 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
       ? Number(payload.initialNumSteps)
       : undefined;
 
+  const rawParentConversationId =
+    typeof payload.parentConversationId === 'string' ? payload.parentConversationId.trim() : '';
+  const parentConversationId =
+    rawParentConversationId && isSafeConversationId(rawParentConversationId)
+      ? rawParentConversationId
+      : '';
+  const toolName =
+    typeof payload.toolName === 'string'
+      ? payload.toolName.trim()
+      : typeof payload.tool_name === 'string'
+        ? payload.tool_name.trim()
+        : typeof payload.tool === 'string'
+          ? payload.tool.trim()
+          : '';
+  const touchedFiles = extractTouchedFilesFromToolPayload(payload, workspaceRoot);
+
   const isSubagent =
     payload.isSubagent === true ||
-    (typeof payload.parentConversationId === 'string' && payload.parentConversationId.trim() !== '') ||
+    Boolean(rawParentConversationId) ||
     ev === 'subagent-stop' ||
     ev === 'subagentstop' ||
     (!isSessionStart &&
+      !MONITOR_TOOL_EVENTS.has(ev) &&
       typeof payload.lastUserInput === 'string' &&
       payload.lastUserInput.trim() === '');
 
@@ -167,10 +195,13 @@ export function parseHookStdin(rawStdin = '', eventArg = '') {
     event: ev,
     conversationId,
     hadInvalidConversationId,
+    parentConversationId,
     workspaceRoot,
     artifactDirectoryPath,
     transcriptPath,
     lastUserInput,
+    toolName,
+    touchedFiles,
     fullyIdle,
     terminationReason,
     invocationNum,
@@ -387,9 +418,67 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
   const headless = isHeadlessHook(info, env);
   const ev = info.event || String(eventArg || '').toLowerCase().trim();
   const isStopEvent = ev === 'stop' || ev === 'subagent-stop' || ev === 'subagentstop';
+  const isMonitorToolEvent = MONITOR_TOOL_EVENTS.has(ev);
 
-  // Fast-exit headless and subagent hooks BEFORE loading ledger.mjs or parsing state.json.
-  if (headless || info.isSubagent) {
+  // Fast-exit headless hooks BEFORE loading ledger.mjs or parsing state.json.
+  if (headless) {
+    return {
+      stdout: isStopEvent ? { decision: 'allow' } : {},
+      spawnedScan: false,
+    };
+  }
+
+  // Ultra-fast monitor-only path for PreToolUse / PostToolUse / PermissionRequest:
+  // Zero state.json writes, zero Keychain lookups, zero scan spawns — just a 120ms best-effort
+  // telemetry pulse to the local sidecar so the Unified Swarm Monitor sees active tools & edited files.
+  if (isMonitorToolEvent) {
+    let monitorNotified = false;
+    if (options.notify !== false && info.conversationId) {
+      const port = Number(options.port || env.SPECULATIVE_DEV_PORT || 4778);
+      const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
+      const notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 120), {
+        event: ev,
+        monitorOnly: true,
+        compact: true,
+        conversationId: info.conversationId,
+        parentConversationId: info.parentConversationId,
+        isSubagent: info.isSubagent,
+        workspaceRoot: info.workspaceRoot,
+        branch,
+        toolName: info.toolName,
+        touchedFiles: info.touchedFiles,
+      });
+      monitorNotified = Boolean(notifyRes.notified);
+    }
+    return { stdout: {}, spawnedScan: false, monitorNotified };
+  }
+
+  // Fast-exit subagent hooks BEFORE loading ledger.mjs or parsing state.json, while optionally
+  // sending a lightweight monitor-only pulse for linked `/swarm` workers & subagents when enabled.
+  if (info.isSubagent) {
+    const inTestRunner = Boolean(
+      process.env.NODE_TEST_CONTEXT || env.NODE_TEST_CONTEXT || process.env.VITEST || process.env.JEST_WORKER_ID,
+    );
+    const shouldPulseSubagent =
+      Boolean(info.conversationId && info.parentConversationId) &&
+      (options.notify === true || (options.notify !== false && !inTestRunner));
+    if (shouldPulseSubagent) {
+      const port = Number(options.port || env.SPECULATIVE_DEV_PORT || 4778);
+      const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
+      await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 120), {
+        event: ev,
+        monitorOnly: true,
+        compact: true,
+        conversationId: info.conversationId,
+        parentConversationId: info.parentConversationId,
+        isSubagent: true,
+        workspaceRoot: info.workspaceRoot,
+        branch,
+        lastUserInput: info.lastUserInput || '',
+        fullyIdle: info.fullyIdle,
+        terminationReason: info.terminationReason,
+      });
+    }
     return {
       stdout: isStopEvent ? { decision: 'allow' } : {},
       spawnedScan: false,
@@ -570,11 +659,15 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
+      const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
       notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 250), {
         event: 'pre-invocation',
         compact: true,
         conversationId: info.conversationId,
+        parentConversationId: info.parentConversationId,
         workspaceRoot: info.workspaceRoot,
+        branch,
+        lastUserInput: info.lastUserInput || '',
         transcriptPath: info.transcriptPath,
         active: true,
         triggerScan: config.harvester?.autoScanWhileActive !== false,
@@ -716,11 +809,17 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
+      const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
       notifyRes = await notifySidecarBestEffort(port, Number(options.notifyTimeoutMs || 250), {
         event: 'stop',
         compact: true,
         conversationId: info.conversationId,
+        parentConversationId: info.parentConversationId,
         workspaceRoot: info.workspaceRoot,
+        branch,
+        lastUserInput: info.lastUserInput || '',
+        fullyIdle: info.fullyIdle,
+        terminationReason: info.terminationReason,
         transcriptPath: info.transcriptPath,
         active: stillActive,
         triggerScan: Boolean(config.harvester?.autoScanOnStop),

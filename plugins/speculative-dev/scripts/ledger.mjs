@@ -1614,6 +1614,7 @@ export function buildSessionLookupIndex(sessions = []) {
 export function resolveProposalCodeSource(proposal = {}) {
   const sourceKind = String(proposal?.sourceKind || '').trim();
   const angle = String(proposal?.angle || '').trim();
+  if (sourceKind === 'human_handoff') return 'Handed off from chat';
   if (sourceKind === 'repo_todo') return 'TODO/FIXME in code';
   if (sourceKind === 'backlog' || angle === 'roadmap_unblocked') {
     return proposal?.sourceDoc ? `Roadmap (${proposal.sourceDoc})` : 'Project backlog';

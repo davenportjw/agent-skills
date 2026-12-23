@@ -54,10 +54,12 @@ const CALLER_QUERY_LIMIT = 1000;
 
 const insightsCache = new Map(); // repoPath -> { sig, value }
 const blastCache = new Map(); // key -> { sig, value }
+const footprintCache = new Map(); // key -> { sig, value }
 
 export function clearAstBridgeCache() {
   insightsCache.clear();
   blastCache.clear();
+  footprintCache.clear();
 }
 
 export function isIgnoredArtifactPath(relPath) {
@@ -1561,4 +1563,363 @@ export function evaluateBuildStructuralRisk(repoPath, changedFiles = [], options
   const effectiveMaxDiffLines = Math.max(baseMaxDiffLines < 10 ? 1 : 10, Math.round(baseMaxDiffLines * multiplier));
   const riskScore = callers * 3 + affectedFiles * 4 + (untestedHubs.length ? Math.max(30, untestedHubs[0].riskScore) : 0) + (!hasAnyTests && callers > 0 ? 15 : 0);
   return { available: true, blocked, riskLevel, riskScore, multiplier, baseMaxDiffLines, effectiveMaxDiffLines, callers, affectedFiles, hasAnyTests, untestedHubs: untestedHubs.slice(0, 5), reason };
+}
+
+function matchIntentOverlayFeatures(repoPath, targetFiles = [], targetSymbolNames = new Set()) {
+  const overlayPath = path.join(repoPath, '.intent-graph', 'overlay.json');
+  const overlay = readJsonSafe(overlayPath);
+  if (!overlay || typeof overlay !== 'object') return [];
+  const features = Array.isArray(overlay.features)
+    ? overlay.features
+    : Array.isArray(overlay.cards)
+      ? overlay.cards
+      : [];
+  const fileSet = new Set(targetFiles.map((f) => String(f || '').trim().replace(/^\.\//, '')));
+  const matched = [];
+  const seen = new Set();
+
+  for (const feat of features.slice(0, 60)) {
+    if (!feat || typeof feat !== 'object') continue;
+    const featName = String(feat.name || feat.title || feat.id || '').trim().slice(0, 80);
+    if (!featName || seen.has(featName)) continue;
+
+    const entries = [
+      ...(Array.isArray(feat.rules) ? feat.rules : []),
+      ...(Array.isArray(feat.behaviors) ? feat.behaviors : []),
+    ];
+    let hit = false;
+    const featFiles = Array.isArray(feat.files) ? feat.files : [];
+    for (const f of featFiles) {
+      if (typeof f === 'string' && fileSet.has(f.trim().replace(/^\.\//, ''))) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) {
+      for (const entry of entries.slice(0, 30)) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (entry.status && entry.status !== 'active') continue;
+        const linkedFiles = Array.isArray(entry.files)
+          ? entry.files
+          : entry.filePath
+            ? [entry.filePath]
+            : [];
+        if (linkedFiles.some((f) => typeof f === 'string' && fileSet.has(f.trim().replace(/^\.\//, '')))) {
+          hit = true;
+          break;
+        }
+        const linkedSymbols = Array.isArray(entry.symbols)
+          ? entry.symbols
+          : entry.symbol
+            ? [entry.symbol]
+            : [];
+        for (const sym of linkedSymbols) {
+          const raw = typeof sym === 'string' ? sym.trim() : String(sym?.name || '').trim();
+          if (!raw) continue;
+          const hashIdx = raw.indexOf('#');
+          if (hashIdx > 0) {
+            const symFile = raw.slice(0, hashIdx).replace(/^\.\//, '');
+            const symName = raw.slice(hashIdx + 1);
+            if (fileSet.has(symFile) || (symName && targetSymbolNames.has(symName))) {
+              hit = true;
+              break;
+            }
+          } else if (targetSymbolNames.has(raw)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) break;
+      }
+    }
+    if (hit) {
+      seen.add(featName);
+      matched.push(featName);
+      if (matched.length >= 6) break;
+    }
+  }
+  return matched;
+}
+
+/**
+ * Computes a live, read-only AST footprint for a set of repo-relative files currently
+ * touched by a human chat, swarm worker, speculative build, or fleet job.
+ *
+ * Returns upstream callers, downstream callees, affected routes, and matching
+ * `.intent-graph/overlay.json` features so the Swarm Monitor can detect both
+ * direct file overlaps and semantic caller/callee collisions before git sees a conflict.
+ */
+export function queryAstFootprint(repoPath, targetFiles = [], options = {}) {
+  const status = getAstGraphStatus(repoPath, options);
+  if (!status.available) return null;
+
+  const maxTargetFiles = Math.max(4, Math.min(48, Number(options.maxTargetFiles ?? 24)));
+  const cleanFiles = [];
+  const seenFiles = new Set();
+  for (const raw of Array.isArray(targetFiles) ? targetFiles : []) {
+    const clean = String(raw || '').trim().replace(/^\.\//, '');
+    if (!clean || seenFiles.has(clean)) continue;
+    if (isIgnoredArtifactPath(clean)) continue;
+    if (!isSafeRepoRelPath(clean)) continue;
+    seenFiles.add(clean);
+    cleanFiles.push(clean);
+    if (cleanFiles.length >= maxTargetFiles) break;
+  }
+  if (cleanFiles.length === 0) return null;
+
+  const sourceTargetFiles = cleanFiles.filter((f) => !isTestFilePath(f));
+  const cacheKey = `${repoPath}|${cleanFiles.slice().sort().join(',')}`;
+  const sig = `${status.astDbMtimeMs}:${status.overlayMtimeMs}`;
+  const cached = footprintCache.get(cacheKey);
+  if (!options.noCache && cached && cached.sig === sig) {
+    return cached.value;
+  }
+
+  const db = openAstDbReadOnly(repoPath, options);
+  if (!db) return null;
+
+  try {
+    const schema = inspectDbSchema(db);
+    if (!schema.hasNormalized && !schema.hasLegacy) return null;
+
+    const kindPh = BLAST_TARGET_KINDS.map(() => '?').join(',');
+    let targetNodes = [];
+    if (sourceTargetFiles.length > 0) {
+      const srcFilePh = sourceTargetFiles.map(() => '?').join(',');
+      targetNodes = db
+        .prepare(
+          `SELECT id, name, kind, file_path, start_line, end_line
+           FROM nodes
+           WHERE file_path IN (${srcFilePh})
+             AND kind IN (${kindPh})`,
+        )
+        .all(...sourceTargetFiles, ...BLAST_TARGET_KINDS);
+    }
+
+    const directSymbols = targetNodes.slice(0, 24).map((n) => ({
+      name: n.name,
+      kind: n.kind,
+      filePath: n.file_path,
+      startLine: Number(n.start_line || 1),
+    }));
+    const targetSymbolNames = new Set(targetNodes.map((n) => n.name).filter(Boolean));
+
+    const edgeLimit = Math.max(32, Math.min(1000, Number(options.edgeLimit ?? 400)));
+    const upstreamFileSet = new Set();
+    const downstreamFileSet = new Set();
+    const routeSet = new Set();
+    let callers = 0;
+
+    if (sourceTargetFiles.length > 0 && schema.hasNormalized) {
+      const srcFilePh = sourceTargetFiles.map(() => '?').join(',');
+      const kindMap = loadEdgeKindMap(db);
+      const blastKinds = BLAST_EDGE_KINDS.map((k) => kindMap.get(k)).filter((v) => v !== undefined);
+      const sidRows = db
+        .prepare(
+          `SELECT s.sid, n.file_path, n.kind
+           FROM nodes n
+           JOIN symbol_ids s ON s.id = n.id
+           WHERE n.file_path IN (${srcFilePh})
+             AND n.kind IN (${kindPh})`,
+        )
+        .all(...sourceTargetFiles, ...BLAST_TARGET_KINDS);
+
+      const targetSidMeta = new Map();
+      for (const r of sidRows) {
+        targetSidMeta.set(r.sid, {
+          filePath: r.file_path,
+          kind: r.kind,
+          langFamily: getFileLanguageFamily(r.file_path),
+        });
+      }
+      const targetSids = Array.from(targetSidMeta.keys());
+      if (targetSids.length > 0 && blastKinds.length > 0) {
+        const sidPh = targetSids.map(() => '?').join(',');
+        const bkPh = blastKinds.map(() => '?').join(',');
+
+        const callerRows = db
+          .prepare(
+            `SELECT DISTINCT e.src_sid, e.dst_sid, sn.file_path, sn.kind, sn.name
+             FROM edge_rows e
+             JOIN symbol_ids ss ON ss.sid = e.src_sid
+             JOIN nodes sn ON sn.id = ss.id
+             WHERE e.dst_sid IN (${sidPh})
+               AND e.kid IN (${bkPh})
+               AND sn.file_path NOT IN (${srcFilePh})
+             LIMIT ?`,
+          )
+          .all(...targetSids, ...blastKinds, ...sourceTargetFiles, edgeLimit);
+
+        const callerSids = new Set();
+        for (const r of callerRows) {
+          if (!r.file_path || isIgnoredArtifactPath(r.file_path) || isTestFilePath(r.file_path)) {
+            continue;
+          }
+          const dstMeta = targetSidMeta.get(r.dst_sid);
+          const srcLang = getFileLanguageFamily(r.file_path);
+          if (
+            dstMeta &&
+            dstMeta.kind !== 'RouteEndpoint' &&
+            dstMeta.langFamily !== 'other' &&
+            srcLang !== dstMeta.langFamily
+          ) {
+            continue;
+          }
+          callerSids.add(r.src_sid);
+          upstreamFileSet.add(r.file_path);
+          if (r.kind === 'RouteEndpoint' && r.name) routeSet.add(r.name);
+        }
+        callers = callerSids.size;
+
+        const calleeRows = db
+          .prepare(
+            `SELECT DISTINCT e.src_sid, e.dst_sid, dn.file_path, dn.kind, dn.name
+             FROM edge_rows e
+             JOIN symbol_ids ds ON ds.sid = e.dst_sid
+             JOIN nodes dn ON dn.id = ds.id
+             WHERE e.src_sid IN (${sidPh})
+               AND e.kid IN (${bkPh})
+               AND dn.file_path NOT IN (${srcFilePh})
+             LIMIT ?`,
+          )
+          .all(...targetSids, ...blastKinds, ...sourceTargetFiles, edgeLimit);
+
+        for (const r of calleeRows) {
+          if (!r.file_path || isIgnoredArtifactPath(r.file_path) || isTestFilePath(r.file_path)) {
+            continue;
+          }
+          const srcMeta = targetSidMeta.get(r.src_sid);
+          const dstLang = getFileLanguageFamily(r.file_path);
+          if (
+            srcMeta &&
+            r.kind !== 'RouteEndpoint' &&
+            srcMeta.langFamily !== 'other' &&
+            dstLang !== srcMeta.langFamily
+          ) {
+            continue;
+          }
+          downstreamFileSet.add(r.file_path);
+          if (r.kind === 'RouteEndpoint' && r.name) routeSet.add(r.name);
+        }
+      }
+    } else if (sourceTargetFiles.length > 0 && schema.hasLegacy) {
+      const srcFilePh = sourceTargetFiles.map(() => '?').join(',');
+      const targetIdMeta = new Map();
+      for (const n of targetNodes) {
+        targetIdMeta.set(n.id, {
+          filePath: n.file_path,
+          kind: n.kind,
+          langFamily: getFileLanguageFamily(n.file_path),
+        });
+      }
+      const targetIds = Array.from(targetIdMeta.keys());
+      if (targetIds.length > 0) {
+        const idPh = targetIds.map(() => '?').join(',');
+        const callerRows = db
+          .prepare(
+            `SELECT DISTINCT e.src_id, e.dst_id, sn.file_path, sn.kind, sn.name
+             FROM edges e
+             JOIN nodes sn ON sn.id = e.src_id
+             WHERE e.dst_id IN (${idPh})
+               AND e.kind IN ('CALLS', 'REFERENCES', 'CALLS_ROUTE')
+               AND sn.file_path NOT IN (${srcFilePh})
+             LIMIT ?`,
+          )
+          .all(...targetIds, ...sourceTargetFiles, edgeLimit);
+
+        const callerIds = new Set();
+        for (const r of callerRows) {
+          if (!r.file_path || isIgnoredArtifactPath(r.file_path) || isTestFilePath(r.file_path)) {
+            continue;
+          }
+          const dstMeta = targetIdMeta.get(r.dst_id);
+          const srcLang = getFileLanguageFamily(r.file_path);
+          if (
+            dstMeta &&
+            dstMeta.kind !== 'RouteEndpoint' &&
+            dstMeta.langFamily !== 'other' &&
+            srcLang !== dstMeta.langFamily
+          ) {
+            continue;
+          }
+          callerIds.add(r.src_id);
+          upstreamFileSet.add(r.file_path);
+          if (r.kind === 'RouteEndpoint' && r.name) routeSet.add(r.name);
+        }
+        callers = callerIds.size;
+
+        const calleeRows = db
+          .prepare(
+            `SELECT DISTINCT e.src_id, e.dst_id, dn.file_path, dn.kind, dn.name
+             FROM edges e
+             JOIN nodes dn ON dn.id = e.dst_id
+             WHERE e.src_id IN (${idPh})
+               AND e.kind IN ('CALLS', 'REFERENCES', 'CALLS_ROUTE')
+               AND dn.file_path NOT IN (${srcFilePh})
+             LIMIT ?`,
+          )
+          .all(...targetIds, ...sourceTargetFiles, edgeLimit);
+
+        for (const r of calleeRows) {
+          if (!r.file_path || isIgnoredArtifactPath(r.file_path) || isTestFilePath(r.file_path)) {
+            continue;
+          }
+          const srcMeta = targetIdMeta.get(r.src_id);
+          const dstLang = getFileLanguageFamily(r.file_path);
+          if (
+            srcMeta &&
+            r.kind !== 'RouteEndpoint' &&
+            srcMeta.langFamily !== 'other' &&
+            dstLang !== srcMeta.langFamily
+          ) {
+            continue;
+          }
+          downstreamFileSet.add(r.file_path);
+          if (r.kind === 'RouteEndpoint' && r.name) routeSet.add(r.name);
+        }
+      }
+    }
+
+    const upstreamCallerFiles = Array.from(upstreamFileSet).slice(0, 64);
+    const downstreamCalleeFiles = Array.from(downstreamFileSet).slice(0, 64);
+    const affectedRoutes = Array.from(routeSet).slice(0, 8);
+    const intentFeatures = status.hasIntentOverlay
+      ? matchIntentOverlayFeatures(repoPath, cleanFiles, targetSymbolNames)
+      : [];
+
+    const riskLevel =
+      callers >= 25 || upstreamCallerFiles.length >= 10
+        ? 'high'
+        : callers >= 8 || upstreamCallerFiles.length >= 4
+          ? 'medium'
+          : 'low';
+
+    const fileLabel = `${cleanFiles.length} file${cleanFiles.length === 1 ? '' : 's'}`;
+    const callerLabel =
+      callers > 0 ? `${callers} caller${callers === 1 ? '' : 's'}` : 'isolated';
+    const summary = `${fileLabel} · ${callerLabel}`;
+
+    const value = {
+      available: true,
+      directFiles: cleanFiles,
+      directSymbols,
+      upstreamCallerFiles,
+      downstreamCalleeFiles,
+      affectedRoutes,
+      intentFeatures,
+      callers,
+      riskLevel,
+      summary,
+    };
+    footprintCache.set(cacheKey, { sig, value });
+    return value;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+  }
 }
