@@ -2207,32 +2207,106 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
     byFingerprint.set(targetFp, merged);
   }
 
-  const proposals = Array.from(byFingerprint.values()).sort((a, b) => {
-    const rank = (p) => {
-      if (p.status === 'ready_branch') return 6;
-      if (p.status === 'building') return 5;
-      if (p.status === 'queued') return 4;
-      if (p.status === 'proposed') return 3;
-      if (p.status === 'stale') return 2;
-      return 1;
-    };
-    const rDiff = rank(b) - rank(a);
-    if (rDiff !== 0) return rDiff;
-    if (a.status === 'queued' && b.status === 'queued') {
-      return compareQueuedProposals(a, b);
-    }
-    const ratingNudge = (p) => (p.rating === 'up' ? 0.08 : p.rating === 'down' ? -0.15 : 0);
-    const pA = (a.gate?.effectivePAdopt ?? a.decision?.pAdopt ?? 0) + ratingNudge(a);
-    const pB = (b.gate?.effectivePAdopt ?? b.decision?.pAdopt ?? 0) + ratingNudge(b);
-    return pB - pA;
-  });
+  const proposals = pruneRetainedProposals(Array.from(byFingerprint.values()));
 
   return {
     ...state,
-    proposals: proposals.slice(0, 60),
+    proposals,
     stats: nextStats,
     droppedFingerprints: pruneDroppedFingerprints(droppedFingerprints, now.getTime()),
   };
+}
+
+export const PROPOSAL_RETENTION_LIMITS = {
+  proposed: 40,
+  stale: 20,
+  adopted: 30,
+  resolvedOther: 25,
+  expired: 10,
+};
+
+function proposalRecencyMs(p) {
+  if (!p || typeof p !== 'object') return 0;
+  const iso =
+    p.resolvedAt ||
+    p.build?.mergedAt ||
+    p.build?.autoMergedAt ||
+    p.build?.flushedAt ||
+    p.expiredAt ||
+    p.staleAt ||
+    p.updatedAt ||
+    p.createdAt ||
+    '';
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Retains proposals using dedicated per-status buckets so active/stale backlogs
+ * never evict completed (`adopted`) or recently finished work from `state.proposals`.
+ */
+export function pruneRetainedProposals(rawProposals = [], limits = PROPOSAL_RETENTION_LIMITS) {
+  const ready = [];
+  const building = [];
+  const queued = [];
+  const proposed = [];
+  const stale = [];
+  const adopted = [];
+  const resolvedOther = [];
+  const expired = [];
+
+  for (const p of Array.isArray(rawProposals) ? rawProposals : []) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.status === 'ready_branch') ready.push(p);
+    else if (p.status === 'building') building.push(p);
+    else if (p.status === 'queued') queued.push(p);
+    else if (p.status === 'proposed') proposed.push(p);
+    else if (p.status === 'stale') stale.push(p);
+    else if (p.status === 'adopted') adopted.push(p);
+    else if (p.status === 'expired') expired.push(p);
+    else if (TERMINAL_PROPOSAL_STATUSES.has(p.status)) resolvedOther.push(p);
+    else proposed.push(p);
+  }
+
+  const scoreOf = (p) => {
+    const ratingNudge = p.rating === 'up' ? 0.08 : p.rating === 'down' ? -0.15 : 0;
+    return (p.gate?.effectivePAdopt ?? p.decision?.pAdopt ?? 0) + ratingNudge;
+  };
+  const byScoreDesc = (a, b) => scoreOf(b) - scoreOf(a) || proposalRecencyMs(b) - proposalRecencyMs(a);
+  const byRecencyDesc = (a, b) => proposalRecencyMs(b) - proposalRecencyMs(a) || scoreOf(b) - scoreOf(a);
+
+  ready.sort(byScoreDesc);
+  building.sort(byScoreDesc);
+  queued.sort(compareQueuedProposals);
+
+  const pinnedProposed = proposed.filter((p) => p.pinned).sort(byScoreDesc);
+  const unpinnedProposed = proposed.filter((p) => !p.pinned).sort(byScoreDesc);
+  const proposedCap = Math.max(0, Number(limits?.proposed ?? PROPOSAL_RETENTION_LIMITS.proposed));
+  const retainedProposed = [
+    ...pinnedProposed,
+    ...unpinnedProposed.slice(0, Math.max(0, proposedCap - pinnedProposed.length)),
+  ].sort(byScoreDesc);
+
+  const staleCap = Math.max(0, Number(limits?.stale ?? PROPOSAL_RETENTION_LIMITS.stale));
+  const adoptedCap = Math.max(0, Number(limits?.adopted ?? PROPOSAL_RETENTION_LIMITS.adopted));
+  const resolvedOtherCap = Math.max(0, Number(limits?.resolvedOther ?? PROPOSAL_RETENTION_LIMITS.resolvedOther));
+  const expiredCap = Math.max(0, Number(limits?.expired ?? PROPOSAL_RETENTION_LIMITS.expired));
+
+  stale.sort(byRecencyDesc);
+  adopted.sort(byRecencyDesc);
+  resolvedOther.sort(byRecencyDesc);
+  expired.sort(byRecencyDesc);
+
+  return [
+    ...ready,
+    ...building,
+    ...queued,
+    ...retainedProposed,
+    ...stale.slice(0, staleCap),
+    ...adopted.slice(0, adoptedCap),
+    ...resolvedOther.slice(0, resolvedOtherCap),
+    ...expired.slice(0, expiredCap),
+  ];
 }
 
 /**
@@ -2834,12 +2908,38 @@ export function pruneOrphanedReadyBranchesInState(state, orphanedEntries = [], o
     );
     if (!prop) continue;
     if (info.outcome === 'adopted') {
+      const mergedIntoBranch = String(
+        prop.build?.mergeReadiness?.baseBranch || prop.build?.baseBranch || '',
+      )
+        .trim()
+        .replace(/^refs\/heads\//, '');
       const resolved = resolveProposalOutcome(curState, id, 'adopted', {
         reason: info.reason,
         now,
+        merged: true,
+        alreadyMergedExternally: true,
+        mergedIntoBranch,
+        mergeCommit: String(prop.build?.mergeReadiness?.headCommit || prop.build?.headCommit || '').trim(),
       });
       if (resolved.proposal) {
-        curState = resolved.state;
+        const nextProps = resolved.state.proposals.map((p) =>
+          p.id === id
+            ? {
+                ...p,
+                build: {
+                  ...(p.build || {}),
+                  merged: true,
+                  alreadyMergedExternally: true,
+                  mergedAt: nowIso,
+                  ...(mergedIntoBranch ? { mergedIntoBranch } : {}),
+                  verifyReason: info.reason,
+                  lastVerifyOutcome: 'adopted',
+                  lastVerifyAt: nowIso,
+                },
+              }
+            : p,
+        );
+        curState = { ...resolved.state, proposals: nextProps };
         adoptedIds.push(id);
       }
     } else {
@@ -4223,18 +4323,64 @@ export function resolveProposalOutcome(state, proposalId, outcome, detail = {}) 
   stats.unsettledThumbsUp = nextRatings.filter((r) => !r.settled && r.rating === 'up').length;
   stats.unsettledThumbsDown = nextRatings.filter((r) => !r.settled && r.rating === 'down').length;
 
+  const historyReason = String(detail.reason || prev.build?.verifyReason || '').trim();
+  const historyMergedInto = String(
+    detail.mergedIntoBranch ||
+      prev.build?.mergedIntoBranch ||
+      prev.build?.autoMergedInto ||
+      prev.build?.mergeReadiness?.mergedIntoBranch ||
+      prev.build?.mergeReadiness?.baseBranch ||
+      '',
+  )
+    .trim()
+    .replace(/^refs\/heads\//, '');
+  const historyMergeCommit = String(
+    detail.mergeCommit ||
+      prev.build?.mergeCommit ||
+      prev.build?.autoMergedCommit ||
+      prev.build?.mergeReadiness?.mergeCommit ||
+      '',
+  ).trim();
+  const historyAutoMerged = Boolean(detail.autoMerged || prev.build?.autoMerged);
+  const historyAlreadyMergedExternally = Boolean(
+    detail.alreadyMergedExternally || prev.build?.alreadyMergedExternally,
+  );
+  const historyMerged = Boolean(
+    detail.merged ||
+      historyAutoMerged ||
+      historyAlreadyMergedExternally ||
+      prev.build?.merged ||
+      prev.build?.mergeReadiness?.merged ||
+      prev.build?.mergeReadiness?.alreadyMerged,
+  );
+  const rawDiffLines = detail.diffLines ?? prev.build?.diffLines;
+  const historyDiffLines =
+    typeof rawDiffLines === 'number' && Number.isFinite(rawDiffLines) ? rawDiffLines : null;
+  const historyIdeaSize = normalizeIdeaSize(prev.ideaSize) || inferIdeaSize(prev) || '';
+
   const history = [
     ...state.history,
     {
       id: prev.id,
       title: prev.title,
-      repoName: prev.repoName,
+      repoName: prev.repoName || '',
+      ...(prev.repoPath || prev.build?.repoRoot ? { repoPath: prev.repoPath || prev.build?.repoRoot } : {}),
+      ...(historyIdeaSize ? { ideaSize: historyIdeaSize } : {}),
       outcome,
-      reason: detail.reason || '',
+      reason: historyReason,
       pAdopt: prev.decision?.pAdopt ?? null,
       lane: prev.decision?.lane ?? null,
       reviewTax: prev.decision?.reviewTax ?? null,
       rating: prev.rating || null,
+      ...(prev.build?.branch ? { branch: prev.build.branch } : {}),
+      ...(prev.build?.baseBranch ? { baseBranch: prev.build.baseBranch } : {}),
+      ...(historyMerged ? { merged: true } : {}),
+      ...(historyAutoMerged ? { autoMerged: true } : {}),
+      ...(historyAlreadyMergedExternally ? { alreadyMergedExternally: true } : {}),
+      ...(historyMergedInto ? { mergedIntoBranch: historyMergedInto } : {}),
+      ...(historyMergeCommit ? { mergeCommit: historyMergeCommit } : {}),
+      ...(historyDiffLines !== null ? { diffLines: historyDiffLines } : {}),
+      ...(Number.isFinite(tokenEstimate) && tokenEstimate > 0 ? { tokensUsed: Math.round(tokenEstimate) } : {}),
       at: atIso,
     },
   ].slice(-100);
@@ -4560,17 +4706,126 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     .map(sanitizeProposalForView);
   const staleProposals = allStaleProposals.slice(0, 20);
   const resolvedTimestamp = (p) => {
-    const ms = Date.parse(p?.resolvedAt || p?.build?.mergedAt || p?.updatedAt || p?.createdAt || '');
+    const ms = Date.parse(
+      p?.resolvedAt ||
+        p?.build?.mergedAt ||
+        p?.build?.autoMergedAt ||
+        p?.build?.flushedAt ||
+        p?.expiredAt ||
+        p?.updatedAt ||
+        p?.createdAt ||
+        '',
+    );
     return Number.isFinite(ms) ? ms : 0;
   };
-  const allCompletedProposals = state.proposals
+  const proposalIdsInState = new Set(
+    state.proposals.filter((p) => p && p.id).map((p) => p.id),
+  );
+  const clearedAtMs = state.proposalsClearedAt ? Date.parse(state.proposalsClearedAt) : NaN;
+  const restoredDiscardItemKeys = new Set();
+  for (const blk of normalizeDiscardBlocks(state.discardBlocks)) {
+    for (const item of blk.items) {
+      if (item && item.restoredAt) {
+        restoredDiscardItemKeys.add(`${blk.id}:${item.itemId}`);
+      }
+    }
+  }
+  const recoveredHistoryProposals = [];
+  const seenRecoveredIds = new Set();
+  const rawHistoryList = Array.isArray(state.history) ? state.history : [];
+  for (let i = rawHistoryList.length - 1; i >= 0; i -= 1) {
+    const h = rawHistoryList[i];
+    if (!h || !h.id || !TERMINAL_PROPOSAL_STATUSES.has(h.outcome)) continue;
+    if (h.validityItemKind === 'backlog') continue;
+    if (proposalIdsInState.has(h.id) || seenRecoveredIds.has(h.id)) continue;
+    if (h.discardBlockId && restoredDiscardItemKeys.has(`${h.discardBlockId}:${h.id}`)) continue;
+    const hMs = h.at ? Date.parse(h.at) : NaN;
+    if (Number.isFinite(clearedAtMs) && Number.isFinite(hMs) && hMs <= clearedAtMs) continue;
+    seenRecoveredIds.add(h.id);
+    const reasonText = String(h.reason || '').trim();
+    const inferredMerged = Boolean(
+      h.merged ||
+        h.autoMerged ||
+        h.alreadyMergedExternally ||
+        (h.outcome === 'adopted' && /\bmerged\b/i.test(reasonText)),
+    );
+    const inferredTargetBranch =
+      String(h.mergedIntoBranch || h.baseBranch || '').trim() ||
+      (reasonText.match(/\bmerged\s+into\s+([A-Za-z0-9._/-]+)/i)?.[1] || '');
+    const inferredCommit =
+      String(h.mergeCommit || '').trim() ||
+      (reasonText.match(/\(([0-9a-f]{7,40})\)/i)?.[1] || '');
+    const inferredBranch =
+      String(h.branch || '').trim() ||
+      (reasonText.match(/"(spec\/[^"]+)"/)?.[1] || '');
+    const hasDecisionMeta =
+      (h.pAdopt !== null && h.pAdopt !== undefined) ||
+      (h.reviewTax !== null && h.reviewTax !== undefined) ||
+      Boolean(h.lane);
+    const recoveredIdeaSize = normalizeIdeaSize(h.ideaSize) || '';
+    const buildMeta = {
+      ...(inferredBranch ? { branch: inferredBranch } : {}),
+      ...(h.baseBranch ? { baseBranch: h.baseBranch } : {}),
+      ...(inferredMerged ? { merged: true } : {}),
+      ...(h.autoMerged ? { autoMerged: true, autoMergedAt: h.at || null } : {}),
+      ...(h.alreadyMergedExternally ? { alreadyMergedExternally: true } : {}),
+      ...(inferredTargetBranch ? { mergedIntoBranch: inferredTargetBranch } : {}),
+      ...(inferredCommit ? { mergeCommit: inferredCommit } : {}),
+      ...(h.outcome === 'adopted' && h.at ? { mergedAt: h.at } : {}),
+      ...(h.outcome === 'flushed_red' && h.at ? { flushedAt: h.at } : {}),
+      ...(reasonText ? { verifyReason: reasonText } : {}),
+      ...(typeof h.diffLines === 'number' && Number.isFinite(h.diffLines) ? { diffLines: h.diffLines } : {}),
+      ...(Number(h.tokensUsed || 0) > 0 ? { tokensUsed: Number(h.tokensUsed) } : {}),
+    };
+    recoveredHistoryProposals.push({
+      id: h.id,
+      title: h.title || h.id,
+      repoName: h.repoName || '',
+      ...(h.repoPath ? { repoPath: h.repoPath } : {}),
+      ...(recoveredIdeaSize ? { ideaSize: recoveredIdeaSize } : {}),
+      status: h.outcome,
+      resolutionReason: reasonText,
+      resolvedAt: h.at || null,
+      updatedAt: h.at || null,
+      createdAt: h.at || null,
+      rating: h.rating || null,
+      historyRecovered: true,
+      ...(hasDecisionMeta
+        ? {
+            decision: {
+              ...(h.pAdopt !== null && h.pAdopt !== undefined ? { pAdopt: h.pAdopt } : {}),
+              ...(h.reviewTax !== null && h.reviewTax !== undefined ? { reviewTax: h.reviewTax } : {}),
+              ...(h.lane ? { lane: h.lane } : {}),
+            },
+          }
+        : {}),
+      ...(Object.keys(buildMeta).length > 0 ? { build: buildMeta } : {}),
+    });
+  }
+  const allTerminalProposals = [
+    ...state.proposals.filter((p) => p && TERMINAL_PROPOSAL_STATUSES.has(p.status)),
+    ...recoveredHistoryProposals,
+  ];
+  const allCompletedProposals = allTerminalProposals
     .filter((p) => p && p.status === 'adopted')
     .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
-  const completedProposals = allCompletedProposals.slice(0, 15).map(sanitizeProposalForView);
-  const resolvedProposals = state.proposals
-    .filter((p) => TERMINAL_PROPOSAL_STATUSES.has(p.status))
+  const completedProposals = allCompletedProposals.slice(0, 20).map(sanitizeProposalForView);
+  const allFlushedRedProposals = allTerminalProposals
+    .filter((p) => p && p.status === 'flushed_red')
+    .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
+  const failedProposals = allFlushedRedProposals.slice(0, 12).map(sanitizeProposalForView);
+  const substantiveResolved = allTerminalProposals
+    .filter((p) => p && p.status !== 'expired')
+    .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
+  const expiredResolved = allTerminalProposals
+    .filter((p) => p && p.status === 'expired')
+    .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a));
+  const resolvedProposals = [
+    ...substantiveResolved.slice(0, 25),
+    ...expiredResolved.slice(0, Math.max(0, 25 - substantiveResolved.length)),
+  ]
     .sort((a, b) => resolvedTimestamp(b) - resolvedTimestamp(a))
-    .slice(0, 15)
+    .slice(0, 25)
     .map(sanitizeProposalForView);
   const linkedSessionIds = new Set();
   for (const p of state.proposals) {
@@ -4819,7 +5074,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const interruptedCount = buildingActiveProposals.filter(
     (p) => p.build?.recoveryState === 'interrupted_on_restart',
   ).length;
-  const flushedRedCount = state.proposals.filter((p) => p && p.status === 'flushed_red').length;
+  const flushedRedCount = allFlushedRedProposals.length;
+  const doneVisibleFailedCount = Math.min(failedProposals.length, 6);
+  const doneCount = completedProposals.length + doneVisibleFailedCount;
   return {
     mode: state.mode,
     updatedAt: state.updatedAt,
@@ -4902,6 +5159,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       proposed: activeProposals.filter((p) => p.status === 'proposed').length,
       stale: allStaleProposals.length,
       completed: allCompletedProposals.length,
+      done: doneCount,
       pendingFeedbackBlocks,
       pendingFeedbackItems,
       tournaments: tournaments.length,
@@ -4933,6 +5191,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     activeProposals,
     staleProposals,
     completedProposals,
+    failedProposals,
     resolvedProposals,
     discardBlocks,
     recentCompletedDiscardBlocks,
