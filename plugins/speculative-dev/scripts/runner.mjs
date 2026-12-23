@@ -4349,6 +4349,7 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
     ok: true,
     repo: target,
     item: finalItem,
+    updated: Boolean(res.updated),
     autoWatched,
     writeToRepo: writeTarget,
     repoWrites,

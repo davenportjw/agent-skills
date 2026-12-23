@@ -294,17 +294,34 @@ function writeFileAtomicSafe(absPath, content) {
   }
 }
 
+function deriveMarkdownHeadingTitle(relPath = '') {
+  const base = path.basename(String(relPath || ''), path.extname(String(relPath || ''))).trim();
+  if (!base) return 'Backlog';
+  const words = base
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+  if (words.length === 0) return 'Backlog';
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+}
+
 function withRepoFileLock(absPath, fn) {
   const keyHash = crypto.createHash('sha1').update(path.resolve(absPath)).digest('hex').slice(0, 16);
   const lockPath = path.join(os.tmpdir(), `spec-dev-repo-${keyHash}.lock`);
   const deadline = Date.now() + 2500;
   let fd = null;
+  let lockError = '';
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
       fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
     } catch (err) {
-      if (err?.code !== 'EEXIST') break;
+      if (err?.code !== 'EEXIST') {
+        lockError = err?.message || String(err || 'Lock error');
+        break;
+      }
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > 15000) {
@@ -314,7 +331,10 @@ function withRepoFileLock(absPath, fn) {
       } catch {
         continue;
       }
-      if (Date.now() >= deadline) break;
+      if (Date.now() >= deadline) {
+        lockError = 'Timed out waiting for repository backlog lock (another process is writing).';
+        break;
+      }
       // Short synchronous backoff (5ms) using Atomics.wait without busy-spinning CPU
       try {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
@@ -323,20 +343,25 @@ function withRepoFileLock(absPath, fn) {
       }
     }
   }
+  if (fd === null) {
+    return {
+      ok: false,
+      code: 'LOCK_BUSY',
+      error: lockError || 'Repository backlog file is busy; retry shortly.',
+    };
+  }
   try {
     return fn();
   } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // ignore
-      }
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
     }
   }
 }
@@ -824,8 +849,9 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
   const noteLine = cleanNote ? `  - ${cleanNote}` : '';
 
   if (!existsNow) {
+    const docTitle = deriveMarkdownHeadingTitle(checked.relPath);
     const newLines = [
-      '# Backlog',
+      `# ${docTitle}`,
       '',
       '> Shared repository backlog synced with Speculative Dev. Coding agents: check open `- [ ]` items below and mark completed items `- [x]`.',
       '',
@@ -2245,7 +2271,7 @@ export function toggleMarkdownChecklistLine(
       const statusOut = execFileSync('git', ['-C', primary, 'status', '--porcelain', '--', normRel], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 3000,
+        timeout: 4000,
       }).trim();
       if (statusOut) {
         const currentHash = sha256Text(rawBuf);
@@ -2573,6 +2599,7 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
   const markdownCheckedOff = [];
   const manifestUpdated = [];
   const skippedDirtyFiles = [];
+  const writeBackWarnings = [];
 
   if (writeBackMarkdown) {
     for (const src of node.sources || []) {
@@ -2589,6 +2616,12 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
         if (res.fileHash) closure.selfWrittenFileHashes[hashKey] = res.fileHash;
       } else if (res.code === 'DIRTY_FILE') {
         skippedDirtyFiles.push(src.file);
+      } else {
+        writeBackWarnings.push({
+          file: src.file,
+          code: res.code || 'WRITE_BACK_FAILED',
+          error: res.error || `Could not update ${src.file}.`,
+        });
       }
     }
 
@@ -2612,6 +2645,12 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
         if (mRes.fileHash) closure.selfWrittenFileHashes[hashKey] = mRes.fileHash;
       } else if (mRes.code === 'DIRTY_FILE' && !skippedDirtyFiles.includes(CANONICAL_MANIFEST_REL_PATH)) {
         skippedDirtyFiles.push(CANONICAL_MANIFEST_REL_PATH);
+      } else if (mRes.code !== 'DIRTY_FILE' && mRes.code !== 'MANIFEST_NOT_FOUND') {
+        writeBackWarnings.push({
+          file: CANONICAL_MANIFEST_REL_PATH,
+          code: mRes.code || 'WRITE_BACK_FAILED',
+          error: mRes.error || `Could not update ${CANONICAL_MANIFEST_REL_PATH}.`,
+        });
       }
     }
   }
@@ -2705,6 +2744,7 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
     markdownCheckedOff,
     manifestUpdated,
     skippedDirtyFiles,
+    writeBackWarnings,
     backlogMarkedDoneCount,
     staleProposalsCount,
   };
@@ -2920,6 +2960,7 @@ export function closeWorkNodeInState({
     markdownCheckedOff: applied.markdownCheckedOff,
     manifestUpdated: applied.manifestUpdated,
     skippedDirtyFiles: applied.skippedDirtyFiles,
+    writeBackWarnings: applied.writeBackWarnings || [],
     backlogMarkedDoneCount: applied.backlogMarkedDoneCount,
     staleProposalsCount: applied.staleProposalsCount,
     state: applied.state,

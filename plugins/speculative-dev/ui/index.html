@@ -15531,11 +15531,15 @@
                   const mdCount = Array.isArray(res.markdownCheckedOff) ? res.markdownCheckedOff.length : 0;
                   const mfCount = Array.isArray(res.manifestUpdated) ? res.manifestUpdated.length : 0;
                   const dirtyCount = Array.isArray(res.skippedDirtyFiles) ? res.skippedDirtyFiles.length : 0;
+                  const wbWarnings = Array.isArray(res.writeBackWarnings) ? res.writeBackWarnings : [];
                   let msg = `Closed "${node.title}".`;
                   if (mfCount > 0) msg += ' Updated .speculative/backlog.json.';
                   if (mdCount > 0) msg += ` Checked off ${mdCount} markdown item${mdCount === 1 ? '' : 's'}.`;
                   if (dirtyCount > 0) msg += ` Skipped ${dirtyCount} dirty repo file${dirtyCount === 1 ? '' : 's'}.`;
-                  showFeedback(msg);
+                  if (wbWarnings.length > 0) {
+                    msg += ` Could not update ${wbWarnings.map((w) => w.file).join(', ')} (${wbWarnings[0].code || 'check file'}).`;
+                  }
+                  showFeedback(msg, wbWarnings.length > 0);
                 } catch (err) {
                   showFeedback(err.message || 'Failed to close item', true);
                   doneBtn.disabled = false;
@@ -15559,10 +15563,12 @@
             const isBoilerplateSummary =
               /^From\s+\S+\.md(?:\s+\([^)]+\))?$/i.test(rawSummary) ||
               /^Open checklist item in\s+\S+\.md$/i.test(rawSummary);
+            const hasManifestSource =
+              Array.isArray(node.sourceKinds) && node.sourceKinds.includes('manifest');
             const cardSubtitle =
               rawSummary && !isBoilerplateSummary
                 ? rawSummary
-                : cleanNotes || rawSummary;
+                : cleanNotes || (hasManifestSource && isBoilerplateSummary ? '' : rawSummary);
 
             return el('li', { className: 'wg-node-card', 'data-work-node-id': node.id }, [
               el('div', { className: 'wg-node-top' }, [

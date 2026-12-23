@@ -4162,6 +4162,7 @@ export function addBacklogItemInState(state, repoPath, repoName, input = {}, opt
       lastIdeatorContextHash: '',
     },
     item: existingIdx >= 0 ? nextItems[existingIdx] : item,
+    updated: existingIdx >= 0,
     code: 'OK',
   };
 }

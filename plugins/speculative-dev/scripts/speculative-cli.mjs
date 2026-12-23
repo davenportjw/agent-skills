@@ -2809,6 +2809,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 ok: true,
                 repo: res.repo,
                 item: res.item,
+                updated: Boolean(res.updated),
                 writeToRepo: res.writeToRepo,
                 repoWrites: res.repoWrites || [],
               },
@@ -2817,6 +2818,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             ),
           );
         } else {
+          const verb = res.updated ? 'Updated' : 'Added';
           const written = (res.repoWrites || []).map((w) =>
             w.kind === 'markdown' && w.line ? `${w.relPath}:${w.line}` : w.relPath,
           );
@@ -2827,7 +2829,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           const ignoreWarn = ignored.length > 0
             ? ` Warning: ${ignored.join(', ')} is ignored by git — unignore to share via git.`
             : '';
-          out(`Added backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.${writeNote}${ignoreWarn}`);
+          out(`${verb} backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.${writeNote}${ignoreWarn}`);
         }
       }
       return 0;
@@ -2982,6 +2984,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 ok: true,
                 repo: res.repo,
                 item: res.item,
+                updated: Boolean(res.updated),
                 autoWatched: Boolean(res.autoWatched),
                 writeToRepo: res.writeToRepo,
                 repoWrites: res.repoWrites || [],
@@ -2991,6 +2994,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             ),
           );
         } else {
+          const verb = res.updated ? 'Updated' : 'Added';
           const written = (res.repoWrites || []).map((w) =>
             w.kind === 'markdown' && w.line ? `${w.relPath}:${w.line}` : w.relPath,
           );
@@ -3001,7 +3005,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           const ignoreWarn = ignored.length > 0
             ? ` Warning: ${ignored.join(', ')} is ignored by git — unignore to share via git.`
             : '';
-          out(`Added backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.${writeNote}${ignoreWarn}`);
+          out(`${verb} backlog item ${res.item.id} (${res.item.key}) in ${res.repo.name}.${writeNote}${ignoreWarn}`);
         }
       }
       return 0;

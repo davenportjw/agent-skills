@@ -212,6 +212,15 @@ test('2. Repo markdown writer creates docs/BACKLOG.md, appends cleanly into sect
       `Expected new item under ## Backlog after existing item:\n${h1h2Md}`,
     );
 
+    // Appending into a brand-new ROADMAP.md derives `# Roadmap` heading instead of `# Backlog`
+    const newRoad = appendRepoMarkdownBacklogItem(repoDir, 'ROADMAP.md', {
+      title: 'Add Prometheus histogram buckets',
+    });
+    assert.equal(newRoad.ok, true);
+    assert.equal(newRoad.created, true);
+    const createdRoadMd = fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8');
+    assert.ok(createdRoadMd.startsWith('# Roadmap\n'), `Expected # Roadmap H1, got:\n${createdRoadMd}`);
+
     // Appending into existing ROADMAP.md under ## Backlog inserts inside section
     fs.writeFileSync(
       path.join(repoDir, 'ROADMAP.md'),
@@ -474,8 +483,31 @@ test('4. HTTP /api/work-graph/add, CLI backlog/work-graph add, gitignore warning
       { stdout: (s) => { cliOut += s; }, stderr: () => {}, env: {}, notify: false },
     );
     assert.equal(cliCode, 0);
+    assert.match(cliOut, /Added backlog item/);
     assert.match(cliOut, /docs\/BACKLOG\.md/);
     assert.ok(fs.readFileSync(path.join(repoDir, 'docs', 'BACKLOG.md'), 'utf8').includes('- [ ] Document shared backlog workflow'));
+
+    // Re-adding the same title reports "Updated backlog item" rather than "Added"
+    let cliDupOut = '';
+    const cliDupCode = await runCli(
+      [
+        'work-graph',
+        'add',
+        repoDir,
+        'Document shared backlog workflow',
+        '--write-repo',
+        'markdown',
+        '--markdown-file',
+        'docs/BACKLOG.md',
+        '--state',
+        paths.statePath,
+        '--config',
+        paths.userConfigPath,
+      ],
+      { stdout: (s) => { cliDupOut += s; }, stderr: () => {}, env: {}, notify: false },
+    );
+    assert.equal(cliDupCode, 0);
+    assert.match(cliDupOut, /Updated backlog item/);
 
     // 4. SessionStart hook surfaces BOTH .speculative/backlog.json and docs/BACKLOG.md even with 0 proposals!
     const detected = detectRepoSharedBacklog(repoDir);
