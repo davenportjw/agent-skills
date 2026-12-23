@@ -64,16 +64,90 @@ function normalizePathSlashes(raw = '') {
     .replace(/^\.\//, '');
 }
 
+function resolveLinkedWorktreeParentRoot(dirPath = '') {
+  const clean = String(dirPath || '').trim();
+  if (!clean || clean.includes('\0')) return '';
+  const wtMatch = clean.match(/^(.+?)[/\\]\.worktrees[/\\][^/\\]+$/);
+  if (wtMatch && wtMatch[1]) return wtMatch[1];
+  try {
+    const dotGitPath = path.join(clean, '.git');
+    if (fs.existsSync(dotGitPath) && fs.statSync(dotGitPath).isFile()) {
+      const content = fs.readFileSync(dotGitPath, 'utf8').trim();
+      const gdMatch = content.match(/^gitdir:\s*(.+)$/i);
+      if (gdMatch && gdMatch[1]) {
+        const rawGitDir = gdMatch[1].trim();
+        const absGitDir = path.isAbsolute(rawGitDir)
+          ? rawGitDir
+          : path.resolve(clean, rawGitDir);
+        const commonMatch = absGitDir.match(/^(.+?)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
+        if (commonMatch && commonMatch[1]) return commonMatch[1];
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+  return '';
+}
+
+/**
+ * Detects Antigravity native subagent / swarm worker worktrees from workspace path naming
+ * (e.g. `.../subagent-Wave-125-Baseball-Stadium-Polish-self-47f63454`) so subagents are never
+ * misclassified as `human_chat` or shown as raw `Chat <hex>` rows.
+ */
+export function detectSubagentWorkspaceMeta(workspaceRoot = '') {
+  const clean = String(workspaceRoot || '').trim();
+  if (!clean) {
+    return { isSubagentWorkspace: false, taskTitle: '', workerName: '', waveGroup: '', parentRepoRoot: '' };
+  }
+  const base = path.basename(clean);
+  const subMatch = base.match(/^(?:subagent|swarm-worker|worker)-(.+)$/i);
+  if (!subMatch || !subMatch[1]) {
+    return { isSubagentWorkspace: false, taskTitle: '', workerName: '', waveGroup: '', parentRepoRoot: '' };
+  }
+  // Require a verified linked git worktree (`/.worktrees/<slug>` or `.git` file pointing to
+  // `/.git/worktrees/...`) so ordinary repos named `worker-api` or `subagent-tools` are NEVER
+  // misclassified as AI subagents.
+  const parentRepoRoot = resolveLinkedWorktreeParentRoot(clean);
+  if (!parentRepoRoot) {
+    return { isSubagentWorkspace: false, taskTitle: '', workerName: '', waveGroup: '', parentRepoRoot: '' };
+  }
+  let slug = subMatch[1];
+  let roleSuffix = '';
+  const tailRoleMatch = slug.match(/-(self|flash|pro|builder|scout|research|verifier|monitor|worker)-[0-9a-f]{6,}$/i);
+  if (tailRoleMatch) {
+    roleSuffix = tailRoleMatch[1].toLowerCase();
+    slug = slug.slice(0, slug.length - tailRoleMatch[0].length);
+  } else {
+    slug = slug.replace(/-[0-9a-f]{6,}$/i, '');
+  }
+
+  let waveGroup = '';
+  let taskTitle = slug.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const waveMatch = taskTitle.match(/^(Wave\s+\d+)\s+(.+)$/i);
+  if (waveMatch) {
+    waveGroup = waveMatch[1];
+    taskTitle = `${waveMatch[1]} · ${waveMatch[2]}`;
+  }
+  if (!taskTitle) taskTitle = base.slice(0, 60);
+  return {
+    isSubagentWorkspace: true,
+    taskTitle: taskTitle.slice(0, 120),
+    workerName: roleSuffix && roleSuffix !== 'self' ? roleSuffix : 'subagent',
+    waveGroup,
+    parentRepoRoot,
+  };
+}
+
 export function resolveRepoCanonicalKey(rawPath = '') {
   const clean = String(rawPath || '').trim();
   if (!clean || clean.includes('\0')) return '';
   try {
     const abs = path.resolve(clean);
     const gitRoot = findGitRootFast(abs) || abs;
-    // Linked worktrees live at `<repo>/.worktrees/<slug>`; map them back to the parent repo key
-    // so collisions between a human chat in `<repo>` and a build in `<repo>/.worktrees/<slug>` match!
-    const wtMatch = gitRoot.match(/^(.+?)[/\\]\.worktrees[/\\][^/\\]+$/);
-    const canonicalRoot = wtMatch && wtMatch[1] ? wtMatch[1] : gitRoot;
+    // Linked worktrees (both `<repo>/.worktrees/<slug>` and external subagent worktrees) map
+    // back to the parent repo key so collisions and repo labels match the real repository.
+    const parentRoot = resolveLinkedWorktreeParentRoot(gitRoot);
+    const canonicalRoot = parentRoot || gitRoot;
     try {
       return fs.realpathSync(canonicalRoot);
     } catch {
@@ -514,12 +588,12 @@ function buildCollisionRecommendation(a, b, severity) {
   }
   if (queuedStream) {
     if (severity === 'high') {
-      return `Queued build "${queuedStream.title}" targets a file another stream is editing — hold it until that lands.`;
+      return `Queued build "${queuedStream.title}" targets a file another stream is editing — auto-deferred by scheduler (or click Hold build to move back to Inbox).`;
     }
     if (severity === 'medium') {
-      return `Queued build "${queuedStream.title}" shares an AST caller/callee boundary with an active stream — hold or run targeted tests after landing.`;
+      return `Queued build "${queuedStream.title}" shares an AST caller/callee boundary with an active stream — auto-deferred by scheduler.`;
     }
-    return `Queued build "${queuedStream.title}" shares a feature area with an active stream — review before starting.`;
+    return `Queued build "${queuedStream.title}" shares a feature area with an active stream — auto-deferred by scheduler.`;
   }
   if (severity === 'high') {
     return 'Two active streams edit the same file — serialize or land one branch first.';
@@ -627,15 +701,21 @@ export function detectStreamCollisions(streams = []) {
                 ? b.proposalId
                 : '';
 
+      const isLiveCollision = a.status !== 'queued' && b.status !== 'queued';
       const collision = {
         id: `col_${[a.id, b.id].sort().join('__').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 72)}`,
         kind,
         severity,
+        isLive: isLiveCollision,
         repoName: a.repoName || b.repoName || path.basename(a.repoKey),
         repoPath: a.repoKey,
         streamIds: [a.id, b.id],
         streamTitles: [a.title, b.title],
         streamKinds: [a.kind, b.kind],
+        driverPair: [
+          a.driver || (a.initiator === 'human' ? 'human' : 'ai'),
+          b.driver || (b.initiator === 'human' ? 'human' : 'ai'),
+        ],
         proposalIds: [a.proposalId, b.proposalId].filter(Boolean),
         holdableProposalId,
         overlapFiles,
@@ -649,6 +729,7 @@ export function detectStreamCollisions(streams = []) {
         id: collision.id,
         severity,
         kind,
+        isLive: isLiveCollision,
         otherStreamId: b.id,
         otherTitle: b.title,
         otherKind: b.kind,
@@ -659,6 +740,7 @@ export function detectStreamCollisions(streams = []) {
         id: collision.id,
         severity,
         kind,
+        isLive: isLiveCollision,
         otherStreamId: a.id,
         otherTitle: a.title,
         otherKind: a.kind,
@@ -669,7 +751,10 @@ export function detectStreamCollisions(streams = []) {
   }
 
   const sevRank = { high: 0, medium: 1, low: 2 };
-  collisions.sort((x, y) => (sevRank[x.severity] ?? 9) - (sevRank[y.severity] ?? 9));
+  collisions.sort((x, y) => {
+    if (Boolean(x.isLive) !== Boolean(y.isLive)) return x.isLive ? -1 : 1;
+    return (sevRank[x.severity] ?? 9) - (sevRank[y.severity] ?? 9);
+  });
 
   return { collisions, byStreamId };
 }
@@ -829,10 +914,13 @@ export function buildMonitorSnapshot({
     }
 
     const isFleet = p.build?.executor === 'fleet' || Boolean(p.build?.fleetJobId);
+    const isLiveStream = p.status !== 'queued';
     streams.push({
       id: `build:${p.id}`,
       kind: isFleet ? 'fleet_job' : 'spec_build',
+      driver: 'ai',
       initiator: isFleet ? 'fleet' : 'speculative',
+      isLive: isLiveStream,
       status: p.status,
       phase,
       toolName: linkedPulse?.toolName || '',
@@ -847,10 +935,15 @@ export function buildMonitorSnapshot({
       chatUrl: bConv ? `conversation://${bConv}` : '',
       proposalId: p.id,
       workerName: String(p.build?.fleetWorker || '').trim(),
+      steeringCount: Array.isArray(p.build?.steeringNotes) ? p.build.steeringNotes.length : 0,
+      lastSteeringNote: Array.isArray(p.build?.steeringNotes) && p.build.steeringNotes.length > 0
+        ? String(p.build.steeringNotes[p.build.steeringNotes.length - 1]?.text || '').slice(0, 140)
+        : '',
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
       updatedAt: linkedPulse?.updatedAt || p.updatedAt || p.build?.startedAt || nowDate.toISOString(),
       startedAt: p.build?.startedAt || p.createdAt || nowDate.toISOString(),
       canTakeOver: Boolean(worktreePath && !bConv),
+      canSteer: p.status === 'building',
       canHandOff: false,
     });
   }
@@ -908,6 +1001,8 @@ export function buildMonitorSnapshot({
     // after a crash or closed tab without a Stop hook.
     if (!lsRunning && !isFreshPulse && !isRecent) continue;
 
+    const workspaceRoot = pulse?.workspaceRoot || sess?.workspaceRoot || '';
+    const subagentMeta = detectSubagentWorkspaceMeta(workspaceRoot);
     const parentConversationId =
       pulse?.parentConversationId ||
       String(ls?.metadata?.parentConversationId || '').trim();
@@ -915,6 +1010,7 @@ export function buildMonitorSnapshot({
       Boolean(pulse?.isSubagent) ||
       Boolean(parentConversationId) ||
       Boolean(pulse?.swarmName) ||
+      subagentMeta.isSubagentWorkspace ||
       (Array.isArray(ls?.metadata?.tags) && ls.metadata.tags.includes('swarm'));
 
     // Skip synthetic unlabeled fallback IDs (`session_<ts>`) that carry no real prompt or pulse
@@ -952,9 +1048,14 @@ export function buildMonitorSnapshot({
     // Drop stale idle subagents so the strip stays crisp
     if (isSwarmOrSubagent && (phase === 'idle' || phase === 'recent')) continue;
 
-    const workspaceRoot = pulse?.workspaceRoot || sess?.workspaceRoot || '';
-    const repoKey = resolveRepoCanonicalKey(workspaceRoot);
-    const repoName = repoKey ? path.basename(repoKey) : workspaceRoot ? path.basename(workspaceRoot) : '';
+    const repoKey = resolveRepoCanonicalKey(subagentMeta.parentRepoRoot || workspaceRoot);
+    const repoName = repoKey
+      ? path.basename(repoKey)
+      : subagentMeta.parentRepoRoot
+        ? path.basename(subagentMeta.parentRepoRoot)
+        : workspaceRoot
+          ? path.basename(workspaceRoot)
+          : '';
     const branch = pulse?.branch || sess?.branch || '';
 
     const titleSources = [
@@ -980,6 +1081,7 @@ export function buildMonitorSnapshot({
     const rawTitle = titleSources[0] || '';
     const title = (
       rawTitle ||
+      (subagentMeta.isSubagentWorkspace ? subagentMeta.taskTitle : '') ||
       (isSwarmOrSubagent ? `Worker ${convId.slice(0, 8)}` : `Chat ${convId.slice(0, 8)}`)
     ).slice(0, 120);
 
@@ -987,6 +1089,7 @@ export function buildMonitorSnapshot({
       convId,
       parentConversationId,
       isSwarmOrSubagent,
+      subagentMeta,
       phase,
       needsYouReason,
       workspaceRoot,
@@ -1026,30 +1129,41 @@ export function buildMonitorSnapshot({
       }
     }
 
+    const streamStatus = cand.phase === 'idle' || cand.phase === 'recent' ? 'idle' : 'active';
+    const isLiveStream = streamStatus === 'active';
+    const workerName = cand.pulse?.workerName || cand.subagentMeta?.workerName || '';
+    const swarmGroup =
+      cand.pulse?.swarmName ||
+      cand.subagentMeta?.waveGroup ||
+      (cand.parentConversationId ? `parent:${cand.parentConversationId}` : '');
     streams.push({
       id: `session:${cand.convId}`,
       kind: cand.isSwarmOrSubagent ? 'swarm_worker' : 'human_chat',
+      driver: cand.isSwarmOrSubagent ? 'ai' : 'human',
       initiator: cand.isSwarmOrSubagent ? 'swarm' : 'human',
-      status: cand.phase === 'idle' || cand.phase === 'recent' ? 'idle' : 'active',
+      isLive: isLiveStream,
+      status: streamStatus,
       phase: cand.phase,
       toolName: cand.pulse?.toolName || '',
       needsYouReason: cand.needsYouReason,
       title: cand.title,
-      repoPath: cand.workspaceRoot,
+      repoPath: cand.subagentMeta?.parentRepoRoot || cand.workspaceRoot,
       repoKey: cand.repoKey,
       repoName: cand.repoName,
       branch: cand.branch,
       worktreePath: cand.workspaceRoot,
       conversationId: cand.convId,
       parentConversationId: cand.parentConversationId,
-      swarmName: cand.pulse?.swarmName || '',
-      workerName: cand.pulse?.workerName || '',
+      swarmName: cand.pulse?.swarmName || cand.subagentMeta?.waveGroup || '',
+      swarmGroup,
+      workerName,
       chatUrl: `conversation://${cand.convId}`,
       proposalId: '',
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
       updatedAt: cand.latestMs > 0 ? new Date(cand.latestMs).toISOString() : nowDate.toISOString(),
       startedAt: cand.sess?.startedAt || cand.pulse?.startedAt || nowDate.toISOString(),
       canTakeOver: false,
+      canSteer: false,
       canHandOff: !cand.isSwarmOrSubagent && Boolean(cand.repoKey),
     });
   }
@@ -1087,7 +1201,9 @@ export function buildMonitorSnapshot({
     streams.push({
       id: `fleet:${jobId}`,
       kind: 'fleet_job',
+      driver: 'ai',
       initiator: 'fleet',
+      isLive: phase !== 'idle',
       status: st || 'running',
       phase,
       toolName: '',
@@ -1107,6 +1223,7 @@ export function buildMonitorSnapshot({
       updatedAt: job.updated_at || job.updatedAt || nowDate.toISOString(),
       startedAt: job.created_at || job.createdAt || nowDate.toISOString(),
       canTakeOver: false,
+      canSteer: false,
       canHandOff: false,
     });
   }
@@ -1149,37 +1266,70 @@ export function buildMonitorSnapshot({
     stream.collisions = byStreamId.get(stream.id) || [];
   }
 
-  // Sort: collisions + needs_you + active live streams first
+  // Sort: genuinely live streams (`isLive: true`) ALWAYS come ahead of queued & recent idle rows.
+  // Use stable tie-breakers (`startedAt`, then `id`) instead of volatile `updatedAt` so sibling
+  // subagent/chat cards never swap places under the user's cursor on live hook pulses!
   streams.sort((a, b) => {
-    const aHasHigh = a.collisions.some((c) => c.severity === 'high') ? 0 : 1;
-    const bHasHigh = b.collisions.some((c) => c.severity === 'high') ? 0 : 1;
-    if (aHasHigh !== bHasHigh) return aHasHigh - bHasHigh;
+    const aLive = a.isLive ? 0 : 1;
+    const bLive = b.isLive ? 0 : 1;
+    if (aLive !== bLive) return aLive - bLive;
+    const aHasLiveHigh = a.collisions.some((c) => c.severity === 'high' && c.isLive === true) ? 0 : 1;
+    const bHasLiveHigh = b.collisions.some((c) => c.severity === 'high' && c.isLive === true) ? 0 : 1;
+    if (aHasLiveHigh !== bHasLiveHigh) return aHasLiveHigh - bHasLiveHigh;
     const pw = phaseSortWeight(a.phase) - phaseSortWeight(b.phase);
     if (pw !== 0) return pw;
-    return Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
+    const startDiff = (Date.parse(a.startedAt || '') || 0) - (Date.parse(b.startedAt || '') || 0);
+    if (startDiff !== 0) return startDiff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
   });
 
-  // Filter non-colliding queued proposals out of the Live Streams list so the live strip stays
-  // focused on actually active streams + any queued builds that are actively colliding.
+  // Filter non-colliding queued proposals out of `streams` (keeping backwards-compatible collision links),
+  // and also expose crisp live-only counts + active repo breakdown for the Mission Control UI.
   const visibleStreams = streams.filter(
     (s) => s.status !== 'queued' || (Array.isArray(s.collisions) && s.collisions.length > 0),
   );
   const queuedCount = streams.filter((s) => s.status === 'queued').length;
   const liveStreams = visibleStreams.slice(0, 40);
+
+  const activeRepoMap = new Map();
+  for (const s of liveStreams) {
+    if (!s.isLive || !s.repoName) continue;
+    const key = s.repoName.toLowerCase();
+    if (!activeRepoMap.has(key)) {
+      activeRepoMap.set(key, { repoName: s.repoName, repoPath: s.repoPath || '', humanCount: 0, aiCount: 0 });
+    }
+    const entry = activeRepoMap.get(key);
+    if (s.driver === 'human') entry.humanCount += 1;
+    else entry.aiCount += 1;
+  }
+  const activeRepos = Array.from(activeRepoMap.values()).sort(
+    (a, b) => (b.humanCount * 2 + b.aiCount) - (a.humanCount * 2 + a.aiCount) || a.repoName.localeCompare(b.repoName),
+  );
+
+  const liveCollisions = collisions.filter((c) => c.isLive === true);
+  const queuedCollisions = collisions.filter((c) => c.isLive !== true);
+
   const summary = {
     totalLive: liveStreams.length,
     humanChats: liveStreams.filter((s) => s.kind === 'human_chat').length,
+    liveHumanCount: liveStreams.filter((s) => s.kind === 'human_chat' && s.isLive).length,
+    recentHumanCount: liveStreams.filter((s) => s.kind === 'human_chat' && !s.isLive).length,
     swarmWorkers: liveStreams.filter((s) => s.kind === 'swarm_worker').length,
     specBuilds: liveStreams.filter((s) => s.kind === 'spec_build' && s.status !== 'queued').length,
     queuedBuilds: queuedCount,
     fleetJobs: liveStreams.filter((s) => s.kind === 'fleet_job').length,
+    liveAiCount: liveStreams.filter((s) => s.driver === 'ai' && s.isLive).length,
     needsYou: liveStreams.filter((s) => s.phase === 'needs_you' || s.phase === 'interrupted').length,
     activeCount: liveStreams.filter((s) =>
       ['thinking', 'tool_running', 'building', 'verifying'].includes(s.phase),
     ).length,
     collisionCount: collisions.length,
     highCollisions: collisions.filter((c) => c.severity === 'high').length,
+    liveCollisionCount: liveCollisions.length,
+    liveHighCollisions: liveCollisions.filter((c) => c.severity === 'high').length,
+    queuedCollisionCount: queuedCollisions.length,
     astIndexedRepos: astIndexedRepoSet.size,
+    activeRepos,
   };
 
   return {

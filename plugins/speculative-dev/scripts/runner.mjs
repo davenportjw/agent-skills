@@ -2842,6 +2842,38 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     .join('\n\n');
 }
 
+function collectProposalGuidanceNotes(proposal = {}) {
+  const seen = new Set();
+  const lines = [];
+  const addLine = (raw) => {
+    const clean = sanitizeUserInstructions(raw || '');
+    if (!clean) return;
+    for (const part of clean.split(/\r?\n/)) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      lines.push(trimmed);
+    }
+  };
+  if (Array.isArray(proposal?.build?.steeringNotes)) {
+    for (const entry of proposal.build.steeringNotes) {
+      addLine(typeof entry === 'string' ? entry : entry?.text || '');
+    }
+  }
+  const cleanGuidance = sanitizeUserInstructions(proposal?.userGuidance || '');
+  if (cleanGuidance) {
+    for (const part of cleanGuidance.split(/\r?\n/)) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      // Skip legacy truncated fragments that are substrings of an existing full steering note.
+      if (lines.some((existing) => existing.includes(trimmed))) continue;
+      seen.add(trimmed);
+      lines.push(trimmed);
+    }
+  }
+  return lines;
+}
+
 function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   const briefPath = path.join(worktreeInfo.worktreePath, BRIEF_FILENAME);
   const verifyCmd = resolveSafeTestCommand(
@@ -2854,6 +2886,7 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   const sizeMeta = getIdeaSizeMeta(ideaSize);
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   const crossReviewInstruction = buildCrossReviewBuilderInstruction(proposal, worktreeInfo, config);
+  const guidanceNotes = collectProposalGuidanceNotes(proposal);
   const content = [
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
@@ -2879,6 +2912,13 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
           '',
           '## User Modifications (Highest Priority)',
           sanitizeUserInstructions(proposal.userInstructions || ''),
+        ]
+      : []),
+    ...(guidanceNotes.length > 0
+      ? [
+          '',
+          '## Guidance Notes',
+          ...guidanceNotes.map((n) => `- ${n}`),
         ]
       : []),
     '',
@@ -6708,6 +6748,7 @@ export function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, git
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   const revisionInstructions = sanitizeUserInstructions(gitContext.instructions || '');
   const priorInstructions = sanitizeUserInstructions(proposal.userInstructions || '');
+  const guidanceNotes = collectProposalGuidanceNotes(proposal);
   const isRevision = Boolean(revisionInstructions);
   const statusBlock = gitContext.statusShort
     ? `Current uncommitted changes (\`git status --short\`):\n\`\`\`text\n${gitContext.statusShort}\n\`\`\``
@@ -6728,6 +6769,9 @@ export function buildResumeSpeculativePrompt(proposal, worktreeInfo, config, git
       : 'Continuation context: the previous builder turn was paused/interrupted before finishing. Inspect the existing work in the worktree and continue from where it left off without discarding valid progress.',
     priorInstructions && priorInstructions !== revisionInstructions
       ? `Original user build instructions:\n${priorInstructions}`
+      : '',
+    guidanceNotes.length > 0
+      ? `Saved user guidance notes (apply on this ${isRevision ? 'revision' : 'resume'}):\n${guidanceNotes.map((n) => `- ${n}`).join('\n')}`
       : '',
     statusBlock,
     commitsBlock,
