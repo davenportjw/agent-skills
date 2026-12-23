@@ -4511,11 +4511,17 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      min-width: 0;
       font-size: 11px;
       color: var(--ui-muted);
     }
 
+    .drawer-path-row button {
+      flex-shrink: 0;
+    }
+
     .drawer-path-code {
+      flex: 1 1 auto;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -8519,7 +8525,11 @@
           targetFiles: Array.isArray(stream.activeFiles) ? stream.activeFiles : [],
         });
         if (res.view) renderView(res.view);
-        showFeedback(`Handed off "${stream.title}" into Inbox — ready to build or queue.`);
+        showFeedback(
+          res.deduplicated
+            ? `Already in Inbox: "${stream.title}".`
+            : `Handed off "${stream.title}" into Inbox — ready to build or queue.`,
+        );
       } catch (err) {
         showFeedback(err.message || 'Failed to hand off stream', true);
       } finally {
@@ -9223,7 +9233,7 @@
                   type: 'button',
                   className: 'compact-btn',
                   textContent: 'Hold build',
-                  title: 'Move colliding queued build back to Inbox',
+                  title: `Hold queued build: ${holdProp.title || col.holdableProposalId}`,
                   'aria-label': `Hold colliding build ${holdProp.title || col.holdableProposalId}`,
                 });
                 btnHoldDrawer.addEventListener('click', () => handleHoldCollision(col, btnHoldDrawer));

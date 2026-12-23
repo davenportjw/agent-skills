@@ -26,6 +26,7 @@ import {
   findGitRootFast,
   isSafeConversationId,
 } from './fast-utils.mjs';
+import { isSelfSessionText } from './harvester.mjs';
 
 const DEFAULT_ACTIVE_WINDOW_MS = 20 * 60_000;
 const DEFAULT_LIVE_THINKING_WINDOW_MS = 3 * 60_000;
@@ -56,7 +57,11 @@ const ABNORMAL_STOP_REASONS = new Set([
 ]);
 
 function normalizePathSlashes(raw = '') {
-  return String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  return String(raw || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/^\.\//, '');
 }
 
 export function resolveRepoCanonicalKey(rawPath = '') {
@@ -497,6 +502,7 @@ function buildCollisionRecommendation(a, b, severity) {
   const pair = [a, b];
   const human = pair.find((s) => s.initiator === 'human');
   const auto = pair.find((s) => s.initiator === 'speculative' || s.initiator === 'fleet');
+  const queuedStream = pair.find((s) => s.status === 'queued');
   if (human && auto) {
     if (auto.status === 'queued') {
       return `Hold queued build "${auto.title}" until your chat finishes.`;
@@ -505,6 +511,15 @@ function buildCollisionRecommendation(a, b, severity) {
       return `Active chat and "${auto.title}" touch the same file — pause or merge one first.`;
     }
     return `Check "${auto.title}" after your chat settles to avoid contract drift.`;
+  }
+  if (queuedStream) {
+    if (severity === 'high') {
+      return `Queued build "${queuedStream.title}" targets a file another stream is editing — hold it until that lands.`;
+    }
+    if (severity === 'medium') {
+      return `Queued build "${queuedStream.title}" shares an AST caller/callee boundary with an active stream — hold or run targeted tests after landing.`;
+    }
+    return `Queued build "${queuedStream.title}" shares a feature area with an active stream — review before starting.`;
   }
   if (severity === 'high') {
     return 'Two active streams edit the same file — serialize or land one branch first.';
@@ -942,21 +957,27 @@ export function buildMonitorSnapshot({
     const repoName = repoKey ? path.basename(repoKey) : workspaceRoot ? path.basename(workspaceRoot) : '';
     const branch = pulse?.branch || sess?.branch || '';
 
-    const rawTitle = String(
-      ls?.annotations?.title ||
-        ls?.state?.summary ||
-        pulse?.label ||
-        sess?.label ||
-        sess?.lastUserInput ||
-        '',
-    )
-      .trim()
-      .replace(/\s+/g, ' ');
-    // Skip internal automated review/verifier sessions (e.g. cross-review.mjs prompts)
-    if (!isSwarmOrSubagent && /^#\s*ROLE BANNER\b/i.test(rawTitle)) {
+    const titleSources = [
+      ls?.annotations?.title,
+      ls?.state?.summary,
+      pulse?.label,
+      sess?.label,
+      sess?.lastUserInput,
+    ]
+      .map((s) => String(s || '').trim().replace(/\s+/g, ' '))
+      .filter(Boolean);
+    // Skip internal automated review/verifier sessions across ANY title/summary/prompt field
+    const isInternalReviewSession = titleSources.some(
+      (txt) =>
+        isSelfSessionText(txt) ||
+        /^#\s*ROLE BANNER\b/i.test(txt) ||
+        /^You are the\s+\*{0,2}INDEPENDENT\b[\s\S]{0,60}\bVERIFIER\*{0,2}/i.test(txt),
+    );
+    if (!isSwarmOrSubagent && isInternalReviewSession) {
       continue;
     }
 
+    const rawTitle = titleSources[0] || '';
     const title = (
       rawTitle ||
       (isSwarmOrSubagent ? `Worker ${convId.slice(0, 8)}` : `Chat ${convId.slice(0, 8)}`)

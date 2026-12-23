@@ -356,6 +356,76 @@ test('detectStreamCollisions spots direct file, semantic AST caller/callee, and 
       0,
       'Checkout-wide dirty files must not create false collisions across two sibling human chats',
     );
+
+    // Queued-vs-building and queued-vs-swarm recommendations must not claim "Two active streams edit..."
+    const qbCols = detectStreamCollisions([
+      {
+        id: 'build:p_active',
+        proposalId: 'p_active',
+        repoKey: repoDir,
+        activeFiles: ['src/core.js'],
+        status: 'building',
+        phase: 'building',
+        title: 'Active build',
+        kind: 'spec_build',
+        initiator: 'speculative',
+      },
+      {
+        id: 'build:p_queued',
+        proposalId: 'p_queued',
+        repoKey: repoDir,
+        activeFiles: ['src/core.js'],
+        status: 'queued',
+        phase: 'queued',
+        title: 'Queued build',
+        kind: 'spec_build',
+        initiator: 'speculative',
+      },
+      {
+        id: 'session:swarm_1',
+        repoKey: repoDir,
+        activeFiles: ['src/core.js'],
+        status: 'active',
+        phase: 'tool_running',
+        title: 'Swarm worker',
+        kind: 'swarm_worker',
+        initiator: 'swarm',
+      },
+    ]);
+    for (const col of qbCols.collisions) {
+      if (col.streamIds.includes('build:p_queued')) {
+        assert.match(col.summary, /^Overlapping target /);
+        assert.match(col.recommendation, /^Queued build "Queued build" targets a file another stream is editing/);
+        assert.doesNotMatch(col.recommendation, /Two active streams edit/);
+      }
+    }
+
+    // Self-review filter catches # ROLE BANNER and INDEPENDENT VERIFIER in any title/summary/input field
+    const selfReviewSnap = buildMonitorSnapshot({
+      state: {
+        sessions: [
+          {
+            conversationId: 'conv-verifier-1',
+            workspaceRoot: repoDir,
+            label: 'Verify swarm monitor fixes',
+            lastUserInput: '# ROLE BANNER (READ FIRST)',
+            status: 'active',
+            lastActivityAt: isoAgo(1000),
+          },
+          {
+            conversationId: 'conv-verifier-2',
+            workspaceRoot: repoDir,
+            label: 'You are the **INDEPENDENT OPPOSITE-FAMILY CONTEXT-ZERO VERIFIER**',
+            status: 'active',
+            lastActivityAt: isoAgo(1000),
+          },
+        ],
+      },
+      config: {},
+      includeDirtyGit: false,
+      now,
+    });
+    assert.equal(selfReviewSnap.streams.length, 0, 'Verifier sessions must be filtered out across all title/prompt fields');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -607,7 +677,7 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
       body: JSON.stringify({
         repoPath: repoDir,
         title: 'Sanitize file paths',
-        files: ['../../../etc/passwd', '/etc/hosts', 'src/core.js'],
+        files: ['../../../etc/passwd', '/etc/hosts', 'src\\\\core.js', 'src/core.js'],
       }),
     });
     assert.equal(travRes.status, 200);
