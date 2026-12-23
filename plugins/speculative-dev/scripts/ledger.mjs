@@ -1329,6 +1329,8 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
   };
 }
 
+const STATE_FILE_LOCK_STALE_MS = 30_000;
+
 export function withStateFileLock(statePath = DEFAULT_STATE_PATH, fn) {
   if (!statePath || typeof fn !== 'function') return fn?.();
   const lockPath = `${statePath}.mutation.lock`;
@@ -1337,12 +1339,13 @@ export function withStateFileLock(statePath = DEFAULT_STATE_PATH, fn) {
   } catch {
     return fn();
   }
+  const ownerToken = `${process.pid}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
   let acquired = false;
   for (let attempt = 0; attempt < 200; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
       try {
-        fs.writeFileSync(fd, String(process.pid), 'utf8');
+        fs.writeFileSync(fd, ownerToken, 'utf8');
       } finally {
         fs.closeSync(fd);
       }
@@ -1352,7 +1355,7 @@ export function withStateFileLock(statePath = DEFAULT_STATE_PATH, fn) {
       if (err && err.code !== 'EEXIST') return fn();
       try {
         const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > INFLIGHT_LOCK_STALE_MS) {
+        if (Date.now() - st.mtimeMs > STATE_FILE_LOCK_STALE_MS) {
           fs.unlinkSync(lockPath);
           continue;
         }
@@ -1367,9 +1370,11 @@ export function withStateFileLock(statePath = DEFAULT_STATE_PATH, fn) {
     return fn();
   } finally {
     try {
-      fs.unlinkSync(lockPath);
+      if (fs.readFileSync(lockPath, 'utf8') === ownerToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
-      // ignore already-removed lock
+      // ignore already-removed or replaced lock
     }
   }
 }

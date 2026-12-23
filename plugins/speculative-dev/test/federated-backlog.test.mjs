@@ -765,27 +765,24 @@ test('9. Regression: mixed ROADMAP+FIXME items do not close while FIXME stays in
     assert.equal(rec1.closedCount, 0);
     assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [ ] Rate limit the login endpoint'));
 
-    // Explicit wn_ reference in commit message CAN still close a TODO-only node
+    // Explicit wn_ reference in commit message closes a TODO-only node even while the TODO is still present
     const wgMid = buildFederatedWorkGraph({ state: rec1.state, config });
     const todoOnly = wgMid.nodes.find((n) => /network timeout/i.test(n.title));
     assert.ok(todoOnly);
-    fs.writeFileSync(
-      path.join(repoDir, 'src', 'app.js'),
-      [
-        '// FIXME: rate limit the login endpoint',
-        'export function loginEndpoint() { return true; }',
-        '// handled timeout',
-        '',
-      ].join('\n'),
-    );
-    commitAll(repoDir, `fix: handle network timeout (${todoOnly.id})`);
+    fs.writeFileSync(path.join(repoDir, 'src', 'other.js'), 'export const ok = true;\n');
+    commitAll(repoDir, `chore: prep network timeout tracking (refs ${todoOnly.id})`);
+    const recRef = reconcileFederatedClosure({ state: rec1.state, config, repoPaths: [repoDir] });
+    assert.equal(recRef.closedCount, 1);
+    assert.equal(recRef.closedNodes[0].nodeId, todoOnly.id);
+    assert.equal(recRef.closedNodes[0].closedBy, 'commit_ref');
+
     // Remove FIXME and ship the rate limiter -> now mixed ROADMAP item closes cleanly and checks off ROADMAP.md!
     fs.writeFileSync(
       path.join(repoDir, 'src', 'app.js'),
       'export function loginEndpoint(limit = 60) { return limit; }\n',
     );
     commitAll(repoDir, 'feat: rate limit the login endpoint');
-    const rec2 = reconcileFederatedClosure({ state: rec1.state, config, repoPaths: [repoDir] });
+    const rec2 = reconcileFederatedClosure({ state: recRef.state, config, repoPaths: [repoDir] });
     assert.equal(rec2.closedCount, 1);
     assert.equal(rec2.markdownUpdatedCount, 1);
     assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [x] Rate limit the login endpoint'));
