@@ -5867,7 +5867,7 @@
             <div class="budget-actions-row">
               <button id="btn-save-autoship" type="submit">Save gates</button>
               <span id="autoship-save-status" class="token-meter-breakdown" role="status" aria-live="polite"></span>
-              <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready branch for 1-click Adopt.</span>
+              <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready to Merge for 1-click Merge.</span>
             </div>
           </form>
         </div>
@@ -12068,7 +12068,7 @@
             'Paused in Propose-only mode. Slide Auto-build to XS or S to build verified spec/* branches automatically.';
         } else if (effMerge === 'off') {
           autoshipPolicySummary.textContent =
-            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees. Verified branches wait for 1-click Adopt.`;
+            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees.${view.crossReview?.required !== false ? ' Opposite-family cross-model review required before Merge.' : ' Verified branches wait for 1-click Merge.'}`;
         } else {
           autoshipPolicySummary.textContent =
             `Auto-building up to ${effBuild}; auto-merging green branches up to ${effMerge} (P >= ${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax <= ${ship.autoMergeMaxReviewTax ?? 0.85}, <= ${ship.autoMergeMaxDiffLines ?? 100}L${ship.requireCleanPrimaryTree !== false ? ', clean primary tree' : ''}${ship.requireTestsPassed !== false ? ', passing tests' : ''}${ship.requireCrossReview !== false ? ', cross-model review' : ''}).`;
