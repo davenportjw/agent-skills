@@ -2936,7 +2936,8 @@
       color: var(--ui-muted);
     }
 
-    button.compact-btn {
+    button.compact-btn,
+    a.btn-link.compact-btn {
       padding: 3px 9px;
       min-block-size: 26px;
       font-size: 11.5px;
@@ -9137,14 +9138,6 @@
         }
       }
 
-      if (sidecarToggle && window.sidecar?.__isStandaloneFallback !== true) {
-        try {
-          sidecarToggle(convId);
-        } catch {
-          // Ignore in non-host environments
-        }
-      }
-
       if (!inHostFrame) {
         try {
           if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -9159,7 +9152,7 @@
           );
         }
       }
-      return inHostFrame;
+      return false;
     }
 
     function handleConversationLinkClick(ev) {
@@ -9190,8 +9183,21 @@
       return true;
     }
 
+    function handleConversationLinkAuxClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : null;
+      if (!anchor) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      return true;
+    }
+
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('click', handleConversationLinkClick);
+      document.addEventListener('auxclick', handleConversationLinkAuxClick);
     }
 
     function buildProposalGuidanceSection(proposal, view = currentView) {
@@ -10802,7 +10808,7 @@
       if (waitingChat) {
         acts.push(
           el('a', {
-            className: 'session-chip session-link',
+            className: 'btn-link compact-btn',
             href: waitingChat.chatUrl,
             textContent: 'Open waiting chat',
             title: waitingChat.title ? `Open waiting chat: ${waitingChat.title}` : 'Open waiting chat',
@@ -11049,7 +11055,7 @@
       if (stream.chatUrl) {
         actionNodes.push(
           el('a', {
-            className: 'session-chip session-link',
+            className: 'btn-link compact-btn',
             href: stream.chatUrl,
             textContent: 'Open chat',
             'aria-label': `Open chat for ${stream.title}`,
@@ -11710,7 +11716,7 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Builder chat' }),
                 el('a', {
-                  className: 'session-chip session-link',
+                  className: 'btn-link compact-btn',
                   href: chatUrl,
                   textContent: 'Open chat',
                 }),
@@ -11734,7 +11740,7 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Discussion' }),
                 el('a', {
-                  className: 'session-chip session-link discussion-chip',
+                  className: 'btn-link compact-btn',
                   href: discussionChatUrl,
                   textContent: 'Open discussion',
                 }),

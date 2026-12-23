@@ -1031,10 +1031,13 @@ test('Open chat buttons route conversation:// links via window.sidecar.ui.toggle
   assert.equal(sandbox.openConversationLink('javascript:alert(1)'), false);
   assert.equal(postedMessages.length, 1);
 
-  // 4. Standalone browser mode (window.parent === window) copies ID and shows helpful hint
+  // 4. Standalone browser mode (window.parent === window) copies ID, shows helpful hint, and does NOT post self-message
   fakeWindow.parent = fakeWindow;
+  const standaloneToggles = [];
+  fakeWindow.sidecar = { ui: { toggleConversation(id) { standaloneToggles.push(id); } } };
   const standaloneOpened = sandbox.openConversationLink('conversation://5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e');
   assert.equal(standaloneOpened, false);
+  assert.deepEqual(standaloneToggles, [], 'Standalone mode must not self-post toggle-conversation');
   assert.deepEqual(copiedTexts, ['5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e']);
   assert.ok(feedbackCalls.some((f) => /Copied chat ID/i.test(f.msg)));
 
