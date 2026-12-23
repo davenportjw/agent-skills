@@ -1013,6 +1013,22 @@ test('Open chat buttons route conversation:// links via window.sidecar.ui.toggle
   assert.equal(prevented, true, 'Must preventDefault so iframe does not attempt broken custom-scheme navigation');
   assert.deepEqual(toggledCalls, ['a90690f8-fdd4-4353-955b-41c019415ca6']);
 
+  // 1b. Double-clicking the same chat button within 350ms is debounced so toggle-conversation does not immediately close it
+  const dblHandled = sandbox.handleConversationLinkClick({
+    button: 0,
+    defaultPrevented: false,
+    target: { closest: (sel) => (sel === 'a[href^="conversation://"]' ? waitingLink : null) },
+    preventDefault() {},
+  });
+  assert.equal(dblHandled, true);
+  assert.deepEqual(toggledCalls, ['a90690f8-fdd4-4353-955b-41c019415ca6']);
+  // Clicking a different chat ID immediately still opens without waiting for debounce
+  assert.equal(sandbox.openConversationLink('conversation://11111111-2222-3333-4444-555555555555'), true);
+  assert.deepEqual(toggledCalls, [
+    'a90690f8-fdd4-4353-955b-41c019415ca6',
+    '11111111-2222-3333-4444-555555555555',
+  ]);
+
   // 2. Fallback to window.parent.postMessage when window.sidecar.ui.toggleConversation is absent in host iframe
   fakeWindow.sidecar = null;
   const postHandled = sandbox.openConversationLink('conversation://5b9c2147-10f8-47bf-9e5d-d3ed7b3ac33e');

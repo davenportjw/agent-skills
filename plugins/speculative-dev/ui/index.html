@@ -7925,8 +7925,11 @@
           return { label: 'Needs review', cls: 'pill building' };
         }
         const ds = proposal.build?.dispatchStatus;
+        const isRunning =
+          ds === 'dispatched' ||
+          String(proposal.build?.builderRunState || '').toUpperCase() === 'RUN_STATE_RUNNING';
         return {
-          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
+          label: isRunning ? 'Building' : 'Worktree ready',
           cls: 'pill building',
         };
       }
@@ -9121,12 +9124,19 @@
           : null;
 
       if (inHostFrame) {
+        const nowMs = Date.now();
+        const prev = openConversationLink._lastToggle || null;
+        if (prev && prev.id === convId && nowMs - prev.atMs < 350) {
+          return true;
+        }
         try {
           if (sidecarToggle) {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
             sidecarToggle(convId);
             return true;
           }
           if (window.parent && typeof window.parent.postMessage === 'function') {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
             window.parent.postMessage(
               { type: 'toggle-conversation', payload: { conversationId: convId } },
               '*',
