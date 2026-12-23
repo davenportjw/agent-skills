@@ -679,3 +679,53 @@ test('7. Regression: docs-only authoring commits never auto-close themselves, re
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('8. Regression: code TODOs are never auto-closed by authoring or unrelated edits, and duplicate checklist lines are both checked off', () => {
+  const { base, repoDir } = makeTempGitRepo('todo-dup-guard');
+  try {
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'orders.js'),
+      'export function loadOrders() {\n  // TODO: add caching to loadOrders results\n  return [];\n}\n',
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'app.js'),
+      '// TODO: handle network timeout in fetchUser helper\nexport function fetchUser() { return null; }\n',
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'ROADMAP.md'),
+      '# Plan\n\n- [ ] Add CSV export to the reports page\n- [ ] Add CSV export to the reports page\n',
+    );
+    commitAll(repoDir, 'feat: add loadOrders (caching results to follow)');
+
+    const config = {
+      backlog: { enabled: true, autoCloseMarkdown: true, registeredRepos: [{ path: repoDir, name: 'todo-dup-guard' }] },
+      ambientContext: { smartDocs: true, reviewDebt: false, astGraph: false },
+    };
+
+    // Reconcile right after committing TODOs must close 0 items (TODOs still live in files!)
+    const rec1 = reconcileFederatedClosure({ state: emptyState(), config, repoPaths: [repoDir] });
+    assert.equal(rec1.closedCount, 0);
+
+    // Unrelated edit to src/app.js leaving TODO intact must NOT close the TODO
+    fs.appendFileSync(path.join(repoDir, 'src', 'app.js'), '// tidy helper note\n');
+    commitAll(repoDir, 'refactor: tidy fetchUser network helper');
+    const rec2 = reconcileFederatedClosure({ state: rec1.state, config, repoPaths: [repoDir] });
+    assert.equal(rec2.closedCount, 0);
+
+    // Closing the deduplicated CSV export node checks off BOTH duplicate checklist lines in ROADMAP.md
+    const wg = buildFederatedWorkGraph({ state: rec2.state, config });
+    const csvNode = wg.nodes.find((n) => /Add CSV export/i.test(n.title));
+    assert.ok(csvNode);
+    assert.equal(csvNode.sources.filter((s) => s.kind === 'doc').length, 2);
+
+    const closed = closeWorkNodeInState({ state: rec2.state, config, nodeId: csvNode.id });
+    assert.equal(closed.ok, true);
+    assert.equal(closed.markdownCheckedOff.length, 2);
+    const mdAfter = fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8');
+    assert.equal((mdAfter.match(/- \[x\] Add CSV export to the reports page/g) || []).length, 2);
+    assert.equal((mdAfter.match(/- \[ \] Add CSV export to the reports page/g) || []).length, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

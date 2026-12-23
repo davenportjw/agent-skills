@@ -624,11 +624,12 @@ function collectRawEntriesForRepo(repoPath, { state = {}, config = {}, includeTo
   for (const chk of mdData.openItems || []) {
     const inline = extractInlineFilesAndSymbols(chk.rawText, repoPath);
     const refHash = shortHash(`${chk.relPath}|${chk.title.toLowerCase()}`, 8);
+    const sourceRef = `md:${chk.relPath}:${chk.line}:${refHash}`;
     rawEntries.push({
       repoPath,
       repoName,
       kind: 'doc',
-      sourceRef: `md:${chk.relPath}:${refHash}`,
+      sourceRef,
       title: chk.title,
       summary: chk.heading ? `From ${chk.relPath} (${chk.heading})` : `Open checklist item in ${chk.relPath}`,
       technicalNotes: `${chk.relPath}:${chk.line}: - [ ] ${chk.rawText}`,
@@ -639,7 +640,7 @@ function collectRawEntriesForRepo(repoPath, { state = {}, config = {}, includeTo
       sourceMeta: {
         kind: 'doc',
         label: SOURCE_KIND_LABELS.doc,
-        ref: `md:${chk.relPath}:${refHash}`,
+        ref: sourceRef,
         file: chk.relPath,
         line: chk.line,
         heading: chk.heading || '',
@@ -1178,8 +1179,45 @@ function commitIntroducesNodeChecklist(repoPath, commit, node) {
   const docFiles = (node.sources || [])
     .filter((s) => s.kind === 'doc' && s.file && commit.files.includes(s.file))
     .map((s) => s.file);
-  if (docFiles.length === 0 || !commit.sha) return false;
+  const todoSources = (node.sources || []).filter((s) => s.kind === 'todo' && s.file);
   const nodeTokens = normalizeWorkTokens(node.title);
+
+  // If this node is ONLY backed by live code TODO/FIXME markers (still present at HEAD via git grep),
+  // NEVER auto-close it from a commit unless that commit actually removed the matching TODO line!
+  const isTodoOnly =
+    Array.isArray(node.sourceKinds) &&
+    node.sourceKinds.length > 0 &&
+    node.sourceKinds.every((k) => k === 'todo');
+  if (isTodoOnly) {
+    return true;
+  }
+
+  // For mixed nodes (e.g. ROADMAP + code TODO), skip commits that introduce the matching TODO line
+  if (todoSources.length > 0 && commit.sha) {
+    for (const ts of todoSources) {
+      if (!commit.files.includes(ts.file)) continue;
+      try {
+        const diff = execFileSync(
+          'git',
+          ['-C', repoPath, 'show', '--unified=0', '--format=', commit.sha, '--', ts.file],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500 },
+        );
+        for (const line of diff.split('\n')) {
+          if (!line.startsWith('+') || line.startsWith('+++')) continue;
+          const tm = line.slice(1).match(/\b(?:TODO|FIXME|XXX)(?:\([^)]*\))?:\s*(.+)$/);
+          if (!tm) continue;
+          const sim = computeTokenSimilarity(nodeTokens, normalizeWorkTokens(tm[1]));
+          if (sim.shared >= 2 && (sim.jaccard >= 0.45 || sim.overlap >= 0.65)) {
+            return true;
+          }
+        }
+      } catch {
+        // fail open on diff inspection error
+      }
+    }
+  }
+
+  if (docFiles.length === 0 || !commit.sha) return false;
   for (const rel of docFiles) {
     try {
       const diff = execFileSync(
@@ -2050,6 +2088,7 @@ export function promoteWorkNodeToProposalInState({
       node.intentFeature ? `Intent feature: ${node.intentFeature}` : '',
       files.length ? `Target files: ${files.join(', ')}` : '',
       `Federated sources: ${sourceLabels || node.primarySource}`,
+      'Do not manually edit ROADMAP/checklist markdown checkboxes; post-merge auto-closure updates them automatically.',
     ]
       .filter(Boolean)
       .join('\n')

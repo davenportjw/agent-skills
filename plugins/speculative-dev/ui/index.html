@@ -5515,7 +5515,7 @@
           <span id="wg-header-sub" class="wg-header-sub">Deduplicated work across markdown checklists, cross-reviews, AST hubs, intent drift, and code TODOs.</span>
         </div>
         <div class="wg-header-actions">
-          <button id="btn-wg-reconcile" class="primary compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
+          <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
         </div>
       </div>
 
@@ -12680,9 +12680,9 @@
       const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: recentClosed.length };
 
       if (tabBacklogCount) {
-        const totalOpen = Number(counts.total || allNodes.length || 0);
-        tabBacklogCount.textContent = String(totalOpen);
-        tabBacklogCount.hidden = totalOpen <= 0;
+        const actionableOpen = Number(counts.open || 0) + Number(counts.blocked || 0);
+        tabBacklogCount.textContent = String(actionableOpen);
+        tabBacklogCount.hidden = actionableOpen <= 0;
       }
 
       if (wgHeaderSub) {

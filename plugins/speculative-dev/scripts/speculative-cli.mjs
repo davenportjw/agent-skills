@@ -111,6 +111,7 @@ import {
   updateSpeculativeAutoship,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
+  withStateMutationLock,
 } from './runner.mjs';
 import { createSpeculativeServer } from './speculative-server.mjs';
 
@@ -2701,12 +2702,16 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         errOut('Missing nodeId. Usage: speculative-cli.mjs work-graph promote <nodeId> [--build]');
         return 1;
       }
-      const res = promoteWorkNodeToProposalInState({ state, config, nodeId });
+      const res = await withStateMutationLock(statePath, () => {
+        const latestState = readState(statePath);
+        const p = promoteWorkNodeToProposalInState({ state: latestState, config, nodeId });
+        if (p.ok && !p.deduplicated) writeState(p.state, statePath);
+        return p;
+      });
       if (!res.ok) {
         errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
         return 1;
       }
-      if (!res.deduplicated) writeState(res.state, statePath);
       let buildInfo = null;
       if (flags.build) {
         buildInfo = await launchSpeculativeBuild(res.proposal.id, {
@@ -2743,18 +2748,22 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         errOut('Missing nodeId. Usage: speculative-cli.mjs work-graph close <nodeId> [--reason "..."] [--no-markdown]');
         return 1;
       }
-      const res = closeWorkNodeInState({
-        state,
-        config,
-        nodeId,
-        reason: flags.reason || '',
-        writeBackMarkdown: !flags['no-markdown'],
+      const res = await withStateMutationLock(statePath, () => {
+        const latestState = readState(statePath);
+        const c = closeWorkNodeInState({
+          state: latestState,
+          config,
+          nodeId,
+          reason: flags.reason || '',
+          writeBackMarkdown: !flags['no-markdown'],
+        });
+        if (c.ok) writeState(c.state, statePath);
+        return c;
       });
       if (!res.ok) {
         errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
         return 1;
       }
-      writeState(res.state, statePath);
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
       if (flags.json) {
         out(
@@ -2787,12 +2796,20 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         errOut('Missing nodeId. Usage: speculative-cli.mjs work-graph reopen <nodeId>');
         return 1;
       }
-      const res = reopenWorkNodeInState({ state, nodeId, writeBackMarkdown: !flags['no-markdown'] });
+      const res = await withStateMutationLock(statePath, () => {
+        const latestState = readState(statePath);
+        const r = reopenWorkNodeInState({
+          state: latestState,
+          nodeId,
+          writeBackMarkdown: !flags['no-markdown'],
+        });
+        if (r.ok) writeState(r.state, statePath);
+        return r;
+      });
       if (!res.ok) {
         errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
         return 1;
       }
-      writeState(res.state, statePath);
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
       if (flags.json) {
         out(JSON.stringify({ ok: true, nodeId, markdownReopened: res.markdownReopened }, null, 2));
@@ -2803,13 +2820,17 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     }
     if (sub === 'reconcile') {
       const repoPaths = flags.repo ? [path.resolve(String(flags.repo))] : [];
-      const res = reconcileFederatedClosure({
-        state,
-        config,
-        repoPaths,
-        writeBackMarkdown: flags['no-markdown'] ? false : undefined,
+      const res = await withStateMutationLock(statePath, () => {
+        const latestState = readState(statePath);
+        const rec = reconcileFederatedClosure({
+          state: latestState,
+          config,
+          repoPaths,
+          writeBackMarkdown: flags['no-markdown'] ? false : undefined,
+        });
+        writeState(rec.state, statePath);
+        return rec;
       });
-      writeState(res.state, statePath);
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
       if (flags.json) {
         out(
