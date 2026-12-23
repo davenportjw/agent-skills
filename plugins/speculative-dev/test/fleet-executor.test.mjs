@@ -1284,10 +1284,17 @@ test('multi-turn fleet interaction: warm continue, fallback re-dispatch with dir
       calls.some((c) => c[0] === 'dispatch' && c.includes('--include-dirty')),
       'Dirty local worktree must re-dispatch with --include-dirty instead of warm continue',
     );
-    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(revDirty.fleetCleanupPromise, 'Superseded fleet dispatch must expose fleetCleanupPromise');
+    await revDirty.fleetCleanupPromise;
     assert.ok(
       calls.some((c) => c[0] === 'cleanup' && c[1] === 'job-mt-1'),
       'Superseded remote job must be cleaned up when re-dispatching',
+    );
+    const stateAfterSuperseded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.deepEqual(
+      stateAfterSuperseded.proposals[0].build.pendingRemoteCleanups || [],
+      [],
+      'pendingRemoteCleanups must drain once superseded job cleanup succeeds',
     );
 
     // Finish job-mt-2 so we can test HTTP /fleet-logs, CLI fleet-logs, explicit local target, and TTL sweep.

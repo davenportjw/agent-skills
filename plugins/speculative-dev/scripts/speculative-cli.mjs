@@ -1827,6 +1827,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       dispatchConversation: flags['no-dispatch'] ? false : undefined,
     });
+    if (res.fleetCleanupPromise) {
+      await res.fleetCleanupPromise;
+    }
     if (!res.ok) {
       errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
       return 1;

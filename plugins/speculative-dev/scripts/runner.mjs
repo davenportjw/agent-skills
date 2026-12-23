@@ -544,6 +544,50 @@ function scheduleFleetCleanupAndPersist(proposalId, build, config, options = {})
   })();
 }
 
+function schedulePendingRemoteCleanupAndPersist(proposalId, entry, config, options = {}) {
+  const jobId = String(entry?.jobId || '').trim();
+  if (!jobId) return Promise.resolve({ ok: false, skipped: true });
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  return (async () => {
+    let cleanRes;
+    try {
+      cleanRes = await cleanupFleetBuild(
+        { fleetJobId: jobId, fleetWorker: entry.worker || '' },
+        config?.executor,
+        options,
+      );
+    } catch (err) {
+      cleanRes = { ok: false, error: err?.message || 'cleanup failed' };
+    }
+    if (!cleanRes?.ok) {
+      return cleanRes || { ok: false };
+    }
+    try {
+      await withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+        const idx = fresh.state.proposals.findIndex((p) => p && p.id === proposalId);
+        if (idx === -1) return;
+        const curB = fresh.state.proposals[idx].build || {};
+        const prev = Array.isArray(curB.pendingRemoteCleanups) ? curB.pendingRemoteCleanups : [];
+        if (!prev.some((e) => e && e.jobId === jobId)) return;
+        const remaining = prev.filter((e) => e && e.jobId && e.jobId !== jobId);
+        const nextProposals = [...fresh.state.proposals];
+        nextProposals[idx] = {
+          ...nextProposals[idx],
+          build: {
+            ...curB,
+            pendingRemoteCleanups: remaining,
+          },
+        };
+        writeState({ ...fresh.state, proposals: nextProposals }, statePath);
+      });
+    } catch {
+      // non-fatal persistence update after remote cleanup succeeded
+    }
+    return cleanRes;
+  })();
+}
+
 function loadSyncedStateAndConfig(options = {}) {
   const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
   const config = loadConfig({ userConfigPath, defaultsPath });
@@ -7261,22 +7305,14 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
     };
   }
 
-  let failedSupersededCleanup = null;
-  if (supersededFleetBuild) {
-    let cleanOldRes;
-    try {
-      cleanOldRes = await cleanupFleetBuild(supersededFleetBuild, config.executor, options);
-    } catch {
-      cleanOldRes = { ok: false };
-    }
-    if (!cleanOldRes?.ok && supersededFleetBuild.fleetJobId) {
-      failedSupersededCleanup = {
-        jobId: supersededFleetBuild.fleetJobId,
-        worker: supersededFleetBuild.fleetWorker || '',
-        queuedAt: nowIso,
-      };
-    }
-  }
+  const supersededCleanupEntry =
+    supersededFleetBuild && supersededFleetBuild.fleetJobId
+      ? {
+          jobId: supersededFleetBuild.fleetJobId,
+          worker: supersededFleetBuild.fleetWorker || '',
+          queuedAt: nowIso,
+        }
+      : null;
 
   return withStateMutationLock(statePath, () => {
     const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
@@ -7357,10 +7393,10 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       ? [...curBuild.pendingRemoteCleanups]
       : [];
     if (
-      failedSupersededCleanup &&
-      !prevPendingCleanups.some((c) => c && c.jobId === failedSupersededCleanup.jobId)
+      supersededCleanupEntry &&
+      !prevPendingCleanups.some((c) => c && c.jobId === supersededCleanupEntry.jobId)
     ) {
-      prevPendingCleanups.push(failedSupersededCleanup);
+      prevPendingCleanups.push(supersededCleanupEntry);
     }
 
     const isFleetResume = resumeExecutorMeta.executor === 'fleet' && dispatch.dispatched;
@@ -7480,12 +7516,16 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
         : {}),
     };
     const saved = writeState(nextState, statePath);
+    const fleetCleanupPromise = supersededCleanupEntry
+      ? schedulePendingRemoteCleanupAndPersist(proposalId, supersededCleanupEntry, config, options)
+      : null;
     const refreshedConfig = loadConfig({ userConfigPath, defaultsPath });
     return {
       ok: true,
       resumed: true,
       revised: Boolean(cleanInstructions),
       reopenedFromReady: isReadyBranchRevision,
+      ...(fleetCleanupPromise ? { fleetCleanupPromise } : {}),
       dispatched: Boolean(dispatch.dispatched),
       dispatchStatus: dispatch.status,
       dispatchError: dispatch.error,
@@ -9162,6 +9202,9 @@ function tryAutoMergeVerifiedBranch(
   const nowIso = nowDate.toISOString();
   const lMs = Date.parse(build.launchedAt || '');
   const latencyMs = Number.isFinite(lMs) ? Math.max(0, Date.parse(nowIso) - lMs) : null;
+  const shouldCleanAutoMergedFleet = Boolean(
+    build.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt,
+  );
   const enrichedBuild = {
     ...build,
     verifiedAt: nowIso,
@@ -9180,13 +9223,11 @@ function tryAutoMergeVerifiedBranch(
     autoMergedCommit: mergeCommit,
     autoMergeStatus: 'merged',
     autoMergeReason: elig.reason,
+    ...(shouldCleanAutoMergedFleet ? { fleetRemoteRetained: true, fleetRemoteCleanedAt: '' } : {}),
     ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
     ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
     ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
   };
-  const shouldCleanAutoMergedFleet = Boolean(
-    build.fleetJobId && build.fleetRemoteRetained !== false && !build.fleetRemoteCleanedAt,
-  );
 
   const preResolveProposals = [...state.proposals];
   preResolveProposals[idx] = { ...proposal, build: enrichedBuild };
@@ -9420,6 +9461,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
             lastVerifyAt: nowFlushIso,
             verifyReason: verification.reason,
             autoVerifyDeferredReason: '',
+            ...(shouldCleanFlushedFleet ? { fleetRemoteRetained: true, fleetRemoteCleanedAt: '' } : {}),
             ...(verification.mergeReadiness ? { mergeReadiness: verification.mergeReadiness } : {}),
             ...(verification.structuralRisk ? { structuralRisk: verification.structuralRisk } : {}),
             ...(verification.crossReview ? { crossReview: verification.crossReview } : {}),
