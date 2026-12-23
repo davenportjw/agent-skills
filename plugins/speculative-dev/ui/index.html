@@ -6826,10 +6826,14 @@
           ...repos.map((repo) => {
             const count = counts.get(repo) || 0;
             const doneExtra = extraCounts.get(repo) || 0;
-            const chipTitle =
-              count === 0 && doneExtra > 0
-                ? `${repo} · ${doneExtra} finished in Done`
-                : repo;
+            const isDoneOnly = count === 0 && doneExtra > 0;
+            const badgeText = isDoneOnly ? `${doneExtra} done` : String(count);
+            const chipTitle = isDoneOnly
+              ? `${repo} · ${doneExtra} finished in Done`
+              : repo;
+            const chipAria = isDoneOnly
+              ? `Filter repository ${repo} (${doneExtra} done)`
+              : `Filter repository ${repo} (${count})`;
             return el(
               'button',
               {
@@ -6837,12 +6841,12 @@
                 className: 'repo-filter-chip',
                 'data-repo-filter': repo,
                 'aria-pressed': String(activeRepoFilter === repo),
-                'aria-label': `Filter repository ${repo} (${count})`,
+                'aria-label': chipAria,
                 title: chipTitle,
               },
               [
                 el('span', { className: 'repo-filter-label', textContent: repo }),
-                el('span', { className: 'repo-filter-count', textContent: String(count) }),
+                el('span', { className: 'repo-filter-count', textContent: badgeText }),
               ],
             );
           }),
@@ -12289,7 +12293,7 @@
       const canGroupByRepo =
         activeFlowStage === 'done'
           ? updateRepoFilterButtons(unfilteredDone.items, sizeScopedDone.items)
-          : updateRepoFilterButtons(active, sizeScopedActive, unfilteredDone.items);
+          : updateRepoFilterButtons(active, sizeScopedActive, sizeScopedDone.items);
       const filteredActive = repoScopedActive.filter((p) => {
         if (activeSizeFilter !== 'ALL' && resolveIdeaSize(p) !== activeSizeFilter) return false;
         return true;
@@ -12308,7 +12312,9 @@
           proposalsHeading.textContent =
             active.length === 0 || filterTags.length === 0
               ? `Proposals (${active.length})`
-              : `Proposals (${filteredActive.length} of ${active.length} · ${filterTags.join(' · ')})`;
+              : filteredActive.length === 0 && activeFlowStage === 'all' && filteredDone.totalCount > 0
+                ? `Proposals (0 active · ${filteredDone.totalCount} done · ${filterTags.join(' · ')})`
+                : `Proposals (${filteredActive.length} of ${active.length} · ${filterTags.join(' · ')})`;
         }
       }
       if (btnCheckValidity) {
