@@ -135,10 +135,14 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projec
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects add ~/Github/turflight
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs projects sync turflight
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog list turflight
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Next deliverable" --write-repo manifest|markdown|both|local [--markdown-file docs/BACKLOG.md] [--files a,b] --depends prereq-key --priority 1
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Next deliverable" --write-repo manifest|markdown|both|local [--markdown-file docs/BACKLOG.md] [--why "Why it matters"] [--what "Behavior 1; Behavior 2"] [--step "Phase 1: Core; Phase 2: Tests"] [--save-spec] [--files a,b] --depends prereq-key --priority 1
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog done turflight <itemId>
 
-# Shared repo backlog discovery: coding agents check `<repo>/.speculative/backlog.json` first, then `docs/BACKLOG.md` / `BACKLOG.md` / `ROADMAP.md`.
+# Preview or save a proposal's rich Markdown spec (Why, What It Does, Detailed Checklist) to docs/features/<slug>.md + docs/FEATURES.md + docs/BACKLOG.md
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs spec preview <id>
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs spec save <id>
+
+# Shared repo discovery: coding agents check `<repo>/docs/FEATURES.md` & `docs/features/<slug>.md` for features/specs, and `.speculative/backlog.json` / `docs/BACKLOG.md` for open backlog items.
 # Federated Backlog across markdown checklists, .speculative/backlog.json, cross-review debt, AST hubs, intent drift & TODOs
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph list [--repo <name>] [--source doc|review|ast|intent|backlog|todo]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph add <repo> "Shared deliverable" [--write-repo manifest|markdown|both|local] [--markdown-file docs/BACKLOG.md] [--priority 1|2|3]

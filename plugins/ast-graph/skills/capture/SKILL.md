@@ -29,9 +29,10 @@ Harvests recent sessions that actually edited files in the active repository and
    - If the proposed delta introduces a **brand-new User Feature** or **replaces (`supersedes`)** an existing active behavior, show the concise diff/summary first and ask the user to confirm before writing.
    - Otherwise, update `<root>/.intent-graph/overlay.json` cleanly and summarize what was added.
 
-5. **Verify anchors & refresh the live graph**:
+5. **Verify anchors, sync `docs/FEATURES.md` & refresh the live graph**:
    ```bash
    node ~/.gemini/config/plugins/ast-graph/dist/cli.js drift --workspace "<root>"
+   node ~/.gemini/config/plugins/ast-graph/dist/cli.js sync-features --workspace "<root>"
    node ~/.gemini/config/plugins/ast-graph/dist/cli.js ui --workspace "<root>"
    ```
-   Confirm zero orphaned anchors and return the link to `<root>/.ast-graph/intent-overlay.html`.
+   Confirm zero orphaned anchors, confirm `docs/FEATURES.md` reflects the newly captured shipped features inside `<!-- ast-graph:shipped-features:start/end -->` (without touching hand-written prose or planned specs), and return the link to `<root>/.ast-graph/intent-overlay.html`.

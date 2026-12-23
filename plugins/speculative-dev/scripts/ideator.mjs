@@ -42,6 +42,7 @@ import {
   IMPACT_FOCUS_OPTIONS,
   VALID_INVALIDITY_CATEGORIES,
 } from './ledger.mjs';
+import { normalizeTaskSpec } from './spec-store.mjs';
 
 const IMPACT_LABEL_BY_ID = new Map(IMPACT_FOCUS_OPTIONS.map((o) => [o.id, o.label]));
 const AVOID_LABEL_BY_ID = new Map(AVOID_WORK_OPTIONS.map((o) => [o.id, o.label]));
@@ -50,7 +51,7 @@ export const DEFAULT_IDEATOR_RUNTIME = 'agy';
 export const DEFAULT_IDEATOR_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_IDEATOR_TIMEOUT_MS = 90000;
 export const INTERNAL_LLM_MARKER = '[speculative-dev:internal-llm]';
-export const IDEATOR_PROMPT_VERSION = 'v3-whats-new-notes';
+export const IDEATOR_PROMPT_VERSION = 'v4-rich-task-specs';
 const MAX_AGY_PROMPT_CHARS = 200000;
 const MAX_AGY_STDOUT_BYTES = 4 * 1024 * 1024;
 const MAX_AGY_STDERR_BYTES = 256 * 1024;
@@ -116,6 +117,60 @@ export const IDEATOR_RESPONSE_SCHEMA = {
             description:
               'Clear 45-65 word (2-3 sentence) plain-English impact and value statement: what problem, blind spot, or new capability this unlocks, what meaningfully changes for the user or product, and why thinking about it now beats incremental patching. Avoid raw file paths, git SHAs, and code jargon.',
           },
+          kind: {
+            type: 'string',
+            enum: ['feature', 'architecture', 'reliability', 'bugfix', 'polish', 'task'],
+            description: 'Work category for repo feature catalog and backlog grouping.',
+          },
+          why: {
+            type: 'string',
+            description:
+              'Concrete 2-3 sentence explanation of the gap or problem today, why it matters for users or teammates discovering this repo, and why tackling it now beats workarounds.',
+          },
+          whatItDoes: {
+            type: 'array',
+            maxItems: 6,
+            items: { type: 'string' },
+            description:
+              '2-5 crisp user-facing bullets describing concrete capabilities, behaviors, workflows, or UX/API contracts this feature/task delivers.',
+          },
+          checklist: {
+            type: 'array',
+            maxItems: 8,
+            items: {
+              type: 'object',
+              properties: {
+                phase: {
+                  type: 'string',
+                  description:
+                    'Optional phase header for M/L/XL initiatives (e.g. "Phase 0: Contracts & Persistence", "Phase 1: Core UI").',
+                },
+                title: {
+                  type: 'string',
+                  description: 'Actionable step or deliverable title.',
+                },
+                detail: {
+                  type: 'string',
+                  description: 'Concrete files, behaviors, or contract details for this step.',
+                },
+              },
+              required: ['title'],
+            },
+            description:
+              '2-8 concrete, ordered checklist items (grouped by phase for M/L/XL work) showing how to build and land this task step by step.',
+          },
+          nonGoals: {
+            type: 'array',
+            maxItems: 4,
+            items: { type: 'string' },
+            description: 'Optional 1-3 explicit guardrails or out-of-scope boundaries.',
+          },
+          verification: {
+            type: 'array',
+            maxItems: 4,
+            items: { type: 'string' },
+            description: '1-3 concrete automated test commands or live product verification checks.',
+          },
           technicalNotes: {
             type: 'string',
             description:
@@ -138,7 +193,18 @@ export const IDEATOR_RESPONSE_SCHEMA = {
             description: 'Live active branch or worktree name this builds on, or empty string.',
           },
         },
-        required: ['title', 'repoName', 'angle', 'ideaSize', 'impactSummary', 'technicalNotes'],
+        required: [
+          'title',
+          'repoName',
+          'angle',
+          'ideaSize',
+          'impactSummary',
+          'why',
+          'whatItDoes',
+          'checklist',
+          'verification',
+          'technicalNotes',
+        ],
       },
     },
     staleReviews: {
@@ -1263,8 +1329,13 @@ export function buildIdeatorPrompt(snapshot, options = {}) {
       '   - `cross_session_pattern` (`M` or `L`): a synthesis across 2+ sessions or repos—fixing a structural friction point or porting a breakthrough from one project to another.',
       '   - `branch_momentum` (`S` or `M`, use sparingly): only when an active branch has a genuinely sharp, non-trivial missing capability or high-stakes failure mode—never trivial test padding.',
       '   - `structural_health`, `review_debt`, `cross_repo_synergy`: use these sparingly when AST signals, unresolved review notes, or sibling repo milestones expose a concrete high-value gap; never let them crowd out bold features, adversarial challenges, or active work.',
-      '   Writing style for EVERY idea:',
+      '   Writing style for EVERY idea (aspire to a self-contained feature spec ready for `docs/features/<slug>.md`):',
       '   - `impactSummary`: write a clear, plain-English 45-65 word value statement (2-3 complete sentences) explaining: (1) what meaningful opportunity, capability, or blind spot this targets, (2) how it materially upgrades the product or architecture, and (3) why exploring it now beats incremental patching. Do NOT put raw filenames, git SHAs, or internal code jargon in `impactSummary`.',
+      '   - `why`: concrete 2-3 sentence explanation of the current problem/gap and why solving it matters for users or anyone discovering the repo.',
+      '   - `whatItDoes`: 2-5 crisp, plain-English bullets describing the concrete user-facing behaviors, capabilities, workflows, or contracts this adds.',
+      '   - `checklist`: 2-6 detailed, actionable steps (`{ phase?, title, detail }`) ordered from contracts/core to UI/verification; for `M`/`L`/`XL` ideas, group steps into clear phases (`Phase 0: ...`, `Phase 1: ...`) so the spec reads like a ready-to-execute roadmap.',
+      '   - `nonGoals` (optional): 1-3 clear guardrails or out-of-scope boundaries.',
+      '   - `verification`: 1-3 concrete automated test or live verification checks proving the task works end-to-end.',
       '   - `challengeNote`: for `bold_feature`, `adversarial_challenge`, and `L`/`XL` ideas, write 1 crisp, slightly provocative sentence (<= 200 chars) exposing the blind spot or assumption being challenged.',
       '   - `technicalNotes`: lead with **What\'s new** — explicitly state the net-new capability, behavior, or code delta being added vs what already exists in the repo/recent commits (so a builder never confuses it with already-shipped features), plus concrete files/subsystems to create or change, tradeoffs/risks, and how to stage or verify the first milestone. Never write metadata-only notes like "Harvested from session X touching Y".',
       '2. REDUCE (`staleReviews`): Actively audit the `Current Active Proposals` list above against the latest commits, branches, sessions, AND against each other.',
@@ -1434,12 +1505,12 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
 
     const angle = VALID_ANGLES.has(raw.angle) ? raw.angle : 'creative_leverage';
     const impactSummary = truncateAtWord(
-      String(raw.impactSummary || raw.rationale || '').replace(/\s*[—–]\s*/g, ', '),
+      String(raw.impactSummary || raw.why || raw.rationale || '').replace(/\s*[—–]\s*/g, ', '),
       520,
     );
     const technicalNotes = truncateAtWord(
       String(raw.technicalNotes || raw.implementationSketch || '').replace(/\s*[—–]\s*/g, ', '),
-      520,
+      900,
     );
     if (!impactSummary || !hasSubstantiveTechnicalNotes(technicalNotes)) continue;
     const rationale = impactSummary;
@@ -1501,9 +1572,37 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
 
     const ideaSize =
       normalizeIdeaSize(raw.ideaSize || raw.size) || inferIdeaSize({ angle, files });
+    const taskSpec = normalizeTaskSpec(
+      {
+        kind: raw.kind,
+        why: raw.why || impactSummary,
+        whatItDoes: raw.whatItDoes,
+        checklist: raw.checklist,
+        nonGoals: raw.nonGoals,
+        verification: raw.verification,
+      },
+      {
+        title,
+        angle,
+        impactSummary,
+        technicalNotes,
+        files,
+        testHint: repoCtx.testHint || '',
+      },
+      { synthesize: true },
+    );
 
     const evidenceParts = [`Impact: ${impactSummary}`, `Size: ${ideaSize}`];
     if (challengeNote) evidenceParts.push(`Challenge: ${challengeNote}`);
+    if (taskSpec?.why && taskSpec.why !== impactSummary) evidenceParts.push(`Why: ${taskSpec.why}`);
+    if (taskSpec?.whatItDoes?.length) {
+      evidenceParts.push(`What it does:\n${taskSpec.whatItDoes.map((b) => `- ${b}`).join('\n')}`);
+    }
+    if (taskSpec?.checklist?.length) {
+      evidenceParts.push(
+        `Checklist:\n${taskSpec.checklist.map((s) => `- [ ] ${s.phase ? `[${s.phase}] ` : ''}${s.title}${s.detail ? `: ${s.detail}` : ''}`).join('\n')}`,
+      );
+    }
     if (branchContext) evidenceParts.push(`Branch: ${branchContext}`);
     if (linkedSessionIds.length > 0) {
       evidenceParts.push(`Linked sessions: ${linkedSessionIds.join(', ')}`);
@@ -1528,6 +1627,7 @@ export function groundIdeatorCandidates(rawIdeas, snapshot, options = {}) {
       technicalNotes,
       rationale,
       implementationSketch,
+      ...(taskSpec ? { taskSpec } : {}),
       linkedSessionIds,
       linkedConversationIds,
       linkedSessions,
@@ -1938,6 +2038,36 @@ export const BACKLOG_EXTRACT_SCHEMA = {
             type: 'string',
             description: 'Plain-English ~30-50 word impact and value statement explaining why this work matters.',
           },
+          why: {
+            type: 'string',
+            description: 'Concrete 1-3 sentence explanation of why this backlog item matters and what gap it closes.',
+          },
+          whatItDoes: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 5,
+            description: '2-4 crisp bullets describing what this feature or task does once built.',
+          },
+          checklist: {
+            type: 'array',
+            maxItems: 6,
+            items: {
+              type: 'object',
+              properties: {
+                phase: { type: 'string' },
+                title: { type: 'string' },
+                detail: { type: 'string' },
+              },
+              required: ['title'],
+            },
+            description: '2-6 concrete actionable steps or phases to complete this item.',
+          },
+          verification: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 3,
+            description: '1-3 test commands or verification checks proving completion.',
+          },
           technicalNotes: {
             type: 'string',
             description: "What's new / unshipped: concrete delta vs current code, target files/crates/modules, and verification gates.",
@@ -1988,7 +2118,7 @@ Rules:
 2. Treat AST Graph Structural Signals and Cross-Review Debt as secondary hardening items (priority 2 or 3, at most 1-2 items when planning docs exist). Never fill the register exclusively with generic "Add tests for ..." items or let AST hubs crowd out real roadmap/checklist deliverables.
 3. Model real dependencies accurately with short kebab-case \`key\` IDs and \`dependsOn\` arrays (e.g. if Wave 5B is queued after Wave 3 / Showcase upgrades, or lookdev requires Stage 1 Greybox first, encode that exact dependency edge!).
 4. Leave \`dependsOn: []\` for items that are immediately unblocked and ready to start now.
-5. Write \`summary\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; in \`technicalNotes\`, clearly state what is net-new / unshipped vs existing code, plus target files, commands, and verification gates.
+5. Write \`summary\` and \`why\` in plain English (~30-50 words) explaining the real user or engineering value without vague buzzwords; populate \`whatItDoes\` (2-4 concrete behavior bullets), \`checklist\` (2-6 concrete actionable steps/phases), and \`verification\` (1-3 test/check gates); in \`technicalNotes\`, clearly state what is net-new / unshipped vs existing code, plus target files and commands.
 6. Respect the developer's Setup Preferences and Taste Memory rules; omit work types they explicitly avoid.
 7. Keep deliverables concrete and bounded (no generic "improve codebase", no git commit/push chores).
 8. Return strictly valid JSON matching the schema.`;
@@ -2178,36 +2308,56 @@ export function parseBacklogExtractResponse(body, options = {}) {
           ),
         ).slice(0, 6)
       : [];
+    const summaryText = scrubSecrets(String(item.summary || item.why || '').replace(/\s*[—–]\s*/g, ', '))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 360);
+    const techText = scrubSecrets(String(item.technicalNotes || '').replace(/\s*[—–]\s*/g, ', '))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 600);
+    const cleanedFiles = Array.isArray(item.files)
+      ? item.files
+          .filter(
+            (f) =>
+              typeof f === 'string' &&
+              f.trim() &&
+              !f.startsWith('/') &&
+              !f.includes('..') &&
+              !isEphemeralRepoFile(f),
+          )
+          .map((f) => f.trim().slice(0, 160))
+          .slice(0, 6)
+      : [];
+    const itemTaskSpec = normalizeTaskSpec(
+      {
+        why: item.why || summaryText,
+        whatItDoes: item.whatItDoes,
+        checklist: item.checklist,
+        nonGoals: item.nonGoals,
+        verification: item.verification,
+      },
+      {
+        title,
+        summary: summaryText,
+        technicalNotes: techText,
+        files: cleanedFiles,
+      },
+      { synthesize: Boolean(item.why || item.whatItDoes?.length || item.checklist?.length) },
+    );
     items.push({
       key,
       title,
-      summary: scrubSecrets(String(item.summary || '').replace(/\s*[—–]\s*/g, ', '))
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 360),
-      technicalNotes: scrubSecrets(String(item.technicalNotes || '').replace(/\s*[—–]\s*/g, ', '))
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 420),
+      summary: summaryText,
+      technicalNotes: techText,
       sourceDoc: String(item.sourceDoc || '').trim().slice(0, 120),
-      files: Array.isArray(item.files)
-        ? item.files
-            .filter(
-              (f) =>
-                typeof f === 'string' &&
-                f.trim() &&
-                !f.startsWith('/') &&
-                !f.includes('..') &&
-                !isEphemeralRepoFile(f),
-            )
-            .map((f) => f.trim().slice(0, 160))
-            .slice(0, 6)
-        : [],
+      files: cleanedFiles,
       dependsOn: deps,
       priority: [1, 2, 3].includes(Number(item.priority)) ? Number(item.priority) : 2,
       ...(normalizeIdeaSize(item.ideaSize || item.size)
         ? { ideaSize: normalizeIdeaSize(item.ideaSize || item.size) }
         : {}),
+      ...(itemTaskSpec ? { taskSpec: itemTaskSpec } : {}),
       status: item.status === 'in_progress' ? 'in_progress' : 'todo',
     });
   }
@@ -2867,6 +3017,42 @@ export const REFINE_PROPOSAL_SCHEMA = {
       description:
         'Plain-English 25-70 word impact summary explaining what the modified idea does and why it matters.',
     },
+    why: {
+      type: 'string',
+      description: 'Updated 2-3 sentence explanation of why this feature/task matters.',
+    },
+    whatItDoes: {
+      type: 'array',
+      maxItems: 6,
+      items: { type: 'string' },
+      description: 'Updated 2-5 user-facing capability bullets describing what the refined task does.',
+    },
+    checklist: {
+      type: 'array',
+      maxItems: 8,
+      items: {
+        type: 'object',
+        properties: {
+          phase: { type: 'string' },
+          title: { type: 'string' },
+          detail: { type: 'string' },
+        },
+        required: ['title'],
+      },
+      description: 'Updated detailed implementation checklist/phases reflecting the user modification.',
+    },
+    nonGoals: {
+      type: 'array',
+      maxItems: 4,
+      items: { type: 'string' },
+      description: 'Optional updated guardrails or out-of-scope rules.',
+    },
+    verification: {
+      type: 'array',
+      maxItems: 4,
+      items: { type: 'string' },
+      description: 'Updated verification & test checks.',
+    },
     technicalNotes: {
       type: 'string',
       description:
@@ -2933,7 +3119,8 @@ export function buildRefineProposalPrompt(proposal = {}, instructions = '') {
     'Rewrite this proposal so it cleanly incorporates the requested user modification while staying grounded in the repository.',
     '- Follow the user modification strictly wherever it narrows, expands, or redirects the original proposal.',
     '- Recalculate `ideaSize` (`XS` <=150 lines, `S` <=300, `M` <=700, `L` <=1500, `XL` >1500) to match the modified scope.',
-    '- Keep `impactSummary` clear and plain-English (~30-65 words, no internal jargon).',
+    '- Keep `impactSummary` and `why` clear and plain-English (~30-65 words, no internal jargon).',
+    '- Update `whatItDoes` (2-5 concrete behavior bullets), `checklist` (detailed ordered steps/phases), and `verification` to faithfully reflect the user modification.',
     '- Keep `technicalNotes` concrete and actionable (naming real paths/symbols from the original proposal or user note).',
     '- Keep `files` to <=8 repo-relative paths (no `.ast-graph/`, `.worktrees/`, or ephemeral paths).',
     '- Set `changeSummary` to one short plain-English sentence explaining what changed.',
@@ -2996,6 +3183,29 @@ export function parseRefineProposalResponse(body, proposal = {}, options = {}) {
     ),
   ).slice(0, 8);
   const testHint = truncateAtWord(scrubSecrets(String(parsed.testHint || '').trim()), 260);
+  const effectiveFiles =
+    cleanedFiles.length > 0 ? cleanedFiles : Array.isArray(proposal.files) ? proposal.files : [];
+  const refinedTaskSpec = normalizeTaskSpec(
+    {
+      kind: proposal.taskSpec?.kind,
+      why: parsed.why || impactSummary,
+      whatItDoes: parsed.whatItDoes || proposal.taskSpec?.whatItDoes,
+      checklist: parsed.checklist || proposal.taskSpec?.checklist,
+      nonGoals: parsed.nonGoals || proposal.taskSpec?.nonGoals,
+      verification: parsed.verification || proposal.taskSpec?.verification,
+      specPath: proposal.specPath || proposal.taskSpec?.specPath,
+      savedAt: proposal.specSavedAt || proposal.taskSpec?.savedAt,
+    },
+    {
+      ...proposal,
+      title,
+      impactSummary,
+      technicalNotes,
+      files: effectiveFiles,
+      testHint,
+    },
+    { synthesize: true },
+  );
   return {
     model: body.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
     refined: {
@@ -3004,8 +3214,9 @@ export function parseRefineProposalResponse(body, proposal = {}, options = {}) {
       technicalNotes,
       challengeNote,
       ideaSize,
-      files: cleanedFiles.length > 0 ? cleanedFiles : Array.isArray(proposal.files) ? proposal.files : [],
+      files: effectiveFiles,
       testHint,
+      ...(refinedTaskSpec ? { taskSpec: refinedTaskSpec } : {}),
       changeSummary: changeSummary || 'Updated proposal to incorporate your instructions.',
     },
     rawText,

@@ -10,7 +10,8 @@ Think of it like `AGENTS.md` or `.editorconfig` for product memory: one small JS
 
 | Data | Location | Git-tracked? | Lifecycle |
 | --- | --- | --- | --- |
-| **Product Memory** (User Features, Rules, Rejected Decisions, Causal `how`, Symbol Anchors) | `<repo>/.intent-graph/overlay.json` | **Yes** | Small, human-diffable, travels with branches and teammates. |
+| **Product Memory (Machine-Readable)** (User Features, Rules, Rejected Decisions, Causal `how`, Symbol Anchors) | `<repo>/.intent-graph/overlay.json` | **Yes** | Small, human-diffable, travels with branches and teammates. |
+| **Human-Browsable Feature Catalog & Specs** (Shipped Features + Planned Feature Specs + Backlog) | `<repo>/docs/FEATURES.md`, `<repo>/docs/features/<slug>.md`, `<repo>/docs/BACKLOG.md` | **Yes** | Public-facing repo memory synced via `ast-graph sync-features` (shipped) and `speculative-dev` (planned/shipped specs). |
 | **Code & Test Graph** (AST symbols, call edges, `TESTS_SYMBOL`, file mtimes) | `<repo>/.ast-graph/ast.db` | **No** (excluded) | Derived & rebuilt automatically from source code. |
 | **Raw Session Transcripts** | `~/.gemini/antigravity/brain/` (or harness logs) | **No** | Append-only audit trail; distilled into `overlay.json` via `capture`. |
 

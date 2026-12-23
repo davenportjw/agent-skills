@@ -17,6 +17,7 @@ import {
 } from './cross-review-gate.mjs';
 import { isSafeConversationId } from './fast-utils.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
+import { mergeTaskSpecs, normalizeSpecRelPath, normalizeTaskSpec } from './spec-store.mjs';
 import {
   AUTO_BUILD_SIZE_LEVELS,
   AUTO_MERGE_SIZE_LEVELS,
@@ -421,13 +422,15 @@ export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new 
   const priority = priorityNum === 1 || priorityNum === 3 ? priorityNum : 2;
   const status = VALID_BACKLOG_STATUSES.has(raw.status) ? raw.status : 'todo';
   const ideaSize = normalizeIdeaSize(raw.ideaSize || raw.size);
+  const taskSpec = normalizeTaskSpec(raw.taskSpec);
+  const specPath = normalizeSpecRelPath(raw.specPath || taskSpec?.specPath || '');
   return {
     id,
     key,
     title,
     summary: typeof raw.summary === 'string' ? raw.summary.replace(/\s+/g, ' ').trim().slice(0, 360) : '',
     technicalNotes:
-      typeof raw.technicalNotes === 'string' ? raw.technicalNotes.replace(/\s+/g, ' ').trim().slice(0, 420) : '',
+      typeof raw.technicalNotes === 'string' ? raw.technicalNotes.replace(/\s+/g, ' ').trim().slice(0, 600) : '',
     sourceDoc: typeof raw.sourceDoc === 'string' ? raw.sourceDoc.trim().slice(0, 120) : '',
     files: Array.isArray(raw.files)
       ? raw.files.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim().slice(0, 160)).slice(0, 6)
@@ -435,6 +438,8 @@ export function normalizeBacklogItem(raw = {}, repoPath = '', fallbackIso = new 
     dependsOn: deps,
     priority,
     ...(ideaSize ? { ideaSize } : {}),
+    ...(taskSpec ? { taskSpec } : {}),
+    ...(specPath ? { specPath } : {}),
     status,
     pinned: Boolean(raw.pinned),
     source: VALID_BACKLOG_SOURCES.has(raw.source) ? raw.source : 'doc',
@@ -2184,6 +2189,10 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         new Set(mergedSessions.filter((s) => s.hasFullId).map((s) => s.id)),
       ).slice(0, 6);
       const primarySession = mergedSessions.find((s) => s.hasFullId) || mergedSessions[0] || null;
+      const mergedTaskSpec = mergeTaskSpecs(existing.taskSpec, item.taskSpec);
+      const mergedSpecPath =
+        normalizeSpecRelPath(item.specPath || mergedTaskSpec?.specPath || existing.specPath || '');
+      const mergedSpecSavedAt = item.specSavedAt || existing.specSavedAt || mergedTaskSpec?.savedAt || '';
       merged = {
         ...existing,
         id: existing.id,
@@ -2197,6 +2206,9 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
         ...(item.technicalNotes ? { technicalNotes: item.technicalNotes } : {}),
         ...(item.rationale ? { rationale: item.rationale } : {}),
         ...(item.implementationSketch ? { implementationSketch: item.implementationSketch } : {}),
+        ...(mergedTaskSpec ? { taskSpec: mergedTaskSpec } : {}),
+        ...(mergedSpecPath ? { specPath: mergedSpecPath } : {}),
+        ...(mergedSpecSavedAt ? { specSavedAt: mergedSpecSavedAt } : {}),
         ...(primarySession ? { conversationId: primarySession.id } : item.conversationId ? { conversationId: item.conversationId } : {}),
         ...(item.sourceSessionId ? { sourceSessionId: item.sourceSessionId } : {}),
         ...(mergedLinkedSessionIds.length > 0 ? { linkedSessionIds: mergedLinkedSessionIds } : {}),

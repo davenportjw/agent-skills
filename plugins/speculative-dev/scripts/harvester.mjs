@@ -22,6 +22,7 @@ import {
   preferCompactTranscriptPath,
   readNonDefaultGitBranchFast,
 } from './fast-utils.mjs';
+import { normalizeSpecRelPath, normalizeTaskSpec } from './spec-store.mjs';
 
 export { findGitRootFast, preferCompactTranscriptPath, readNonDefaultGitBranchFast };
 
@@ -1754,6 +1755,10 @@ export function makeCandidate(input) {
     ...(input.technicalNotes ? { technicalNotes: input.technicalNotes } : {}),
     ...(input.rationale ? { rationale: input.rationale } : {}),
     ...(input.implementationSketch ? { implementationSketch: input.implementationSketch } : {}),
+    ...(normalizeTaskSpec(input.taskSpec) ? { taskSpec: normalizeTaskSpec(input.taskSpec) } : {}),
+    ...(normalizeSpecRelPath(input.specPath || input.taskSpec?.specPath)
+      ? { specPath: normalizeSpecRelPath(input.specPath || input.taskSpec?.specPath) }
+      : {}),
     ...(resolvedLinkedSessionIds.length > 0 ? { linkedSessionIds: resolvedLinkedSessionIds } : {}),
     ...(Array.isArray(input.linkedConversationIds) && input.linkedConversationIds.length > 0
       ? { linkedConversationIds: input.linkedConversationIds.slice(0, 6) }
@@ -1921,6 +1926,8 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
 }
 
 const PRIORITY_ROADMAP_FILES = new Set([
+  'docs/FEATURES.md',
+  'FEATURES.md',
   'docs/STATUS.md',
   'STATUS.md',
   'ROADMAP.md',
@@ -1950,7 +1957,7 @@ const PROJECT_LAW_FILES = [
 const PROJECT_LAW_SET = new Set(PROJECT_LAW_FILES.map((f) => f.toLowerCase()));
 
 const DOC_SIGNAL_KEYWORD_RE =
-  /(?:roadmap|plan|gap|parity|handoff|status|spike|track|critique|audit|checklist|backlog|todo|task|spec|design|rfc|validation|cleanup|brief|next|entitlement|gameplay|swarm|cards?)/i;
+  /(?:roadmap|plan|gap|parity|handoff|status|spike|track|critique|audit|checklist|backlog|todo|task|spec|design|rfc|validation|cleanup|brief|next|entitlement|gameplay|swarm|cards?|features?)/i;
 
 const DOC_CONTENT_SIGNAL_RE =
   /(?:^\s*[-*]\s*\[\s\]\s+|(?:^|\n)#{1,4}\s+[^\n]*(?:next|queued|remaining|unscheduled|gap|blocked|todo|follow[- ]?up|roadmap|parity|open issues?))/im;

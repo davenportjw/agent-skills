@@ -98,6 +98,7 @@ import {
   enqueueSpeculativeBuild,
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
+  getProposalSpecPreview,
   launchExecutionWave,
   launchSpeculativeBuild,
   launchSpeculativeTournament,
@@ -118,6 +119,7 @@ import {
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
+  saveProposalSpecToRepo,
   setProposalExecutorPreference,
   setSpeculativeMode,
   startProposalDiscussion,
@@ -4006,8 +4008,32 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      const proposalSpecGetMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/spec$/);
+      if ((req.method === 'GET' || req.method === 'HEAD') && proposalSpecGetMatch) {
+        let proposalId;
+        try {
+          proposalId = decodeURIComponent(proposalSpecGetMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Malformed proposal ID encoding.' });
+          return;
+        }
+        const preview = getProposalSpecPreview(proposalId, runnerOpts);
+        if (!preview.ok) {
+          sendJson(res, preview.code === 'NOT_FOUND' ? 404 : 400, preview);
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          proposalId: preview.proposal.id,
+          specPath: preview.specPath,
+          taskSpec: preview.taskSpec,
+          markdown: preview.markdown,
+        });
+        return;
+      }
+
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|review|adopt|discard|restore|rate|pin|tournament|executor|heal|audit)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|review|adopt|discard|restore|rate|pin|tournament|executor|heal|audit|save-spec)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -4023,6 +4049,54 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, {
             ok: false,
             error: 'Invalid instructions field. Expected string.',
+          });
+          return;
+        }
+
+        if (action === 'save-spec') {
+          if (body.writeFeaturesIndex !== undefined && typeof body.writeFeaturesIndex !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'writeFeaturesIndex must be a boolean.' });
+            return;
+          }
+          if (body.writeBacklog !== undefined && typeof body.writeBacklog !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'writeBacklog must be a boolean.' });
+            return;
+          }
+          if (body.allowDirty !== undefined && typeof body.allowDirty !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'allowDirty must be a boolean.' });
+            return;
+          }
+          const result = await saveProposalSpecToRepo(proposalId, {
+            ...runnerOpts,
+            writeFeaturesIndex: body.writeFeaturesIndex !== false,
+            writeBacklog: body.writeBacklog !== false,
+            allowDirty: body.allowDirty === true,
+          });
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'NO_REPO'
+                  ? 409
+                  : 400;
+            sendJson(res, status, result);
+            return;
+          }
+          cachedWorkGraphKey = '';
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            specPath: result.specPath,
+            specWritten: Boolean(result.specWritten),
+            specCreated: Boolean(result.specCreated),
+            specUpdated: Boolean(result.specUpdated),
+            featuresPath: result.featuresPath || '',
+            featuresUpdated: Boolean(result.featuresUpdated),
+            backlogPath: result.backlogPath || '',
+            backlogUpdated: Boolean(result.backlogUpdated),
+            skippedDirtyFiles: Array.isArray(result.skippedDirtyFiles) ? result.skippedDirtyFiles : [],
+            proposal: result.proposal,
+            view,
           });
           return;
         }

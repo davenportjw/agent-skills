@@ -36,3 +36,6 @@ Always use the **AST GraphDB Plugin** (`node ~/.gemini/config/plugins/ast-graph/
   `Code navigation: use node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline|symbol|refs|search|blast|tests <targets...> --workspace /abs/path/to/repo/.worktrees/<item> instead of grep/sed/cat.`
 - Name the CLI, not MCP tool names (`ast_outline`, ...): the CLI works in every harness and worker, while MCP may be unmounted (or a stale server build) in a worker session.
 - `WORKSPACE_NOT_FOUND` (exit 2) means the `--workspace` path does not exist (e.g. a removed worktree); run `git worktree list` and retry with a live path. `INVALID_WORKSPACE` (exit 2) means `--workspace` points at a system/root directory (`/`, `~`, `/tmp`, etc.); pass a project or repository root instead.
+
+## 4. Human-Browsable Repo Features (`docs/FEATURES.md`)
+- After updating `.intent-graph/overlay.json` (e.g. via `/ast-graph:capture`), run `node ~/.gemini/config/plugins/ast-graph/dist/cli.js sync-features --workspace <repo>` so shipped user features, active behaviors, causal `how` rationales, and shipped `docs/features/*.md` specs stay synced inside the managed `<!-- ast-graph:shipped-features:start/end -->` block of `<repo>/docs/FEATURES.md` without overwriting hand-authored sections or `speculative-dev` planned specs.

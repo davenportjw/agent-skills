@@ -18,6 +18,12 @@ import {
   normalizeFederatedClosureState,
 } from './ledger.mjs';
 import { normalizeRepoRelativeFile, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
+import {
+  normalizeSpecRelPath,
+  normalizeTaskSpec,
+  parseFeatureSpecMarkdown,
+  resolveSafeRepoTarget,
+} from './spec-store.mjs';
 
 export const CANONICAL_MANIFEST_REL_PATH = '.speculative/backlog.json';
 export const DEFAULT_MARKDOWN_BACKLOG_REL_PATH = 'docs/BACKLOG.md';
@@ -555,6 +561,9 @@ export function upsertRepoBacklogManifestItem(repoPath, itemInput = {}, options 
       ).slice(0, 8)
     : [];
 
+  const specPath = normalizeSpecRelPath(itemInput.specPath || itemInput.taskSpec?.specPath || '');
+  const taskSpec = normalizeTaskSpec(itemInput.taskSpec);
+
   const nextItems = read.items.map((it) => ({ ...it }));
   const existingIdx = findMatchingManifestIndex(nextItems, { key, title });
   let savedItem;
@@ -578,6 +587,8 @@ export function upsertRepoBacklogManifestItem(repoPath, itemInput = {}, options 
         : Array.isArray(prev.dependsOn) && prev.dependsOn.length > 0
           ? { dependsOn: prev.dependsOn }
           : {}),
+      ...(specPath ? { specPath } : prev.specPath ? { specPath: prev.specPath } : {}),
+      ...(taskSpec ? { taskSpec } : prev.taskSpec ? { taskSpec: prev.taskSpec } : {}),
       priority,
       status,
       createdAt: prev.createdAt || nowIso,
@@ -593,6 +604,8 @@ export function upsertRepoBacklogManifestItem(repoPath, itemInput = {}, options 
       ...(technicalNotes ? { technicalNotes } : {}),
       ...(files.length > 0 ? { files } : {}),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
+      ...(specPath ? { specPath } : {}),
+      ...(taskSpec ? { taskSpec } : {}),
       priority,
       status,
       createdAt: nowIso,
@@ -3197,14 +3210,62 @@ export function promoteWorkNodeToProposalInState({
   const sourceLabels = (node.sourceKinds || []).map((k) => SOURCE_KIND_LABELS[k] || k).join(', ');
   const proposalId = `prop_wg_${crypto.randomBytes(4).toString('hex')}`;
   const files = Array.isArray(node.files) ? node.files.slice(0, 10) : [];
+  // Hydrate structured taskSpec if this work node comes from or links to a repo feature spec
+  let linkedSpecPath = '';
+  let hydratedSpec = null;
+  for (const src of Array.isArray(node.sources) ? node.sources : []) {
+    if (src?.file && /^docs\/features\/[^/]+\.md$/i.test(src.file)) {
+      linkedSpecPath = src.file;
+      break;
+    }
+    const rawLink = typeof src?.detail === 'string' ? src.detail : '';
+    const linkMatch = rawLink.match(/\((?:docs\/)?(features\/[a-z0-9._-]+\.md)\)/i);
+    if (linkMatch) {
+      linkedSpecPath = `docs/${linkMatch[1].replace(/^docs\//i, '')}`;
+      break;
+    }
+  }
+  if (linkedSpecPath && node.repoPath) {
+    const safeTarget = resolveSafeRepoTarget(node.repoPath, linkedSpecPath);
+    if (safeTarget.ok && safeTarget.exists) {
+      try {
+        const parsedSpec = parseFeatureSpecMarkdown(
+          fs.readFileSync(safeTarget.absPath, 'utf8'),
+          safeTarget.relPath,
+        );
+        hydratedSpec = parsedSpec.taskSpec;
+        linkedSpecPath = safeTarget.relPath;
+      } catch {
+        // ignore unreadable linked spec
+      }
+    }
+  }
+  const effectiveTaskSpec =
+    hydratedSpec ||
+    normalizeTaskSpec(
+      node.taskSpec,
+      {
+        title: node.title,
+        summary: node.summary,
+        technicalNotes: node.technicalNotes,
+        files,
+        specPath: linkedSpecPath,
+      },
+      { synthesize: true },
+    );
+
   const newProposal = {
     id: proposalId,
     fingerprint: `worknode:${node.repoPath}:${node.id}`,
     workNodeId: node.id,
     ...(node.backlogItemId ? { backlogItemId: node.backlogItemId } : {}),
     title: node.title.slice(0, 120),
-    rationale: node.summary || `Promoted from Federated Backlog (${sourceLabels || node.primarySource}).`,
+    rationale:
+      effectiveTaskSpec?.why ||
+      node.summary ||
+      `Promoted from Federated Backlog (${sourceLabels || node.primarySource}).`,
     impactSummary:
+      effectiveTaskSpec?.why ||
       node.summary ||
       `Implement "${node.title}" from ${sourceLabels || node.primarySource} in an isolated worktree.`,
     technicalNotes: [
@@ -3217,6 +3278,8 @@ export function promoteWorkNodeToProposalInState({
       .filter(Boolean)
       .join('\n')
       .slice(0, 1000),
+    ...(effectiveTaskSpec ? { taskSpec: effectiveTaskSpec } : {}),
+    ...(normalizeSpecRelPath(linkedSpecPath) ? { specPath: normalizeSpecRelPath(linkedSpecPath) } : {}),
     sourceKind: 'federated_backlog',
     angle: node.primarySource === 'ast' || node.primarySource === 'intent' ? 'reliability_guard' : 'backlog_milestone',
     ideaSize: node.ideaSize || 'S',

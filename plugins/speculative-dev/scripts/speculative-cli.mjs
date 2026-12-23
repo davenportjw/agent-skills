@@ -107,6 +107,7 @@ import {
   flushWorktreeForProposal,
   flushWorktreeForProposalAsync,
   forgetMemoryRule,
+  getProposalSpecPreview,
   launchExecutionWave,
   launchSpeculativeBuild,
   pinMemoryRule,
@@ -118,6 +119,7 @@ import {
   removeBacklogItem,
   restoreDiscardBlockItem,
   restoreProposal,
+  saveProposalSpecToRepo,
   resumeSpeculativeBuild,
   runCrossReviewForProposal,
   runProposalRotSweep,
@@ -681,9 +683,11 @@ function usageText() {
     '  memory [list|distill|add|pin|unpin|forget]     Manage auto-distilled & pinned taste memory rules',
     '  projects [list|discover|add <dir>|remove <r>|sync [r] [--force]]',
     '                                                 Manage watched repos & sync planning docs into backlog',
-    '  backlog [list [repo]|add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file <md>] [--files a,b] [--depends k1,k2] [--priority 1|2|3] [--notes "..."] [--local]]',
+    '  backlog [list [repo]|add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file <md>] [--why "..."] [--what "a;b"] [--step "s1;s2"] [--verify "..."] [--save-spec] [--files a,b] [--depends k1,k2] [--priority 1|2|3] [--notes "..."] [--local]]',
     '          [done <repo> <id>|todo <repo> <id>|remove <repo> <id>]',
-    '                                                 Inspect or update repo-backed & dependency-ordered backlog items (defaults to .speculative/backlog.json)',
+    '                                                 Inspect or update repo-backed & dependency-ordered backlog items (defaults to .speculative/backlog.json; --save-spec also writes docs/features/<slug>.md)',
+    '  spec [preview <id>|save <id> [--no-features] [--no-backlog] [--allow-dirty]]',
+    '                                                 Preview or save a task spec (Why, What It Does, Detailed Checklist) to docs/features/<slug>.md, docs/FEATURES.md & docs/BACKLOG.md',
     '  work-graph [list [--repo <r>] [--source <s>]|add <repo> "<title>" [--write-repo manifest|markdown|both|local]|promote <id> [--build]|close <id> [--no-markdown]|reopen <id>|reconcile [--repo <dir>]]',
     '                                                 Inspect/add deduplicated federated backlog across docs/.speculative/backlog.json/reviews/AST/TODOs & run commit auto-closure',
     '  schedule [show [--repo <r>]|launch-wave [--max N] [--repo <r>] [--dry-run] [--no-work-nodes]]',
@@ -2752,7 +2756,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       const title = args.slice(2).join(' ').trim();
       if (!repo || !title) {
         errOut(
-          'Usage: speculative-cli.mjs backlog add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file docs/BACKLOG.md] [--files f1,f2] [--depends k1,k2] [--priority 1|2|3] [--summary "..."] [--notes "..."] [--local]',
+          'Usage: speculative-cli.mjs backlog add <repo> "<title>" [--write-repo manifest|markdown|both|local] [--markdown-file docs/BACKLOG.md] [--why "..."] [--what "a;b"] [--step "s1;s2"] [--verify "..."] [--save-spec] [--files f1,f2] [--depends k1,k2] [--priority 1|2|3] [--summary "..."] [--notes "..."] [--local]',
         );
         return 1;
       }
@@ -2783,11 +2787,28 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           : typeof flags.markdown === 'string'
             ? flags.markdown
             : '';
+      const splitPipeOrSemi = (raw) =>
+        typeof raw === 'string' && raw.trim()
+          ? raw
+              .split(/\s*[;|]\s*/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const why = typeof flags.why === 'string' ? flags.why.trim() : '';
+      const whatItDoes = splitPipeOrSemi(flags.what || flags['what-it-does']);
+      const checklist = splitPipeOrSemi(flags.step || flags.steps || flags.checklist);
+      const verification = splitPipeOrSemi(flags.verify || flags.verification);
+      const saveSpec = Boolean(flags['save-spec']);
       const res = addBacklogItem(
         repo,
         {
           title,
-          summary: typeof flags.summary === 'string' ? flags.summary : '',
+          summary: typeof flags.summary === 'string' ? flags.summary : why,
+          ...(why ? { why } : {}),
+          ...(whatItDoes.length > 0 ? { whatItDoes } : {}),
+          ...(checklist.length > 0 ? { checklist } : {}),
+          ...(verification.length > 0 ? { verification } : {}),
+          ...(typeof flags.kind === 'string' && flags.kind.trim() ? { kind: flags.kind.trim() } : {}),
           ...(technicalNotes ? { technicalNotes } : {}),
           ...(files.length > 0 ? { files } : {}),
           dependsOn: deps,
@@ -2795,8 +2816,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           pinned: true,
           writeToRepo,
           ...(markdownFile ? { markdownFile } : {}),
+          saveSpec,
         },
-        runnerOpts,
+        {
+          ...runnerOpts,
+          saveSpec,
+          allowDirty: Boolean(flags['allow-dirty']),
+          writeFeaturesIndex: !flags['no-features'],
+          writeBacklog: !flags['no-backlog'],
+        },
       );
       if (!res.ok) {
         errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
@@ -2814,6 +2842,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 updated: Boolean(res.updated),
                 writeToRepo: res.writeToRepo,
                 repoWrites: res.repoWrites || [],
+                ...(res.specWrite ? { specWrite: res.specWrite } : {}),
               },
               null,
               2,
@@ -3924,6 +3953,97 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       out(card.html);
     }
     return 0;
+  }
+
+  if (command === 'spec') {
+    const sub = (args[0] || '').toLowerCase();
+    if (sub === 'preview') {
+      const id = args[1];
+      if (!id) {
+        errOut('Usage: speculative-cli.mjs spec preview <proposalId>');
+        return 1;
+      }
+      const res = getProposalSpecPreview(id, runnerOpts);
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (!flags.quiet) {
+        out(
+          flags.json
+            ? JSON.stringify(
+                {
+                  ok: true,
+                  proposalId: res.proposal.id,
+                  specPath: res.specPath,
+                  taskSpec: res.taskSpec,
+                  markdown: res.markdown,
+                },
+                null,
+                2,
+              )
+            : res.markdown,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'save') {
+      const id = args[1];
+      if (!id) {
+        errOut('Usage: speculative-cli.mjs spec save <proposalId> [--no-features] [--no-backlog] [--allow-dirty]');
+        return 1;
+      }
+      const res = await saveProposalSpecToRepo(id, {
+        ...runnerOpts,
+        writeFeaturesIndex: !flags['no-features'],
+        writeBacklog: !flags['no-backlog'],
+        allowDirty: Boolean(flags['allow-dirty']),
+      });
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
+      if (!flags.quiet) {
+        if (flags.json) {
+          out(
+            JSON.stringify(
+              {
+                ok: true,
+                proposalId: res.proposal.id,
+                specPath: res.specPath,
+                specWritten: res.specWritten,
+                featuresPath: res.featuresPath,
+                featuresUpdated: res.featuresUpdated,
+                backlogPath: res.backlogPath,
+                backlogUpdated: res.backlogUpdated,
+                skippedDirtyFiles: res.skippedDirtyFiles,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          const updatedPaths = [
+            res.specWritten ? res.specPath : '',
+            res.featuresUpdated ? res.featuresPath : '',
+            res.backlogUpdated ? res.backlogPath : '',
+          ].filter(Boolean);
+          const skipSuffix =
+            res.skippedDirtyFiles?.length > 0
+              ? ` (skipped dirty: ${res.skippedDirtyFiles.join(', ')})`
+              : '';
+          out(
+            updatedPaths.length > 0
+              ? `Saved spec for ${res.proposal.id}: ${updatedPaths.join(', ')}${skipSuffix}`
+              : `No files changed for ${res.proposal.id}${skipSuffix}`,
+          );
+        }
+      }
+      return 0;
+    }
+    errOut('Usage: speculative-cli.mjs spec <preview|save> <proposalId> [--no-features] [--no-backlog] [--allow-dirty]');
+    return 1;
   }
 
   if (command === 'restore') {
