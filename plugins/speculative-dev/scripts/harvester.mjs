@@ -2027,6 +2027,7 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
       repoPath: primary,
       repoName,
       files: [],
+      checklistFiles: [],
       manifestItems: [],
       openChecklists: [],
       docHash: '',
@@ -2161,6 +2162,10 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
   discovered.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
 
   const files = [];
+  const checklistFiles = discovered
+    .filter((entry) => Array.isArray(entry.checklists) && entry.checklists.length > 0)
+    .slice(0, 40)
+    .map((entry) => entry.relPath);
   const openChecklists = [];
   const hashParts = manifestHashPart ? [manifestHashPart] : [];
   let totalChars = 0;
@@ -2201,6 +2206,7 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
     repoPath: primary,
     repoName,
     files,
+    checklistFiles,
     manifestItems,
     openChecklists,
     docHash,
@@ -2481,16 +2487,16 @@ function relativeFiles(files, repoPath) {
 
 function cleanSnippet(s) {
   let out = String(s || '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*\*([\s\S]+?)\*\*/g, '$1')
+    .replace(/__([\s\S]+?)__/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\s+/g, ' ')
-    .replace(/^[`"'*\-\s]+|[`"'\s]+$/g, '')
+    .replace(/^["'*\-\s]+|["'\s]+$/g, '')
     .trim();
   // Strip dangling unclosed backtick or parenthetical at the end of a truncated clause
   const ticks = (out.match(/`/g) || []).length;
   if (ticks % 2 === 1) {
-    out = out.replace(/`[^`]*$/, '').trim();
+    out = out.startsWith('`') ? out.slice(1).trim() : out.replace(/`[^`]*$/, '').trim();
   }
   const openParens = (out.match(/\(/g) || []).length;
   const closeParens = (out.match(/\)/g) || []).length;

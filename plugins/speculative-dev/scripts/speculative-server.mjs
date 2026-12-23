@@ -775,6 +775,64 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
+  function slimWorkGraphForView(wg) {
+    if (!wg || typeof wg !== 'object') return wg;
+    return {
+      ...wg,
+      nodes: Array.isArray(wg.nodes)
+        ? wg.nodes.map((n) => {
+            const seenNotes = new Set();
+            const noteLines = [];
+            for (const rawLine of String(n.technicalNotes || '').split('\n')) {
+              const cleaned = rawLine.replace(/^what'?s new:\s*/i, '').trim();
+              if (!cleaned || /^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(cleaned)) continue;
+              const key = cleaned.toLowerCase();
+              if (seenNotes.has(key)) continue;
+              seenNotes.add(key);
+              noteLines.push(cleaned);
+            }
+            const displayNotes = noteLines.join(' · ').slice(0, 240);
+
+            const seenLocs = new Set();
+            const repoLocations = [];
+            for (const src of Array.isArray(n.sources) ? n.sources : []) {
+              if (!src || (src.kind !== 'manifest' && src.kind !== 'doc') || !src.file) continue;
+              const loc =
+                src.kind === 'doc' && Number(src.line) > 0
+                  ? `${src.file}:${src.line}`
+                  : src.file;
+              if (seenLocs.has(loc)) continue;
+              seenLocs.add(loc);
+              repoLocations.push(loc);
+              if (repoLocations.length >= 3) break;
+            }
+
+            return {
+              id: n.id,
+              key: n.key,
+              repoPath: n.repoPath,
+              repoName: n.repoName,
+              title: n.title,
+              summary: n.summary,
+              ...(displayNotes ? { displayNotes } : {}),
+              ...(repoLocations.length > 0 ? { repoLocations } : {}),
+              primarySource: n.primarySource,
+              sourceKinds: n.sourceKinds,
+              files: n.files,
+              intentFeature: n.intentFeature,
+              priority: n.priority,
+              ideaSize: n.ideaSize,
+              status: n.status,
+              blockedBy: n.blockedBy,
+              unblocksCount: n.unblocksCount,
+              astFootprint: n.astFootprint,
+              linkedProposal: n.linkedProposal,
+            };
+          })
+        : [],
+    };
+  }
+
   function buildServerWorkGraphSnapshot(state, config, { force = false } = {}) {
     const nowMs = Date.now();
     const key = [
@@ -898,7 +956,7 @@ export function createSpeculativeServer(options = {}) {
     return {
       ...baseView,
       monitor,
-      workGraph,
+      workGraph: slimWorkGraphForView(workGraph),
       scheduler,
       mergeTrain,
     };
@@ -966,7 +1024,7 @@ export function createSpeculativeServer(options = {}) {
       rotTracker,
       ambient: ambientSnap,
       monitor,
-      workGraph,
+      workGraph: slimWorkGraphForView(workGraph),
       scheduler,
       mergeTrain,
     };
@@ -1981,7 +2039,23 @@ export function createSpeculativeServer(options = {}) {
         }
         const repoFilter = String(url.searchParams.get('repo') || '').trim().toLowerCase();
         const sourceFilter = String(url.searchParams.get('source') || '').trim().toLowerCase();
-        let nodes = wg.nodes || [];
+        const needsFullScan =
+          (Boolean(repoFilter) || (Boolean(sourceFilter) && sourceFilter !== 'all')) &&
+          Number(wg.counts?.truncated || 0) > 0;
+        const sourceGraph = needsFullScan
+          ? buildFederatedWorkGraph({
+              state,
+              config,
+              now: new Date(),
+              includeTodos: options.includeWorkGraphTodos !== false,
+              includeAstFootprints: options.includeWorkGraphAstFootprints !== false,
+              queryInsightsImpl: options.queryInsightsImpl,
+              queryFootprintImpl: options.queryFootprintImpl,
+              readTodosImpl: options.readTodosImpl,
+              maxNodes: Infinity,
+            })
+          : wg;
+        let nodes = sourceGraph.nodes || [];
         if (repoFilter) {
           nodes = nodes.filter(
             (n) =>
@@ -1990,9 +2064,14 @@ export function createSpeculativeServer(options = {}) {
           );
         }
         if (sourceFilter && sourceFilter !== 'all') {
-          nodes = nodes.filter((n) => Array.isArray(n.sourceKinds) && n.sourceKinds.includes(sourceFilter));
+          nodes = nodes.filter((n) => {
+            const kinds = Array.isArray(n.sourceKinds) ? n.sourceKinds : [];
+            if (sourceFilter === 'ast_intent') return kinds.includes('ast') || kinds.includes('intent');
+            if (sourceFilter === 'backlog') return kinds.includes('backlog') || kinds.includes('manifest');
+            return kinds.includes(sourceFilter);
+          });
         }
-        const filtered = { ...wg, nodes };
+        const filtered = { ...sourceGraph, nodes };
         sendJson(res, 200, { ok: true, workGraph: filtered, ...filtered });
         return;
       }
@@ -2604,7 +2683,13 @@ export function createSpeculativeServer(options = {}) {
           branch,
           baseCommit: proposal.build?.baseCommit || '',
         });
-        if (existingConvId && body.forceNew !== true) {
+        const isRemoteFleetConv = Boolean(
+          existingConvId &&
+            proposal.build?.executor === 'fleet' &&
+            proposal.build?.conversationLocal !== true &&
+            proposal.handoffState?.conversationId !== existingConvId,
+        );
+        if (existingConvId && !isRemoteFleetConv && body.forceNew !== true) {
           sendJson(res, 200, {
             ok: true,
             mode: 'existing_chat',
@@ -2665,7 +2750,7 @@ export function createSpeculativeServer(options = {}) {
                             conversationId: newConvId,
                             summary: takeoverBrief.summary,
                           },
-                          build: { ...(p.build || {}), conversationId: newConvId },
+                          build: { ...(p.build || {}), conversationId: newConvId, conversationLocal: true },
                         }
                       : p,
                   );
@@ -4826,7 +4911,7 @@ export function createSpeculativeServer(options = {}) {
           'sidecar_sdk',
           'preload.js',
         );
-        let js = `window.sidecar = window.sidecar || { ui: { toggleAuxPane(r) { window.parent.postMessage({ type: 'toggle-aux-pane', payload: r }, '*'); } } };`;
+        let js = `window.sidecar = window.sidecar || { ui: { toggleAuxPane(r) { window.parent.postMessage({ type: 'toggle-aux-pane', payload: r }, '*'); }, toggleConversation(conversationId, options) { const payload = options && typeof options === 'object' ? { conversationId, ...options } : { conversationId }; window.parent.postMessage({ type: 'toggle-conversation', payload }, '*'); } } };`;
         try {
           if (fs.existsSync(sdkPreload)) {
             js = fs.readFileSync(sdkPreload, 'utf8');

@@ -1,21 +1,81 @@
 /**
- * Mobile & Chat Mission Control Card Renderer (`chat-card.mjs`)
+ * Multi-Screen Mobile & Chat UI Card Renderer (`chat-card.mjs`)
  * =============================================================
  *
  * Generates compact, mobile-responsive (`<= 420px`, 360px-safe) inline HTML
  * widgets for Antigravity `<agent-embed>` inside chat or `ask_question` cards,
- * plus context-aware 1-tap `suggestedActions` for phone/chat triage.
+ * across all 6 key Speculative Dev screens:
+ *   - `overview` (Mission Control: You · Human vs AI Agents, Needs You, footer)
+ *   - `inbox`    (Top proposed ideas + multi-select triage & refine input flow)
+ *   - `board`    (Active/attention builds, ready & queued + steering input flow)
+ *   - `train`    (AST-ordered merge train with rebase/audit/conflict actions)
+ *   - `backlog`  (Execution waves + federated backlog multi-select & add flow)
+ *   - `settings` (Mode, Stage-1/2 autoship, executor, native <progress> token meters)
  *
- * Strictly obeys Generative UI constraints:
+ * Strictly obeys Generative UI & Modern Web Guidance constraints:
  *   - Allowlisted gstatic Tailwind CSS only (zero external CDNs).
  *   - Flush transparent body (`bg-transparent text-[var(--foreground)] p-0 m-0`).
- *   - Semantic theme variables only (`--foreground`, `--muted-foreground`,
- *     `--card`, `--card-border`, `--primary`, `--success`, `--warning`, `--error`).
- *   - No `h-screen` / `100vh`, no nested `overflow-y-auto` scroll boxes,
- *     minimum `12px` (`text-xs`) text, 100% HTML-escaped content.
+ *   - Semantic host theme tokens only (no `:root` overrides, no hardcoded light/dark colors).
+ *   - Native `<progress>` meters (appearance: none, separate WebKit/Moz pseudo-elements),
+ *     native `<details>` secondary disclosures, and WCAG 1.4.1 non-color active view underline.
+ *   - No `h-screen` / `100vh`, no nested `overflow-y-auto`, min `12px` (`text-xs`), 100% HTML-escaped.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeAutoshipConfig, normalizeIdeaSize } from './decisions-client.mjs';
+import { normalizeExecutorConfig } from './fleet-executor.mjs';
+import { getBudgetSnapshot } from './ledger.mjs';
+
+export const VALID_CHAT_VIEWS = Object.freeze([
+  'overview',
+  'inbox',
+  'board',
+  'train',
+  'backlog',
+  'settings',
+]);
+
+const VIEW_ALIASES = Object.freeze({
+  overview: 'overview',
+  mission: 'overview',
+  'mission-control': 'overview',
+  live: 'overview',
+  home: 'overview',
+  monitor: 'overview',
+  inbox: 'inbox',
+  triage: 'inbox',
+  proposals: 'inbox',
+  ideas: 'inbox',
+  board: 'board',
+  builds: 'board',
+  flow: 'board',
+  'flow-board': 'board',
+  queue: 'board',
+  train: 'train',
+  'merge-train': 'train',
+  mergetrain: 'train',
+  ready: 'train',
+  merge: 'train',
+  backlog: 'backlog',
+  waves: 'backlog',
+  'work-graph': 'backlog',
+  workgraph: 'backlog',
+  planner: 'backlog',
+  settings: 'settings',
+  budget: 'settings',
+  autoship: 'settings',
+  config: 'settings',
+});
+
+export function normalizeChatView(raw = '', { strict = false } = {}) {
+  if (typeof raw !== 'string') return strict ? '' : 'overview';
+  const key = raw.trim().toLowerCase();
+  if (!key) return strict ? '' : 'overview';
+  if (Object.prototype.hasOwnProperty.call(VIEW_ALIASES, key)) {
+    return VIEW_ALIASES[key];
+  }
+  return strict ? '' : 'overview';
+}
 
 export function escapeHtml(raw = '') {
   return String(raw ?? '')
@@ -26,10 +86,72 @@ export function escapeHtml(raw = '') {
     .replace(/'/g, '&#39;');
 }
 
+/**
+ * Strips angle brackets (`<`, `>`) from untrusted text placed into `ask_question`
+ * option labels or headers so model-generated titles can never inject `<agent-embed>`
+ * or markup tags into the host question renderer.
+ */
+export function sanitizeOptionText(raw = '') {
+  return String(raw ?? '')
+    .replace(/[<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function truncateText(raw = '', max = 52) {
   const clean = String(raw || '').trim().replace(/\s+/g, ' ');
   if (clean.length <= max) return clean;
   return `${clean.slice(0, Math.max(1, max - 1))}…`;
+}
+
+/**
+ * Truncates long strings while preserving BOTH leading context and the
+ * distinguishing suffix (useful for titles sharing boilerplate prefixes like
+ * "Add unit tests for high-fan-in hub <symbol>").
+ */
+function truncateMiddle(raw = '', max = 44) {
+  const clean = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (clean.length <= max) return clean;
+  if (max < 10) return truncateText(clean, max);
+  const tailLen = Math.max(12, Math.floor((max - 1) * 0.55));
+  const headLen = Math.max(4, max - 1 - tailLen);
+  return `${clean.slice(0, headLen).trimEnd()}…${clean.slice(clean.length - tailLen).trimStart()}`;
+}
+
+function formatDistinguishableOptionTitle(title = '', { symbol = '', file = '', max = 44 } = {}) {
+  const clean = sanitizeOptionText(title);
+  if (clean.length <= max) return clean;
+  const cleanSym = sanitizeOptionText(symbol);
+  const cleanFileBase = file ? sanitizeOptionText(path.basename(String(file))) : '';
+  if (cleanSym && !clean.slice(0, max - 2).includes(cleanSym)) {
+    const prefix = clean.toLowerCase().startsWith('add unit tests for')
+      ? `Test ${cleanSym}`
+      : `${truncateText(clean, Math.max(14, max - cleanSym.length - 3))} (${cleanSym})`;
+    if (cleanFileBase && prefix.length + cleanFileBase.length + 3 <= max + 8) {
+      return `${prefix} · ${cleanFileBase}`;
+    }
+    return truncateText(prefix, max);
+  }
+  return truncateMiddle(clean, max);
+}
+
+function shellSingleQuote(raw = '') {
+  return `'${String(raw).replace(/'/g, "'\\''")}'`;
+}
+
+function formatCompactCount(n) {
+  const num = Math.max(0, Number(n || 0));
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (num >= 10_000) return `${Math.round(num / 1000)}k`;
+  if (num >= 1_000) return `${(num / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(Math.round(num));
+}
+
+function formatPercent(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return '';
+  const pct = num <= 1 ? Math.round(num * 100) : Math.round(num);
+  return `${Math.max(0, Math.min(100, pct))}%`;
 }
 
 function matchesRepoFilter(item, repoFilter = '') {
@@ -52,7 +174,12 @@ function formatPhaseBadge(stream = {}) {
   const p = String(stream.phase || 'idle').toLowerCase();
   if (p === 'needs_you') return { label: 'Needs you', tone: 'warning' };
   if (p === 'interrupted') return { label: 'Paused', tone: 'warning' };
-  if (p === 'tool_running') return { label: stream.toolName ? `Running ${truncateText(stream.toolName, 14)}` : 'Running tool', tone: 'success' };
+  if (p === 'tool_running') {
+    return {
+      label: stream.toolName ? `Running ${truncateText(stream.toolName, 14)}` : 'Running tool',
+      tone: 'success',
+    };
+  }
   if (p === 'thinking') return { label: 'Thinking', tone: 'primary' };
   if (p === 'building') return { label: 'Building', tone: 'success' };
   if (p === 'verifying') return { label: 'Checking', tone: 'primary' };
@@ -61,16 +188,94 @@ function formatPhaseBadge(stream = {}) {
 }
 
 function formatAiKindLabel(stream = {}) {
-  if (stream.kind === 'swarm_worker') return stream.swarmName ? `Subagent · ${truncateText(stream.swarmName, 14)}` : 'Subagent';
-  if (stream.kind === 'fleet_job') return stream.workerName ? `Fleet · ${truncateText(stream.workerName, 12)}` : 'Fleet';
+  if (stream.kind === 'swarm_worker') {
+    return stream.swarmName ? `Subagent · ${truncateText(stream.swarmName, 14)}` : 'Subagent';
+  }
+  if (stream.kind === 'fleet_job') {
+    return stream.workerName ? `Fleet · ${truncateText(stream.workerName, 12)}` : 'Fleet';
+  }
   return 'AI Build';
 }
 
+function formatTrainStatusBadge(status = '') {
+  const s = String(status || '').toLowerCase();
+  if (s === 'clean') return { label: 'Clean', tone: 'success' };
+  if (s === 'already_merged') return { label: 'Merged', tone: 'success' };
+  if (s === 'needs_heal') return { label: 'Needs rebase', tone: 'warning' };
+  if (s === 'checks_stale') return { label: 'Re-check', tone: 'warning' };
+  if (s === 'needs_audit') return { label: 'Needs audit', tone: 'warning' };
+  if (s === 'conflicted') return { label: 'Conflict', tone: 'error' };
+  return { label: s || 'Pending', tone: 'muted' };
+}
+
+function formatWorkSourceLabel(rawSource = '') {
+  const s = String(rawSource || '').trim().toLowerCase();
+  if (!s) return 'Backlog';
+  if (s === 'doc' || s.includes('checklist') || s.includes('markdown')) return 'Checklist';
+  if (s === 'manifest') return 'Manifest';
+  if (s === 'review' || s.includes('review')) return 'Review';
+  if (s === 'ast' || s.includes('ast') || s.includes('hub')) return 'AST Hub';
+  if (s === 'intent' || s.includes('drift') || s.includes('intent')) return 'Drift';
+  if (s === 'backlog' || s.includes('backlog')) return 'Backlog';
+  if (s === 'todo' || s.includes('todo')) return 'TODO';
+  return truncateText(rawSource, 12);
+}
+
+function extractWorkNodeMeta(n = {}) {
+  const rawSource =
+    n.primarySource ||
+    (Array.isArray(n.sourceKinds) && n.sourceKinds.length > 0 ? n.sourceKinds[0] : '') ||
+    (Array.isArray(n.sources) && n.sources[0]?.kind ? n.sources[0].kind : '') ||
+    n.source ||
+    n.sourceKind ||
+    '';
+  const file = String(
+    (Array.isArray(n.files) && n.files[0]) ||
+      (Array.isArray(n.sources) && (n.sources[0]?.file || n.sources[0]?.sourceDoc)) ||
+      n.astHub?.file ||
+      n.filePath ||
+      n.file ||
+      '',
+  ).trim();
+  const symbol = String(
+    (Array.isArray(n.symbols) && n.symbols[0]) || n.astHub?.symbol || '',
+  ).trim();
+  return {
+    source: formatWorkSourceLabel(rawSource),
+    rawSource: String(rawSource || '').trim(),
+    file,
+    symbol,
+  };
+}
+
+function proposalScoreValue(p) {
+  const conf = Number(p?.decision?.confidence ?? p?.decisionConfidence ?? p?.confidence);
+  const rank = Number(p?.score ?? p?.rankScore ?? 0);
+  if (Number.isFinite(conf)) return conf * 100 + rank * 0.01;
+  return rank;
+}
+
+function buildRepoFlag(repoFilter = '') {
+  const clean = String(repoFilter || '').trim();
+  if (!clean) return '';
+  return ` --repo ${shellSingleQuote(clean)}`;
+}
+
+function toneTextClass(tone) {
+  if (tone === 'success') return 'text-[var(--success)]';
+  if (tone === 'warning') return 'text-[var(--warning)]';
+  if (tone === 'error') return 'text-[var(--error)]';
+  if (tone === 'primary') return 'text-[var(--primary)]';
+  return 'text-[var(--muted-foreground)]';
+}
+
 /**
- * Builds a compact, filtered Mission Control summary and context-aware
- * 1-tap `suggestedActions` for chat & mobile `ask_question` flows.
+ * Builds a compact, filtered Mission Control + multi-screen summary,
+ * context-aware 1-tap `suggestedActions`, and a native `askQuestionFlow`
+ * (including explicit `optionMappings` for deterministic CLI execution).
  */
 export function buildMissionControlChatSummary({
+  view = 'overview',
   state = {},
   config = {},
   monitor = null,
@@ -79,17 +284,26 @@ export function buildMissionControlChatSummary({
   workGraph = null,
   repo = '',
 } = {}) {
+  const activeView = normalizeChatView(view);
   const repoFilter = String(repo || '').trim();
+  const repoFlag = buildRepoFlag(repoFilter);
+
   const proposals = (Array.isArray(state.proposals) ? state.proposals : []).filter(
     (p) => p && matchesRepoFilter(p, repoFilter),
   );
   const activeProposals = proposals.filter(
     (p) => !['adopted', 'discarded', 'flushed_red', 'stale'].includes(p.status),
   );
-  const inboxProposals = activeProposals.filter((p) => p.status === 'proposed');
+  const inboxProposals = activeProposals
+    .filter((p) => p.status === 'proposed')
+    .sort((a, b) => proposalScoreValue(b) - proposalScoreValue(a));
   const queuedProposals = activeProposals.filter((p) => p.status === 'queued');
   const buildingProposals = activeProposals.filter((p) => p.status === 'building');
   const readyProposals = activeProposals.filter((p) => p.status === 'ready_branch');
+  const staleProposals = proposals.filter((p) => p.status === 'stale');
+  const pendingFeedbackBlocks = (Array.isArray(state.discardFeedbackBlocks) ? state.discardFeedbackBlocks : []).filter(
+    (b) => b && !b.dismissedAt && !b.completedAt && Array.isArray(b.items) && b.items.length > 0,
+  );
   const attentionBuilds = buildingProposals.filter(
     (p) =>
       p.build?.autoVerifyStatus === 'needs_attention' ||
@@ -130,16 +344,31 @@ export function buildMissionControlChatSummary({
       (autoHealEnabled && (i.status === 'needs_heal' || i.status === 'checks_stale')),
   ).length;
 
-  const wave1Obj = (Array.isArray(scheduler?.waves) ? scheduler.waves : []).find((w) => w && w.wave === 1) || null;
+  const allWaves = Array.isArray(scheduler?.waves) ? scheduler.waves : [];
+  const wave1Obj = allWaves.find((w) => w && w.wave === 1) || null;
   const wave1Items = (Array.isArray(wave1Obj?.items) ? wave1Obj.items : []).filter((it) =>
     matchesRepoFilter(it, repoFilter),
   );
+  const laterWaveItems = allWaves
+    .filter((w) => w && w.wave > 1)
+    .flatMap((w) => (Array.isArray(w.items) ? w.items : []))
+    .filter((it) => matchesRepoFilter(it, repoFilter));
   const wave1CanLaunch = Boolean(scheduler?.canLaunchWave1 && wave1Items.length > 0);
   const wave1Reason = String(scheduler?.availabilityReason || '').trim();
 
   const openWorkNodes = (Array.isArray(workGraph?.nodes) ? workGraph.nodes : []).filter(
     (n) => n && n.status !== 'closed' && matchesRepoFilter(n, repoFilter),
   );
+
+  const budget = getBudgetSnapshot(state, config);
+  const autoship = normalizeAutoshipConfig(config.autoship);
+  const executor = normalizeExecutorConfig(config.executor);
+  const watchedProjects = Array.isArray(state.projects)
+    ? state.projects
+    : Array.isArray(config.projects)
+      ? config.projects
+      : [];
+  const tasteRules = Array.isArray(state.tasteMemory?.rules) ? state.tasteMemory.rules : [];
 
   const needsYouItems = [];
   if (waitingStreams.length > 0) {
@@ -163,90 +392,135 @@ export function buildMissionControlChatSummary({
     needsYouItems.push(`${trainConflicted + trainNeedsAudit} blocked in train`);
   }
 
-  // Context-aware 1-tap `ask_question` actions (max 5)
-  const suggestedActions = [];
-  if (trainRunnable > 0) {
-    suggestedActions.push({
-      id: 'run_merge_train',
-      label: `Run merge train (${trainRunnable} ready)`,
-      command: repoFilter ? `merge-train run --repo ${repoFilter}` : 'merge-train run',
-      description: 'Sequentially merge clean branches and auto-rebase drifted ones.',
-    });
-  } else if (trainNeedsHeal > 0 && trainItems.find((i) => i.canHeal)) {
-    const firstHeal = trainItems.find((i) => i.canHeal);
-    suggestedActions.push({
-      id: 'heal_branch',
-      label: `Heal & re-check "${truncateText(firstHeal.title, 28)}"`,
-      command: `merge-train heal ${firstHeal.proposalId}`,
-      description: 'Rebase onto live base branch and re-run Silent Flush tests.',
-    });
-  } else if (trainNeedsAudit > 0 && trainItems.find((i) => i.status === 'needs_audit')) {
-    const firstAudit = trainItems.find((i) => i.status === 'needs_audit');
-    suggestedActions.push({
-      id: 'audit_branch',
-      label: `Run cross-family audit on "${truncateText(firstAudit.title, 24)}"`,
-      command: `audit ${firstAudit.proposalId}`,
-      description: 'Run opposite-family cross-review before merging.',
-    });
-  }
+  const inboxItems = inboxProposals.slice(0, 5).map((p) => ({
+    id: p.id,
+    title: p.title || p.id,
+    repoName: p.repoName || '',
+    size: normalizeIdeaSize(p.ideaSize || p.size, 'S') || 'S',
+    confidence: formatPercent(p.decision?.confidence ?? p.decisionConfidence ?? p.confidence),
+    impactSummary: String(p.impactSummary || p.rationale || '').trim(),
+    files: Array.isArray(p.files) ? p.files.slice(0, 4) : [],
+    sourceKind: p.sourceKind || '',
+    pinned: Boolean(p.pinned),
+  }));
 
-  if (wave1CanLaunch) {
-    suggestedActions.push({
-      id: 'launch_wave_1',
-      label: `Launch Wave 1 (${wave1Items.length} conflict-free)`,
-      command: repoFilter ? `schedule launch-wave --repo ${repoFilter}` : 'schedule launch-wave',
-      description: 'Start conflict-free parallel builds up to available slots.',
-    });
-  }
+  const boardActiveItems = buildingProposals.slice(0, 4).map((p) => {
+    const notes = Array.isArray(p.build?.steeringNotes) ? p.build.steeringNotes : [];
+    const lastNote = notes.length > 0 ? String(notes[notes.length - 1]?.text || '') : '';
+    const needsAttention =
+      p.build?.autoVerifyStatus === 'needs_attention' ||
+      p.build?.recoveryState === 'interrupted_on_restart' ||
+      p.build?.recoveryState === 'worktree_missing';
+    return {
+      id: p.id,
+      title: p.title || p.id,
+      repoName: p.repoName || '',
+      executor: p.build?.executor || p.executorPreference || 'local',
+      branch: p.build?.branch || '',
+      needsAttention,
+      attentionReason: String(
+        p.build?.autoVerifyReason ||
+          p.build?.crossReviewReason ||
+          p.build?.recoveryState ||
+          '',
+      ).trim(),
+      lastSteeringNote: lastNote,
+    };
+  });
 
-  const firstRunningBuild = liveAi.find((s) => s.canSteer && s.proposalId);
-  if (firstRunningBuild) {
-    suggestedActions.push({
-      id: 'add_guidance_note',
-      label: `Add note to "${truncateText(firstRunningBuild.title, 28)}"`,
-      command: `note ${firstRunningBuild.proposalId} "<your guidance>"`,
-      description: 'Attach guidance to the worktree brief for next resume/revision.',
-    });
-  }
+  const boardReadyItems = readyProposals.slice(0, 3).map((p) => ({
+    id: p.id,
+    title: p.title || p.id,
+    repoName: p.repoName || '',
+    branch: p.build?.branch || '',
+    diffLines: Number(p.build?.diffLines || 0),
+    crossReviewApproved: p.build?.crossReviewStatus === 'approved',
+  }));
 
-  if (attentionBuilds.length > 0) {
-    suggestedActions.push({
-      id: 'inspect_attention',
-      label: `Inspect ${attentionBuilds.length} build${attentionBuilds.length === 1 ? '' : 's'} needing review`,
-      command: 'status',
-      description: 'Review attention/paused builds and choose Check, Resume, or Discard.',
-    });
-  }
+  const boardQueuedItems = queuedProposals.slice(0, 3).map((p) => ({
+    id: p.id,
+    title: p.title || p.id,
+    repoName: p.repoName || '',
+    deferredReason: String(p.queue?.deferredReason || p.queue?.reason || '').trim(),
+    forTomorrow: Boolean(p.queue?.forTomorrow),
+  }));
 
-  if (inboxProposals.length > 0 && suggestedActions.length < 4) {
-    suggestedActions.push({
-      id: 'triage_inbox',
-      label: `Triage top Inbox ideas (${inboxProposals.length})`,
-      command: repoFilter ? `status --repo ${repoFilter}` : 'status',
-      description: 'Build, queue, rate, or discard top-ranked speculative ideas.',
-    });
-  }
+  const trainDisplayItems = trainItems.slice(0, 5).map((it) => ({
+    proposalId: it.proposalId,
+    title: it.title || it.proposalId,
+    repoName: it.repoName || '',
+    branch: it.branch || '',
+    status: it.status || 'pending',
+    commitsBehind: Number(it.commitsBehind || 0),
+    diffLines: Number(it.diffLines || 0),
+    canHeal: Boolean(it.canHeal),
+    reason: String(it.reason || it.conflictSummary || '').trim(),
+  }));
 
-  if (openWorkNodes.length > 0 && suggestedActions.length < 5) {
-    suggestedActions.push({
-      id: 'browse_backlog',
-      label: `Browse Federated Backlog (${openWorkNodes.length} open)`,
-      command: repoFilter ? `work-graph list --repo ${repoFilter}` : 'work-graph list',
-      description: 'Promote, build, or reconcile open checklist/review/AST items.',
-    });
-  }
+  const backlogDisplayItems = openWorkNodes.slice(0, 5).map((n) => {
+    const meta = extractWorkNodeMeta(n);
+    return {
+      id: n.id,
+      title: n.title || n.id,
+      repoName: n.repoName || '',
+      source: meta.source,
+      rawSource: meta.rawSource,
+      priority: Number(n.priority || 2),
+      file: meta.file,
+      symbol: meta.symbol,
+    };
+  });
 
-  if (suggestedActions.length < 2) {
-    suggestedActions.push({
-      id: 'scan_now',
-      label: 'Scan sessions & branches now',
-      command: 'scan',
-      description: 'Harvest fresh candidates and score with gemini-decision-2.',
-    });
-  }
+  const settingsSummary = {
+    mode: state.mode || config.mode || 'propose',
+    autoBuildMaxSize: autoship.autoBuildMaxSize,
+    autoMergeMaxSize: autoship.autoMergeMaxSize,
+    autoMergeMinConfidence: autoship.autoMergeMinConfidence,
+    autoMergeMaxDiffLines: autoship.autoMergeMaxDiffLines,
+    requireCrossReview: autoship.requireCrossReview,
+    executorMode: executor.mode,
+    fleetOS: executor.fleetOS,
+    fallbackToLocal: executor.fallbackToLocal,
+    runningBuilds: budget.runningBuilds,
+    maxConcurrentBuilds: budget.maxConcurrentBuilds,
+    agyTokensUsed: budget.agyTokensUsed,
+    agyTokensCap: budget.agyTokensCap,
+    decisionTokensUsed: budget.decisionTokensUsed,
+    decisionTokensCap: budget.decisionTokensCap,
+    decisionCallsUsed: budget.decisionCallsUsed,
+    decisionCallsCap: budget.decisionCallsCap,
+    tokenLimitOverflow: budget.tokenLimitOverflow,
+    watchedProjectsCount: watchedProjects.length,
+    tasteRulesCount: tasteRules.length,
+  };
+
+  const { suggestedActions, askQuestionFlow } = buildViewActionsAndFlow({
+    activeView,
+    repoFlag,
+    liveAi,
+    attentionBuilds,
+    inboxProposals,
+    inboxItems,
+    boardActiveItems,
+    boardReadyItems,
+    queuedProposals,
+    trainItems,
+    trainDisplayItems,
+    trainRunnable,
+    trainNeedsHeal,
+    trainNeedsAudit,
+    wave1Items,
+    wave1CanLaunch,
+    openWorkNodes,
+    backlogDisplayItems,
+    pendingFeedbackBlocks,
+    staleProposals,
+    settingsSummary,
+  });
 
   return {
-    mode: state.mode || config.mode || 'propose',
+    view: activeView,
+    mode: settingsSummary.mode,
     repoFilter,
     counts: {
       liveHuman: liveHuman.length,
@@ -257,6 +531,8 @@ export function buildMissionControlChatSummary({
       building: buildingProposals.length,
       ready: readyProposals.length,
       attention: attentionBuilds.length,
+      stale: staleProposals.length,
+      pendingFeedback: pendingFeedbackBlocks.length,
       liveCollisions: liveCollisions.length,
       deferredOverlaps,
       backlogOpen: openWorkNodes.length,
@@ -282,6 +558,15 @@ export function buildMissionControlChatSummary({
       lastSteeringNote: s.lastSteeringNote || '',
       canSteer: Boolean(s.canSteer),
     })),
+    inbox: {
+      total: inboxProposals.length,
+      items: inboxItems,
+    },
+    board: {
+      active: boardActiveItems,
+      ready: boardReadyItems,
+      queued: boardQueuedItems,
+    },
     mergeTrain: {
       totalReady: trainItems.length,
       cleanCount: trainClean,
@@ -289,42 +574,728 @@ export function buildMissionControlChatSummary({
       needsAuditCount: trainNeedsAudit,
       conflictedCount: trainConflicted,
       runnableCount: trainRunnable,
+      items: trainDisplayItems,
     },
     wave1: {
       count: wave1Items.length,
+      laterWavesCount: laterWaveItems.length,
       canLaunchNow: wave1CanLaunch,
       availabilityReason: wave1Reason,
+      slotsFull: settingsSummary.runningBuilds >= settingsSummary.maxConcurrentBuilds,
+      items: wave1Items.slice(0, 3).map((it) => ({
+        id: it.id || it.proposalId || '',
+        title: it.title || '',
+        repoName: it.repoName || '',
+      })),
     },
+    backlog: {
+      totalOpen: openWorkNodes.length,
+      items: backlogDisplayItems,
+    },
+    settings: settingsSummary,
     activeRepos: Array.isArray(monitor?.summary?.activeRepos)
       ? monitor.summary.activeRepos.filter((r) => r && matchesRepoFilter(r, repoFilter)).slice(0, 5)
       : [],
-    suggestedActions: suggestedActions.slice(0, 5),
+    suggestedActions: suggestedActions.slice(0, 6),
+    askQuestionFlow,
   };
 }
 
-function toneTextClass(tone) {
-  if (tone === 'success') return 'text-[var(--success)]';
-  if (tone === 'warning') return 'text-[var(--warning)]';
-  if (tone === 'error') return 'text-[var(--error)]';
-  if (tone === 'primary') return 'text-[var(--primary)]';
-  return 'text-[var(--muted-foreground)]';
+function buildViewActionsAndFlow({
+  activeView,
+  repoFlag,
+  liveAi,
+  attentionBuilds,
+  inboxProposals,
+  inboxItems,
+  boardActiveItems,
+  boardReadyItems,
+  queuedProposals,
+  trainItems,
+  trainDisplayItems,
+  trainRunnable,
+  trainNeedsHeal,
+  trainNeedsAudit,
+  wave1Items,
+  wave1CanLaunch,
+  openWorkNodes,
+  backlogDisplayItems,
+  pendingFeedbackBlocks,
+  staleProposals,
+  settingsSummary,
+}) {
+  const suggestedActions = [];
+
+  if (activeView === 'inbox') {
+    if (inboxItems[0]) {
+      const topTitle = sanitizeOptionText(truncateText(inboxItems[0].title, 28));
+      suggestedActions.push({
+        id: 'build_top_inbox',
+        label: `Build "${topTitle}"`,
+        command: `build ${inboxItems[0].id}`,
+        description: 'Start an isolated worktree build for the top-ranked idea.',
+      });
+      suggestedActions.push({
+        id: 'refine_top_inbox',
+        label: `Refine "${sanitizeOptionText(truncateText(inboxItems[0].title, 24))}" with note`,
+        command: `refine ${inboxItems[0].id} --instructions "<your instructions>"`,
+        description: 'Rewrite the top proposal incorporating your guidance before building.',
+        inputSpec: {
+          kind: 'text',
+          prompt: `How should "${sanitizeOptionText(truncateText(inboxItems[0].title, 36))}" be adjusted?`,
+          commandTemplate: `refine ${inboxItems[0].id} --instructions "{{input}}"`,
+        },
+      });
+    }
+    if (inboxProposals.length > 1) {
+      suggestedActions.push({
+        id: 'batch_triage_inbox',
+        label: `Multi-select ideas to build or discard (${inboxProposals.length})`,
+        command: 'build <id> | queue add <id> | discard <id>',
+        description: 'Select one or more top proposals via multi-select ask_question.',
+        inputSpec: { kind: 'multi_select', target: 'inbox' },
+      });
+    }
+    suggestedActions.push({
+      id: 'scan_now',
+      label: 'Scan sessions & branches now',
+      command: 'scan',
+      description: 'Harvest fresh ideas and score with gemini-decision-2.',
+    });
+    const staleOrDiscardCount = pendingFeedbackBlocks.length + staleProposals.length;
+    const reviewDiscardedCmd = pendingFeedbackBlocks.length > 0 ? 'feedback list' : `status${repoFlag}`;
+    if (staleOrDiscardCount > 0) {
+      suggestedActions.push({
+        id: 'review_discarded',
+        label: `Review stale / discarded (${staleOrDiscardCount})`,
+        command: reviewDiscardedCmd,
+        description: 'Restore items or tell Taste Memory why they were skipped.',
+      });
+    }
+    suggestedActions.push({
+      id: 'open_overview',
+      label: 'Back to Mission Control',
+      command: `chat-card --view overview${repoFlag}`,
+      description: 'Return to live You vs AI streams.',
+    });
+
+    const questions = [];
+    const optionMappings = { items: {}, actions: {} };
+    if (inboxItems.length > 0) {
+      const itemOpts = inboxItems.slice(0, 4).map((p, idx) => {
+        const meta = [
+          sanitizeOptionText(p.size),
+          sanitizeOptionText(p.confidence),
+          sanitizeOptionText(p.repoName),
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const opt = `${idx + 1}. ${formatDistinguishableOptionTitle(p.title, { max: 38 })} [${meta}]`;
+        optionMappings.items[opt] = p.id;
+        return opt;
+      });
+      itemOpts.push('None — only run action below');
+      questions.push({
+        question: 'Select Inbox ideas to act on',
+        is_multi_select: true,
+        options: itemOpts,
+      });
+
+      const actionOpts = [
+        'Build selected now',
+        'Add selected to queue',
+        'Rate up (+1)',
+        'Discard selected',
+      ];
+      optionMappings.actions['Build selected now'] = { commandTemplate: 'build {{id}}', perItem: true };
+      optionMappings.actions['Add selected to queue'] = { commandTemplate: 'queue add {{id}}', perItem: true };
+      optionMappings.actions['Rate up (+1)'] = { commandTemplate: 'rate {{id}} up', perItem: true };
+      optionMappings.actions['Discard selected'] = { commandTemplate: 'discard {{id}}', perItem: true };
+      if (staleOrDiscardCount > 0) {
+        const reviewLbl = `Review stale / discarded (${staleOrDiscardCount})`;
+        actionOpts.push(reviewLbl);
+        optionMappings.actions[reviewLbl] = { command: reviewDiscardedCmd };
+      }
+      actionOpts.push('Scan for fresh ideas');
+      optionMappings.actions['Scan for fresh ideas'] = { command: 'scan' };
+      actionOpts.push('Back to Mission Control');
+      optionMappings.actions['Back to Mission Control'] = { command: `chat-card --view overview${repoFlag}` };
+
+      questions.push({
+        question: 'Action for selected ideas (pick Other to type custom refine instructions)',
+        is_multi_select: false,
+        options: actionOpts,
+      });
+    } else {
+      const emptyOpts = [
+        '(Recommended) Scan sessions & branches now',
+        'Open Backlog & Waves',
+        'Open Flow Board',
+        'Back to Mission Control',
+      ];
+      optionMappings.actions['Scan sessions & branches now'] = { command: 'scan' };
+      optionMappings.actions['Open Backlog & Waves'] = { command: `chat-card --view backlog${repoFlag}` };
+      optionMappings.actions['Open Flow Board'] = { command: `chat-card --view board${repoFlag}` };
+      optionMappings.actions['Back to Mission Control'] = { command: `chat-card --view overview${repoFlag}` };
+      questions.push({
+        question: 'Inbox is clear. What would you like to do?',
+        is_multi_select: false,
+        options: emptyOpts,
+      });
+    }
+    return { suggestedActions, askQuestionFlow: { view: 'inbox', questions, optionMappings } };
+  }
+
+  if (activeView === 'board') {
+    const firstAttention = boardActiveItems.find((b) => b.needsAttention);
+    const firstActive = boardActiveItems[0];
+    const firstReady = boardReadyItems[0];
+    if (firstAttention) {
+      const attTitle = sanitizeOptionText(truncateText(firstAttention.title, 28));
+      suggestedActions.push({
+        id: 'check_attention',
+        label: `Verify "${attTitle}"`,
+        command: `check ${firstAttention.id}`,
+        description: 'Run Silent Flush tests & cross-model review gate.',
+      });
+      suggestedActions.push({
+        id: 'review_attention',
+        label: `Run cross-family review on "${sanitizeOptionText(truncateText(firstAttention.title, 22))}"`,
+        command: `review ${firstAttention.id}`,
+        description: 'Run opposite-family review on this worktree.',
+      });
+    }
+    if (firstActive) {
+      const actTitle = sanitizeOptionText(truncateText(firstActive.title, 24));
+      suggestedActions.push({
+        id: 'add_guidance_note',
+        label: `Add note to "${actTitle}"`,
+        command: `note ${firstActive.id} "<your guidance>"`,
+        description: 'Attach guidance to the worktree brief for next resume/revision.',
+        inputSpec: {
+          kind: 'text',
+          prompt: `Guidance note for "${sanitizeOptionText(truncateText(firstActive.title, 36))}"`,
+          commandTemplate: `note ${firstActive.id} "{{input}}"`,
+        },
+      });
+      suggestedActions.push({
+        id: 'takeover_build',
+        label: `Takeover brief for "${actTitle}"`,
+        command: `takeover ${firstActive.id}`,
+        description: 'Hand this AI worktree back into your human chat with diff/test context.',
+      });
+    }
+    if (firstReady) {
+      suggestedActions.push({
+        id: 'open_train',
+        label: `Open Merge Train (${boardReadyItems.length} ready)`,
+        command: `chat-card --view train${repoFlag}`,
+        description: 'Inspect merge readiness and run sequential merges.',
+      });
+    }
+    if (queuedProposals.length > 0 && suggestedActions.length < 5) {
+      suggestedActions.push({
+        id: 'drain_queue',
+        label: `Inspect / drain queue (${queuedProposals.length} waiting)`,
+        command: 'queue list',
+        description: 'Promote, reorder, or drain queued builds.',
+      });
+    }
+    if (suggestedActions.length === 0) {
+      // Avoid empty-board dead-end by offering Inbox, Backlog, and Scan
+      suggestedActions.push({
+        id: 'open_inbox',
+        label: `Open Inbox (${inboxProposals.length} ideas)`,
+        command: `chat-card --view inbox${repoFlag}`,
+        description: 'Pick ideas to start building.',
+      });
+      suggestedActions.push({
+        id: 'open_backlog',
+        label: `Open Backlog & Waves (${openWorkNodes.length} open)`,
+        command: `chat-card --view backlog${repoFlag}`,
+        description: 'Launch Wave 1 or promote backlog items.',
+      });
+      suggestedActions.push({
+        id: 'scan_now',
+        label: 'Scan sessions & branches now',
+        command: 'scan',
+        description: 'Harvest fresh speculative candidates.',
+      });
+    }
+    suggestedActions.push({
+      id: 'open_overview',
+      label: 'Back to Mission Control',
+      command: `chat-card --view overview${repoFlag}`,
+      description: 'Return to live You vs AI streams.',
+    });
+
+    const optionMappings = { actions: {}, noteTargetId: firstActive?.id || '' };
+    const boardActionOptions = suggestedActions.slice(0, 5).map((a) => {
+      optionMappings.actions[a.label] = { command: a.command, inputSpec: a.inputSpec || null };
+      return a.label;
+    });
+    const questions = [
+      {
+        question: firstActive || firstReady || queuedProposals.length > 0 ? 'Flow Board action' : 'Flow Board is empty. Where next?',
+        is_multi_select: false,
+        options: boardActionOptions,
+      },
+    ];
+    if (firstActive) {
+      questions.push({
+        question: `Also attach a guidance note to "${sanitizeOptionText(truncateText(firstActive.title, 32))}"? (Choose Other to type custom text)`,
+        is_multi_select: false,
+        options: [
+          'No note — run action above only',
+          'Focus on unit tests and edge cases first',
+          'Keep the diff minimal and strictly scoped',
+          'Pause after current step and summarize status',
+        ],
+      });
+      optionMappings.noteCommandTemplate = `note ${firstActive.id} "{{input}}"`;
+    }
+    return { suggestedActions, askQuestionFlow: { view: 'board', questions, optionMappings } };
+  }
+
+  if (activeView === 'train') {
+    if (trainRunnable > 0) {
+      suggestedActions.push({
+        id: 'run_merge_train',
+        label: `Run merge train (${trainRunnable} ready)`,
+        command: `merge-train run${repoFlag}`,
+        description: 'Sequentially merge clean branches and auto-rebase drifted ones.',
+      });
+    }
+    const firstHeal = trainDisplayItems.find((i) => i.canHeal);
+    if (firstHeal) {
+      suggestedActions.push({
+        id: 'heal_branch',
+        label: `Heal & re-check "${sanitizeOptionText(truncateText(firstHeal.title, 26))}"`,
+        command: `merge-train heal ${firstHeal.proposalId}`,
+        description: 'Rebase onto live base branch and re-run Silent Flush verification.',
+      });
+    }
+    const firstAudit = trainDisplayItems.find((i) => i.status === 'needs_audit');
+    if (firstAudit) {
+      suggestedActions.push({
+        id: 'audit_branch',
+        label: `Run cross-family audit on "${sanitizeOptionText(truncateText(firstAudit.title, 22))}"`,
+        command: `audit ${firstAudit.proposalId}`,
+        description: 'Run opposite-family cross-review before merging.',
+      });
+    }
+    const firstClean = trainDisplayItems.find((i) => i.status === 'clean');
+    if (firstClean) {
+      suggestedActions.push({
+        id: 'merge_single',
+        label: `Merge "${sanitizeOptionText(truncateText(firstClean.title, 28))}" only`,
+        command: `merge ${firstClean.proposalId}`,
+        description: 'Merge just this clean verified branch into target branch.',
+      });
+    }
+    suggestedActions.push({
+      id: 'open_board',
+      label: 'Open Flow Board',
+      command: `chat-card --view board${repoFlag}`,
+      description: 'Inspect active and queued builds.',
+    });
+    if (trainItems.length === 0) {
+      suggestedActions.push({
+        id: 'open_inbox',
+        label: `Open Inbox (${inboxProposals.length} ideas)`,
+        command: `chat-card --view inbox${repoFlag}`,
+        description: 'Pick ideas to build or queue.',
+      });
+      suggestedActions.push({
+        id: 'open_backlog',
+        label: `Open Backlog & Waves (${openWorkNodes.length} open)`,
+        command: `chat-card --view backlog${repoFlag}`,
+        description: 'Launch Wave 1 or promote backlog items.',
+      });
+    }
+    suggestedActions.push({
+      id: 'open_overview',
+      label: 'Back to Mission Control',
+      command: `chat-card --view overview${repoFlag}`,
+      description: 'Return to live You vs AI streams.',
+    });
+
+    const optionMappings = { actions: {} };
+    const trainOptions = suggestedActions.slice(0, 5).map((a, idx) => {
+      optionMappings.actions[a.label] = { command: a.command };
+      return idx === 0 && a.id === 'run_merge_train' ? `(Recommended) ${a.label}` : a.label;
+    });
+    return {
+      suggestedActions,
+      askQuestionFlow: {
+        view: 'train',
+        questions: [
+          {
+            question: trainItems.length > 0 ? 'Merge Train action' : 'Merge Train is empty. Where next?',
+            is_multi_select: false,
+            options: trainOptions,
+          },
+        ],
+        optionMappings,
+      },
+    };
+  }
+
+  if (activeView === 'backlog') {
+    if (wave1CanLaunch) {
+      suggestedActions.push({
+        id: 'launch_wave_1',
+        label: `Launch Wave 1 (${wave1Items.length} conflict-free)`,
+        command: `schedule launch-wave${repoFlag}`,
+        description: 'Start conflict-free parallel builds up to available slots.',
+      });
+    }
+    if (backlogDisplayItems.length > 0) {
+      suggestedActions.push({
+        id: 'promote_backlog',
+        label: `Promote selected backlog items (${openWorkNodes.length} open)`,
+        command: 'work-graph promote <id>',
+        description: 'Promote selected Work Nodes into the Inbox (or build immediately).',
+        inputSpec: { kind: 'multi_select', target: 'backlog' },
+      });
+    }
+    suggestedActions.push({
+      id: 'add_backlog_item',
+      label: 'Add new backlog item',
+      command: 'backlog add <repo> "<title>"',
+      description: 'Capture a new task into the dependency-ordered backlog.',
+      inputSpec: {
+        kind: 'text',
+        prompt: 'What backlog item should I add? (Include repo name if not the current workspace)',
+        commandTemplate: 'backlog add <repo> "{{input}}"',
+      },
+    });
+    suggestedActions.push({
+      id: 'reconcile_backlog',
+      label: 'Reconcile closed commits',
+      command: `work-graph reconcile${repoFlag}`,
+      description: 'Auto-close items already landed on main via zero-LLM commit reconciliation.',
+    });
+    suggestedActions.push({
+      id: 'open_overview',
+      label: 'Back to Mission Control',
+      command: `chat-card --view overview${repoFlag}`,
+      description: 'Return to live You vs AI streams.',
+    });
+
+    const questions = [];
+    const optionMappings = { items: {}, actions: {} };
+    if (backlogDisplayItems.length > 0) {
+      // Match Inbox order: select items first, then pick the action
+      const itemOpts = backlogDisplayItems.slice(0, 4).map((n, idx) => {
+        const meta = [n.source, sanitizeOptionText(n.repoName)].filter(Boolean).join(' · ');
+        const titlePart = formatDistinguishableOptionTitle(n.title, {
+          symbol: n.symbol,
+          file: n.file,
+          max: 40,
+        });
+        const opt = `${idx + 1}. ${titlePart} [${meta}]`;
+        optionMappings.items[opt] = n.id;
+        return opt;
+      });
+      itemOpts.push('None — only run action below');
+      questions.push({
+        question: 'Select open backlog items to promote or build',
+        is_multi_select: true,
+        options: itemOpts,
+      });
+    }
+
+    const actionOpts = [];
+    if (wave1CanLaunch) {
+      const lbl = `Launch Wave 1 (${wave1Items.length} conflict-free)`;
+      actionOpts.push(`(Recommended) ${lbl}`);
+      optionMappings.actions[lbl] = { command: `schedule launch-wave${repoFlag}` };
+    }
+    if (backlogDisplayItems.length > 0) {
+      actionOpts.push('Promote selected items to Inbox');
+      optionMappings.actions['Promote selected items to Inbox'] = {
+        commandTemplate: 'work-graph promote {{id}}',
+        perItem: true,
+      };
+      actionOpts.push('Promote & build selected items');
+      optionMappings.actions['Promote & build selected items'] = {
+        commandTemplate: 'work-graph promote {{id}} --build',
+        perItem: true,
+      };
+    }
+    actionOpts.push('Reconcile closed commits');
+    optionMappings.actions['Reconcile closed commits'] = { command: `work-graph reconcile${repoFlag}` };
+    actionOpts.push('Back to Mission Control');
+    optionMappings.actions['Back to Mission Control'] = { command: `chat-card --view overview${repoFlag}` };
+
+    questions.push({
+      question: 'Backlog & Waves action (pick Other to type a new backlog item directly)',
+      is_multi_select: false,
+      options: actionOpts,
+    });
+    return { suggestedActions, askQuestionFlow: { view: 'backlog', questions, optionMappings } };
+  }
+
+  if (activeView === 'settings') {
+    const nextMode = settingsSummary.mode === 'auto-budget' ? 'propose' : 'auto-budget';
+    suggestedActions.push({
+      id: 'toggle_mode',
+      label: `Switch mode to ${nextMode}`,
+      command: `mode ${nextMode}`,
+      description:
+        nextMode === 'auto-budget'
+          ? 'Allow eligible ideas to auto-build within daily token limits.'
+          : 'Pause automatic speculative builds and keep Inbox propose-only.',
+    });
+    suggestedActions.push({
+      id: 'update_autoship',
+      label: `Adjust autoship caps (build ${settingsSummary.autoBuildMaxSize} / merge ${settingsSummary.autoMergeMaxSize})`,
+      command: 'autoship <off|XS|S|M> --merge <off|XS|S>',
+      description: 'Configure Stage-1 auto-build and Stage-2 auto-merge ceilings.',
+      inputSpec: { kind: 'form', target: 'settings' },
+    });
+    suggestedActions.push({
+      id: 'update_executor',
+      label: `Switch executor (current: ${settingsSummary.executorMode})`,
+      command: 'executor <local|hybrid|fleet>',
+      description: 'Choose local worktrees, hybrid offload, or remote agy-fleet workers.',
+    });
+    suggestedActions.push({
+      id: 'update_budget',
+      label: `Adjust daily limits (${formatCompactCount(settingsSummary.agyTokensCap)} AGY / ${settingsSummary.maxConcurrentBuilds} slots)`,
+      command: 'budget --tokens <N> --concurrent <N> --overflow <drop|queue_next_day>',
+      description: 'Update AGY/Decisions daily caps, overflow behavior, or parallel slots.',
+      inputSpec: {
+        kind: 'text',
+        prompt: 'Specify new budget settings (e.g. "tokens 600k, concurrent 3, overflow queue_next_day")',
+        commandTemplate: 'budget {{input}}',
+      },
+    });
+    suggestedActions.push({
+      id: 'open_overview',
+      label: 'Back to Mission Control',
+      command: `chat-card --view overview${repoFlag}`,
+      description: 'Return to live You vs AI streams.',
+    });
+
+    const curMode = settingsSummary.mode;
+    const curBuild = settingsSummary.autoBuildMaxSize;
+    const curMerge = settingsSummary.autoMergeMaxSize;
+    const curExec = settingsSummary.executorMode;
+    const questions = [
+      {
+        question: `Operating mode (current: ${curMode}) — pick Other to type custom token/concurrency budget`,
+        is_multi_select: false,
+        options: [
+          `Keep current (${curMode})`,
+          ...(curMode !== 'propose' ? ['propose (review before building)'] : []),
+          ...(curMode !== 'auto-budget' ? ['auto-budget (auto-build eligible ideas)'] : []),
+        ],
+      },
+      {
+        question: `Stage-1 auto-build ceiling (current: ${curBuild})`,
+        is_multi_select: false,
+        options: [
+          `Keep current (${curBuild})`,
+          ...['off', 'XS', 'S', 'M'].filter((v) => v !== curBuild),
+        ],
+      },
+      {
+        question: `Stage-2 auto-merge ceiling (current: ${curMerge})`,
+        is_multi_select: false,
+        options: [
+          `Keep current (${curMerge})`,
+          ...['off', 'XS', 'S'].filter((v) => v !== curMerge),
+        ],
+      },
+      {
+        question: `Build executor (current: ${curExec})`,
+        is_multi_select: false,
+        options: [
+          `Keep current (${curExec})`,
+          ...['local', 'hybrid', 'fleet'].filter((v) => v !== curExec),
+        ],
+      },
+    ];
+    const optionMappings = {
+      fields: [
+        { questionIndex: 0, commandTemplate: 'mode {{value}}' },
+        { questionIndex: 1, commandTemplate: 'autoship {{value}}' },
+        { questionIndex: 2, commandTemplate: 'autoship --merge {{value}}' },
+        { questionIndex: 3, commandTemplate: 'executor {{value}}' },
+      ],
+    };
+    return { suggestedActions, askQuestionFlow: { view: 'settings', questions, optionMappings } };
+  }
+
+  // Default: `overview` (Mission Control)
+  if (trainRunnable > 0) {
+    suggestedActions.push({
+      id: 'run_merge_train',
+      label: `Run merge train (${trainRunnable} ready)`,
+      command: `merge-train run${repoFlag}`,
+      description: 'Sequentially merge clean branches and auto-rebase drifted ones.',
+    });
+  } else if (trainNeedsHeal > 0 && trainItems.find((i) => i.canHeal)) {
+    const firstHeal = trainItems.find((i) => i.canHeal);
+    suggestedActions.push({
+      id: 'heal_branch',
+      label: `Heal & re-check "${sanitizeOptionText(truncateText(firstHeal.title, 28))}"`,
+      command: `merge-train heal ${firstHeal.proposalId}`,
+      description: 'Rebase onto live base branch and re-run Silent Flush tests.',
+    });
+  } else if (trainNeedsAudit > 0 && trainItems.find((i) => i.status === 'needs_audit')) {
+    const firstAudit = trainItems.find((i) => i.status === 'needs_audit');
+    suggestedActions.push({
+      id: 'audit_branch',
+      label: `Run cross-family audit on "${sanitizeOptionText(truncateText(firstAudit.title, 24))}"`,
+      command: `audit ${firstAudit.proposalId}`,
+      description: 'Run opposite-family cross-review before merging.',
+    });
+  }
+
+  if (wave1CanLaunch) {
+    suggestedActions.push({
+      id: 'launch_wave_1',
+      label: `Launch Wave 1 (${wave1Items.length} conflict-free)`,
+      command: `schedule launch-wave${repoFlag}`,
+      description: 'Start conflict-free parallel builds up to available slots.',
+    });
+  }
+
+  const firstRunningBuild = liveAi.find((s) => s.canSteer && s.proposalId);
+  if (firstRunningBuild) {
+    suggestedActions.push({
+      id: 'add_guidance_note',
+      label: `Add note to "${sanitizeOptionText(truncateText(firstRunningBuild.title, 28))}"`,
+      command: `note ${firstRunningBuild.proposalId} "<your guidance>"`,
+      description: 'Attach guidance to the worktree brief for next resume/revision.',
+      inputSpec: {
+        kind: 'text',
+        prompt: `What guidance note should I save for "${sanitizeOptionText(truncateText(firstRunningBuild.title, 36))}"?`,
+        commandTemplate: `note ${firstRunningBuild.proposalId} "{{input}}"`,
+      },
+    });
+  }
+
+  if (attentionBuilds.length > 0) {
+    const reviewLabel =
+      attentionBuilds.length === 1
+        ? '1 build needs review'
+        : `${attentionBuilds.length} builds need review`;
+    suggestedActions.push({
+      id: 'inspect_attention',
+      label: `Open Flow Board (${reviewLabel})`,
+      command: `chat-card --view board${repoFlag}`,
+      description: 'Review attention/paused builds and choose Verify, Resume, or Discard.',
+    });
+  } else if (boardActiveItems.length > 0 || queuedProposals.length > 0) {
+    suggestedActions.push({
+      id: 'open_board',
+      label: `Open Flow Board (${boardActiveItems.length} active · ${queuedProposals.length} queued)`,
+      command: `chat-card --view board${repoFlag}`,
+      description: 'Inspect active builds, add notes, or drain queue.',
+    });
+  }
+
+  if (trainItems.length > 0 && trainRunnable === 0 && !suggestedActions.some((a) => a.id === 'heal_branch' || a.id === 'audit_branch')) {
+    suggestedActions.push({
+      id: 'open_train',
+      label: `Open Merge Train (${trainItems.length} ready)`,
+      command: `chat-card --view train${repoFlag}`,
+      description: 'Inspect merge readiness and resolve train blockers.',
+    });
+  }
+
+  if (inboxProposals.length > 0 && suggestedActions.length < 4) {
+    suggestedActions.push({
+      id: 'triage_inbox',
+      label: `Open Inbox (${inboxProposals.length} ideas)`,
+      command: `chat-card --view inbox${repoFlag}`,
+      description: 'Multi-select top ideas to build, queue, refine, rate, or discard.',
+    });
+  }
+
+  if (openWorkNodes.length > 0 && suggestedActions.length < 5) {
+    suggestedActions.push({
+      id: 'browse_backlog',
+      label: `Open Backlog & Waves (${openWorkNodes.length} open)`,
+      command: `chat-card --view backlog${repoFlag}`,
+      description: 'Launch Wave 1, promote Work Nodes, or add a new backlog item.',
+    });
+  }
+
+  if (suggestedActions.length < 5) {
+    suggestedActions.push({
+      id: 'open_settings',
+      label: `Settings & Budget (${settingsSummary.mode})`,
+      command: `chat-card --view settings${repoFlag}`,
+      description: 'Configure mode, autoship ceilings, executor, and daily limits.',
+    });
+  }
+
+  if (suggestedActions.length < 2) {
+    suggestedActions.push({
+      id: 'scan_now',
+      label: 'Scan sessions & branches now',
+      command: 'scan',
+      description: 'Harvest fresh candidates and score with gemini-decision-2.',
+    });
+  }
+
+  const optionMappings = { actions: {} };
+  const overviewOptions = suggestedActions.slice(0, 5).map((a, idx) => {
+    optionMappings.actions[a.label] = { command: a.command, inputSpec: a.inputSpec || null };
+    return idx === 0 && (a.id === 'run_merge_train' || a.id === 'launch_wave_1')
+      ? `(Recommended) ${a.label}`
+      : a.label;
+  });
+  return {
+    suggestedActions,
+    askQuestionFlow: {
+      view: 'overview',
+      questions: [
+        {
+          question: 'Mission Control — pick an action or switch screens (choose Other to run any command)',
+          is_multi_select: false,
+          options: overviewOptions,
+        },
+      ],
+      optionMappings,
+    },
+  };
 }
 
-/**
- * Renders a self-contained, mobile-responsive inline HTML widget (`<= 420px`)
- * suitable for `<agent-embed src="file:///...">` inside chat or `ask_question`.
- */
-export function renderMissionControlCardHtml(summaryInput = {}) {
-  const s = summaryInput && summaryInput.counts ? summaryInput : buildMissionControlChatSummary(summaryInput);
+function renderScreenNavStrip(s) {
+  const views = [
+    { id: 'overview', label: 'Mission' },
+    { id: 'inbox', label: 'Inbox' },
+    { id: 'board', label: 'Board' },
+    { id: 'train', label: 'Train' },
+    { id: 'backlog', label: 'Backlog' },
+    { id: 'settings', label: 'Settings' },
+  ];
+  // Compact single-row location indicator (fits cleanly within 360px with zero clipping)
+  const crumbs = views
+    .map((t) => {
+      const isActive = s.view === t.id;
+      const cls = isActive
+        ? 'shrink-0 pb-0.5 border-b-2 border-b-[var(--primary)] font-semibold text-[var(--foreground)]'
+        : 'shrink-0 pb-0.5 text-[var(--muted-foreground)]';
+      return `<span class="${cls}"${isActive ? ' aria-current="page"' : ''}>${escapeHtml(t.label)}</span>`;
+    })
+    .join('<span class="text-[var(--card-border)] select-none" aria-hidden="true">/</span>');
+
+  return `<div aria-label="Current screen indicator" class="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--card-border)] text-xs min-w-0">
+    <div class="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap min-w-0">${crumbs}</div>
+    <span class="shrink-0 text-[var(--muted-foreground)] hidden sm:inline">Switch below</span>
+  </div>`;
+}
+
+function renderOverviewBody(s) {
   const c = s.counts;
   const hasUrgent = c.liveCollisions > 0 || s.needsYou.length > 0;
-  const dotColor =
-    c.liveCollisions > 0
-      ? 'bg-[var(--error)]'
-      : s.needsYou.length > 0
-        ? 'bg-[var(--warning)]'
-        : 'bg-[var(--success)]';
-
   const humanShown = s.liveHuman.slice(0, 2);
   const humanMore = Math.max(0, c.liveHuman - humanShown.length);
   const aiShown = s.liveAi.slice(0, 3);
@@ -403,40 +1374,8 @@ export function renderMissionControlCardHtml(summaryInput = {}) {
       </div>`
     : '';
 
-  const trainText = s.mergeTrain.totalReady > 0
-    ? `${s.mergeTrain.cleanCount} clean${s.mergeTrain.needsHealCount ? ` · ${s.mergeTrain.needsHealCount} rebase` : ''}${s.mergeTrain.needsAuditCount ? ` · ${s.mergeTrain.needsAuditCount} audit` : ''}${s.mergeTrain.conflictedCount ? ` · ${s.mergeTrain.conflictedCount} conflict` : ''}`
-    : '0 ready';
-  const waveText = s.wave1.count > 0
-    ? `${s.wave1.count} item${s.wave1.count === 1 ? '' : 's'}${s.wave1.canLaunchNow ? ' runnable' : ' queued'}`
-    : 'clear';
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Speculative Mission Control</title>
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
-</head>
-<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
-  <div class="py-1.5 space-y-2.5 min-w-0">
-    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
-      <div class="flex items-center gap-2 min-w-0">
-        <span class="inline-block w-2 h-2 rounded-full shrink-0 ${dotColor}" aria-hidden="true"></span>
-        <span class="font-semibold text-[var(--foreground)]">Mission Control</span>
-        ${s.repoFilter ? `<span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[var(--foreground)]">${escapeHtml(s.repoFilter)}</span>` : ''}
-      </div>
-      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[var(--muted-foreground)] tabular-nums">
-        <span><strong class="text-[var(--primary)]">${c.liveHuman}</strong> You</span>
-        <span><strong class="text-[var(--success)]">${c.liveAi}</strong> AI</span>
-        <span><strong class="text-[var(--foreground)]">${c.ready}</strong> Ready</span>
-        <span>${c.queued} Queued</span>
-        <span>${c.inbox} Inbox</span>
-      </div>
-    </div>
-
+  return `
     ${needsYouBanner}
-
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
       <section class="border-l-2 border-[var(--primary)] pl-2.5 min-w-0" aria-label="You human streams">
         <div class="flex items-center justify-between text-xs pb-1">
@@ -453,7 +1392,373 @@ export function renderMissionControlCardHtml(summaryInput = {}) {
         </div>
         ${renderAiRows()}
       </section>
+    </div>`;
+}
+
+function renderInboxBody(s) {
+  const c = s.counts;
+  const items = s.inbox.items.slice(0, 4);
+  const more = Math.max(0, s.inbox.total - items.length);
+
+  const feedbackNotice =
+    c.pendingFeedback > 0 || c.stale > 0
+      ? `<div class="px-2.5 py-1 rounded-md border border-[var(--card-border)] bg-[var(--card)] text-xs text-[var(--muted-foreground)]">
+          ${c.pendingFeedback > 0 ? `<strong class="text-[var(--warning)]">${c.pendingFeedback}</strong> discard block${c.pendingFeedback === 1 ? '' : 's'} awaiting feedback` : ''}
+          ${c.pendingFeedback > 0 && c.stale > 0 ? ' · ' : ''}
+          ${c.stale > 0 ? `<strong>${c.stale}</strong> stale awaiting review` : ''}
+        </div>`
+      : '';
+
+  if (items.length === 0) {
+    return `${feedbackNotice}<p class="text-xs text-[var(--muted-foreground)] py-2">Inbox is clear — run a scan or promote items from the Backlog.</p>`;
+  }
+
+  const rows = items
+    .map((p, idx) => {
+      const meta = [p.repoName ? truncateText(p.repoName, 16) : '', p.confidence || ''].filter(Boolean).join(' · ');
+      const detailBits = [
+        p.impactSummary ? truncateText(p.impactSummary, 140) : '',
+        p.files.length > 0 ? `Files: ${p.files.join(', ')}` : '',
+      ].filter(Boolean);
+      const detailsHtml =
+        detailBits.length > 0
+          ? `<details class="mt-0.5 text-xs text-[var(--muted-foreground)]">
+              <summary class="cursor-pointer select-none">Details</summary>
+              <p class="pt-1 leading-snug">${escapeHtml(detailBits.join(' — '))}</p>
+            </details>`
+          : '';
+      return `
+        <div class="py-1.5 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-[var(--foreground)] truncate">${idx + 1}. ${escapeHtml(truncateMiddle(p.title, 46))}</span>
+            <span class="shrink-0 flex items-center gap-1.5">
+              <span class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)] font-mono text-[var(--foreground)]">${escapeHtml(p.size)}</span>
+              ${p.confidence ? `<span class="tabular-nums text-[var(--primary)] font-medium">${escapeHtml(p.confidence)}</span>` : ''}
+            </span>
+          </div>
+          ${meta ? `<div class="text-xs text-[var(--muted-foreground)] mt-0.5 truncate font-mono">${escapeHtml(meta)}${p.sourceKind === 'human_handoff' ? ' · Handoff' : ''}</div>` : ''}
+          ${detailsHtml}
+        </div>`;
+    })
+    .join('');
+
+  const foot = more > 0
+    ? `<p class="text-xs text-[var(--muted-foreground)] pt-1">+${more} more in Inbox</p>`
+    : '';
+  return `${feedbackNotice}<section aria-label="Top Inbox ideas" class="min-w-0">${rows}${foot}</section>`;
+}
+
+function renderBoardBody(s) {
+  const active = s.board.active.slice(0, 3);
+  const ready = s.board.ready.slice(0, 2);
+  const queued = s.board.queued.slice(0, 2);
+
+  const activeRows =
+    active.length === 0
+      ? '<p class="text-xs text-[var(--muted-foreground)]">No builds running right now.</p>'
+      : active
+          .map((b) => {
+            const statusLabel = b.needsAttention ? 'Needs review' : 'Building';
+            const statusTone = b.needsAttention ? 'warning' : 'success';
+            const meta = [b.executor === 'fleet' ? 'Fleet' : 'Local', b.repoName].filter(Boolean).join(' · ');
+            const extraBits = [
+              b.attentionReason ? `Status: ${b.attentionReason}` : '',
+              b.lastSteeringNote ? `Note: ${b.lastSteeringNote}` : '',
+              b.branch ? `Branch: ${b.branch}` : '',
+            ].filter(Boolean);
+            const detailsHtml =
+              extraBits.length > 0
+                ? `<details class="mt-0.5 text-xs text-[var(--muted-foreground)]">
+                    <summary class="cursor-pointer select-none">${b.lastSteeringNote ? 'Note & branch' : 'Details'}</summary>
+                    <p class="pt-1 leading-snug">${escapeHtml(extraBits.join(' · '))}</p>
+                  </details>`
+                : '';
+            return `
+              <div class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span class="font-medium text-[var(--foreground)] truncate">${escapeHtml(truncateText(b.title, 40))}</span>
+                  <span class="shrink-0 font-medium ${toneTextClass(statusTone)}">${statusLabel}</span>
+                </div>
+                <div class="text-xs text-[var(--muted-foreground)] truncate mt-0.5">${escapeHtml(meta)}</div>
+                ${detailsHtml}
+              </div>`;
+          })
+          .join('');
+
+  const rightRows = () => {
+    const parts = [];
+    for (const r of ready) {
+      parts.push(`
+        <div class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-[var(--foreground)] truncate">${escapeHtml(truncateText(r.title, 38))}</span>
+            <span class="shrink-0 font-medium text-[var(--success)]">Ready</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] truncate mt-0.5">${escapeHtml([r.repoName, r.diffLines ? `${r.diffLines} lines` : ''].filter(Boolean).join(' · '))}</div>
+        </div>`);
+    }
+    for (const q of queued) {
+      const badge = q.forTomorrow ? 'Tomorrow' : q.deferredReason ? 'Deferred' : 'Queued';
+      const tone = q.deferredReason ? 'warning' : 'muted';
+      parts.push(`
+        <div class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-[var(--foreground)] truncate">${escapeHtml(truncateText(q.title, 38))}</span>
+            <span class="shrink-0 font-medium ${toneTextClass(tone)}">${badge}</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] truncate mt-0.5">${escapeHtml([q.repoName, q.deferredReason ? truncateText(q.deferredReason, 32) : ''].filter(Boolean).join(' · '))}</div>
+        </div>`);
+    }
+    if (parts.length === 0) {
+      return '<p class="text-xs text-[var(--muted-foreground)]">No ready or queued branches.</p>';
+    }
+    const extraReady = Math.max(0, s.counts.ready - ready.length);
+    const extraQueued = Math.max(0, s.counts.queued - queued.length);
+    const moreBits = [];
+    if (extraReady > 0) moreBits.push(`+${extraReady} ready`);
+    if (extraQueued > 0) moreBits.push(`+${extraQueued} queued`);
+    return `${parts.join('')}${moreBits.length ? `<p class="text-xs text-[var(--muted-foreground)] pt-1">${escapeHtml(moreBits.join(' · '))}</p>` : ''}`;
+  };
+
+  return `
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+      <section class="border-l-2 border-[var(--success)] pl-2.5 min-w-0" aria-label="Active builds">
+        <div class="flex items-center justify-between text-xs pb-1">
+          <span class="font-semibold uppercase tracking-wide text-[var(--success)]">Active Builds</span>
+          <span class="text-[var(--muted-foreground)] tabular-nums">${s.counts.building} running</span>
+        </div>
+        ${activeRows}
+      </section>
+      <section class="border-l-2 border-[var(--primary)] pl-2.5 min-w-0" aria-label="Ready and queued">
+        <div class="flex items-center justify-between text-xs pb-1">
+          <span class="font-semibold uppercase tracking-wide text-[var(--primary)]">Ready & Queued</span>
+          <span class="text-[var(--muted-foreground)] tabular-nums">${s.counts.ready} ready · ${s.counts.queued} queued</span>
+        </div>
+        ${rightRows()}
+      </section>
+    </div>`;
+}
+
+function renderTrainBody(s) {
+  const items = s.mergeTrain.items.slice(0, 4);
+  if (items.length === 0) {
+    return '<p class="text-xs text-[var(--muted-foreground)] py-2">No ready branches waiting in the Merge Train.</p>';
+  }
+  const rows = items
+    .map((it, idx) => {
+      const badge = formatTrainStatusBadge(it.status);
+      const subBits = [
+        it.repoName,
+        it.commitsBehind > 0 ? `${it.commitsBehind} behind` : 'up to date',
+        it.diffLines > 0 ? `${it.diffLines} lines` : '',
+      ].filter(Boolean);
+      const detailHtml = it.reason
+        ? `<details class="mt-0.5 text-xs text-[var(--muted-foreground)]">
+            <summary class="cursor-pointer select-none">Why</summary>
+            <p class="pt-1 leading-snug">${escapeHtml(truncateText(it.reason, 130))}</p>
+          </details>`
+        : '';
+      return `
+        <div class="py-1.5 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-[var(--foreground)] truncate">${idx + 1}. ${escapeHtml(truncateMiddle(it.title, 44))}</span>
+            <span class="shrink-0 font-medium ${toneTextClass(badge.tone)}">${escapeHtml(badge.label)}</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 truncate font-mono">${escapeHtml(subBits.join(' · '))}</div>
+          ${detailHtml}
+        </div>`;
+    })
+    .join('');
+  const more = Math.max(0, s.mergeTrain.totalReady - items.length);
+  const foot = more > 0 ? `<p class="text-xs text-[var(--muted-foreground)] pt-1">+${more} more in train</p>` : '';
+  return `<section aria-label="Merge train branches" class="min-w-0">${rows}${foot}</section>`;
+}
+
+function renderBacklogBody(s) {
+  const w1 = s.wave1;
+  const waveLine = w1.count > 0
+    ? `${w1.count} conflict-free slice${w1.count === 1 ? '' : 's'} ${w1.canLaunchNow ? 'ready to launch now' : 'waiting for a free slot'}`
+    : w1.availabilityReason || 'No queued slices in Wave 1.';
+  const waveBanner = `<div class="px-2.5 py-1.5 rounded-md border border-[var(--card-border)] bg-[var(--card)] text-xs min-w-0 space-y-0.5">
+    <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+      <span class="font-semibold shrink-0 ${w1.canLaunchNow ? 'text-[var(--success)]' : 'text-[var(--primary)]'}">Wave 1</span>
+      <span class="text-[var(--foreground)] leading-snug">${escapeHtml(waveLine)}</span>
     </div>
+    ${w1.laterWavesCount > 0 ? `<div class="text-[var(--muted-foreground)]">+${w1.laterWavesCount} item${w1.laterWavesCount === 1 ? '' : 's'} staged in Wave 2+</div>` : ''}
+  </div>`;
+
+  const nodes = s.backlog.items.slice(0, 4);
+  if (nodes.length === 0) {
+    return `${waveBanner}<p class="text-xs text-[var(--muted-foreground)] py-2">Federated backlog is clear across watched repos.</p>`;
+  }
+
+  const rows = nodes
+    .map((n, idx) => {
+      // Do not duplicate source label in subtitle; show repo + file path cleanly
+      const sub = [n.repoName, n.file ? truncateMiddle(n.file, 34) : ''].filter(Boolean).join(' · ');
+      return `
+        <div class="py-1 border-b border-[var(--card-border)] last:border-b-0 min-w-0">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-[var(--foreground)] truncate">${idx + 1}. ${escapeHtml(truncateMiddle(n.title, 46))}</span>
+            <span class="shrink-0 px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)] text-[var(--muted-foreground)]">${escapeHtml(n.source)}</span>
+          </div>
+          ${sub ? `<div class="text-xs text-[var(--muted-foreground)] mt-0.5 truncate font-mono">${escapeHtml(sub)}</div>` : ''}
+        </div>`;
+    })
+    .join('');
+
+  const more = Math.max(0, s.backlog.totalOpen - nodes.length);
+  const foot = more > 0 ? `<p class="text-xs text-[var(--muted-foreground)] pt-1">+${more} more open work nodes</p>` : '';
+  return `${waveBanner}<section aria-label="Federated backlog items" class="min-w-0">${rows}${foot}</section>`;
+}
+
+function renderTokenMeter(id, label, used, cap) {
+  const numCap = Number(cap || 0);
+  const safeCap = Math.max(1, numCap);
+  const safeUsed = Math.max(0, Number(used || 0));
+  const clamped = Math.min(safeUsed, safeCap);
+  const ratio = numCap > 0 ? safeUsed / numCap : 0;
+  const fillVar = ratio >= 0.95 ? 'var(--error)' : ratio >= 0.75 ? 'var(--warning)' : 'var(--primary)';
+  return `
+    <div class="space-y-1 min-w-0">
+      <div class="flex items-center justify-between gap-2 text-xs">
+        <label for="${escapeHtml(id)}" class="font-medium text-[var(--foreground)]">${escapeHtml(label)}</label>
+        <span class="font-mono tabular-nums text-[var(--muted-foreground)]">${escapeHtml(formatCompactCount(safeUsed))} / ${escapeHtml(formatCompactCount(cap || 0))}</span>
+      </div>
+      <progress id="${escapeHtml(id)}" class="spec-meter w-full h-2 block" max="${safeCap}" value="${clamped}" style="--meter-fill: ${fillVar};"></progress>
+    </div>`;
+}
+
+function renderSettingsBody(s) {
+  const cfg = s.settings;
+  const rows = [
+    { k: 'Mode', v: cfg.mode, tone: cfg.mode === 'auto-budget' ? 'success' : 'primary' },
+    { k: 'Auto-build max', v: cfg.autoBuildMaxSize, tone: cfg.autoBuildMaxSize === 'off' ? 'muted' : 'foreground' },
+    { k: 'Auto-merge max', v: cfg.autoMergeMaxSize, tone: cfg.autoMergeMaxSize === 'off' ? 'muted' : 'warning' },
+    { k: 'Executor', v: cfg.executorMode, tone: 'primary' },
+    { k: 'Concurrency', v: `${cfg.runningBuilds} / ${cfg.maxConcurrentBuilds} slots`, tone: 'foreground' },
+    { k: 'On cap hit', v: cfg.tokenLimitOverflow === 'queue_next_day' ? 'Queue tomorrow' : 'Drop auto-queue', tone: 'muted' },
+  ];
+
+  const kvGrid = rows
+    .map(
+      (r) => `
+      <div class="flex items-center justify-between gap-2 py-1 border-b border-[var(--card-border)] text-xs min-w-0">
+        <span class="text-[var(--muted-foreground)]">${escapeHtml(r.k)}</span>
+        <span class="font-mono font-medium ${r.tone === 'foreground' ? 'text-[var(--foreground)]' : toneTextClass(r.tone)}">${escapeHtml(r.v)}</span>
+      </div>`,
+    )
+    .join('');
+
+  return `
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 min-w-0">${kvGrid}</div>
+    <div class="space-y-2 pt-1 min-w-0">
+      ${renderTokenMeter('meter-agy', 'AGY Daily Tokens (subscription)', cfg.agyTokensUsed, cfg.agyTokensCap)}
+      ${renderTokenMeter('meter-dec', 'Decisions API Tokens (billed)', cfg.decisionTokensUsed, cfg.decisionTokensCap)}
+    </div>
+    <div class="text-xs text-[var(--muted-foreground)] flex flex-wrap items-center gap-x-3 gap-y-1">
+      <span>Cross-review gate: <strong class="text-[var(--foreground)]">${cfg.requireCrossReview ? 'Required' : 'Optional'}</strong></span>
+      <span>Watched repos: <strong class="text-[var(--foreground)]">${cfg.watchedProjectsCount}</strong></span>
+      <span>Taste rules: <strong class="text-[var(--foreground)]">${cfg.tasteRulesCount}</strong></span>
+    </div>`;
+}
+
+const VIEW_TITLES = Object.freeze({
+  overview: 'Mission Control',
+  inbox: 'Inbox & Triage',
+  board: 'Flow Board',
+  train: 'Merge Train',
+  backlog: 'Backlog & Waves',
+  settings: 'Settings & Budget',
+});
+
+/**
+ * Renders a self-contained, mobile-responsive inline HTML widget (`<= 420px`)
+ * suitable for `<agent-embed src="file:///...">` inside chat or `ask_question`.
+ */
+export function renderChatCardHtml(summaryInput = {}) {
+  const s = summaryInput && summaryInput.counts ? summaryInput : buildMissionControlChatSummary(summaryInput);
+  const c = s.counts;
+  const view = normalizeChatView(s.view);
+  const dotColor =
+    c.liveCollisions > 0
+      ? 'bg-[var(--error)]'
+      : s.needsYou.length > 0
+        ? 'bg-[var(--warning)]'
+        : 'bg-[var(--success)]';
+
+  const trainText = s.mergeTrain.totalReady > 0
+    ? `${s.mergeTrain.cleanCount} clean${s.mergeTrain.needsHealCount ? ` · ${s.mergeTrain.needsHealCount} rebase` : ''}${s.mergeTrain.needsAuditCount ? ` · ${s.mergeTrain.needsAuditCount} audit` : ''}${s.mergeTrain.conflictedCount ? ` · ${s.mergeTrain.conflictedCount} conflict` : ''}`
+    : '0 ready';
+  const waveText = s.wave1.count > 0
+    ? `${s.wave1.count} item${s.wave1.count === 1 ? '' : 's'}${s.wave1.canLaunchNow ? ' runnable' : ' queued'}`
+    : s.wave1.slotsFull
+      ? 'slots full'
+      : 'clear';
+
+  let bodyHtml = '';
+  if (view === 'inbox') bodyHtml = renderInboxBody(s);
+  else if (view === 'board') bodyHtml = renderBoardBody(s);
+  else if (view === 'train') bodyHtml = renderTrainBody(s);
+  else if (view === 'backlog') bodyHtml = renderBacklogBody(s);
+  else if (view === 'settings') bodyHtml = renderSettingsBody(s);
+  else bodyHtml = renderOverviewBody(s);
+
+  const progressStyleBlock =
+    view === 'settings'
+      ? `
+  <style>
+    progress.spec-meter {
+      appearance: none;
+      border: 0 solid;
+      border-radius: 1e5px;
+      overflow: clip;
+      background: var(--card-border);
+    }
+    progress.spec-meter::-webkit-progress-bar {
+      background: transparent;
+    }
+    progress.spec-meter::-webkit-progress-value {
+      background: var(--meter-fill, var(--primary));
+      border-radius: 1e5px;
+      transition: inline-size 0.3s;
+    }
+    progress.spec-meter::-moz-progress-bar {
+      background: var(--meter-fill, var(--primary));
+      border-radius: 1e5px;
+      transition: inline-size 0.3s;
+    }
+  </style>`
+      : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Speculative ${escapeHtml(VIEW_TITLES[view] || 'Mission Control')}</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>${progressStyleBlock}
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="py-1.5 space-y-2.5 min-w-0">
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="inline-block w-2 h-2 rounded-full shrink-0 ${dotColor}" aria-hidden="true"></span>
+        <span class="font-semibold text-[var(--foreground)]">${escapeHtml(VIEW_TITLES[view] || 'Mission Control')}</span>
+        ${s.repoFilter ? `<span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[var(--foreground)]">${escapeHtml(s.repoFilter)}</span>` : ''}
+      </div>
+      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[var(--muted-foreground)] tabular-nums">
+        <span><strong class="text-[var(--primary)]">${c.liveHuman}</strong> You</span>
+        <span><strong class="text-[var(--success)]">${c.liveAi}</strong> AI</span>
+        <span><strong class="text-[var(--foreground)]">${c.ready}</strong> Ready</span>
+        <span>${c.queued} Queued</span>
+        <span>${c.inbox} Inbox</span>
+      </div>
+    </div>
+
+    ${renderScreenNavStrip(s)}
+
+    ${bodyHtml}
 
     <div class="pt-2 border-t border-[var(--card-border)] flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--muted-foreground)]">
       <span><strong class="text-[var(--foreground)]">Merge train:</strong> ${escapeHtml(trainText)}</span>
@@ -468,9 +1773,12 @@ export function renderMissionControlCardHtml(summaryInput = {}) {
 `;
 }
 
-export function writeMissionControlCard({ outputPath, ...summaryArgs } = {}) {
-  const summary = buildMissionControlChatSummary(summaryArgs);
-  const html = renderMissionControlCardHtml(summary);
+// Backwards-compatible alias
+export const renderMissionControlCardHtml = renderChatCardHtml;
+
+export function writeChatCard({ outputPath, view = 'overview', ...summaryArgs } = {}) {
+  const summary = buildMissionControlChatSummary({ view, ...summaryArgs });
+  const html = renderChatCardHtml(summary);
   let resolvedPath = '';
   if (outputPath && typeof outputPath === 'string' && outputPath.trim()) {
     resolvedPath = path.resolve(outputPath.trim());
@@ -479,9 +1787,14 @@ export function writeMissionControlCard({ outputPath, ...summaryArgs } = {}) {
   }
   return {
     ok: true,
+    view: summary.view,
     path: resolvedPath,
     summary,
     suggestedActions: summary.suggestedActions,
+    askQuestionFlow: summary.askQuestionFlow,
     html,
   };
 }
+
+// Backwards-compatible alias
+export const writeMissionControlCard = writeChatCard;

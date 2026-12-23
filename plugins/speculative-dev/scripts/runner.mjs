@@ -7263,6 +7263,7 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
         dispatch.dispatched && dispatch.conversationId
           ? dispatch.conversationId
           : curBuild.conversationId || '',
+      ...(dispatch.dispatched && dispatch.conversationId ? { conversationLocal: true } : {}),
       ...(prevConvIds.length > 0 ? { previousConversationIds: prevConvIds.slice(-10) } : {}),
       recoveryState: '',
       interruptedAt: null,
@@ -8978,6 +8979,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         autoVerifyDeferredReason: '',
         holdKind: '',
         acceptedMaxDiffLines: null,
+        acceptedCapOverride: null,
         diffLines: 0,
         mergeReadiness: null,
         structuralRisk: null,
@@ -9008,6 +9010,32 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         : verification.structuralRisk && !verification.structuralRisk.blocked && verification.flushed === false
           ? 'ast_risk_cap'
           : 'other');
+    const verifiedHeadCommit = String(
+      verification.mergeReadiness?.headCommit || build.mergeReadiness?.headCommit || '',
+    ).trim();
+    const prevCapOverride =
+      build.acceptedCapOverride &&
+      verifiedHeadCommit &&
+      build.acceptedCapOverride.commit === verifiedHeadCommit
+        ? build.acceptedCapOverride
+        : null;
+    const preserveCapOverride =
+      isCrossReviewHoldKind(resolvedHoldKind) &&
+      Boolean(verifiedHeadCommit) &&
+      (options.ignoreAstRiskCap === true ||
+        options.ignoreDiffCap === true ||
+        Boolean(prevCapOverride?.ignoreAstRiskCap || prevCapOverride?.ignoreDiffCap));
+    const nextCapOverride = preserveCapOverride
+      ? {
+          commit: verifiedHeadCommit,
+          ignoreAstRiskCap: Boolean(
+            options.ignoreAstRiskCap === true || prevCapOverride?.ignoreAstRiskCap,
+          ),
+          ignoreDiffCap: Boolean(
+            options.ignoreDiffCap === true || prevCapOverride?.ignoreDiffCap,
+          ),
+        }
+      : null;
     const updated = {
       ...proposal,
       status: 'building',
@@ -9016,8 +9044,12 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         ...build,
         autoVerifyStatus: 'needs_attention',
         autoVerifyDeferredReason: '',
+        ...(resolvedHoldKind !== 'restart_interrupted'
+          ? { recoveryState: '', reconcileSawRestart: false, interruptedAt: null }
+          : {}),
         holdKind: resolvedHoldKind,
         acceptedMaxDiffLines: null,
+        acceptedCapOverride: nextCapOverride,
         lastVerifyOutcome: 'needs_attention',
         lastVerifyAt: nowIso,
         diffLines: typeof verification.diffLines === 'number' ? verification.diffLines : null,
@@ -9063,6 +9095,17 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
     }
     const nowIso = (options.now || new Date()).toISOString();
     const lMs = Date.parse(build.launchedAt || ''), latencyMs = Number.isFinite(lMs) ? Math.max(0, Date.parse(nowIso) - lMs) : null;
+    const readyHeadCommit = String(
+      verification.mergeReadiness?.headCommit || build.mergeReadiness?.headCommit || '',
+    ).trim();
+    const readyCapOverride =
+      readyHeadCommit && (options.ignoreAstRiskCap === true || options.ignoreDiffCap === true)
+        ? {
+            commit: readyHeadCommit,
+            ignoreAstRiskCap: options.ignoreAstRiskCap === true,
+            ignoreDiffCap: options.ignoreDiffCap === true,
+          }
+        : null;
     const updated = {
       ...proposal,
       status: 'ready_branch',
@@ -9075,6 +9118,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
           typeof verification.maxDiffLines === 'number' && Number.isFinite(verification.maxDiffLines)
             ? verification.maxDiffLines
             : null,
+        acceptedCapOverride: readyCapOverride,
         testExitCode: verification.testExitCode,
         ...(latencyMs !== null ? { latencyMs } : {}),
         autoVerifyStatus: '',
@@ -10198,12 +10242,46 @@ export async function runCrossReviewForProposal(proposalId, options = {}) {
   }
 
   if (proposal.status === 'building' && options.verifyAfter !== false) {
+    let reuseIgnoreAstRiskCap = false;
+    let reuseIgnoreDiffCap = false;
+    const savedOverride = build.acceptedCapOverride;
+    if (
+      isCrossReviewHoldKind(build.holdKind) &&
+      savedOverride &&
+      typeof savedOverride.commit === 'string' &&
+      savedOverride.commit.trim()
+    ) {
+      const liveHeadRes = runGitSpawn(build.worktreePath, ['rev-parse', 'HEAD']);
+      const liveHead = liveHeadRes.status === 0 ? String(liveHeadRes.stdout || '').trim() : '';
+      const snap = snapshotWorktreeDirtyState(build.worktreePath);
+      const hasDirtyCodeEdits =
+        !snap.ok ||
+        snap.allEntries.some((entry) => {
+          const norm = normalizeRelRepoPath(entry.path);
+          return (
+            Boolean(norm) &&
+            norm !== BRIEF_FILENAME &&
+            norm !== '.cross-reviews' &&
+            !norm.startsWith('.cross-reviews/')
+          );
+        });
+      if (liveHead && liveHead === savedOverride.commit.trim() && !hasDirtyCodeEdits) {
+        reuseIgnoreAstRiskCap = savedOverride.ignoreAstRiskCap === true;
+        reuseIgnoreDiffCap = savedOverride.ignoreDiffCap === true;
+      }
+    }
     return flushWorktreeForProposalAsync(proposalId, {
       ...options,
       requireCrossReview: true,
       autoRunCrossReview: true,
       forceCrossReview: options.forceCrossReview !== false,
       autoRework: options.autoRework ?? false,
+      ...(options.ignoreAstRiskCap === undefined && reuseIgnoreAstRiskCap
+        ? { ignoreAstRiskCap: true }
+        : {}),
+      ...(options.ignoreDiffCap === undefined && reuseIgnoreDiffCap
+        ? { ignoreDiffCap: true }
+        : {}),
     });
   }
 
@@ -10714,6 +10792,7 @@ export function adoptProposal(proposalId, options = {}) {
               autoVerifyDeferredReason: '',
               holdKind: 'stale_checks',
               acceptedMaxDiffLines: null,
+              acceptedCapOverride: null,
               lastVerifyOutcome: 'needs_attention',
               lastVerifyAt: nowDemote,
               verifyReason: reason,

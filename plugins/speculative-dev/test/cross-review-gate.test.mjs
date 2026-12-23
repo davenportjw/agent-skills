@@ -906,3 +906,121 @@ test('pollActiveBuildsAndDrain preserves collected remote fleet worktree when cr
   assert.equal(updated.build.holdKind, 'cross_review_rework');
   assert.equal(fs.existsSync(wt), true, 'collected fleet worktree must be preserved for rework');
 });
+
+test('runCrossReviewForProposal preserves Verify anyway cap override across cross_review holds on unchanged commit, and fails closed on new edits', async () => {
+  const tmp = makeTempDir('spec-cr-cap-override-');
+  const repoDir = initTempGitRepo(tmp);
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  const emptyLedger = path.join(tmp, 'global-ledger.jsonl');
+  seedProposalInState(statePath, repoDir, {
+    id: 'spec_cr_cap',
+    slug: 'cap-override-cr',
+    ideaSize: 'XS',
+    files: ['NOTES.md'],
+  });
+
+  const launch = await launchSpeculativeBuild('spec_cr_cap', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+  });
+  const wt = launch.worktreePath;
+  // Exceed XS diff cap (150 lines) with 180 lines in NOTES.md
+  const bigNotes = Array.from({ length: 180 }, (_, i) => `Spec note line ${i}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(wt, 'NOTES.md'), bigNotes);
+
+  // 1. Standard verify holds as diff_cap (does not run cross-review yet)
+  const heldDiffCap = await flushWorktreeForProposalAsync('spec_cr_cap', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+  });
+  assert.equal(heldDiffCap.ok, false);
+  assert.equal(heldDiffCap.outcome, 'needs_attention');
+  assert.equal(heldDiffCap.proposal.build.holdKind, 'diff_cap');
+  assert.equal(heldDiffCap.proposal.build.acceptedCapOverride, null);
+
+  // 2. User clicks Verify anyway (ignoreDiffCap: true), but cross-review transiently blocks
+  const heldCrBlocked = await flushWorktreeForProposalAsync('spec_cr_cap', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    ignoreDiffCap: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    crossReviewImpl: async () => {
+      throw new Error('verifier temporarily unavailable');
+    },
+  });
+  assert.equal(heldCrBlocked.ok, false);
+  assert.equal(heldCrBlocked.outcome, 'needs_attention');
+  assert.equal(heldCrBlocked.proposal.build.holdKind, 'cross_review_blocked');
+  const expectedHead = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.deepEqual(heldCrBlocked.proposal.build.acceptedCapOverride, {
+    commit: expectedHead,
+    ignoreAstRiskCap: false,
+    ignoreDiffCap: true,
+  });
+
+  // 3. Safety check: if uncommitted edits land in the worktree, Run review must fail closed back to diff_cap
+  fs.appendFileSync(path.join(wt, 'NOTES.md'), 'Extra unreviewed line\n');
+  let crCalledOnDirty = false;
+  const dirtyRetry = await runCrossReviewForProposal('spec_cr_cap', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    crossReviewImpl: async () => {
+      crCalledOnDirty = true;
+      return { exitCode: 0 };
+    },
+  });
+  assert.equal(crCalledOnDirty, false, 'dirty worktree must not bypass diff cap on Run review');
+  assert.equal(dirtyRetry.outcome, 'needs_attention');
+  assert.equal(dirtyRetry.proposal.build.holdKind, 'diff_cap');
+  assert.equal(dirtyRetry.proposal.build.acceptedCapOverride, null);
+
+  // Revert dirty edit and re-establish cross_review_blocked via Verify anyway
+  execFileSync('git', ['-C', wt, 'checkout', '--', 'NOTES.md'], { stdio: 'pipe' });
+  const heldCrAgain = await flushWorktreeForProposalAsync('spec_cr_cap', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    ignoreDiffCap: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    crossReviewImpl: async () => {
+      throw new Error('transient error');
+    },
+  });
+  assert.equal(heldCrAgain.proposal.build.holdKind, 'cross_review_blocked');
+  assert.equal(heldCrAgain.proposal.build.acceptedCapOverride?.commit, expectedHead);
+
+  // 4. User clicks Run review on the exact unchanged commit -> must reuse acceptedCapOverride and reach ready_branch!
+  let crCalls = 0;
+  const approvedRetry = await runCrossReviewForProposal('spec_cr_cap', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    crossReviewImpl: async (ctx) => {
+      crCalls += 1;
+      writeCrossReviewBundle(ctx.worktreePath, {
+        review_id: '20261223T025000Z-r1-capok00-11223344',
+        verdict: 'APPROVED',
+        globalLedgerPath: emptyLedger,
+      });
+      return { exitCode: 0 };
+    },
+  });
+  assert.equal(crCalls, 1, 'Run review must reach cross-review without bouncing back to diff_cap');
+  assert.equal(approvedRetry.ok, true, approvedRetry.verification?.reason || approvedRetry.error);
+  assert.equal(approvedRetry.outcome, 'ready_branch');
+  assert.equal(approvedRetry.proposal.build.crossReview.verdict, 'APPROVED');
+  assert.ok(approvedRetry.proposal.build.acceptedMaxDiffLines >= 180);
+});

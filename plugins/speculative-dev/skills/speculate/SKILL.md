@@ -159,11 +159,11 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs merge-train heal <proposalId> [--force]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs audit <proposalId> [--tier ui|api|cli|lib] [--force]
 
-# Mobile & Chat Mission Control (live Human vs AI streams, guidance notes, chat handoff, and inline <agent-embed> cards)
+# Mobile & Chat Mission Control (live Human vs AI streams, guidance notes, chat handoff, and multi-screen inline <agent-embed> cards)
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs monitor [--repo <name>] [--live-only] [--json]
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs note <proposalId> "<guidance note for next resume/revision>"
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs handoff "<title>" [--repo <dir>] [--branch <b>] [--files a,b] [--build]
-node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs chat-card --out <artifactDir>/mission-control.html [--repo <name>] --json
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs chat-card [overview|inbox|board|train|backlog|settings] [--out <artifactDir>/speculative-<view>.html] [--repo <name>] --json
 
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
@@ -172,11 +172,18 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs serve
 ```
 
-## Chat & Mobile Mission Control UI (`<agent-embed>` + `ask_question`)
+## Chat & Mobile UI Across All Key Screens (`<agent-embed>` + `ask_question`)
 
-When the user asks for `/speculate`, Mission Control, Inbox status, live Human vs. AI streams, or Merge Train status directly in chat — especially on **mobile** where the Right Auxiliary Pane sidecar is unavailable — render an interactive inline chat flow:
+When the user asks for `/speculate`, Mission Control, Inbox triage, Flow Board / active builds, Merge Train, Backlog & Waves, or Settings & Budget in chat — especially on **mobile** where the Right Auxiliary Pane sidecar is unavailable — render the matching screen card inside a native `ask_question` input flow:
 
-1. Run `node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs chat-card --json` (optionally `--repo <name>`) to get `{ summary, suggestedActions, html }`.
-2. Save `html` to `<artifactDir>/mission-control.html` using `write_file` with `ArtifactMetadata: { UserFacing: true, RequestFeedback: false, Summary: "Compact Speculative Mission Control widget" }`.
-3. Present `<agent-embed src="file:///<artifactDir>/mission-control.html"></agent-embed>` inside a native `ask_question` card whose `options` are the 1-tap `suggestedActions` labels (plus `"Done / close"`).
-4. When the user taps an action on desktop or mobile, execute the corresponding `speculative-cli.mjs` command immediately (e.g. `merge-train run`, `schedule launch-wave`, `work-graph list`) and render the updated summary or refreshed card. If the tapped action requires user text (such as `Add note to "..."` whose template is `note <id> "<your guidance>"`), first ask the user for the guidance text in plain chat before running `speculative-cli.mjs note <id> "<user's text>"`.
+1. Pick the matching `--view`:
+   - `overview` (default) — Live `You · Human` vs `AI Agents` streams, `Needs you` alerts, and screen jump shortcuts.
+   - `inbox` — Top proposed ideas with expandable `<details>` rationale/files + **multi-select** `ask_question` triage (`Build`, `Queue`, `Rate +1`, `Discard`, or `Other` for custom refine instructions).
+   - `board` — Active/attention builds, ready & queued items + quick steering note presets (or `Other` for custom guidance).
+   - `train` — AST-ordered Merge Train (`clean`, `needs rebase`, `needs audit`, `conflict`) + 1-tap merge/heal/audit actions.
+   - `backlog` — `Wave 1` scheduler + Federated Backlog **multi-select** promotion (or `Other` to type a new backlog item).
+   - `settings` — Mode, Stage-1/Stage-2 autoship, Executor, concurrency, and native `<progress>` daily token meters + **4-question form** in one `ask_question` card (or `Other` for custom token/slot caps).
+2. Run `node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs chat-card --view <view> [--repo <name>] --json` to get `{ view, summary, suggestedActions, askQuestionFlow, html }`.
+3. Save `html` to `<artifactDir>/speculative-<view>.html` using `write_file` with `ArtifactMetadata: { UserFacing: true, RequestFeedback: false, Summary: "Compact Speculative <view> chat card" }`.
+4. Prepend `<agent-embed src="file:///<artifactDir>/speculative-<view>.html"></agent-embed>` to `askQuestionFlow.questions[0].question` and call `ask_question` with `askQuestionFlow.questions`.
+5. When the user responds (tapping 1-tap actions, multi-selecting items, filling the Settings form, or typing free text via `Other`), map each selected option deterministically via `askQuestionFlow.optionMappings` (`items` maps selected option labels to exact proposal/work-node IDs; `actions` maps action labels to exact `command` or per-item `commandTemplate`; `fields` maps Settings answers to `mode`/`autoship`/`executor` commands), execute the corresponding `speculative-cli.mjs` command(s) immediately — or switch to the requested `--view` card seamlessly — and show the updated result. If an action has a placeholder without user text yet (such as `note <id> "<your guidance>"` from `overview`), ask for the text first before running it.

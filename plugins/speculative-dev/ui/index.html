@@ -2936,7 +2936,8 @@
       color: var(--ui-muted);
     }
 
-    button.compact-btn {
+    button.compact-btn,
+    a.btn-link.compact-btn {
       padding: 3px 9px;
       min-block-size: 26px;
       font-size: 11.5px;
@@ -4585,6 +4586,11 @@
       color: var(--ui-fg);
     }
 
+    .drawer-feedback {
+      margin: 0 16px 8px;
+      flex-shrink: 0;
+    }
+
     .drawer-footer {
       display: flex;
       flex-wrap: wrap;
@@ -5563,6 +5569,20 @@
       border-radius: 10px;
       border: 1px solid var(--ui-border);
       background: var(--ui-card);
+    }
+
+    .wg-node-card-deferred {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 96px;
+    }
+
+    .wg-more-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-top: 4px;
     }
 
     .wg-node-top {
@@ -6850,6 +6870,7 @@
       <button id="btn-drawer-close" class="ghost-btn drawer-close-btn" type="button" aria-label="Close details" autofocus>✕</button>
     </div>
     <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-feedback" class="notice drawer-feedback" role="status" aria-live="polite" hidden></div>
     <div id="drawer-footer" class="drawer-footer"></div>
   </dialog>
 
@@ -7067,6 +7088,7 @@
     const drawerHeaderMeta = document.getElementById('drawer-header-meta');
     const drawerTitle = document.getElementById('drawer-title');
     const drawerBody = document.getElementById('drawer-body');
+    const drawerFeedback = document.getElementById('drawer-feedback');
     const drawerFooter = document.getElementById('drawer-footer');
     const btnDrawerClose = document.getElementById('btn-drawer-close');
 
@@ -7242,7 +7264,8 @@
     }
 
     const expandedBoardColumns = new Set();
-    let wgVisibleLimit = 15;
+    const WG_DEFAULT_VISIBLE_LIMIT = 100;
+    let wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
 
     function resolveProposalDriver(proposal = {}) {
       const sk = String(proposal?.sourceKind || proposal?.source || '').trim().toLowerCase();
@@ -7815,16 +7838,39 @@
       clearTimeout(feedbackTimer);
       feedbackBanner.textContent = '';
       feedbackBanner.hidden = true;
+      if (drawerFeedback) {
+        drawerFeedback.textContent = '';
+        drawerFeedback.hidden = true;
+      }
     }
 
-    function showFeedback(text, isError = false) {
+    function showFeedback(text, tone = false) {
       clearTimeout(feedbackTimer);
-      feedbackBanner.textContent = text;
-      feedbackBanner.className = isError ? 'notice error' : 'notice info';
-      feedbackBanner.hidden = false;
+      const isError = tone === true || tone === 'error';
+      const isWarn = tone === 'warn';
+      const baseNoticeClass = isError ? 'notice error' : isWarn ? 'notice' : 'notice info';
+      const useDrawerBanner = Boolean(proposalDrawer && proposalDrawer.open && drawerFeedback);
+      if (useDrawerBanner) {
+        feedbackBanner.textContent = '';
+        feedbackBanner.hidden = true;
+        drawerFeedback.textContent = text;
+        drawerFeedback.className = `${baseNoticeClass} drawer-feedback`;
+        drawerFeedback.setAttribute('role', isError ? 'alert' : 'status');
+        drawerFeedback.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+        drawerFeedback.hidden = false;
+      } else {
+        if (drawerFeedback) {
+          drawerFeedback.textContent = '';
+          drawerFeedback.hidden = true;
+        }
+        feedbackBanner.textContent = text;
+        feedbackBanner.className = baseNoticeClass;
+        feedbackBanner.hidden = false;
+      }
       feedbackTimer = setTimeout(() => {
         feedbackBanner.hidden = true;
-      }, isError ? 8500 : 6500);
+        if (drawerFeedback) drawerFeedback.hidden = true;
+      }, isError || isWarn ? 8500 : 6500);
     }
 
     function showUiUpdateBanner(text, { showReloadButton = false } = {}) {
@@ -8178,9 +8224,18 @@
         if (isCrossReviewNeedsAttention(proposal)) {
           return { label: 'Cross-review needed', cls: 'pill building' };
         }
+        if (
+          proposal.build?.autoVerifyStatus === 'needs_attention' &&
+          !isBuildInterruptedOnRestart(proposal)
+        ) {
+          return { label: 'Needs review', cls: 'pill building' };
+        }
         const ds = proposal.build?.dispatchStatus;
+        const isRunning =
+          ds === 'dispatched' ||
+          String(proposal.build?.builderRunState || '').toUpperCase() === 'RUN_STATE_RUNNING';
         return {
-          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
+          label: isRunning ? 'Building' : 'Worktree ready',
           cls: 'pill building',
         };
       }
@@ -9247,12 +9302,24 @@
       return b.recoveryState === 'interrupted_on_restart' || b.holdKind === 'restart_interrupted';
     }
 
+    function isRemoteBuilderConversation(proposal) {
+      const b = proposal?.build;
+      if (!b) return false;
+      const convId = String(b.conversationId || '').trim();
+      if (!convId) return false;
+      if (b.executor !== 'fleet') return false;
+      if (b.conversationLocal === true) return false;
+      if (proposal?.handoffState?.conversationId === convId) return false;
+      return true;
+    }
+
     function resolveBuilderChatUrl(proposal) {
       const convId = String(proposal?.build?.conversationId || '').trim();
-      if (convId && SAFE_UI_CONVERSATION_ID_RE.test(convId)) {
-        return `conversation://${convId}`;
+      if (!convId || !SAFE_UI_CONVERSATION_ID_RE.test(convId)) return '';
+      if (typeof isRemoteBuilderConversation === 'function' && isRemoteBuilderConversation(proposal)) {
+        return '';
       }
-      return '';
+      return `conversation://${convId}`;
     }
 
     function resolveDiscussionChatUrl(proposal) {
@@ -9326,19 +9393,127 @@
       return entry;
     }
 
-    function openConversationLink(chatUrl) {
-      const url = String(chatUrl || '').trim();
-      if (!url || !url.startsWith('conversation://')) return;
+    function extractConversationId(chatUrlOrId) {
+      const raw = String(chatUrlOrId || '').trim();
+      if (!raw) return '';
+      const convId = raw.startsWith('conversation://')
+        ? raw.slice('conversation://'.length).trim()
+        : raw;
+      if (!convId || convId.includes('..')) return '';
+      return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{3,159}$/.test(convId) ? convId : '';
+    }
+
+    function isEmbeddedInHostFrame() {
       try {
-        const link = document.createElement('a');
-        link.href = url;
-        link.style.display = 'none';
-        document.body.append(link);
-        link.click();
-        link.remove();
+        return Boolean(window.parent && window.parent !== window);
       } catch {
-        // Ignore in headless/non-navigation environments; visible link remains in drawer.
+        return true;
       }
+    }
+
+    function openConversationLink(chatUrl, { isRemote = false, workerName = '' } = {}) {
+      const url = String(chatUrl || '').trim();
+      if (isRemote) {
+        if (typeof showFeedback === 'function') {
+          showFeedback(
+            `Chat ran on remote worker ${workerName || 'fleet'} — use Take over or Inspect to work in this local worktree.`,
+          );
+        }
+        return false;
+      }
+      const convId = extractConversationId(url);
+      if (!convId) return false;
+      const inHostFrame = isEmbeddedInHostFrame();
+      const sidecarToggle =
+        typeof window.sidecar?.ui?.toggleConversation === 'function'
+          ? window.sidecar.ui.toggleConversation.bind(window.sidecar.ui)
+          : null;
+
+      if (inHostFrame) {
+        const nowMs = Date.now();
+        const prev = openConversationLink._lastToggle || null;
+        if (prev && prev.id === convId && nowMs - prev.atMs < 350) {
+          return true;
+        }
+        try {
+          if (sidecarToggle) {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
+            sidecarToggle(convId);
+            return true;
+          }
+          if (window.parent && typeof window.parent.postMessage === 'function') {
+            openConversationLink._lastToggle = { id: convId, atMs: nowMs };
+            window.parent.postMessage(
+              { type: 'toggle-conversation', payload: { conversationId: convId } },
+              '*',
+            );
+            return true;
+          }
+        } catch {
+          // Fall through if host bridge throws
+        }
+      }
+
+      if (!inHostFrame) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            void navigator.clipboard.writeText(convId).catch(() => {});
+          }
+        } catch {
+          // Clipboard access is optional
+        }
+        if (typeof showFeedback === 'function') {
+          showFeedback(
+            `Copied chat ID (${convId.slice(0, 8)}) — open Speculative Inbox inside the Antigravity side pane to jump directly to chats.`,
+          );
+        }
+      }
+      return false;
+    }
+
+    function handleConversationLinkClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      if (typeof ev.button === 'number' && ev.button !== 0) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : rawTarget && rawTarget.tagName === 'A'
+            ? rawTarget
+            : null;
+      if (!anchor) return false;
+      const href =
+        (typeof anchor.getAttribute === 'function' ? anchor.getAttribute('href') : '') ||
+        String(anchor.href || '');
+      if (!href.startsWith('conversation://')) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      openConversationLink(href, {
+        isRemote:
+          typeof anchor.getAttribute === 'function' &&
+          anchor.getAttribute('data-remote-conversation') === 'true',
+        workerName:
+          (typeof anchor.getAttribute === 'function' &&
+            anchor.getAttribute('data-worker-name')) ||
+          '',
+      });
+      return true;
+    }
+
+    function handleConversationLinkAuxClick(ev) {
+      if (!ev || ev.defaultPrevented) return false;
+      const rawTarget = ev.target;
+      const anchor =
+        rawTarget && typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('a[href^="conversation://"]')
+          : null;
+      if (!anchor) return false;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      return true;
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('click', handleConversationLinkClick);
+      document.addEventListener('auxclick', handleConversationLinkAuxClick);
     }
 
     function buildProposalGuidanceSection(proposal, view = currentView) {
@@ -9811,7 +9986,7 @@
         const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
-        const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+        const noticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
 
         if (reviewingNow) {
           const btnReviewBusy = el(
@@ -9940,6 +10115,51 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
+        } else if (riskCapHeld || diffCapHeld) {
+          const btnVerifyAnyway = riskCapHeld
+            ? el('button', {
+                className: 'primary',
+                type: 'button',
+                'data-action': 'verify-ignore-ast-risk',
+                'aria-describedby': noticeId,
+                title: 'Accept diff size over the AST risk-weighted cap and verify branch',
+                textContent: 'Verify anyway',
+              })
+            : el('button', {
+                className: 'primary',
+                type: 'button',
+                'data-action': 'verify-ignore-diff-cap',
+                'aria-describedby': noticeId,
+                title: 'Accept diff size over the size-tier cap and verify branch',
+                textContent: 'Verify anyway',
+              });
+          btnVerifyAnyway.addEventListener('click', () =>
+            runProposalAction(
+              proposal.id,
+              'verify',
+              btnVerifyAnyway,
+              riskCapHeld ? { ignoreAstRisk: true } : { ignoreDiffCap: true },
+            ),
+          );
+          primaryButtons.push(btnVerifyAnyway);
+          const btnRecheck = el('button', {
+            type: 'button',
+            'data-action': 'recheck-cap',
+            title: 'Re-run standard checks (enforces diff cap; use after trimming the diff)',
+            textContent: 'Run checks',
+          });
+          btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
+          primaryButtons.push(btnRecheck);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
         } else {
           const btnVerify = el('button', {
             className: 'primary',
@@ -9949,31 +10169,6 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
-          if (riskCapHeld) {
-            const btnVerifyAnyway = el('button', {
-              type: 'button',
-              'data-action': 'verify-ignore-ast-risk',
-              'aria-describedby': noticeId,
-              title: 'Accept diff size over the AST risk-weighted cap and run tests',
-              textContent: 'Verify anyway',
-            });
-            btnVerifyAnyway.addEventListener('click', () =>
-              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreAstRisk: true }),
-            );
-            primaryButtons.push(btnVerifyAnyway);
-          } else if (diffCapHeld) {
-            const btnVerifyAnyway = el('button', {
-              type: 'button',
-              'data-action': 'verify-ignore-diff-cap',
-              'aria-describedby': noticeId,
-              title: 'Accept diff size over the size-tier cap and verify branch',
-              textContent: 'Verify anyway',
-            });
-            btnVerifyAnyway.addEventListener('click', () =>
-              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreDiffCap: true }),
-            );
-            primaryButtons.push(btnVerifyAnyway);
-          }
           if (chatUrl) {
             secondaryButtons.push(
               el('a', {
@@ -10169,11 +10364,11 @@
       return { primaryButtons, secondaryButtons };
     }
 
-    function buildProposalStatusNotices(proposal, view = currentView) {
+    function buildProposalStatusNotices(proposal, view = currentView, { inDrawer = false } = {}) {
       const nodes = [];
       const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
       const mergingNow = proposal.status === 'ready_branch' && hasInFlightProposalAction(proposal.id, 'adopt');
-      const cardNoticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+      const cardNoticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
 
       if (proposal.nonBuildable) {
         nodes.push(
@@ -10793,11 +10988,9 @@
         });
         if (res.view) renderView(res.view);
         if (res.chatUrl) {
-          showFeedback(`Opened takeover chat for "${stream.title}".`);
-          try {
-            window.location.href = res.chatUrl;
-          } catch {
-            // ignore non-navigable custom scheme in headless tests
+          const opened = openConversationLink(res.chatUrl);
+          if (opened) {
+            showFeedback(`Opened takeover chat for "${stream.title}".`);
           }
         } else if (res.handoffCommand) {
           showFeedback(`Take over in worktree: ${res.handoffCommand}`);
@@ -10924,12 +11117,17 @@
         });
         acts.push(btnReady);
       }
-      if (needsInput.length > 0 && needsInput[0].chatUrl) {
+      const waitingChat =
+        needsInput.find((s) => s.kind === 'human_chat' && s.chatUrl && !s.isRemoteConversation) ||
+        needsInput.find((s) => s.chatUrl && !s.isRemoteConversation) ||
+        null;
+      if (waitingChat) {
         acts.push(
           el('a', {
-            className: 'session-chip session-link',
-            href: needsInput[0].chatUrl,
+            className: 'btn-link compact-btn',
+            href: waitingChat.chatUrl,
             textContent: 'Open waiting chat',
+            title: waitingChat.title ? `Open waiting chat: ${waitingChat.title}` : 'Open waiting chat',
           }),
         );
       } else if (attentionBuilds.length > 0) {
@@ -11173,7 +11371,7 @@
       if (stream.chatUrl) {
         actionNodes.push(
           el('a', {
-            className: 'session-chip session-link',
+            className: 'btn-link compact-btn',
             href: stream.chatUrl,
             textContent: 'Open chat',
             'aria-label': `Open chat for ${stream.title}`,
@@ -11834,9 +12032,24 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Builder chat' }),
                 el('a', {
-                  className: 'session-chip session-link',
+                  className: 'btn-link compact-btn',
                   href: chatUrl,
                   textContent: 'Open chat',
+                }),
+              ]),
+            );
+          } else if (
+            typeof isRemoteBuilderConversation === 'function' &&
+            isRemoteBuilderConversation(proposal)
+          ) {
+            const workerLabel = String(proposal.build?.fleetWorker || 'remote worker').trim();
+            telNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('span', { textContent: 'Builder chat' }),
+                el('span', {
+                  className: 'session-chip',
+                  title: `Build ran on remote fleet worker ${workerLabel} (${proposal.build.conversationId}); use Take over to open a local chat in this worktree.`,
+                  textContent: `Remote · ${workerLabel}`,
                 }),
               ]),
             );
@@ -11846,7 +12059,7 @@
               el('div', { className: 'drawer-path-row' }, [
                 el('span', { textContent: 'Discussion' }),
                 el('a', {
-                  className: 'session-chip session-link discussion-chip',
+                  className: 'btn-link compact-btn',
                   href: discussionChatUrl,
                   textContent: 'Open discussion',
                 }),
@@ -12003,6 +12216,10 @@
           }
         }
 
+        for (const noticeNode of buildProposalStatusNotices(proposal, view, { inDrawer: true })) {
+          bodyNodes.push(noticeNode);
+        }
+
         if (proposal.status === 'proposed' || proposal.status === 'queued') {
           const curPref = String(proposal.executorPreference || 'auto').toLowerCase();
           const prefGroup = el('div', {
@@ -12139,10 +12356,6 @@
           bodyNodes.push(el('div', { className: 'drawer-collision-box' }, overlapNodes));
         }
 
-        for (const noticeNode of buildProposalStatusNotices(proposal, view)) {
-          bodyNodes.push(noticeNode);
-        }
-
         const ratingFeedback = buildRatingFeedbackSection(proposal);
         if (ratingFeedback) bodyNodes.push(ratingFeedback);
 
@@ -12189,6 +12402,10 @@
 
     function closeProposalDrawer() {
       openDrawerProposalId = '';
+      if (drawerFeedback) {
+        drawerFeedback.textContent = '';
+        drawerFeedback.hidden = true;
+      }
       if (proposalDrawer && proposalDrawer.open) {
         if (typeof proposalDrawer.close === 'function') {
           proposalDrawer.close();
@@ -12204,6 +12421,10 @@
     if (proposalDrawer) {
       proposalDrawer.addEventListener('close', () => {
         openDrawerProposalId = '';
+        if (drawerFeedback) {
+          drawerFeedback.textContent = '';
+          drawerFeedback.hidden = true;
+        }
         flushPendingUiReload();
       });
     }
@@ -13786,6 +14007,7 @@
 
     function renderView(view) {
       if (!view) return;
+      pendingPointerRenderView = null;
       currentView = view;
       if (maybeAutoReloadForUiHash(view?.ambient?.uiHash, view?.ambient?.serverBootId)) {
         return;
@@ -15289,6 +15511,7 @@
         const btn = ev.target.closest('[data-wg-source]');
         if (!btn) return;
         activeWgSourceFilter = btn.getAttribute('data-wg-source') || 'all';
+        wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
         if (currentView) renderFederatedBacklog(currentView);
       });
     }
@@ -15298,6 +15521,7 @@
         if (!btn) return;
         const chosen = btn.getAttribute('data-wg-repo') || '';
         activeWgRepoFilter = chosen && chosen === activeWgRepoFilter ? '' : chosen;
+        wgVisibleLimit = WG_DEFAULT_VISIBLE_LIMIT;
         if (currentView) renderFederatedBacklog(currentView);
       });
     }
@@ -15305,8 +15529,28 @@
     function renderFederatedBacklog(view = currentView) {
       const wg = view?.workGraph;
       const allNodes = Array.isArray(wg?.nodes) ? wg.nodes : [];
-      const recentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
-      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: recentClosed.length };
+      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
+      const allRecentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
+      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: allRecentClosed.length };
+
+      if (
+        activeWgRepoFilter &&
+        repos.length > 0 &&
+        !repos.some((r) => r.repoName === activeWgRepoFilter) &&
+        !allNodes.some((n) => n.repoName === activeWgRepoFilter)
+      ) {
+        activeWgRepoFilter = '';
+      }
+
+      const repoScopedNodes = activeWgRepoFilter
+        ? allNodes.filter((n) => n.repoName === activeWgRepoFilter)
+        : allNodes;
+      const activeRepoSummary = activeWgRepoFilter
+        ? repos.find((r) => r.repoName === activeWgRepoFilter) || null
+        : null;
+      const recentClosed = activeWgRepoFilter
+        ? allRecentClosed.filter((rec) => rec.repoName === activeWgRepoFilter)
+        : allRecentClosed;
 
       if (tabBacklogCount) {
         const actionableOpen = Number(counts.open || 0) + Number(counts.blocked || 0);
@@ -15315,22 +15559,56 @@
       }
 
       if (wgHeaderSub) {
-        const summaryParts = [
-          `${counts.open || 0} open`,
-          `${counts.inInbox || 0} in Inbox`,
-          `${counts.closed || 0} closed`,
-        ];
+        let summaryParts;
+        if (activeWgRepoFilter) {
+          const openCount = activeRepoSummary
+            ? Number(activeRepoSummary.openCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'open').length;
+          const blockedCount = activeRepoSummary
+            ? Number(activeRepoSummary.blockedCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'blocked').length;
+          const inInboxCount = activeRepoSummary
+            ? Number(activeRepoSummary.inInboxCount || 0)
+            : repoScopedNodes.filter((n) => n.status === 'in_inbox').length;
+          const closedCount = activeRepoSummary
+            ? Number(activeRepoSummary.closedCount || 0)
+            : recentClosed.length;
+          summaryParts = [
+            `${activeWgRepoFilter}: ${openCount} open`,
+            ...(blockedCount > 0 ? [`${blockedCount} blocked`] : []),
+            `${inInboxCount} in Inbox`,
+            `${closedCount} closed`,
+          ];
+          const repoTotalActive = Number(activeRepoSummary?.totalActive || 0);
+          if (repoTotalActive > repoScopedNodes.length) {
+            summaryParts.push(`showing ${repoScopedNodes.length} of ${repoTotalActive}`);
+          }
+        } else {
+          summaryParts = [
+            `${counts.open || 0} open`,
+            ...(Number(counts.blocked || 0) > 0 ? [`${counts.blocked} blocked`] : []),
+            `${counts.inInbox || 0} in Inbox`,
+            `${counts.closed || 0} closed`,
+          ];
+          if (Number(counts.truncated || 0) > 0 && Number(counts.total || 0) > allNodes.length) {
+            summaryParts.push(`showing ${allNodes.length} of ${counts.total}`);
+          }
+        }
         if (wg?.lastReconcileSummary) {
           summaryParts.push(wg.lastReconcileSummary);
         }
         wgHeaderSub.textContent = summaryParts.join(' · ');
       }
 
-      const repoScopedNodes = activeWgRepoFilter
-        ? allNodes.filter((n) => n.repoName === activeWgRepoFilter)
-        : allNodes;
-
       if (wgSourceFilters) {
+        const filterCounts = {
+          all: repoScopedNodes.length,
+          doc: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'doc')).length,
+          review: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'review')).length,
+          ast_intent: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'ast_intent')).length,
+          backlog: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'backlog')).length,
+          todo: repoScopedNodes.filter((n) => matchesWgSourceFilter(n, 'todo')).length,
+        };
         const baseLabels = {
           all: 'All',
           doc: 'Docs',
@@ -15342,15 +15620,11 @@
         for (const btn of wgSourceFilters.querySelectorAll('[data-wg-source]')) {
           const key = btn.getAttribute('data-wg-source') || 'all';
           btn.setAttribute('aria-pressed', String(key === activeWgSourceFilter));
-          const n =
-            key === 'all'
-              ? repoScopedNodes.length
-              : repoScopedNodes.filter((node) => matchesWgSourceFilter(node, key)).length;
+          const n = filterCounts[key] || 0;
           btn.textContent = n > 0 ? `${baseLabels[key] || key} (${n})` : (baseLabels[key] || key);
         }
       }
 
-      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
       if (wgRepoFilters) {
         if (repos.length > 1) {
           wgRepoFilters.hidden = false;
@@ -15381,10 +15655,7 @@
         }
       }
 
-      const filtered = allNodes.filter((n) => {
-        if (activeWgRepoFilter && n.repoName !== activeWgRepoFilter) return false;
-        return matchesWgSourceFilter(n, activeWgSourceFilter);
-      });
+      const filtered = repoScopedNodes.filter((n) => matchesWgSourceFilter(n, activeWgSourceFilter));
 
       if (wgNodeList && wgEmptyState) {
         if (filtered.length === 0) {
@@ -15393,7 +15664,7 @@
         } else {
           wgEmptyState.hidden = true;
           const visibleNodes = filtered.slice(0, wgVisibleLimit);
-          const rows = visibleNodes.map((node) => {
+          const rows = visibleNodes.map((node, idx) => {
             const metaPills = [
               el('span', { className: 'pill mono', textContent: node.repoName || 'repo' }),
             ];
@@ -15436,13 +15707,14 @@
               );
             }
             const seenRepoLocs = new Set(Array.isArray(node.files) ? node.files : []);
-            for (const src of Array.isArray(node.sources) ? node.sources : []) {
-              if (!src || (src.kind !== 'manifest' && src.kind !== 'doc') || !src.file) continue;
-              const loc =
-                src.kind === 'doc' && Number(src.line) > 0
-                  ? `${src.file}:${src.line}`
-                  : src.file;
-              if (seenRepoLocs.has(loc) || seenRepoLocs.has(src.file)) continue;
+            const locCandidates = Array.isArray(node.repoLocations) && node.repoLocations.length > 0
+              ? node.repoLocations
+              : (Array.isArray(node.sources) ? node.sources : [])
+                  .filter((s) => s && (s.kind === 'manifest' || s.kind === 'doc') && s.file)
+                  .map((s) => (s.kind === 'doc' && Number(s.line) > 0 ? `${s.file}:${s.line}` : s.file));
+            for (const loc of locCandidates) {
+              const baseFile = String(loc || '').replace(/:\d+$/, '');
+              if (!loc || seenRepoLocs.has(loc) || seenRepoLocs.has(baseFile)) continue;
               seenRepoLocs.add(loc);
               metaPills.push(
                 el('span', {
@@ -15548,17 +15820,20 @@
               actionBtns.push(doneBtn);
             }
 
-            const seenNotes = new Set();
-            const rawNotesLines = [];
-            for (const rawLine of String(node.technicalNotes || '').split('\n')) {
-              const cleaned = rawLine.replace(/^what'?s new:\s*/i, '').trim();
-              if (!cleaned || /^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(cleaned)) continue;
-              const normKey = cleaned.toLowerCase();
-              if (seenNotes.has(normKey)) continue;
-              seenNotes.add(normKey);
-              rawNotesLines.push(cleaned);
+            let cleanNotes = typeof node.displayNotes === 'string' ? node.displayNotes.trim() : '';
+            if (!cleanNotes && node.technicalNotes) {
+              const seenNotes = new Set();
+              const rawNotesLines = [];
+              for (const rawLine of String(node.technicalNotes || '').split('\n')) {
+                const cleaned = rawLine.replace(/^what'?s new:\s*/i, '').trim();
+                if (!cleaned || /^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(cleaned)) continue;
+                const normKey = cleaned.toLowerCase();
+                if (seenNotes.has(normKey)) continue;
+                seenNotes.add(normKey);
+                rawNotesLines.push(cleaned);
+              }
+              cleanNotes = rawNotesLines.join(' · ').slice(0, 260);
             }
-            const cleanNotes = rawNotesLines.join(' · ').slice(0, 260);
             const rawSummary = String(node.summary || '').trim();
             const isBoilerplateSummary =
               /^From\s+\S+\.md(?:\s+\([^)]+\))?$/i.test(rawSummary) ||
@@ -15570,29 +15845,50 @@
                 ? rawSummary
                 : cleanNotes || (hasManifestSource && isBoilerplateSummary ? '' : rawSummary);
 
-            return el('li', { className: 'wg-node-card', 'data-work-node-id': node.id }, [
-              el('div', { className: 'wg-node-top' }, [
-                el('div', { className: 'wg-node-title-wrap' }, [
-                  el('h3', { className: 'wg-node-title', textContent: node.title }),
-                  ...(cardSubtitle ? [el('p', { className: 'wg-node-summary', textContent: cardSubtitle })] : []),
+            return el(
+              'li',
+              {
+                className: idx >= 12 ? 'wg-node-card wg-node-card-deferred' : 'wg-node-card',
+                'data-work-node-id': node.id,
+              },
+              [
+                el('div', { className: 'wg-node-top' }, [
+                  el('div', { className: 'wg-node-title-wrap' }, [
+                    el('h3', { className: 'wg-node-title', textContent: node.title }),
+                    ...(cardSubtitle ? [el('p', { className: 'wg-node-summary', textContent: cardSubtitle })] : []),
+                  ]),
+                  el('div', { className: 'wg-node-actions' }, actionBtns),
                 ]),
-                el('div', { className: 'wg-node-actions' }, actionBtns),
-              ]),
-              el('div', { className: 'wg-node-meta' }, metaPills),
-            ]);
+                el('div', { className: 'wg-node-meta' }, metaPills),
+              ],
+            );
           });
           if (filtered.length > visibleNodes.length) {
             const remaining = filtered.length - visibleNodes.length;
+            const step = Math.min(50, remaining);
             const moreWgBtn = el('button', {
               type: 'button',
               className: 'compact-btn col-fold-btn',
-              textContent: `Show ${Math.min(25, remaining)} more (${remaining} remaining)`,
+              textContent: `Show ${step} more (${remaining} remaining)`,
             });
             moreWgBtn.addEventListener('click', () => {
-              wgVisibleLimit += 25;
+              wgVisibleLimit += 50;
               if (currentView) renderFederatedBacklog(currentView);
             });
-            rows.push(el('li', { className: 'wg-more-row' }, [moreWgBtn]));
+            const moreBtns = [moreWgBtn];
+            if (remaining > step) {
+              const showAllWgBtn = el('button', {
+                type: 'button',
+                className: 'ghost-btn compact-btn',
+                textContent: `Show all (${filtered.length})`,
+              });
+              showAllWgBtn.addEventListener('click', () => {
+                wgVisibleLimit = filtered.length;
+                if (currentView) renderFederatedBacklog(currentView);
+              });
+              moreBtns.push(showAllWgBtn);
+            }
+            rows.push(el('li', { className: 'wg-more-row' }, moreBtns));
           }
           wgNodeList.replaceChildren(...rows);
         }
@@ -16104,8 +16400,10 @@
           }
         } else if (action === 'discuss') {
           if (res.chatUrl) {
-            openConversationLink(res.chatUrl);
-            showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+            const opened = openConversationLink(res.chatUrl);
+            if (opened) {
+              showFeedback(res.alreadyExists ? 'Opened existing discussion chat' : 'Started discussion chat');
+            }
           } else {
             showFeedback('Discussion chat ready');
           }
@@ -16127,10 +16425,27 @@
             const nLines = Number(res.verification?.diffLines ?? 0);
             showFeedback(`Checks passed (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
+            const inOpenDrawer = Boolean(
+              proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+            );
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
-            if (!cardVisible) {
+            if (inOpenDrawer) {
+              if (drawerBody) drawerBody.scrollTop = 0;
+              const holdKind = res.proposal?.build?.holdKind || '';
+              const isCapHold = holdKind === 'ast_risk_cap' || holdKind === 'diff_cap';
+              const testsRan = Number(res.verification?.testsRan ?? res.proposal?.build?.testsRan ?? 0);
+              const drawerMsg =
+                res.outcome === 'empty_diff'
+                  ? 'No code changes in this branch yet — see the notice above.'
+                  : isCapHold
+                    ? testsRan > 0
+                      ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                      : 'Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                    : 'Checks finished — branch still needs review (see notice above).';
+              showFeedback(drawerMsg, isCapHold || res.outcome === 'empty_diff' ? 'warn' : true);
+            } else if (!cardVisible) {
               showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
             } else {
               clearFeedback();
@@ -16156,10 +16471,19 @@
               `Cross-model review approved (${formatShortVerifierName(cr)})${drainSuffix}`,
             );
           } else if (res.outcome === 'needs_attention') {
+            const inOpenDrawer = Boolean(
+              proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+            );
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
-            if (!cardVisible) {
+            if (inOpenDrawer) {
+              if (drawerBody) drawerBody.scrollTop = 0;
+              showFeedback(
+                'Cross-model review did not approve this branch — see the notice above.',
+                true,
+              );
+            } else if (!cardVisible) {
               showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
             } else {
               clearFeedback();
@@ -16272,10 +16596,16 @@
           }
           if (err.view) renderView(err.view);
           else if (currentView) renderView(currentView);
+          const inOpenDrawer = Boolean(
+            proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+          );
           const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
             (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
           );
-          if (!nextStatus || !cardVisible) {
+          if (inOpenDrawer) {
+            if (drawerBody) drawerBody.scrollTop = 0;
+            showFeedback(errMsg, true);
+          } else if (!nextStatus || !cardVisible) {
             showFeedback(errMsg, true);
           } else {
             clearFeedback();
@@ -17274,6 +17604,43 @@
     let pollController = null;
     let pollStopped = false;
     let errorBackoffMs = 3000;
+    let pointerPressed = false;
+    let pointerReleaseTimer = null;
+    let pendingPointerRenderView = null;
+
+    function flushPendingPointerRender() {
+      if (pointerPressed || !pendingPointerRenderView) return;
+      const nextView = pendingPointerRenderView;
+      pendingPointerRenderView = null;
+      renderView(nextView);
+    }
+
+    function clearPointerPressed() {
+      if (!pointerPressed) return;
+      pointerPressed = false;
+      clearTimeout(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+      if (pendingPointerRenderView) {
+        setTimeout(flushPendingPointerRender, 0);
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener(
+        'pointerdown',
+        () => {
+          pointerPressed = true;
+          clearTimeout(pointerReleaseTimer);
+          pointerReleaseTimer = setTimeout(clearPointerPressed, 1500);
+        },
+        true,
+      );
+      document.addEventListener('pointerup', clearPointerPressed, true);
+      document.addEventListener('pointercancel', clearPointerPressed, true);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', clearPointerPressed);
+    }
 
     function nextPollDelayMs() {
       if (document.visibilityState === 'hidden') return HIDDEN_POLL_MS;
@@ -17336,7 +17703,12 @@
           lastEtag = etagHeader;
         }
         if (!data?.unchanged) {
-          renderView(data);
+          if (pointerPressed) {
+            pendingPointerRenderView = data;
+          } else {
+            pendingPointerRenderView = null;
+            renderView(data);
+          }
         }
         errorBackoffMs = 3000;
         updateSyncStatus(true, data?.unchanged ? currentView : data);
