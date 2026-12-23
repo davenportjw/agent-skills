@@ -13068,7 +13068,7 @@
       if (!proposal) return;
       openDrawerProposalId = proposal.id;
       renderProposalDrawer(proposal, currentView);
-      syncFleetLogsPollTimer();
+      if (typeof syncFleetLogsPollTimer === 'function') syncFleetLogsPollTimer();
       if (!proposalDrawer.open) {
         if (typeof proposalDrawer.showModal === 'function') {
           proposalDrawer.showModal();
@@ -13080,7 +13080,7 @@
 
     function closeProposalDrawer() {
       openDrawerProposalId = '';
-      stopFleetLogsPollTimer();
+      if (typeof stopFleetLogsPollTimer === 'function') stopFleetLogsPollTimer();
       if (drawerFeedback) {
         drawerFeedback.textContent = '';
         drawerFeedback.hidden = true;
@@ -13100,7 +13100,7 @@
     if (proposalDrawer) {
       proposalDrawer.addEventListener('close', () => {
         openDrawerProposalId = '';
-        stopFleetLogsPollTimer();
+        if (typeof stopFleetLogsPollTimer === 'function') stopFleetLogsPollTimer();
         if (drawerFeedback) {
           drawerFeedback.textContent = '';
           drawerFeedback.hidden = true;
