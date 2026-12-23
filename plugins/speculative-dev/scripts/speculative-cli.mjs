@@ -2771,9 +2771,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           ),
         );
       } else {
-        out(
-          `Closed ${nodeId} (${res.node.title})${res.markdownCheckedOff.length ? ` · checked off ${res.markdownCheckedOff.length} markdown line(s)` : ''}.`,
-        );
+        const mdNote = res.markdownCheckedOff.length
+          ? ` · checked off ${res.markdownCheckedOff.length} markdown line(s)`
+          : '';
+        const dirtyNote = res.skippedDirtyFiles?.length
+          ? ` · skipped dirty markdown file(s): ${res.skippedDirtyFiles.join(', ')}`
+          : '';
+        out(`Closed ${nodeId} (${res.node.title})${mdNote}${dirtyNote}.`);
       }
       return 0;
     }

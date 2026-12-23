@@ -551,7 +551,7 @@ test('5. HTTP API (/api/work-graph, promote, close, reopen, reconcile), CSRF, ET
     assert.equal(prom2Json.deduplicated, true);
     assert.equal(prom2Json.proposal.id, prom1Json.proposal.id);
 
-    // 6. Close -> checks off markdown -> reopen -> restores unchecked box
+    // 6. Close -> immediately reopen WITHOUT committing in between (self-written hash allows clean undo!)
     const closeRes = await fetch(`${baseUrl}/api/work-graph/close`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrfToken },
@@ -562,9 +562,6 @@ test('5. HTTP API (/api/work-graph, promote, close, reopen, reconcile), CSRF, ET
     assert.equal(closeJson.markdownCheckedOff.length, 1);
     assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [x] Add webhook retry queue'));
 
-    // Commit so file is clean for reopen write-back
-    commitAll(repoDir, 'docs: mark webhook retry done');
-
     const reopenRes = await fetch(`${baseUrl}/api/work-graph/reopen`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrfToken },
@@ -574,6 +571,24 @@ test('5. HTTP API (/api/work-graph, promote, close, reopen, reconcile), CSRF, ET
     const reopenJson = await reopenRes.json();
     assert.equal(reopenJson.markdownReopened.length, 1);
     assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [ ] Add webhook retry queue'));
+
+    // Reconcile right after reopen must NOT re-close the item!
+    const recAfterReopen = await fetch(`${baseUrl}/api/work-graph/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrfToken },
+      body: JSON.stringify({}),
+    });
+    assert.equal(recAfterReopen.status, 200);
+    const recAfterJson = await recAfterReopen.json();
+    assert.equal(recAfterJson.closedCount, 0);
+
+    // Reject relative and unwatched repoPath on /api/work-graph/reconcile
+    const relRepoRes = await fetch(`${baseUrl}/api/work-graph/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrfToken },
+      body: JSON.stringify({ repoPath: '../../' }),
+    });
+    assert.equal(relRepoRes.status, 400);
 
     // 7. CLI `work-graph list --json` & `work-graph reconcile --json`
     const cliLines = [];
@@ -603,7 +618,7 @@ test('5. HTTP API (/api/work-graph, promote, close, reopen, reconcile), CSRF, ET
   }
 });
 
-test('6. UI index.html preserves Backlog tab/panel landmarks, zero innerHTML, and parses inline JS cleanly', () => {
+test('6. UI index.html preserves Backlog tab/panel landmarks, uses postJson (zero apiPost), zero innerHTML, and parses inline JS cleanly', () => {
   const htmlPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'ui', 'index.html');
   const html = fs.readFileSync(htmlPath, 'utf8');
   assert.match(html, /id="tab-backlog"/);
@@ -611,8 +626,56 @@ test('6. UI index.html preserves Backlog tab/panel landmarks, zero innerHTML, an
   assert.match(html, /id="wg-node-list"/);
   assert.match(html, /id="btn-wg-reconcile"/);
   assert.match(html, /id="wg-closed-section"/);
+  assert.doesNotMatch(html, /\bapiPost\s*\(/, 'UI must call postJson, never undefined apiPost');
+  assert.match(html, /postJson\('\/api\/work-graph\/reconcile'/);
+  assert.match(html, /postJson\('\/api\/work-graph\/promote'/);
+  assert.match(html, /postJson\('\/api\/work-graph\/close'/);
+  assert.match(html, /postJson\('\/api\/work-graph\/reopen'/);
   assert.doesNotMatch(html, /\.innerHTML\s*=/);
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'expected inline script block');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
+});
+
+test('7. Regression: docs-only authoring commits never auto-close themselves, reopen sticks across reconciles, and human dirty edits fail closed on reopen', () => {
+  const { base, repoDir } = makeTempGitRepo('regression-reconcile');
+  try {
+    fs.writeFileSync(
+      path.join(repoDir, 'ROADMAP.md'),
+      '# Roadmap\n\n- [ ] Add pagination to the users table\n- [ ] Add rate limit headers to public API\n',
+    );
+    commitAll(repoDir, 'docs(roadmap): add pagination to the users table');
+
+    const config = {
+      backlog: { enabled: true, autoCloseMarkdown: true, registeredRepos: [{ path: repoDir, name: 'regression-reconcile' }] },
+      ambientContext: { smartDocs: true, reviewDebt: false, astGraph: false },
+    };
+    const state0 = emptyState();
+
+    // Reconcile immediately after authoring ROADMAP.md must close 0 items!
+    const rec0 = reconcileFederatedClosure({ state: state0, config, repoPaths: [repoDir] });
+    assert.equal(rec0.closedCount, 0);
+    assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [ ] Add pagination to the users table'));
+
+    // Close BOTH items back-to-back without committing -> selfWrittenFileHashes allows second write-back cleanly!
+    const wg0 = buildFederatedWorkGraph({ state: rec0.state, config });
+    assert.equal(wg0.nodes.length, 2);
+    const close1 = closeWorkNodeInState({ state: rec0.state, config, nodeId: wg0.nodes[0].id });
+    assert.equal(close1.ok, true);
+    assert.equal(close1.markdownCheckedOff.length, 1);
+
+    const close2 = closeWorkNodeInState({ state: close1.state, config, nodeId: wg0.nodes[1].id });
+    assert.equal(close2.ok, true);
+    assert.equal(close2.markdownCheckedOff.length, 1);
+    assert.equal(close2.skippedDirtyFiles.length, 0);
+
+    // Now simulate a REAL human edit appended to ROADMAP.md -> reopen MUST fail closed with DIRTY_FILE instead of vanishing!
+    fs.appendFileSync(path.join(repoDir, 'ROADMAP.md'), '\nHuman WIP notes in progress...\n');
+    const blockedReopen = reopenWorkNodeInState({ state: close2.state, nodeId: wg0.nodes[0].id });
+    assert.equal(blockedReopen.ok, false);
+    assert.equal(blockedReopen.code, 'DIRTY_FILE');
+    assert.ok(close2.state.federatedClosure.closedNodes[wg0.nodes[0].id], 'node must stay in closed ledger when reopen fails closed');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

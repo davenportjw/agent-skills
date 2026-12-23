@@ -167,7 +167,7 @@ async function withKeyedMutex(lockMap, key, fn) {
   }
 }
 
-function withStateMutationLock(statePath, fn) {
+export function withStateMutationLock(statePath, fn) {
   return withKeyedMutex(STATE_MUTATION_LOCKS, statePath, fn);
 }
 
@@ -9571,13 +9571,19 @@ export function adoptProposal(proposalId, options = {}) {
   let federatedClosure = null;
   if (merged || alreadyMerged) {
     try {
+      const writeBackMd =
+        options.writeBackMarkdown !== undefined
+          ? options.writeBackMarkdown
+          : mergeMethod === 'plumbing_merge'
+            ? false
+            : undefined;
       const rec = reconcileFederatedClosure({
         state: nextState,
         config,
         mergedProposal: proposal,
         mergeCommit,
         now: options.now,
-        writeBackMarkdown: options.writeBackMarkdown,
+        writeBackMarkdown: writeBackMd,
       });
       if (rec?.ok && rec.state) {
         nextState = rec.state;

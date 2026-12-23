@@ -558,7 +558,24 @@ export function normalizeFederatedClosureState(raw = {}) {
     reopenedNodes[String(k || '').slice(0, 64)] = {
       reopenedAt: typeof v.reopenedAt === 'string' && v.reopenedAt ? v.reopenedAt : new Date().toISOString(),
       reason: typeof v.reason === 'string' ? v.reason.trim().slice(0, 200) : '',
+      ignoreCommitShas: Array.isArray(v.ignoreCommitShas)
+        ? v.ignoreCommitShas
+            .filter((s) => typeof s === 'string' && /^[a-f0-9]{7,64}$/i.test(s.trim()))
+            .map((s) => s.trim())
+            .slice(0, 12)
+        : [],
     };
+  }
+
+  const rawSelfHashes =
+    src.selfWrittenFileHashes && typeof src.selfWrittenFileHashes === 'object' && !Array.isArray(src.selfWrittenFileHashes)
+      ? src.selfWrittenFileHashes
+      : {};
+  const selfWrittenFileHashes = {};
+  for (const [k, v] of Object.entries(rawSelfHashes).slice(0, 120)) {
+    if (typeof k === 'string' && k.trim() && typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v.trim())) {
+      selfWrittenFileHashes[k.trim().slice(0, 420)] = v.trim();
+    }
   }
 
   const rawLastCommits =
@@ -575,6 +592,7 @@ export function normalizeFederatedClosureState(raw = {}) {
   return {
     closedNodes,
     reopenedNodes,
+    selfWrittenFileHashes,
     lastCommitByRepo,
     lastReconcileAt:
       typeof src.lastReconcileAt === 'string' && src.lastReconcileAt.trim() ? src.lastReconcileAt.trim() : null,

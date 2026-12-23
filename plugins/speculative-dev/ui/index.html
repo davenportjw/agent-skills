@@ -5516,7 +5516,6 @@
         </div>
         <div class="wg-header-actions">
           <button id="btn-wg-reconcile" class="primary compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
-          <button id="btn-backlog-back-inbox" class="ghost-btn compact-btn" type="button">Back to inbox</button>
         </div>
       </div>
 
@@ -6107,7 +6106,6 @@
     const settingsPane = document.getElementById('settings-pane');
     const howItWorksPane = document.getElementById('how-it-works-pane');
     const btnBackInbox = document.getElementById('btn-back-inbox');
-    const btnBacklogBackInbox = document.getElementById('btn-backlog-back-inbox');
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const btnReconcileBacklogMenu = document.getElementById('btn-reconcile-backlog-menu');
     const btnWgReconcile = document.getElementById('btn-wg-reconcile');
@@ -6892,12 +6890,6 @@
       setActivePane('inbox');
       tabInbox.focus();
     });
-    if (btnBacklogBackInbox) {
-      btnBacklogBackInbox.addEventListener('click', () => {
-        setActivePane('inbox');
-        tabInbox.focus();
-      });
-    }
     btnSettingsBackInbox.addEventListener('click', () => {
       setActivePane('inbox');
       tabInbox.focus();
@@ -12644,7 +12636,7 @@
     async function runWorkGraphReconcile(triggerBtn) {
       if (triggerBtn) triggerBtn.disabled = true;
       try {
-        const res = await apiPost('/api/work-graph/reconcile', {});
+        const res = await postJson('/api/work-graph/reconcile', {});
         if (res.view) renderView(res.view);
         showFeedback(res.summary || 'Backlog reconciled with recent commits.');
       } catch (err) {
@@ -12848,7 +12840,7 @@
               addBtn.addEventListener('click', async () => {
                 addBtn.disabled = true;
                 try {
-                  const res = await apiPost('/api/work-graph/promote', { nodeId: node.id });
+                  const res = await postJson('/api/work-graph/promote', { nodeId: node.id });
                   if (res.view) renderView(res.view);
                   showFeedback(res.deduplicated ? 'Already in Inbox.' : `Added "${node.title}" to Inbox.`);
                 } catch (err) {
@@ -12860,13 +12852,13 @@
 
               const buildBtn = el('button', {
                 type: 'button',
-                className: 'primary compact-btn',
+                className: 'compact-btn',
                 textContent: 'Build now',
               });
               buildBtn.addEventListener('click', async () => {
                 buildBtn.disabled = true;
                 try {
-                  const res = await apiPost('/api/work-graph/promote', { nodeId: node.id, buildNow: true });
+                  const res = await postJson('/api/work-graph/promote', { nodeId: node.id, buildNow: true });
                   if (res.view) renderView(res.view);
                   showFeedback(
                     res.queued
@@ -12889,7 +12881,7 @@
               doneBtn.addEventListener('click', async () => {
                 doneBtn.disabled = true;
                 try {
-                  const res = await apiPost('/api/work-graph/close', { nodeId: node.id });
+                  const res = await postJson('/api/work-graph/close', { nodeId: node.id });
                   if (res.view) renderView(res.view);
                   const mdCount = Array.isArray(res.markdownCheckedOff) ? res.markdownCheckedOff.length : 0;
                   const dirtyCount = Array.isArray(res.skippedDirtyFiles) ? res.skippedDirtyFiles.length : 0;
@@ -12949,7 +12941,7 @@
               reopenBtn.addEventListener('click', async () => {
                 reopenBtn.disabled = true;
                 try {
-                  const res = await apiPost('/api/work-graph/reopen', { nodeId: rec.nodeId });
+                  const res = await postJson('/api/work-graph/reopen', { nodeId: rec.nodeId });
                   if (res.view) renderView(res.view);
                   showFeedback(`Reopened "${rec.title || rec.nodeId}".`);
                 } catch (err) {

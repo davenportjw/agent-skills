@@ -63,6 +63,7 @@ import {
 import {
   buildFederatedWorkGraph,
   closeWorkNodeInState,
+  collectFederatedRepoPaths,
   promoteWorkNodeToProposalInState,
   reconcileFederatedClosure,
   reopenWorkNodeInState,
@@ -108,6 +109,7 @@ import {
   updateSpeculativeAutoship,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
+  withStateMutationLock,
 } from './runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2329,24 +2331,27 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
           return;
         }
-        const config = loadConfig({ userConfigPath, defaultsPath });
-        const curState = readState(statePath);
-        const promoted = promoteWorkNodeToProposalInState({
-          state: curState,
-          config,
-          nodeId: body.nodeId.trim(),
-          queryInsightsImpl: options.queryInsightsImpl,
-          readTodosImpl: options.readTodosImpl,
+        const promoted = await withStateMutationLock(statePath, () => {
+          const config = loadConfig({ userConfigPath, defaultsPath });
+          const curState = readState(statePath);
+          const p = promoteWorkNodeToProposalInState({
+            state: curState,
+            config,
+            nodeId: body.nodeId.trim(),
+            queryInsightsImpl: options.queryInsightsImpl,
+            readTodosImpl: options.readTodosImpl,
+          });
+          if (p.ok && !p.deduplicated) {
+            writeState(p.state, statePath);
+            workGraphSeq += 1;
+            cachedWorkGraphKey = '';
+            cachedMonitorKey = '';
+          }
+          return p;
         });
         if (!promoted.ok) {
           sendJson(res, promoted.code === 'NOT_FOUND' ? 404 : 400, promoted);
           return;
-        }
-        if (!promoted.deduplicated) {
-          writeState(promoted.state, statePath);
-          workGraphSeq += 1;
-          cachedWorkGraphKey = '';
-          cachedMonitorKey = '';
         }
         if (body.buildNow === true) {
           const buildRes = await launchSpeculativeBuild(promoted.proposal.id, {
@@ -2393,27 +2398,32 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_REASON', error: 'reason must be a string.' });
           return;
         }
-        const config = loadConfig({ userConfigPath, defaultsPath });
-        const curState = readState(statePath);
-        const closedRes = closeWorkNodeInState({
-          state: curState,
-          config,
-          nodeId: body.nodeId.trim(),
-          reason: body.reason || '',
-          closedBy: 'manual',
-          writeBackMarkdown: body.writeBackMarkdown !== false,
-          allowDirtyMarkdown: false,
-          queryInsightsImpl: options.queryInsightsImpl,
-          readTodosImpl: options.readTodosImpl,
+        const closedRes = await withStateMutationLock(statePath, () => {
+          const config = loadConfig({ userConfigPath, defaultsPath });
+          const curState = readState(statePath);
+          const c = closeWorkNodeInState({
+            state: curState,
+            config,
+            nodeId: body.nodeId.trim(),
+            reason: body.reason || '',
+            closedBy: 'manual',
+            writeBackMarkdown: body.writeBackMarkdown !== false,
+            allowDirtyMarkdown: false,
+            queryInsightsImpl: options.queryInsightsImpl,
+            readTodosImpl: options.readTodosImpl,
+          });
+          if (c.ok) {
+            writeState(c.state, statePath);
+            workGraphSeq += 1;
+            cachedWorkGraphKey = '';
+            cachedMonitorKey = '';
+          }
+          return c;
         });
         if (!closedRes.ok) {
           sendJson(res, closedRes.code === 'NOT_FOUND' ? 404 : 400, closedRes);
           return;
         }
-        writeState(closedRes.state, statePath);
-        workGraphSeq += 1;
-        cachedWorkGraphKey = '';
-        cachedMonitorKey = '';
         const view = broadcast(getFreshView());
         sendJson(res, 200, {
           ok: true,
@@ -2433,21 +2443,28 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
           return;
         }
-        const curState = readState(statePath);
-        const reopenedRes = reopenWorkNodeInState({
-          state: curState,
-          nodeId: body.nodeId.trim(),
-          writeBackMarkdown: body.writeBackMarkdown !== false,
-          allowDirtyMarkdown: false,
+        const reopenedRes = await withStateMutationLock(statePath, () => {
+          const curState = readState(statePath);
+          const r = reopenWorkNodeInState({
+            state: curState,
+            nodeId: body.nodeId.trim(),
+            writeBackMarkdown: body.writeBackMarkdown !== false,
+            allowDirtyMarkdown: false,
+          });
+          if (r.ok) {
+            writeState(r.state, statePath);
+            workGraphSeq += 1;
+            cachedWorkGraphKey = '';
+            cachedMonitorKey = '';
+          }
+          return r;
         });
         if (!reopenedRes.ok) {
-          sendJson(res, reopenedRes.code === 'NOT_FOUND' ? 404 : 400, reopenedRes);
+          const status =
+            reopenedRes.code === 'NOT_FOUND' ? 404 : reopenedRes.code === 'DIRTY_FILE' ? 409 : 400;
+          sendJson(res, status, reopenedRes);
           return;
         }
-        writeState(reopenedRes.state, statePath);
-        workGraphSeq += 1;
-        cachedWorkGraphKey = '';
-        cachedMonitorKey = '';
         const view = broadcast(getFreshView());
         sendJson(res, 200, {
           ok: true,
@@ -2465,31 +2482,58 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath must be a string.' });
           return;
         }
-        const repoPaths = [];
-        if (typeof body.repoPath === 'string' && body.repoPath.trim()) {
-          const safeWs = resolveSafeOptionalWorkspace(body.repoPath.trim());
-          if (!safeWs) {
-            sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath must point to an existing git repository.' });
-            return;
+        const recResult = await withStateMutationLock(statePath, () => {
+          const config = loadConfig({ userConfigPath, defaultsPath });
+          const curState = readState(statePath);
+          const repoPaths = [];
+          if (typeof body.repoPath === 'string' && body.repoPath.trim()) {
+            const rawRepo = body.repoPath.trim();
+            if (!path.isAbsolute(rawRepo)) {
+              return {
+                ok: false,
+                status: 400,
+                code: 'INVALID_REPO',
+                error: 'repoPath must be an absolute path to a watched or active repository.',
+              };
+            }
+            const safeWs = resolveSafeOptionalWorkspace(rawRepo);
+            const canonical = safeWs ? resolveRepoCanonicalKey(safeWs) : '';
+            const allowedRepos = collectFederatedRepoPaths({ state: curState, config });
+            if (!canonical || !allowedRepos.includes(canonical)) {
+              return {
+                ok: false,
+                status: 400,
+                code: 'UNWATCHED_REPO',
+                error: 'repoPath must point to a watched or active repository in Speculative Dev.',
+              };
+            }
+            repoPaths.push(canonical);
           }
-          repoPaths.push(safeWs);
-        }
-        const config = loadConfig({ userConfigPath, defaultsPath });
-        const curState = readState(statePath);
-        const rec = reconcileFederatedClosure({
-          state: curState,
-          config,
-          repoPaths,
-          writeBackMarkdown: body.writeBackMarkdown,
-          allowDirtyMarkdown: false,
-          readCommitsImpl: options.readCommitsImpl,
-          queryInsightsImpl: options.queryInsightsImpl,
-          readTodosImpl: options.readTodosImpl,
+          const rec = reconcileFederatedClosure({
+            state: curState,
+            config,
+            repoPaths,
+            writeBackMarkdown: body.writeBackMarkdown,
+            allowDirtyMarkdown: false,
+            readCommitsImpl: options.readCommitsImpl,
+            queryInsightsImpl: options.queryInsightsImpl,
+            readTodosImpl: options.readTodosImpl,
+          });
+          writeState(rec.state, statePath);
+          workGraphSeq += 1;
+          cachedWorkGraphKey = '';
+          cachedMonitorKey = '';
+          return { ok: true, rec };
         });
-        writeState(rec.state, statePath);
-        workGraphSeq += 1;
-        cachedWorkGraphKey = '';
-        cachedMonitorKey = '';
+        if (!recResult.ok) {
+          sendJson(res, recResult.status || 400, {
+            ok: false,
+            code: recResult.code,
+            error: recResult.error,
+          });
+          return;
+        }
+        const rec = recResult.rec;
         const view = broadcast(getFreshView());
         sendJson(res, 200, {
           ok: true,

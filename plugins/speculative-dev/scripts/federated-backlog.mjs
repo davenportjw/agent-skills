@@ -1154,11 +1154,60 @@ export function buildFederatedWorkGraph({
  * Enforces strict path/symlink containment, `.md` extension, clean-file guard (by default),
  * non-fenced exact match, and atomic rename write.
  */
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function isDocOrBacklogArtifactPath(relPath = '') {
+  const norm = String(relPath || '').replace(/\\/g, '/').toLowerCase();
+  if (!norm) return false;
+  return (
+    /\.(?:md|markdown|txt)$/.test(norm) ||
+    norm === '.speculative/backlog.json' ||
+    norm.startsWith('.cross-reviews/') ||
+    norm.startsWith('.intent-graph/')
+  );
+}
+
+function commitIntroducesNodeChecklist(repoPath, commit, node) {
+  if (!commit || !Array.isArray(commit.files) || commit.files.length === 0) return false;
+  // Never auto-close a work item from a commit that only edits docs/roadmaps/manifests/reviews
+  if (commit.files.every((f) => isDocOrBacklogArtifactPath(f))) {
+    return true;
+  }
+  const docFiles = (node.sources || [])
+    .filter((s) => s.kind === 'doc' && s.file && commit.files.includes(s.file))
+    .map((s) => s.file);
+  if (docFiles.length === 0 || !commit.sha) return false;
+  const nodeTokens = normalizeWorkTokens(node.title);
+  for (const rel of docFiles) {
+    try {
+      const diff = execFileSync(
+        'git',
+        ['-C', repoPath, 'show', '--unified=0', '--format=', commit.sha, '--', rel],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500 },
+      );
+      for (const line of diff.split('\n')) {
+        if (!line.startsWith('+') || line.startsWith('+++')) continue;
+        const m = line.slice(1).match(/^\s*[-*]\s*\[\s\]\s+(.+)$/);
+        if (!m) continue;
+        const sim = computeTokenSimilarity(nodeTokens, normalizeWorkTokens(m[1]));
+        if (sim.shared >= 2 && (sim.jaccard >= 0.5 || sim.overlap >= 0.7)) {
+          return true;
+        }
+      }
+    } catch {
+      // fail open on diff inspection error
+    }
+  }
+  return false;
+}
+
 export function toggleMarkdownChecklistLine(
   repoPath,
   relPath,
   expectedText,
-  { checked = true, lineHint = 0, allowDirty = false } = {},
+  { checked = true, lineHint = 0, allowDirty = false, expectedSelfHash = '' } = {},
 ) {
   const gitRoot = repoPath && !String(repoPath).includes('\0') ? findGitRootFast(path.resolve(repoPath)) : '';
   const primary = gitRoot ? resolveRepoCanonicalKey(resolvePrimaryRepoRoot(gitRoot) || gitRoot) : '';
@@ -1184,6 +1233,7 @@ export function toggleMarkdownChecklistLine(
     return { ok: false, code: 'STAT_FAILED', error: 'Unable to inspect target markdown file.' };
   }
 
+  const rawBuf = fs.readFileSync(absPath, 'utf8');
   if (!allowDirty) {
     try {
       const statusOut = execFileSync('git', ['-C', primary, 'status', '--porcelain', '--', normRel], {
@@ -1192,19 +1242,20 @@ export function toggleMarkdownChecklistLine(
         timeout: 3000,
       }).trim();
       if (statusOut) {
-        return {
-          ok: false,
-          code: 'DIRTY_FILE',
-          relPath: normRel,
-          error: `${normRel} has uncommitted local edits; skipped automatic checkbox write-back.`,
-        };
+        const currentHash = sha256Text(rawBuf);
+        if (!expectedSelfHash || currentHash !== expectedSelfHash) {
+          return {
+            ok: false,
+            code: 'DIRTY_FILE',
+            relPath: normRel,
+            error: `${normRel} has uncommitted local edits; skipped automatic checkbox write-back.`,
+          };
+        }
       }
     } catch {
       return { ok: false, code: 'GIT_STATUS_FAILED', relPath: normRel, error: 'Unable to verify git status for markdown file.' };
     }
   }
-
-  const rawBuf = fs.readFileSync(absPath, 'utf8');
   const eol = rawBuf.includes('\r\n') ? '\r\n' : '\n';
   const lines = rawBuf.split(/\r?\n/);
 
@@ -1262,12 +1313,14 @@ export function toggleMarkdownChecklistLine(
   fs.writeFileSync(tmpPath, nextContent, 'utf8');
   fs.renameSync(tmpPath, absPath);
 
+  const fileHash = sha256Text(nextContent);
   return {
     ok: true,
     relPath: normRel,
     line: chosen.idx + 1,
     checked,
     text: m[3].trim().slice(0, 180),
+    fileHash,
   };
 }
 
@@ -1327,10 +1380,13 @@ function readRecentRepoCommits(repoPath, { sinceSha = '', mergeCommit = '', maxC
     return { headSha: '', commits };
   }
 
-  const rangeArg =
-    sinceSha && /^[a-f0-9]{7,64}$/i.test(sinceSha) && sinceSha !== headSha
-      ? `${sinceSha}..HEAD`
-      : '';
+  const validSince = sinceSha && /^[a-f0-9]{7,64}$/i.test(sinceSha) ? sinceSha : '';
+  // If HEAD has not moved since the last reconcile, do NOT re-scan old commits!
+  if (validSince && validSince === headSha) {
+    return { headSha, commits };
+  }
+
+  const rangeArg = validSince ? `${validSince}..HEAD` : '';
   const args = [
     '-C',
     repoPath,
@@ -1383,7 +1439,13 @@ function readRecentRepoCommits(repoPath, { sinceSha = '', mergeCommit = '', maxC
   return { headSha, commits };
 }
 
-function matchNodeAgainstCommits(node, commits = [], mergedProposal = null, mergeCommit = '') {
+function matchNodeAgainstCommits(
+  node,
+  commits = [],
+  mergedProposal = null,
+  mergeCommit = '',
+  reopenedInfo = null,
+) {
   // 1. Direct linkage to an adopted/merged proposal
   if (mergedProposal) {
     const propRepo = resolveRepoCanonicalKey(mergedProposal.repoPath || mergedProposal.build?.repoRoot || '');
@@ -1434,8 +1496,13 @@ function matchNodeAgainstCommits(node, commits = [], mergedProposal = null, merg
   }
 
   // 2. Match against recent commits (human or autonomous)
+  const ignoredShas = new Set(
+    Array.isArray(reopenedInfo?.ignoreCommitShas) ? reopenedInfo.ignoreCommitShas : [],
+  );
   const nodeTokens = normalizeWorkTokens(node.title);
   for (const commit of commits) {
+    if (commit.sha && ignoredShas.has(commit.sha)) continue;
+    if (commitIntroducesNodeChecklist(node.repoPath, commit, node)) continue;
     const commitText = `${commit.subject || ''} ${commit.body || ''}`;
     const lowerText = commitText.toLowerCase();
 
@@ -1498,13 +1565,16 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
   if (writeBackMarkdown) {
     for (const src of node.sources || []) {
       if (src.kind !== 'doc' || !src.file) continue;
+      const hashKey = `${node.repoPath}:${src.file}`;
       const res = toggleMarkdownChecklistLine(node.repoPath, src.file, src.rawText || node.title, {
         checked: true,
         lineHint: Number(src.line || 0),
         allowDirty: Boolean(allowDirtyMarkdown),
+        expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
       });
       if (res.ok) {
         markdownCheckedOff.push({ relPath: res.relPath, line: res.line, text: res.text });
+        if (res.fileHash) closure.selfWrittenFileHashes[hashKey] = res.fileHash;
       } else if (res.code === 'DIRTY_FILE') {
         skippedDirtyFiles.push(src.file);
       }
@@ -1697,7 +1767,8 @@ export function reconcileFederatedClosure({
 
     const repoOpenNodes = graph.nodes.filter((n) => n.repoPath === repoPath && n.status !== 'closed');
     for (const node of repoOpenNodes) {
-      const hit = matchNodeAgainstCommits(node, commits, mergedProposal, mergeCommit);
+      const reopenedInfo = nextState.federatedClosure.reopenedNodes?.[node.id] || null;
+      const hit = matchNodeAgainstCommits(node, commits, mergedProposal, mergeCommit, reopenedInfo);
       if (!hit.matched) continue;
       const applied = applyClosureToState(nextState, node, hit, {
         writeBackMarkdown: shouldWriteMd,
@@ -1835,18 +1906,49 @@ export function reopenWorkNodeInState({
   const skippedDirtyFiles = [];
   if (writeBackMarkdown && Array.isArray(existing.markdownCheckedOff)) {
     for (const chk of existing.markdownCheckedOff) {
+      const hashKey = `${existing.repoPath}:${chk.relPath}`;
       const res = toggleMarkdownChecklistLine(existing.repoPath, chk.relPath, chk.text || existing.title, {
         checked: false,
         lineHint: Number(chk.line || 0),
         allowDirty: Boolean(allowDirtyMarkdown),
+        expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
       });
-      if (res.ok) markdownReopened.push({ relPath: res.relPath, line: res.line, text: res.text });
-      else if (res.code === 'DIRTY_FILE') skippedDirtyFiles.push(chk.relPath);
+      if (res.ok) {
+        markdownReopened.push({ relPath: res.relPath, line: res.line, text: res.text });
+        if (res.fileHash) closure.selfWrittenFileHashes[hashKey] = res.fileHash;
+      } else if (res.code === 'DIRTY_FILE') {
+        skippedDirtyFiles.push(chk.relPath);
+      }
     }
   }
 
+  if (
+    writeBackMarkdown &&
+    Array.isArray(existing.markdownCheckedOff) &&
+    existing.markdownCheckedOff.length > 0 &&
+    skippedDirtyFiles.length > 0 &&
+    markdownReopened.length === 0
+  ) {
+    return {
+      ok: false,
+      code: 'DIRTY_FILE',
+      skippedDirtyFiles,
+      error: `Cannot reopen automatically: ${skippedDirtyFiles.join(', ')} has uncommitted local edits. Commit or revert it, or uncheck the line manually.`,
+    };
+  }
+
   delete closure.closedNodes[cleanId];
-  closure.reopenedNodes[cleanId] = { reopenedAt: nowIso, reason: 'Reopened by user' };
+  const prevIgnored = Array.isArray(closure.reopenedNodes[cleanId]?.ignoreCommitShas)
+    ? closure.reopenedNodes[cleanId].ignoreCommitShas
+    : [];
+  const nextIgnored = existing.commitSha
+    ? Array.from(new Set([...prevIgnored, existing.commitSha])).slice(-12)
+    : prevIgnored;
+  closure.reopenedNodes[cleanId] = {
+    reopenedAt: nowIso,
+    reason: 'Reopened by user',
+    ignoreCommitShas: nextIgnored,
+  };
 
   // Reopen any linked backlog item in state.backlog
   let nextBacklog = state.backlog;
