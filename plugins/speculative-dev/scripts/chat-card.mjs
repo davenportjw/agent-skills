@@ -162,7 +162,7 @@ function collectPerRepoBalancedSlice(allItems = [], defaultCap = 4, perRepoCap =
     const item = allItems[i];
     if (!item) continue;
     const isDefault = i < defaultCap;
-    const rKey = String(item.repoName || '').trim().toLowerCase();
+    const rKey = normalizeRepoFilterKey(item.repoName);
     const curRepoCnt = rKey ? (perRepoCount.get(rKey) || 0) : 0;
     const neededForRepo = Boolean(rKey && allowedRepoKeys.has(rKey) && curRepoCnt < perRepoCap);
     if (!isDefault && !neededForRepo) continue;
@@ -435,7 +435,7 @@ export function buildMissionControlChatSummary({
   // Aggregate exact per-repo counts & status text for instant client-side repo filtering
   const repoCountsMap = new Map();
   const ensureRepoBucket = (rawName) => {
-    const label = String(rawName || '').trim();
+    const label = String(rawName || '').replace(/[\r\n\u2028\u2029]/g, ' ').trim();
     if (!label) return null;
     const key = label.toLowerCase();
     if (!repoCountsMap.has(key)) {
@@ -1459,8 +1459,15 @@ function renderScreenTabBar(s) {
   return `<div role="tablist" aria-label="Speculative views" class="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-[var(--card-border)] text-xs min-w-0">${buttons}</div>`;
 }
 
+function normalizeRepoFilterKey(raw = '') {
+  return String(raw ?? '')
+    .replace(/[\r\n\u2028\u2029]/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function repoAttr(repoName = '') {
-  return escapeHtml(String(repoName || '').trim().toLowerCase());
+  return escapeHtml(normalizeRepoFilterKey(repoName));
 }
 
 function renderOverviewBody(s) {
@@ -1950,6 +1957,9 @@ export function renderChatCardHtml(summaryInput = {}) {
   <title>Speculative ${escapeHtml(VIEW_TITLES[view] || 'Mission Control')}</title>
   <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
   <style>
+    [hidden] {
+      display: none !important;
+    }
     .spec-tab {
       position: relative;
       color: var(--muted-foreground);
@@ -2121,7 +2131,7 @@ export function renderChatCardHtml(summaryInput = {}) {
       }
 
       function applyRepoFilter(repoKey) {
-        var key = String(repoKey || '').trim().toLowerCase();
+        var key = String(repoKey || '').replace(/[\\r\\n\\u2028\\u2029]/g, ' ').trim().toLowerCase();
         var counts = lookupRepoCounts(key);
         var sections = Array.prototype.slice.call(document.querySelectorAll('[data-filter-section]'));
         sections.forEach(function (sec) {

@@ -717,6 +717,10 @@ test('inline script tab clicks, keyboard navigation, and client-side repo filter
   // Verify balanced per-repo slice included Beta's #20-ranked idea AND __proto__'s idea
   assert.ok(card.html.includes('Beta Deeply Ranked Idea'), 'deeply ranked repo item must be embedded');
   assert.ok(card.html.includes('Proto Repo Idea'), '__proto__ repo item must be embedded safely');
+  // Ensure [hidden] beats Tailwind display utilities like `flex` (e.g. #overview-needs-you when empty)
+  assert.match(card.html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  const emptyNeedsYouCard = writeChatCard({ view: 'overview', state: { proposals: [] }, monitor: { streams: [], collisions: [] } });
+  assert.match(emptyNeedsYouCard.html, /id="overview-needs-you"[^>]*hidden/);
 
   // Lightweight deterministic DOM harness executing the actual extracted inline <script>
   const scriptMatches = [...card.html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
