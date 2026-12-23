@@ -24,6 +24,10 @@ import {
   verifyTargetedTestCommandForRepo,
 } from './ast-graph-bridge.mjs';
 import {
+  evaluateAuditGate,
+  readWorktreeAuditStatus,
+} from './audit-state.mjs';
+import {
   IDEA_SIZE_RANK,
   SIZE_TIER_MAX_DIFF_LINES,
   evaluateAutoMergeEligibility,
@@ -8349,6 +8353,26 @@ function tryAutoMergeVerifiedBranch(
     return { merged: false, status: 'held', reason: 'Held: repository is in ignored repos list.' };
   }
 
+  const readAuditFn =
+    typeof options.readAuditImpl === 'function' ? options.readAuditImpl : readWorktreeAuditStatus;
+  const verifiedHead = String(verification?.mergeReadiness?.headCommit || build.headCommit || '').trim();
+  const auditSnap = readAuditFn(build.worktreePath || '', {
+    expectedCommit: verifiedHead,
+    proposalAudit: build.audit || null,
+  });
+  const auditGate = evaluateAuditGate(
+    { ...proposal, build: { ...build, structuralRisk: verification?.structuralRisk || build.structuralRisk } },
+    auditSnap,
+    config.mergeTrain,
+  );
+  if (auditGate.required && auditGate.gateStatus !== 'passed') {
+    return {
+      merged: false,
+      status: 'held',
+      reason: `Held: ${auditGate.gateReason || 'Cross-family audit required before auto-merging.'}`,
+    };
+  }
+
   const repoRoot = build.repoRoot || proposal.repoPath || '';
   const branch = String(build.branch || '').trim();
   const targetBranch = String(
@@ -9873,6 +9897,32 @@ export function adoptProposal(proposalId, options = {}) {
       if (!mergedIntoBranch && liveMergeReadiness.baseBranch) {
         mergedIntoBranch = String(liveMergeReadiness.baseBranch).trim().replace(/^refs\/heads\//, '');
       }
+    }
+  }
+
+  // Single-source-of-truth cross-family audit gate (covers CLI merge, HTTP /adopt, and merge train).
+  // Bypassed only when `options.force === true` or `options.merge === false` (record-only).
+  if (shouldAutoMerge && !alreadyMerged && options.force !== true) {
+    const readAuditFn =
+      typeof options.readAuditImpl === 'function' ? options.readAuditImpl : readWorktreeAuditStatus;
+    const liveHeadForAudit = String(
+      liveMergeReadiness?.headCommit || checkedHead || existing.build?.headCommit || '',
+    ).trim();
+    const auditSnap = readAuditFn(existing.build?.worktreePath || '', {
+      expectedCommit: liveHeadForAudit,
+      proposalAudit: existing.build?.audit || null,
+    });
+    const auditGate = evaluateAuditGate(existing, auditSnap, config.mergeTrain);
+    if (auditGate.required && auditGate.gateStatus !== 'passed') {
+      return {
+        ok: false,
+        code: 'AUDIT_REQUIRED',
+        error:
+          auditGate.gateReason ||
+          'Cross-family audit must pass APPROVED before merging this branch.',
+        audit: auditSnap,
+        mergeReadiness: liveMergeReadiness,
+      };
     }
   }
 

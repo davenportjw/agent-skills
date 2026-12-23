@@ -950,3 +950,95 @@ test('Regression: healing a REWORK_REQUESTED branch must NOT launder the verdict
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Regression: Stage-2 auto-merge during Heal & CLI merge without --force MUST both block unresolved REWORK_REQUESTED branches', async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const { repoDir, baseCommit } = createTestRepoWithWorktrees(tmpDir);
+    const statePath = path.join(tmpDir, 'state.json');
+    const configPath = path.join(tmpDir, 'config.json');
+
+    const wtBeta = addSpecWorktree(repoDir, 'beta-automerge-rework', 'main');
+    fs.writeFileSync(path.join(wtBeta.worktreePath, 'src', 'beta.mjs'), 'export const beta = 444;\n', 'utf8');
+    git(wtBeta.worktreePath, ['add', 'src/beta.mjs']);
+    git(wtBeta.worktreePath, ['commit', '-m', 'beta rework automerge']);
+    const headBefore = git(wtBeta.worktreePath, ['rev-parse', 'HEAD']);
+
+    // Advance main with unrelated commit
+    fs.writeFileSync(path.join(repoDir, 'src', 'alpha.mjs'), 'export const alpha = 9;\n', 'utf8');
+    git(repoDir, ['add', 'src/alpha.mjs']);
+    git(repoDir, ['commit', '-m', 'advance main for automerge test']);
+    const mainTipBefore = git(repoDir, ['rev-parse', 'HEAD']);
+
+    const state = readState(path.join(tmpDir, 'empty-state.json'));
+    state.mode = 'auto-budget';
+    state.proposals = [
+      makeReadyProposal({
+        id: 'prop-automerge-rework',
+        title: 'Beta S-size with rework verdict',
+        repoDir,
+        worktreePath: wtBeta.worktreePath,
+        branch: wtBeta.branch,
+        baseCommit,
+        headCommit: headBefore,
+        files: ['src/beta.mjs'],
+        diffLines: 10,
+        ideaSize: 'S',
+        riskLevel: 'low',
+        confidence: 0.95,
+        audit: {
+          reviewId: '20261223T010101Z-r1-rework',
+          verdict: 'REWORK_REQUESTED',
+          auditedCommit: headBefore,
+          auditedAt: '2026-12-23T01:01:01Z',
+          blockingCount: 1,
+        },
+      }),
+    ];
+    writeState(state, statePath);
+    // Enable Stage-2 auto-merge up to size S in auto-budget mode!
+    saveUserConfig(
+      {
+        mode: 'auto-budget',
+        autoship: {
+          autoBuildMaxSize: 'S',
+          autoMergeMaxSize: 'S',
+          autoMergeMinConfidence: 0.8,
+          autoMergeMaxReviewTax: 1.0,
+          autoMergeMaxDiffLines: 100,
+        },
+      },
+      configPath,
+    );
+
+    // 1. Heal & re-check MUST NOT trigger Stage-2 auto-merge!
+    const healRes = await healReadyBranch('prop-automerge-rework', {
+      statePath,
+      userConfigPath: configPath,
+      testCommand: 'node -e "process.exit(0)"',
+    });
+    assert.equal(healRes.ok, true, healRes.error);
+    assert.equal(healRes.rebased, true);
+    assert.equal(healRes.proposal.status, 'ready_branch');
+    assert.equal(git(repoDir, ['rev-parse', 'HEAD']), mainTipBefore);
+
+    // 2. CLI `merge` without --force MUST fail closed with AUDIT_REQUIRED!
+    const cliOut = [];
+    const cliErr = [];
+    const cliCode = await runCli(
+      ['merge', 'prop-automerge-rework', '--no-drain', '--json', '--state', statePath, '--config', configPath],
+      {
+        stdout: (s) => cliOut.push(s),
+        stderr: (s) => cliErr.push(s),
+        notify: false,
+      },
+    );
+    assert.equal(cliCode, 1);
+    const errPayload = JSON.parse(cliErr.join('\n'));
+    assert.equal(errPayload.code, 'AUDIT_REQUIRED');
+    assert.equal(git(repoDir, ['rev-parse', 'HEAD']), mainTipBefore);
+    assert.equal(fs.existsSync(wtBeta.worktreePath), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

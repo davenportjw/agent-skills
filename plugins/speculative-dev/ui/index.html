@@ -9615,6 +9615,15 @@
 
     function formatAuditPillInfo(audit, gateRequired = false) {
       if (audit && audit.available) {
+        if (audit.verdict === 'REWORK_REQUESTED') {
+          return {
+            cls: 'pill audit-err',
+            text: `Audit · rework${audit.blockingCount ? ` (${audit.blockingCount})` : ''}`,
+            title: audit.stale
+              ? `Unresolved rework requested (${audit.reviewId || 'previous'}) before newer commits — re-audit and pass APPROVED`
+              : `Cross-family audit requested rework${audit.reviewId ? ` (${audit.reviewId})` : ''}`,
+          };
+        }
         if (audit.stale) {
           return { cls: 'pill audit-warn', text: 'Audit · stale', title: `Previous audit (${audit.reviewId || 'run'}) is stale after newer commits` };
         }
@@ -9623,13 +9632,6 @@
             cls: 'pill audit-ok',
             text: 'Audit · approved',
             title: `Cross-family audit approved${audit.verifier ? ` by ${audit.verifier}` : ''}${audit.reviewId ? ` (${audit.reviewId})` : ''}`,
-          };
-        }
-        if (audit.verdict === 'REWORK_REQUESTED') {
-          return {
-            cls: 'pill audit-err',
-            text: `Audit · rework${audit.blockingCount ? ` (${audit.blockingCount})` : ''}`,
-            title: `Cross-family audit requested rework${audit.reviewId ? ` (${audit.reviewId})` : ''}`,
           };
         }
         if (audit.verdict === 'VERIFICATION_BLOCKED') {
@@ -10084,7 +10086,9 @@
         const phaseInfo =
           streamMt?.status === 'conflicted'
             ? { label: 'Conflict', tone: 'warn' }
-            : formatMonitorPhase(stream);
+            : streamMt?.status === 'needs_audit'
+              ? { label: streamMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'Rework' : 'Needs audit', tone: 'warn' }
+              : formatMonitorPhase(stream);
         const streamCols = Array.isArray(stream.collisions) ? stream.collisions : [];
         const hasHighCol = streamCols.some((c) => c.severity === 'high');
         const badges = [
@@ -10485,8 +10489,21 @@
       const originLabel = formatOriginLabel(proposal);
 
       if (drawerHeaderMeta) {
+        const drawerMt =
+          proposal.status === 'ready_branch' && typeof getMergeTrainItem === 'function'
+            ? getMergeTrainItem(proposal.id, view)
+            : null;
+        const effectiveBadge =
+          drawerMt?.status === 'conflicted'
+            ? { cls: 'pill audit-err', label: 'Conflict' }
+            : drawerMt?.status === 'needs_audit'
+              ? {
+                  cls: drawerMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'pill audit-err' : 'pill audit-warn',
+                  label: drawerMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'Rework requested' : 'Needs audit',
+                }
+              : badge;
         const metaNodes = [
-          el('span', { className: badge.cls, textContent: badge.label }),
+          el('span', { className: effectiveBadge.cls, textContent: effectiveBadge.label }),
           el('span', {
             className: sizeMeta.cls,
             textContent: `${sizeMeta.id} · ${sizeMeta.label}`,
@@ -10617,9 +10634,11 @@
             const mtItem = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposal.id, view) : null;
             const auditObj = mtItem?.audit || proposal.build?.audit || null;
             const auditLabel = auditObj?.available
-              ? auditObj.stale
-                ? `Audit stale (${auditObj.reviewId || 'prev'})`
-                : `Audit: ${auditObj.verdict}${auditObj.verifier ? ` · ${auditObj.verifier}` : ''}`
+              ? auditObj.verdict === 'REWORK_REQUESTED'
+                ? `Audit: REWORK_REQUESTED (${auditObj.reviewId || 'prev'} · re-audit required)`
+                : auditObj.stale
+                  ? `Audit stale (${auditObj.reviewId || 'prev'})`
+                  : `Audit: ${auditObj.verdict}${auditObj.verifier ? ` · ${auditObj.verifier}` : ''}`
               : mtItem?.auditGateRequired
                 ? 'Cross-family audit required'
                 : 'Cross-family audit';

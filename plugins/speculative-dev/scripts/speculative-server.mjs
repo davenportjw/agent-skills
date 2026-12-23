@@ -4326,34 +4326,12 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
-          if (body.force !== true && body.merge !== false) {
-            const cfgCheck = loadConfig({ userConfigPath, defaultsPath });
-            const stCheck = readState(statePath);
-            const propCheck = (stCheck.proposals || []).find((p) => p && p.id === proposalId);
-            if (propCheck && propCheck.status === 'ready_branch') {
-              const mtState = inspectReadyBranchTrainState(propCheck, {
-                mergeTrainConfig: cfgCheck.mergeTrain,
-                readAuditImpl: options.readAuditImpl,
-              });
-              if (mtState.status === 'needs_audit') {
-                sendJson(res, 409, {
-                  ok: false,
-                  code: 'AUDIT_REQUIRED',
-                  error:
-                    mtState.auditGateReason ||
-                    mtState.statusReason ||
-                    'Cross-family audit must pass APPROVED before merging.',
-                  audit: mtState.audit || null,
-                  view: getFreshView(),
-                });
-                return;
-              }
-            }
-          }
           const result = adoptProposal(proposalId, {
             ...runnerOpts,
+            readAuditImpl: options.readAuditImpl,
             reason: typeof body.reason === 'string' ? body.reason : '',
             ...(typeof body.merge === 'boolean' ? { merge: body.merge } : {}),
+            ...(body.force === true ? { force: true } : {}),
           });
           if (!result.ok) {
             const status =
@@ -4363,6 +4341,7 @@ export function createSpeculativeServer(options = {}) {
                     result.code === 'NOT_READY' ||
                     result.code === 'NOT_CLEAN_TO_MERGE' ||
                     result.code === 'CHECKS_STALE' ||
+                    result.code === 'AUDIT_REQUIRED' ||
                     result.code === 'MERGE_BLOCKED' ||
                     result.code === 'MERGE_FAILED'
                   ? 409
