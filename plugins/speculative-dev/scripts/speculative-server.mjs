@@ -74,6 +74,7 @@ import {
   promoteQueuedBuild,
   rateProposal,
   reconcileBuildsOnStartup,
+  refineSpeculativeProposal,
   refreshTasteMemory,
   registerBacklogRepo,
   removeBacklogItem,
@@ -84,6 +85,7 @@ import {
   runSpeculativeScan,
   runValidityCheck,
   setSpeculativeMode,
+  startProposalDiscussion,
   submitDiscardBlockFeedback,
   syncRepoBacklog,
   unqueueSpeculativeBuild,
@@ -375,6 +377,8 @@ export function createSpeculativeServer(options = {}) {
   const sseClients = new Set();
   const activeVerifications = new Set();
   const activeResumes = new Set();
+  const activeRefines = new Set();
+  const activeDiscussions = new Set();
   const authOpts = {};
   if (typeof options.readKeychainImpl === 'function') {
     authOpts.readKeychainImpl = options.readKeychainImpl;
@@ -2463,7 +2467,7 @@ export function createSpeculativeServer(options = {}) {
       }
 
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|resume|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -2475,6 +2479,13 @@ export function createSpeculativeServer(options = {}) {
         }
         const action = proposalMatch[2];
         const body = await readJsonBody(req);
+        if (body.instructions !== undefined && typeof body.instructions !== 'string') {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Invalid instructions field. Expected string.',
+          });
+          return;
+        }
 
         if (action === 'build') {
           const result = await launchSpeculativeBuild(proposalId, {
@@ -2482,6 +2493,7 @@ export function createSpeculativeServer(options = {}) {
             force: Boolean(body.force),
             enqueueIfBusy: body.enqueueIfBusy !== false,
             queuePriority: 'manual',
+            ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
             dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
           });
           if (!result.ok) {
@@ -2515,7 +2527,7 @@ export function createSpeculativeServer(options = {}) {
           return;
         }
 
-        if (action === 'resume') {
+        if (action === 'resume' || action === 'revise') {
           if (body.force !== undefined && typeof body.force !== 'boolean') {
             sendJson(res, 400, {
               ok: false,
@@ -2547,6 +2559,8 @@ export function createSpeculativeServer(options = {}) {
             result = await resumeSpeculativeBuild(proposalId, {
               ...runnerOpts,
               force: body.force === true,
+              ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+              requireInstructions: action === 'revise',
               dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
             });
           } finally {
@@ -2556,15 +2570,19 @@ export function createSpeculativeServer(options = {}) {
             const status =
               result.code === 'NOT_FOUND'
                 ? 404
-                : result.code === 'DISPATCH_FAILED'
-                  ? 503
-                  : result.code === 'ALREADY_RESOLVED' ||
-                      result.code === 'NOT_BUILDING' ||
-                      result.code === 'BUILDER_ACTIVE' ||
-                      result.code === 'RESUME_IN_PROGRESS' ||
-                      result.code === 'NO_WORKTREE'
-                    ? 409
-                    : 400;
+                : result.code === 'BUDGET_EXHAUSTED'
+                  ? 429
+                  : result.code === 'DISPATCH_FAILED'
+                    ? 503
+                    : result.code === 'ALREADY_RESOLVED' ||
+                        result.code === 'NOT_BUILDING' ||
+                        result.code === 'BUILDER_ACTIVE' ||
+                        result.code === 'RESUME_IN_PROGRESS' ||
+                        result.code === 'DUPLICATE_REVISION' ||
+                        result.code === 'CONCURRENCY_LIMIT' ||
+                        result.code === 'NO_WORKTREE'
+                      ? 409
+                      : 400;
             const nextView = result.view ? broadcast(result.view) : getFreshView();
             sendJson(res, status, { ...result, view: nextView });
             return;
@@ -2573,6 +2591,8 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 200, {
             ok: true,
             resumed: Boolean(result.resumed),
+            revised: Boolean(result.revised),
+            reopenedFromReady: Boolean(result.reopenedFromReady),
             ...(result.reconciledAsAdopted
               ? {
                   reconciledAsAdopted: true,
@@ -2593,11 +2613,115 @@ export function createSpeculativeServer(options = {}) {
           return;
         }
 
+        if (action === 'refine') {
+          if (activeRefines.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'REFINE_IN_PROGRESS',
+              error: `Refinement is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          activeRefines.add(proposalId);
+          let result;
+          try {
+            result = await refineSpeculativeProposal(proposalId, body.instructions || '', {
+              ...runnerOpts,
+              force: body.force === true,
+              refineImpl: options.refineImpl,
+            });
+          } finally {
+            activeRefines.delete(proposalId);
+          }
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'BUDGET_EXHAUSTED'
+                  ? 429
+                  : result.code === 'IDEATOR_DISABLED' || result.code === 'REFINE_FAILED'
+                    ? 503
+                    : result.code === 'ALREADY_RESOLVED' || result.code === 'NOT_ELIGIBLE'
+                      ? 409
+                      : 400;
+            sendJson(res, status, { ...result, view: getFreshView() });
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            proposal: result.proposal,
+            refinement: result.refinement,
+            usage: result.usage,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'discuss') {
+          if (body.newSession !== undefined && typeof body.newSession !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid newSession flag. Expected boolean.',
+            });
+            return;
+          }
+          if (activeDiscussions.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'DISCUSS_IN_PROGRESS',
+              error: `Starting a discussion is already in progress for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          activeDiscussions.add(proposalId);
+          let result;
+          try {
+            result = await startProposalDiscussion(proposalId, {
+              ...runnerOpts,
+              ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+              newSession: body.newSession === true,
+              dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
+            });
+          } finally {
+            activeDiscussions.delete(proposalId);
+          }
+          if (!result.ok) {
+            const status =
+              result.code === 'NOT_FOUND'
+                ? 404
+                : result.code === 'ALREADY_RESOLVED'
+                  ? 409
+                  : result.code === 'DISPATCH_UNAVAILABLE' || result.code === 'DISPATCH_FAILED'
+                    ? 503
+                    : 400;
+            sendJson(res, status, {
+              ...result,
+              view: result.view || getFreshView(),
+            });
+            return;
+          }
+          const view = broadcast(result.view);
+          sendJson(res, 200, {
+            ok: true,
+            alreadyExists: Boolean(result.alreadyExists),
+            conversationId: result.conversationId || '',
+            chatUrl: result.chatUrl || '',
+            handoffPrompt: result.handoffPrompt || '',
+            proposal: result.proposal,
+            view,
+          });
+          return;
+        }
+
         if (action === 'queue') {
           const result = enqueueSpeculativeBuild(proposalId, {
             ...runnerOpts,
             priority: 'manual',
             reason: typeof body.reason === 'string' ? body.reason : '',
+            ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
           });
           if (!result.ok) {
             const status =

@@ -310,6 +310,12 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
     'resolveBuilderChatUrl',
+    'resolveDiscussionChatUrl',
+    'persistGuidanceDrafts',
+    'hydrateGuidanceDraft',
+    'getProposalGuidanceDraft',
+    'ensureProposalGuidanceDraft',
+    'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
   ].map((name) => extractFunctionSource(script, name));
@@ -387,6 +393,12 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
     'resolveBuilderChatUrl',
+    'resolveDiscussionChatUrl',
+    'persistGuidanceDrafts',
+    'hydrateGuidanceDraft',
+    'getProposalGuidanceDraft',
+    'ensureProposalGuidanceDraft',
+    'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
     'resolveIdeaSize',
@@ -431,6 +443,9 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     },
     currentView: { budget: { maxConcurrentBuilds: 2, runningBuilds: 1, tokensRemaining: 100000 } },
     proposalInlineNotices: new Map(),
+    PROPOSAL_GUIDANCE_MAX_LEN: 2000,
+    GUIDANCE_DRAFTS_STORAGE_KEY: 'speculative_dev_guidance_drafts_v1',
+    proposalGuidanceState: new Map(),
     proposalDrawer,
     drawerHeaderMeta,
     drawerTitle,
@@ -589,6 +604,41 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   assert.match(drawerBody.textContent, /Verify legacy flag aliases remain supported/);
   assert.match(drawerBody.textContent, /spec\/cli-flags/);
   assert.match(drawerBody.textContent, /\/tmp\/wt\/cli-flags/);
+  assert.match(drawerBody.textContent, /Request changes/);
   assert.match(drawerBody.textContent, /Technical notes & scoring/);
   assert.equal(openedDrawerId, '');
+
+  // 7. Detail Drawer for proposed card renders Modify before building, Discuss, and dynamic Build with changes
+  sandbox.proposalGuidanceState.set('spec_mod_1', {
+    text: 'Golf mode only, skip wind slider',
+    open: true,
+    dirty: true,
+    fallbackPrompt: '',
+  });
+  sandbox.renderProposalDrawer({
+    id: 'spec_mod_1',
+    status: 'proposed',
+    title: 'Counterfactual Physics Sandbox',
+    repoName: 'agent-skills',
+    ideaSize: 'L',
+    impactSummary: 'Scrub what-if release tweaks on the impact screen.',
+    discussion: { conversationId: 'conv-disc-1234567890' },
+  });
+  assert.match(drawerBody.textContent, /Modify before building/);
+  assert.match(drawerBody.textContent, /Open discussion/);
+  const guidanceInput = drawerBody.querySelector('textarea');
+  assert.ok(guidanceInput, 'Drawer must render modification textarea');
+  assert.equal(guidanceInput.value, 'Golf mode only, skip wind slider');
+  const buildBtn = drawerFooter.querySelector('[data-action="build-proposal"]');
+  assert.ok(buildBtn, 'Drawer footer must render Build button');
+  assert.equal(buildBtn.textContent, 'Build with changes');
+  buildBtn.listeners.get('click')[0]();
+  assert.deepEqual(JSON.parse(JSON.stringify(actionCalls.at(-1))), {
+    id: 'spec_mod_1',
+    action: 'build',
+    payload: { instructions: 'Golf mode only, skip wind slider' },
+  });
+  const openDiscLink = drawerFooter.querySelector('[data-action="open-discussion"]');
+  assert.ok(openDiscLink, 'Drawer footer must render Open discussion link when discussed');
+  assert.equal(openDiscLink.href, 'conversation://conv-disc-1234567890');
 });
