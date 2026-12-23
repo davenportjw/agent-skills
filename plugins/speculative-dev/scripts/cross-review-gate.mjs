@@ -28,6 +28,7 @@ export const CROSS_REVIEW_HOLD_KINDS = Object.freeze([
   'cross_review_stale',
   'cross_review_proof_missing',
   'cross_review_same_family',
+  'cross_review_invalid',
 ]);
 
 const CROSS_REVIEW_HOLD_KIND_SET = new Set(CROSS_REVIEW_HOLD_KINDS);
@@ -578,13 +579,97 @@ function hydrateReviewRecord(row, worktreePath) {
   return merged;
 }
 
+const EXPLICIT_APPROVED_VERDICT_RE = /^\s*(?:\*\*|#*\s*)?VERDICT:\s*APPROVED\b/im;
+
+function verifyApprovedBundleIntegrity(worktreePath, latest, globalRowsById, requireGlobalLedger) {
+  const reviewId = String(latest?.review_id || '').trim();
+  if (!reviewId || !SAFE_REVIEW_ID_RE.test(reviewId)) {
+    return { ok: false, reason: 'invalid or missing review_id' };
+  }
+  const expectedRunDir = path.join(worktreePath, '.cross-reviews', 'runs', reviewId);
+  const canonWtRuns = canonicalPath(path.join(worktreePath, '.cross-reviews', 'runs'));
+  const canonRunDir = canonicalPath(expectedRunDir);
+  if (
+    !fs.existsSync(expectedRunDir) ||
+    !canonRunDir.startsWith(canonWtRuns + path.sep)
+  ) {
+    return { ok: false, reason: `missing run directory (.cross-reviews/runs/${reviewId})` };
+  }
+
+  const manifestPath = path.join(expectedRunDir, 'manifest.json');
+  const manifest = readJsonSafe(manifestPath);
+  if (!manifest || typeof manifest !== 'object') {
+    return { ok: false, reason: 'missing or unreadable manifest.json' };
+  }
+  if (
+    String(manifest.review_id || '').trim() !== reviewId ||
+    String(manifest.verdict || '').trim().toUpperCase() !== 'APPROVED' ||
+    String(manifest.verifier_model || '').trim() !== String(latest.verifier_model || '').trim() ||
+    normalizeCrossReviewFamily(manifest.verifier_family || manifest.verifier_model || '') !==
+      normalizeCrossReviewFamily(latest.verifier_family || latest.verifier_model || '') ||
+    String(manifest.git_head || '').trim().toLowerCase() !==
+      String(latest.git_head || '').trim().toLowerCase()
+  ) {
+    return { ok: false, reason: 'manifest.json fields do not match index.jsonl entry' };
+  }
+  if (manifest.repo_mutated_by_verifier === true || manifest.dry_run === true) {
+    return { ok: false, reason: 'manifest.json indicates dry_run or verifier repo mutation' };
+  }
+
+  const reviewMdPath = path.join(expectedRunDir, 'review.md');
+  if (!fs.existsSync(reviewMdPath)) {
+    return { ok: false, reason: 'missing review.md report' };
+  }
+  let reviewMdText = '';
+  try {
+    reviewMdText = fs.readFileSync(reviewMdPath, 'utf8');
+  } catch {
+    return { ok: false, reason: 'unreadable review.md report' };
+  }
+  if (!EXPLICIT_APPROVED_VERDICT_RE.test(reviewMdText)) {
+    return { ok: false, reason: 'review.md does not contain an explicit VERDICT: APPROVED header' };
+  }
+
+  const rawJsonPath = path.join(expectedRunDir, 'raw.json');
+  const rawObj = readJsonSafe(rawJsonPath);
+  if (!rawObj || typeof rawObj !== 'object') {
+    return { ok: false, reason: 'missing or unreadable raw.json verifier envelope' };
+  }
+  const envResponse = typeof rawObj.envelope?.response === 'string' ? rawObj.envelope.response : '';
+  if (rawObj.exit_code !== 0 || !envResponse || !EXPLICIT_APPROVED_VERDICT_RE.test(envResponse)) {
+    return { ok: false, reason: 'raw.json envelope does not confirm exit_code=0 with VERDICT: APPROVED' };
+  }
+
+  if (requireGlobalLedger) {
+    const gRow = globalRowsById.get(reviewId);
+    if (!gRow) {
+      return { ok: false, reason: 'uncorroborated in global cross-review ledger' };
+    }
+    const canonWt = canonicalPath(worktreePath);
+    if (
+      !gRow.repo_root ||
+      canonicalPath(gRow.repo_root) !== canonWt ||
+      String(gRow.verdict || '').trim().toUpperCase() !== 'APPROVED' ||
+      String(gRow.verifier_model || '').trim() !== String(manifest.verifier_model || '').trim() ||
+      String(gRow.git_head || '').trim().toLowerCase() !==
+        String(manifest.git_head || '').trim().toLowerCase()
+    ) {
+      return { ok: false, reason: 'global cross-review ledger entry does not match worktree bundle' };
+    }
+  }
+
+  return { ok: true, manifest, reviewMdPath, runDir: expectedRunDir };
+}
+
 /**
- * Inspects `<worktreePath>/.cross-reviews/index.jsonl` (plus optional global ledger fallback)
- * and verifies whether a valid, fresh, opposite-family `APPROVED` review covers `headCommit`.
+ * Inspects `<worktreePath>/.cross-reviews/index.jsonl` (plus global ledger corroboration)
+ * and verifies whether a valid, tamper-checked, fresh, opposite-family `APPROVED` review
+ * covers `headCommit`.
  */
 export function inspectWorktreeCrossReview(worktreePath, options = {}) {
   const wt = String(worktreePath || '').trim();
   const requireProductProof = options.requireProductProof !== false;
+  const requireGlobalLedger = options.requireGlobalLedger !== false;
   const expectedAuthorFamily = normalizeCrossReviewFamily(options.authorFamily || '');
   const headCommit = String(options.headCommit || '').trim();
   const baseCommit = String(options.baseCommit || '').trim();
@@ -633,15 +718,20 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
     if (r?.review_id) byId.set(String(r.review_id), { row: r, fromLocal: true });
   }
 
-  // Optional fallback to global ledger (only records whose canonical repo_root matches this exact worktree).
+  // Read out-of-worktree global ledger both as fallback and as corroboration against worktree forgery.
   const globalLedgerPath =
     options.globalLedgerPath !== undefined ? options.globalLedgerPath : DEFAULT_GLOBAL_LEDGER_PATH;
+  const globalRowsById = new Map();
   if (globalLedgerPath && fs.existsSync(globalLedgerPath)) {
     const canonWt = canonicalPath(wt);
     for (const r of readJsonlSafe(globalLedgerPath)) {
-      if (!r?.review_id || byId.has(String(r.review_id))) continue;
+      if (!r?.review_id) continue;
       if (r.repo_root && canonicalPath(r.repo_root) === canonWt) {
-        byId.set(String(r.review_id), { row: r, fromLocal: false });
+        const rid = String(r.review_id);
+        globalRowsById.set(rid, r);
+        if (!byId.has(rid)) {
+          byId.set(rid, { row: r, fromLocal: false });
+        }
       }
     }
   }
@@ -773,6 +863,18 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
       status: 'proof_missing',
       holdKind: 'cross_review_proof_missing',
       reason: `Cross-model review (${baseResult.reviewId}) returned APPROVED with PRODUCT_PROOF_MISSING on tier="${baseResult.tier}"; re-run with live product verification.`,
+    };
+  }
+
+  // 4b. Anti-forgery bundle integrity & global-ledger corroboration check
+  const bundleCheck = verifyApprovedBundleIntegrity(wt, latest, globalRowsById, requireGlobalLedger);
+  if (!bundleCheck.ok) {
+    return {
+      ...baseResult,
+      ok: false,
+      status: 'invalid_bundle',
+      holdKind: 'cross_review_invalid',
+      reason: `Cross-model review bundle invalid (${baseResult.reviewId || 'unknown'}): ${bundleCheck.reason}. Re-run cross-model review via cross-review.mjs.`,
     };
   }
 

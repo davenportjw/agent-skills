@@ -404,6 +404,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'isProposalReviewing',
     'isCrossReviewNeedsAttention',
     'isCrossReviewReworkNeedsAttention',
+    'needsCrossReviewBeforeMerge',
     'formatShortVerifierName',
     'resolveIdeaSize',
     'resolveProposalRepo',
@@ -630,6 +631,29 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   btnFixFindings.listeners.get('click')[0]();
   assert.equal(actionCalls.at(-1).action, 'revise');
   assert.match(actionCalls.at(-1).payload.instructions, /Guard concurrent refresh mutex/);
+
+  // 5c. Legacy unreviewed ready_branch shows Review required pill, explicit notice, Run review CTA, and disabled Merge
+  const unreviewedReadyCard = sandbox.renderProposalCard({
+    id: 'spec_r_unrev',
+    status: 'ready_branch',
+    title: 'Legacy unreviewed ready branch',
+    repoName: 'agent-skills',
+    ideaSize: 'XS',
+    build: {
+      diffLines: 8,
+      branch: 'spec/legacy-unreviewed',
+      baseBranch: 'main',
+    },
+  });
+  assert.match(unreviewedReadyCard.textContent, /Cross-model review required before merging/);
+  assert.ok(
+    unreviewedReadyCard.querySelector('[data-action="run-cross-review"]'),
+    'Unreviewed ready_branch card must show primary Run review button',
+  );
+  assert.equal(
+    sandbox.statusMeta({ id: 'spec_r_unrev', status: 'ready_branch', build: {} }).label,
+    'Review required',
+  );
 
   // 6. Detail Drawer renders full untruncated Impact Summary, Challenge note, copy buttons, & tech breakdown
   sandbox.renderProposalDrawer({

@@ -358,12 +358,19 @@ test('End-to-end auto-merge lands clean XS branch on main and holds dirty tree o
     review_md: path.join(crRunDir, 'review.md'),
   };
   fs.writeFileSync(path.join(crRunDir, 'manifest.json'), JSON.stringify(crManifest, null, 2) + '\n');
+  fs.writeFileSync(path.join(crRunDir, 'review.md'), 'VERDICT: APPROVED\n\n## Live Product Verification\n- Ran npm test (exit=0)\n');
+  fs.writeFileSync(
+    path.join(crRunDir, 'raw.json'),
+    JSON.stringify({ exit_code: 0, envelope: { conversation_id: 'conv-auto-1', response: 'VERDICT: APPROVED\n' } }) + '\n',
+  );
   fs.writeFileSync(path.join(launch1.worktreePath, '.cross-reviews', 'index.jsonl'), JSON.stringify(crManifest) + '\n');
+  const testGlobalLedger = path.join(tmp, 'global-ledger.jsonl');
+  fs.appendFileSync(testGlobalLedger, JSON.stringify(crManifest) + '\n');
 
   const ver1 = flushWorktreeForProposal('spec_xs_merge', {
     ...opts,
     testCommand: 'npm test',
-    globalLedgerPath: path.join(tmp, 'empty-ledger.jsonl'),
+    globalLedgerPath: testGlobalLedger,
   });
   assert.equal(ver1.ok, true);
   assert.equal(ver1.outcome, 'auto_merged');
@@ -415,12 +422,18 @@ test('End-to-end auto-merge lands clean XS branch on main and holds dirty tree o
     review_md: path.join(crRunDir2, 'review.md'),
   };
   fs.writeFileSync(path.join(crRunDir2, 'manifest.json'), JSON.stringify(crManifest2, null, 2) + '\n');
+  fs.writeFileSync(path.join(crRunDir2, 'review.md'), 'VERDICT: APPROVED\n\n## Live Product Verification\n- Ran npm test (exit=0)\n');
+  fs.writeFileSync(
+    path.join(crRunDir2, 'raw.json'),
+    JSON.stringify({ exit_code: 0, envelope: { conversation_id: 'conv-auto-2', response: 'VERDICT: APPROVED\n' } }) + '\n',
+  );
   fs.writeFileSync(path.join(launch2.worktreePath, '.cross-reviews', 'index.jsonl'), JSON.stringify(crManifest2) + '\n');
+  fs.appendFileSync(testGlobalLedger, JSON.stringify(crManifest2) + '\n');
   fs.writeFileSync(path.join(repoDir, 'uncommitted-wip.txt'), 'local wip\n');
   const ver2 = flushWorktreeForProposal('spec_xs_dirty', {
     ...opts,
     testCommand: 'npm test',
-    globalLedgerPath: path.join(tmp, 'empty-ledger.jsonl'),
+    globalLedgerPath: testGlobalLedger,
   });
   assert.equal(ver2.ok, true);
   assert.equal(ver2.outcome, 'ready_branch');

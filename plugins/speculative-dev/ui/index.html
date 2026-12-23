@@ -7350,6 +7350,13 @@
       return isCrossReviewNeedsAttention(proposal) && proposal.build?.holdKind === 'cross_review_rework';
     }
 
+    function needsCrossReviewBeforeMerge(proposal, view = currentView) {
+      if (!proposal || proposal.status !== 'ready_branch') return false;
+      if (view?.crossReview?.required === false) return false;
+      const cr = proposal.build?.crossReview;
+      return !(cr && cr.ok === true && String(cr.verdict || '').toUpperCase() === 'APPROVED');
+    }
+
     function formatShortVerifierName(cr) {
       if (!cr) return '';
       const raw = String(cr.verifierModel || cr.verifierFamily || '').trim();
@@ -7411,6 +7418,12 @@
       if (proposal.status === 'ready_branch') {
         if (hasInFlightProposalAction(proposal.id, 'adopt')) {
           return { label: 'Merging', cls: 'pill verifying' };
+        }
+        if (isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running') {
+          return { label: 'Reviewing', cls: 'pill verifying' };
+        }
+        if (needsCrossReviewBeforeMerge(proposal, view)) {
+          return { label: 'Review required', cls: 'pill building' };
         }
         return { label: 'Ready to merge', cls: 'pill ready' };
       }
@@ -9182,18 +9195,13 @@
         const isConflicted = proposal.build?.mergeRot?.status === 'conflicted';
         const isMerging = isActionBusy('adopt');
         const isReviewing = isProposalReviewing(proposal.id, view);
-        const crossReviewRequired = view?.crossReview?.required !== false;
-        const crossReviewApproved = Boolean(
-          proposal.build?.crossReview?.ok === true &&
-            String(proposal.build?.crossReview?.verdict || '').toUpperCase() === 'APPROVED',
-        );
-        const needsCrossReviewBeforeMerge = crossReviewRequired && !crossReviewApproved;
+        const unreviewedReady = needsCrossReviewBeforeMerge(proposal, view);
         const targetBranchName =
           proposal.build?.mergeRot?.baseBranch ||
           proposal.build?.mergeReadiness?.baseBranch ||
           proposal.build?.baseBranch ||
           'base branch';
-        if (needsCrossReviewBeforeMerge) {
+        if (unreviewedReady) {
           const btnReviewReady = el(
             'button',
             {
@@ -9220,7 +9228,7 @@
           'button',
           {
             className:
-              isConflicted || needsCrossReviewBeforeMerge
+              isConflicted || unreviewedReady
                 ? isMerging
                   ? 'is-busy'
                   : ''
@@ -9236,7 +9244,7 @@
                     disabled: true,
                     title: 'Resolve merge conflicts or discard this branch before merging',
                   }
-                : needsCrossReviewBeforeMerge
+                : unreviewedReady
                   ? {
                       textContent: 'Merge',
                       disabled: true,
@@ -9249,7 +9257,7 @@
           },
           isMerging ? [createInlineSpinner(), 'Merging...'] : [],
         );
-        if (!isMerging && !isConflicted && !needsCrossReviewBeforeMerge) {
+        if (!isMerging && !isConflicted && !unreviewedReady) {
           btnMerge.addEventListener('click', () => runProposalAction(proposal.id, 'adopt', btnMerge));
         }
         primaryButtons.push(btnMerge);
@@ -9425,6 +9433,17 @@
             className: 'queue-note error',
             role: 'status',
             textContent: `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`,
+          }),
+        );
+      } else if (needsCrossReviewBeforeMerge(proposal, view)) {
+        nodes.push(
+          el('p', {
+            id: cardNoticeId,
+            className: 'queue-note error',
+            role: 'status',
+            'data-cross-review-notice': 'required',
+            textContent:
+              'Cross-model review required before merging. Run an opposite-family review to unlock Merge.',
           }),
         );
       } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {

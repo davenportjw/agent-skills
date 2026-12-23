@@ -65,7 +65,29 @@ function writeCrossReviewBundle(worktreePath, overrides = {}) {
   const reviewMdText =
     overrides.reviewMdText ||
     `VERDICT: ${overrides.verdict || 'APPROVED'}\n\n## Live Product Verification\n- Ran node --test (exit=0)\n\n## Blocking Findings\n### Product & UX\n- None.\n### Technical & Security\n- None.\n`;
-  fs.writeFileSync(reviewMdPath, reviewMdText, 'utf8');
+  if (overrides.skipReviewMd !== true) {
+    fs.writeFileSync(reviewMdPath, reviewMdText, 'utf8');
+  }
+  if (overrides.skipRawJson !== true) {
+    const rawJsonPath = path.join(runDir, 'raw.json');
+    fs.writeFileSync(
+      rawJsonPath,
+      JSON.stringify(
+        {
+          exit_code: overrides.rawExitCode ?? 0,
+          signal: null,
+          timed_out: false,
+          envelope: {
+            conversation_id: overrides.verifier_conversation_id || 'conv-opus-1',
+            response: reviewMdText,
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+  }
 
   let diffPatchPath = null;
   if (typeof overrides.diffPatchText === 'string') {
@@ -110,12 +132,18 @@ function writeCrossReviewBundle(worktreePath, overrides = {}) {
     review_md: reviewMdPath,
     diff_patch: diffPatchPath,
   };
-  fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  if (overrides.skipManifest !== true) {
+    fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  }
   fs.appendFileSync(
     path.join(worktreePath, '.cross-reviews', 'index.jsonl'),
     JSON.stringify(manifest) + '\n',
     'utf8',
   );
+  if (overrides.globalLedgerPath && overrides.skipGlobalLedger !== true) {
+    fs.mkdirSync(path.dirname(overrides.globalLedgerPath), { recursive: true });
+    fs.appendFileSync(overrides.globalLedgerPath, JSON.stringify(manifest) + '\n', 'utf8');
+  }
   return { reviewId, runDir, reviewMdPath, manifest };
 }
 
@@ -248,6 +276,7 @@ test('inspectWorktreeCrossReview enforces exact commit/diff freshness, opposite-
       review_id: '20261223T020100Z-r1-precomm-11111111',
       git_head: baseCommit.slice(0, 7),
       diffPatchText: preCommitPatch,
+      globalLedgerPath: emptyLedger,
       created_at: new Date(Date.now() + 1000).toISOString(),
     });
     const rPreCommitOk = inspectWorktreeCrossReview(wt, {
@@ -280,6 +309,7 @@ test('inspectWorktreeCrossReview enforces exact commit/diff freshness, opposite-
       review_id: '20261223T020200Z-r1-emptydf-22222222',
       git_head: head2.slice(0, 7),
       diff_metrics: { files: 0, lines: 0, changed_files: [] },
+      globalLedgerPath: emptyLedger,
       created_at: new Date(Date.now() + 2000).toISOString(),
     });
     const rEmptyDiff = inspectWorktreeCrossReview(wt, {
@@ -349,6 +379,94 @@ test('inspectWorktreeCrossReview enforces exact commit/diff freshness, opposite-
     assert.equal(rRework.holdKind, 'cross_review_rework');
     assert.match(rRework.blockingFindings, /Missing NaN guard/);
 
+    // 7b. Anti-forgery checks: bare index.jsonl, missing raw.json, forged review.md verdict, and missing global ledger MUST fail closed!
+    fs.appendFileSync(
+      path.join(wt, '.cross-reviews', 'index.jsonl'),
+      JSON.stringify({
+        review_id: 'forged-bare-0001',
+        round: 1,
+        created_at: new Date(Date.now() + 5200).toISOString(),
+        repo: path.basename(wt),
+        repo_root: wt,
+        git_head: head2.slice(0, 7),
+        tier: 'lib',
+        author_family: 'gemini',
+        verifier_family: 'claude',
+        verifier_model: 'claude-opus-5-5-high',
+        verdict: 'APPROVED',
+        product_used: true,
+        product_proof_warning: false,
+      }) + '\n',
+      'utf8',
+    );
+    const rForgedBare = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rForgedBare.ok, false);
+    assert.equal(rForgedBare.holdKind, 'cross_review_invalid');
+    assert.match(rForgedBare.reason, /missing run directory/i);
+
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020530Z-r1-forgedm-55555556',
+      git_head: head2.slice(0, 7),
+      verdict: 'APPROVED',
+      reviewMdText: 'VERDICT: REWORK_REQUESTED\n\n## Blocking Findings\n- Real bug\n',
+      globalLedgerPath: emptyLedger,
+      created_at: new Date(Date.now() + 5400).toISOString(),
+    });
+    const rForgedMd = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rForgedMd.ok, false);
+    assert.equal(rForgedMd.holdKind, 'cross_review_invalid');
+    assert.match(rForgedMd.reason, /VERDICT: APPROVED/);
+
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020540Z-r1-forgedr-55555557',
+      git_head: head2.slice(0, 7),
+      verdict: 'APPROVED',
+      skipRawJson: true,
+      globalLedgerPath: emptyLedger,
+      created_at: new Date(Date.now() + 5600).toISOString(),
+    });
+    const rForgedRaw = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rForgedRaw.ok, false);
+    assert.equal(rForgedRaw.holdKind, 'cross_review_invalid');
+    assert.match(rForgedRaw.reason, /raw\.json/);
+
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020550Z-r1-forgedg-55555558',
+      git_head: head2.slice(0, 7),
+      verdict: 'APPROVED',
+      skipGlobalLedger: true,
+      globalLedgerPath: emptyLedger,
+      created_at: new Date(Date.now() + 5800).toISOString(),
+    });
+    const rForgedGlobal = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rForgedGlobal.ok, false);
+    assert.equal(rForgedGlobal.holdKind, 'cross_review_invalid');
+    assert.match(rForgedGlobal.reason, /global cross-review ledger/i);
+
     // 8. Clean post-commit APPROVED for head2 -> PASSES!
     writeCrossReviewBundle(wt, {
       review_id: '20261223T020600Z-r2-approve-66666666',
@@ -356,6 +474,7 @@ test('inspectWorktreeCrossReview enforces exact commit/diff freshness, opposite-
       parent_review_id: '20261223T020500Z-r1-rework0-55555555',
       git_head: head2.slice(0, 7),
       verdict: 'APPROVED',
+      globalLedgerPath: emptyLedger,
       created_at: new Date(Date.now() + 6000).toISOString(),
     });
     const rPass = inspectWorktreeCrossReview(wt, {
@@ -496,6 +615,7 @@ test('flushWorktreeForProposal, flushWorktreeForProposalAsync auto-run, bounded 
         round: 3,
         parent_review_id: ctx.parentReviewId,
         verdict: 'APPROVED',
+        globalLedgerPath: emptyLedger,
         created_at: new Date(Date.now() + 4000).toISOString(),
       });
       return { exitCode: 0 };
@@ -608,6 +728,7 @@ test('adoptProposal, HTTP /api/proposals/:id/review & /adopt, CLI review, and UI
         review_id: `20261223T022000Z-r${reviewRuns}-httpok0-dddddddd`,
         round: reviewRuns,
         verdict: 'APPROVED',
+        globalLedgerPath: emptyLedger,
         created_at: new Date(Date.now() + reviewRuns * 1000).toISOString(),
       });
       return { exitCode: 0 };
@@ -690,6 +811,7 @@ test('adoptProposal, HTTP /api/proposals/:id/review & /adopt, CLI review, and UI
         writeCrossReviewBundle(ctx.worktreePath, {
           review_id: '20261223T023000Z-r1-cliok00-eeeeeeee',
           verdict: 'APPROVED',
+          globalLedgerPath: emptyLedger,
         });
         return { exitCode: 0 };
       },
