@@ -87,6 +87,16 @@ import {
 } from './dag-scheduler.mjs';
 import { buildMonitorSnapshot, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
 import {
+  formatTaskSpecForPrompt,
+  markRepoSpecShipped,
+  mergeTaskSpecs,
+  normalizeSpecRelPath,
+  normalizeTaskSpec,
+  renderFeatureSpecMarkdown,
+  resolveFeatureSpecRelPath,
+  saveTaskSpecToRepo,
+} from './spec-store.mjs';
+import {
   buildCrossRepoContext,
   buildCrossSessionSnapshot,
   collectRepoProjectLaws,
@@ -2811,6 +2821,12 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
   }
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   const crossReviewInstruction = buildCrossReviewBuilderInstruction(proposal, worktreeInfo, config);
+  const formattedSpec = formatTaskSpecForPrompt(proposal);
+  const specRelPath = resolveFeatureSpecRelPath(proposal);
+  const repoSpecNote =
+    proposal.specPath || isLarge || ideaSize === 'M'
+      ? `Repo feature spec (${specRelPath}): keep \`${specRelPath}\` (Why, What It Does, Detailed Checklist, Verification) and \`docs/FEATURES.md\` up to date with what you implement on this branch.`
+      : '';
   return [
     `Speculative task: ${proposal.title}`,
     `Worktree path: ${worktreeInfo.worktreePath} (branch: ${worktreeInfo.branch}${worktreeInfo.baseBranch ? `, based on: ${worktreeInfo.baseBranch}` : ''})`,
@@ -2834,6 +2850,8 @@ export function buildSpeculativePrompt(proposal, worktreeInfo, config) {
     proposal.impactSummary || proposal.rationale
       ? `Impact & value: ${proposal.impactSummary || proposal.rationale}`
       : '',
+    formattedSpec,
+    repoSpecNote,
     proposal.technicalNotes || proposal.implementationSketch
       ? `Technical notes (what's new): ${proposal.technicalNotes || proposal.implementationSketch}`
       : `Technical notes (what's new): implement "${proposal.title}" as a scoped net-new change (confirm it is not already implemented before editing).`,
@@ -2896,12 +2914,14 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
   const baseBranchLabel = worktreeInfo.baseBranch || 'the base branch';
   const crossReviewInstruction = buildCrossReviewBuilderInstruction(proposal, worktreeInfo, config);
   const guidanceNotes = collectProposalGuidanceNotes(proposal);
+  const formattedSpec = formatTaskSpecForPrompt(proposal);
   const content = [
     `# Speculative Branch Brief: ${proposal.title}`,
     '',
     `- **Proposal ID:** \`${proposal.id}\``,
     `- **Branch:** \`${worktreeInfo.branch}\`${worktreeInfo.baseBranch ? ` (based on \`${worktreeInfo.baseBranch}\`)` : ''}`,
     `- **Worktree:** \`${worktreeInfo.worktreePath}\``,
+    proposal.specPath ? `- **Repo spec:** \`${proposal.specPath}\`` : '',
     sizeMeta ? `- **Estimated size:** \`${sizeMeta.id}\` (${sizeMeta.label}, ${sizeMeta.scope})` : '',
     `- **Diff cap (${ideaSize}):** ${resolveMaxDiffLinesForSize(ideaSize)} lines`,
     proposal.challengeNote ? `- **Challenge:** ${proposal.challengeNote}` : '',
@@ -2928,6 +2948,13 @@ function writeWorktreeBrief(proposal, worktreeInfo, config, prompt) {
           '',
           '## Guidance Notes',
           ...guidanceNotes.map((n) => `- ${n}`),
+        ]
+      : []),
+    ...(formattedSpec
+      ? [
+          '',
+          '## Task Specification (Why, What It Does & Detailed Checklist)',
+          formattedSpec,
         ]
       : []),
     '',
@@ -4255,14 +4282,56 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
       error: `Repository "${rawRepoOrName}" is not watched yet; watch it in Settings or run "projects add <repo>" first.`,
     };
   }
-
   // Validate any explicit markdown path before mutating state or writing manifest
   if ((writeTarget === 'markdown' || writeTarget === 'both') && markdownFile) {
     const mdCheck = validateRepoRelativeMarkdownPath(target.path, markdownFile);
     if (!mdCheck.ok) return mdCheck;
   }
 
-  const res = addBacklogItemInState(state, target.path, target.name, input, {
+  const shouldSaveSpec = Boolean(input.saveSpec === true || options.saveSpec === true);
+  const normalizedInputSpec = normalizeTaskSpec(
+    input.taskSpec || {
+      kind: input.kind,
+      why: input.why,
+      whatItDoes: input.whatItDoes,
+      checklist: input.checklist,
+      nonGoals: input.nonGoals,
+      verification: input.verification,
+      specPath: input.specPath,
+    },
+    input,
+    { synthesize: shouldSaveSpec },
+  );
+  const enrichedInput = {
+    ...input,
+    ...(normalizedInputSpec ? { taskSpec: normalizedInputSpec } : {}),
+    ...(!input.summary && normalizedInputSpec?.why ? { summary: normalizedInputSpec.why } : {}),
+  };
+
+  let specWrite = null;
+  if (shouldSaveSpec) {
+    specWrite = saveTaskSpecToRepo(
+      target.path,
+      {
+        ...enrichedInput,
+        status: enrichedInput.status || 'planned',
+      },
+      {
+        backlogPath: markdownFile || undefined,
+        writeFeaturesIndex: options.writeFeaturesIndex !== false,
+        writeBacklog: options.writeBacklog !== false,
+        allowDirty: Boolean(options.allowDirty),
+        now: options.now,
+      },
+    );
+    if (specWrite?.ok && specWrite.specPath) {
+      enrichedInput.specPath = specWrite.specPath;
+      enrichedInput.sourceDoc = enrichedInput.sourceDoc || specWrite.specPath;
+      enrichedInput.taskSpec = specWrite.taskSpec;
+    }
+  }
+
+  const res = addBacklogItemInState(state, target.path, target.name, enrichedInput, {
     now: options.now,
     maxItemsPerRepo: config.backlog?.maxItemsPerRepo ?? 18,
   });
@@ -4294,7 +4363,37 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
     });
   }
 
-  if (writeTarget === 'markdown' || writeTarget === 'both') {
+  if (specWrite?.ok) {
+    for (const [relPath, hash] of Object.entries(specWrite.fileHashes || {})) {
+      closure.selfWrittenFileHashes[`${canonicalRepo}:${relPath}`] = hash;
+    }
+    if (specWrite.specWritten) {
+      repoWrites.push({
+        kind: 'spec',
+        relPath: specWrite.specPath,
+        created: Boolean(specWrite.specCreated),
+        updated: Boolean(specWrite.specUpdated),
+      });
+    }
+    if (specWrite.featuresUpdated && specWrite.featuresPath) {
+      repoWrites.push({
+        kind: 'features',
+        relPath: specWrite.featuresPath,
+        updated: true,
+      });
+    }
+    if (specWrite.backlogUpdated && specWrite.backlogPath) {
+      repoWrites.push({
+        kind: 'markdown',
+        relPath: specWrite.backlogPath,
+        updated: true,
+      });
+    }
+  }
+
+  // Avoid double-writing docs/BACKLOG.md when saveTaskSpecToRepo already wrote the rich linked entry
+  const specAlreadyWroteBacklog = Boolean(specWrite?.ok && specWrite.backlogPath);
+  if ((writeTarget === 'markdown' || writeTarget === 'both') && !specAlreadyWroteBacklog) {
     const mdRes = appendRepoMarkdownBacklogItem(canonicalRepo, markdownFile, res.item);
     if (!mdRes.ok) return mdRes;
     if (mdRes.fileHash) {
@@ -4353,9 +4452,88 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
     autoWatched,
     writeToRepo: writeTarget,
     repoWrites,
+    ...(specWrite ? { specWrite } : {}),
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
+}
+
+/**
+ * Renders a Markdown spec preview for a proposal (`Why`, `What It Does`, `Detailed Checklist`).
+ */
+export function getProposalSpecPreview(proposalId, options = {}) {
+  const { state } = loadSyncedStateAndConfig(options);
+  const proposal = state.proposals.find((p) => p.id === proposalId);
+  if (!proposal) {
+    return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+  }
+  const specPath = resolveFeatureSpecRelPath(proposal);
+  const taskSpec = normalizeTaskSpec(proposal.taskSpec || proposal, proposal, { synthesize: true });
+  const markdown = renderFeatureSpecMarkdown(
+    { ...proposal, specPath, taskSpec },
+    { status: proposal.status, now: options.now },
+  );
+  return {
+    ok: true,
+    proposal,
+    specPath,
+    taskSpec,
+    markdown,
+  };
+}
+
+/**
+ * Persists a proposal's rich task spec to `<repo>/docs/features/<slug>.md`,
+ * updates `<repo>/docs/FEATURES.md`, and links it in `<repo>/docs/BACKLOG.md`.
+ */
+export async function saveProposalSpecToRepo(proposalId, options = {}) {
+  const { statePath, userConfigPath, defaultsPath } = resolvePaths(options);
+  return withStateMutationLock(statePath, () => {
+    const { state, config } = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now: options.now });
+    const idx = state.proposals.findIndex((p) => p.id === proposalId);
+    if (idx === -1) {
+      return { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+    }
+    const proposal = state.proposals[idx];
+    const targetRepo = options.repoPath || proposal.build?.repoRoot || proposal.repoPath;
+    if (!targetRepo || !fs.existsSync(targetRepo)) {
+      return { ok: false, code: 'NO_REPO', error: `Proposal "${proposalId}" has no valid git repository path.` };
+    }
+    const writeRes = saveTaskSpecToRepo(targetRepo, proposal, {
+      specPath: options.specPath || proposal.specPath,
+      status: options.status || proposal.status,
+      writeFeaturesIndex: options.writeFeaturesIndex !== false,
+      writeBacklog: options.writeBacklog !== false,
+      allowDirty: Boolean(options.allowDirty),
+      now: options.now,
+    });
+    if (!writeRes.ok) {
+      return writeRes;
+    }
+    const nowIso = (options.now instanceof Date ? options.now : new Date()).toISOString();
+    const updatedProposal = {
+      ...proposal,
+      specPath: writeRes.specPath,
+      specSavedAt: nowIso,
+      taskSpec: writeRes.taskSpec,
+      updatedAt: nowIso,
+    };
+    const closure = normalizeFederatedClosureState(state.federatedClosure);
+    const canonicalRepo = resolveRepoCanonicalKey(targetRepo) || targetRepo;
+    for (const [relPath, hash] of Object.entries(writeRes.fileHashes || {})) {
+      closure.selfWrittenFileHashes[`${canonicalRepo}:${relPath}`] = hash;
+    }
+    const nextProposals = [...state.proposals];
+    nextProposals[idx] = updatedProposal;
+    const saved = writeState({ ...state, proposals: nextProposals, federatedClosure: closure }, statePath);
+    return {
+      ok: true,
+      ...writeRes,
+      proposal: updatedProposal,
+      state: saved,
+      view: buildViewPayload(saved, config, options.env, authOpts(options)),
+    };
+  });
 }
 
 /**
@@ -7452,6 +7630,7 @@ export async function refineSpeculativeProposal(proposalId, instructions, option
 
     const r = refineRes.refined;
     const prevSize = normalizeIdeaSize(curProp.ideaSize) || inferIdeaSize(curProp);
+    const mergedRefinedSpec = mergeTaskSpecs(curProp.taskSpec, r.taskSpec);
     const updatedProposal = {
       ...curProp,
       title: r.title || curProp.title,
@@ -7461,6 +7640,7 @@ export async function refineSpeculativeProposal(proposalId, instructions, option
       challengeNote: r.challengeNote !== undefined ? r.challengeNote : curProp.challengeNote,
       ideaSize: r.ideaSize || prevSize,
       files: Array.isArray(r.files) && r.files.length > 0 ? r.files : curProp.files,
+      ...(mergedRefinedSpec ? { taskSpec: mergedRefinedSpec } : {}),
       ...(r.testHint ? { testHint: r.testHint } : {}),
       userInstructions: cleanInstructions,
       userInstructionsUpdatedAt: nowIso,
@@ -7474,6 +7654,17 @@ export async function refineSpeculativeProposal(proposalId, instructions, option
         previousSize: prevSize,
       },
     };
+    if (curProp.specPath && curProp.repoPath && fs.existsSync(curProp.repoPath)) {
+      try {
+        saveTaskSpecToRepo(curProp.repoPath, updatedProposal, {
+          specPath: curProp.specPath,
+          status: updatedProposal.status,
+          now,
+        });
+      } catch {
+        // non-fatal spec refresh
+      }
+    }
     const nextProposals = [...fresh.state.proposals];
     nextProposals[curIdx] = updatedProposal;
     const nextState = {
@@ -11119,6 +11310,72 @@ export function adoptProposal(proposalId, options = {}) {
     });
     if (upd.code === 'OK') nextState = upd.state;
   }
+  let specShipUpdate = null;
+  if ((merged || alreadyMerged) && mergeMethod !== 'plumbing_merge' && adoptRepoRoot) {
+    try {
+      const shipRes = markRepoSpecShipped(adoptRepoRoot, proposal, {
+        mergeCommit,
+        now: options.now,
+      });
+      if (shipRes?.ok) {
+        const writtenFiles = Array.isArray(shipRes.writtenFiles) ? shipRes.writtenFiles : [];
+        let committed = false;
+        let shipCommitSha = '';
+        let rolledBack = false;
+        if (writtenFiles.length > 0 && options.commitSpecShipUpdate !== false) {
+          const addRes = runGitSpawn(adoptRepoRoot, ['add', '--', ...writtenFiles], { env: options.env });
+          if (addRes.status === 0) {
+            const hasName = runGitSpawn(adoptRepoRoot, ['config', '--get', 'user.name'], { env: options.env }).status === 0;
+            const hasEmail = runGitSpawn(adoptRepoRoot, ['config', '--get', 'user.email'], { env: options.env }).status === 0;
+            const commitArgs = [];
+            if (!hasName) commitArgs.push('-c', 'user.name=Speculative Dev');
+            if (!hasEmail) commitArgs.push('-c', 'user.email=speculative-dev@local');
+            const titleShort = String(proposal.title || 'feature').replace(/\s+/g, ' ').trim().slice(0, 72);
+            const commitMsg = shortMergeSha
+              ? `docs(features): mark ${titleShort} shipped (${shortMergeSha})`
+              : `docs(features): mark ${titleShort} shipped`;
+            commitArgs.push('commit', '--no-verify', '-m', commitMsg, '--', ...writtenFiles);
+            const commitRes = runGitSpawn(adoptRepoRoot, commitArgs, { env: options.env });
+            if (commitRes.status === 0) {
+              committed = true;
+              const rev = runGitSpawn(adoptRepoRoot, ['rev-parse', 'HEAD'], { env: options.env });
+              if (rev.status === 0) shipCommitSha = String(rev.stdout || '').trim();
+            }
+          }
+          if (!committed) {
+            // Fail closed: restore exact pre-write file contents so primary checkout never stays dirty
+            runGitSpawn(adoptRepoRoot, ['reset', 'HEAD', '--', ...writtenFiles], { env: options.env });
+            for (const rel of writtenFiles) {
+              const abs = path.join(adoptRepoRoot, rel);
+              const prevContent = shipRes.previousContents?.[rel];
+              try {
+                if (prevContent === null) {
+                  if (fs.existsSync(abs)) fs.unlinkSync(abs);
+                } else if (typeof prevContent === 'string') {
+                  fs.writeFileSync(abs, prevContent, 'utf8');
+                }
+              } catch {
+                // ignore restore error
+              }
+            }
+            rolledBack = true;
+          }
+        }
+        specShipUpdate = {
+          specPath: shipRes.specPath,
+          featuresUpdated: rolledBack ? false : shipRes.featuresUpdated,
+          backlogUpdated: rolledBack ? false : shipRes.backlogUpdated,
+          writtenFiles: rolledBack ? [] : writtenFiles,
+          committed,
+          ...(shipCommitSha ? { shipCommitSha } : {}),
+          ...(rolledBack ? { rolledBack: true } : {}),
+          skippedDirtyFiles: shipRes.skippedDirtyFiles,
+        };
+      }
+    } catch {
+      // non-fatal post-merge spec update
+    }
+  }
   let federatedClosure = null;
   if (merged || alreadyMerged) {
     try {
@@ -11181,6 +11438,7 @@ export function adoptProposal(proposalId, options = {}) {
     mergeMethod,
     cleanedWorktree,
     ...(federatedClosure ? { federatedClosure } : {}),
+    ...(specShipUpdate ? { specShipUpdate } : {}),
     ...(mergeWarning ? { mergeWarning } : {}),
     mergeReadiness: liveMergeReadiness,
     state: saved,
@@ -12062,6 +12320,8 @@ export async function runSpeculativeScan(options = {}) {
             backlogItemId: item.id,
             backlogKey: item.key,
             sourceDoc: item.sourceDoc || '',
+            ...(item.taskSpec ? { taskSpec: item.taskSpec } : {}),
+            ...(normalizeSpecRelPath(item.specPath) ? { specPath: normalizeSpecRelPath(item.specPath) } : {}),
             unblocksCount: item.unblocksCount || 0,
           });
           if (seen.has(cand.fingerprint)) continue;

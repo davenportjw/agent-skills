@@ -3,6 +3,12 @@ import type { BlastRadiusResult, SymbolNeighborhood } from './types.js';
 export declare const INTENT_OVERLAY_DIR = ".intent-graph";
 export declare const INTENT_OVERLAY_FILENAME = "overlay.json";
 export declare const INTENT_OVERLAY_REL_PATH = ".intent-graph/overlay.json";
+export declare const FEATURES_MD_REL_PATH = "docs/FEATURES.md";
+export declare const FEATURES_SPECS_DIR_REL_PATH = "docs/features";
+export declare const SHIPPED_FEATURES_START = "<!-- ast-graph:shipped-features:start -->";
+export declare const SHIPPED_FEATURES_END = "<!-- ast-graph:shipped-features:end -->";
+export declare const PLANNED_FEATURES_START = "<!-- speculative-dev:planned-features:start -->";
+export declare const PLANNED_FEATURES_END = "<!-- speculative-dev:planned-features:end -->";
 export type IntentRuleStatus = 'active' | 'superseded';
 export interface IntentRuleRecord {
     id: string;
@@ -242,5 +248,28 @@ export interface IntentGraphPayload {
  * from `<repo>/.intent-graph/overlay.json` and `<repo>/.ast-graph/ast.db`.
  */
 export declare function buildIntentGraphPayload(workspaceRoot: string, db: AstGraphDatabase): IntentGraphPayload;
+export interface SyncFeaturesMarkdownOptions {
+    outRelPath?: string;
+    checkOnly?: boolean;
+}
+export interface SyncFeaturesMarkdownResult {
+    workspaceRoot: string;
+    outPath: string;
+    relPath: string;
+    hasOverlay: boolean;
+    overlayFeatureCount: number;
+    shippedSpecCount: number;
+    changed: boolean;
+    written: boolean;
+    checkOnly: boolean;
+    upToDate: boolean;
+}
+/**
+ * Syncs shipped product features from `.intent-graph/overlay.json` (and shipped
+ * `docs/features/*.md` specs) into the managed `ast-graph:shipped-features` section
+ * of `<workspace>/docs/FEATURES.md`, preserving hand-written prose and `speculative-dev`'s
+ * planned-features block untouched.
+ */
+export declare function syncFeaturesMarkdown(workspaceRoot: string, db: AstGraphDatabase, options?: SyncFeaturesMarkdownOptions): SyncFeaturesMarkdownResult;
 export {};
 //# sourceMappingURL=intent-overlay.d.ts.map

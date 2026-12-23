@@ -2,6 +2,9 @@
 
 Reusable plugins and skills for Google Antigravity, Claude Code, and OpenAI Codex.
 
+- **Features & Capabilities:** See [`docs/FEATURES.md`](docs/FEATURES.md) for shipped capabilities and planned initiatives (detailed per-feature specs live in [`docs/features/`](docs/features/)).
+- **Open Backlog & Roadmap:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) for upcoming features, bugs, and polish items.
+
 The flagship plugin in this repo is [`ast-graph`](plugins/ast-graph): a local code graph that stops coding agents from burning tokens scanning whole files and repositories by hand.
 
 ## Why Use `ast-graph`

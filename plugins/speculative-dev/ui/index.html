@@ -4538,6 +4538,90 @@
       flex-shrink: 0;
     }
 
+    .task-spec-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 11px 12px;
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      background: var(--ui-subtle);
+    }
+
+    .task-spec-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .task-spec-path {
+      font-size: 11px;
+      color: var(--ui-muted);
+      word-break: break-all;
+    }
+
+    .task-spec-block {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .task-spec-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--ui-fg);
+    }
+
+    .task-spec-checklist {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .task-spec-phase {
+      margin-top: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: var(--ui-muted);
+    }
+
+    .task-spec-step {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 12.5px;
+      line-height: 1.4;
+      color: var(--ui-fg);
+    }
+
+    .task-spec-check {
+      flex-shrink: 0;
+      font-family: var(--font-mono, monospace);
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      margin-top: 1px;
+    }
+
+    .task-spec-step.is-done .task-spec-check {
+      color: var(--ui-ok, #16a34a);
+    }
+
+    .task-spec-step-detail {
+      color: var(--ui-muted);
+    }
+
     .drawer-section {
       display: flex;
       flex-direction: column;
@@ -12282,14 +12366,155 @@
           }
         }
 
-        const impactText = proposal.impactSummary || proposal.rationale || '';
-        if (impactText) {
-          bodyNodes.push(
-            el('div', { className: 'drawer-section' }, [
-              el('span', { className: 'drawer-section-label', textContent: 'Impact summary' }),
-              el('p', { className: 'card-rationale', textContent: impactText }),
+        const spec = proposal.taskSpec && typeof proposal.taskSpec === 'object' ? proposal.taskSpec : null;
+        const whyText = (spec && spec.why) || proposal.impactSummary || proposal.rationale || '';
+        const whatList = Array.isArray(spec?.whatItDoes) ? spec.whatItDoes.filter(Boolean) : [];
+        const checklistItems = Array.isArray(spec?.checklist) ? spec.checklist.filter(Boolean) : [];
+        const nonGoalsList = Array.isArray(spec?.nonGoals) ? spec.nonGoals.filter(Boolean) : [];
+        const verifyList = Array.isArray(spec?.verification) ? spec.verification.filter(Boolean) : [];
+        const savedSpecPath = proposal.specPath || spec?.specPath || '';
+        const isSavingSpec = hasInFlightProposalAction(proposal.id, 'save-spec');
+
+        const hasStructuredSpec = whatList.length > 0 || checklistItems.length > 0;
+        const specChildren = [];
+        const specHeaderChildren = [
+          el('span', {
+            className: 'drawer-section-label',
+            textContent: hasStructuredSpec ? 'Feature & task spec' : 'Impact summary',
+          }),
+        ];
+        if (proposal.repoPath) {
+          const btnSaveSpec = el(
+            'button',
+            {
+              type: 'button',
+              className: isSavingSpec ? 'compact-btn is-busy' : 'compact-btn',
+              'data-action': 'save-spec',
+              ...(isSavingSpec
+                ? { disabled: true, 'aria-busy': 'true' }
+                : {
+                    textContent: savedSpecPath ? 'Update spec' : 'Save spec',
+                    title: 'Write docs/features/<slug>.md, docs/FEATURES.md, and docs/BACKLOG.md in the primary repository checkout',
+                  }),
+            },
+            isSavingSpec ? [createInlineSpinner(), 'Saving...'] : [],
+          );
+          if (!isSavingSpec) {
+            btnSaveSpec.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'save-spec', btnSaveSpec),
+            );
+          }
+          specHeaderChildren.push(btnSaveSpec);
+        }
+        specChildren.push(el('div', { className: 'task-spec-header' }, specHeaderChildren));
+
+        if (savedSpecPath) {
+          specChildren.push(
+            el('div', {
+              className: 'task-spec-path mono',
+              textContent: `Saved in repo: ${savedSpecPath}`,
+            }),
+          );
+        }
+
+        if (whyText) {
+          if (hasStructuredSpec) {
+            specChildren.push(
+              el('div', { className: 'task-spec-block' }, [
+                el('span', { className: 'drawer-section-label', textContent: 'Why' }),
+                el('p', { className: 'card-rationale', textContent: whyText }),
+              ]),
+            );
+          } else {
+            specChildren.push(el('p', { className: 'card-rationale', textContent: whyText }));
+            specChildren.push(
+              el('p', {
+                className: 'task-spec-path',
+                textContent:
+                  'Legacy proposal: Save spec synthesizes a starter Why / What / Checklist doc; new scans populate structured plans automatically.',
+              }),
+            );
+          }
+        }
+
+        if (whatList.length > 0) {
+          specChildren.push(
+            el('div', { className: 'task-spec-block' }, [
+              el('span', { className: 'drawer-section-label', textContent: 'What it does' }),
+              el(
+                'ul',
+                { className: 'task-spec-list' },
+                whatList.map((bullet) => el('li', { textContent: bullet })),
+              ),
             ]),
           );
+        }
+
+        if (checklistItems.length > 0) {
+          const clNodes = [];
+          let lastPhase = '';
+          for (const step of checklistItems) {
+            if (step.phase && step.phase !== lastPhase) {
+              lastPhase = step.phase;
+              clNodes.push(el('li', { className: 'task-spec-phase', textContent: step.phase }));
+            }
+            const stepTextChildren = [el('strong', { textContent: step.title || '' })];
+            if (step.detail) {
+              stepTextChildren.push(
+                el('span', { className: 'task-spec-step-detail', textContent: `: ${step.detail}` }),
+              );
+            }
+            clNodes.push(
+              el('li', { className: step.done ? 'task-spec-step is-done' : 'task-spec-step' }, [
+                el('span', {
+                  className: 'task-spec-check',
+                  textContent: step.done ? '[x]' : '[ ]',
+                  'aria-hidden': 'true',
+                }),
+                el('span', {}, stepTextChildren),
+              ]),
+            );
+          }
+          const doneCount = checklistItems.filter((s) => s.done).length;
+          specChildren.push(
+            el('div', { className: 'task-spec-block' }, [
+              el('span', {
+                className: 'drawer-section-label',
+                textContent: `Detailed checklist (${doneCount}/${checklistItems.length})`,
+              }),
+              el('ul', { className: 'task-spec-checklist' }, clNodes),
+            ]),
+          );
+        }
+
+        if (verifyList.length > 0) {
+          specChildren.push(
+            el('div', { className: 'task-spec-block' }, [
+              el('span', { className: 'drawer-section-label', textContent: 'Verification' }),
+              el(
+                'ul',
+                { className: 'task-spec-list' },
+                verifyList.map((v) => el('li', { textContent: v })),
+              ),
+            ]),
+          );
+        }
+
+        if (nonGoalsList.length > 0) {
+          specChildren.push(
+            el('div', { className: 'task-spec-block' }, [
+              el('span', { className: 'drawer-section-label', textContent: 'Non-goals' }),
+              el(
+                'ul',
+                { className: 'task-spec-list' },
+                nonGoalsList.map((ng) => el('li', { textContent: ng })),
+              ),
+            ]),
+          );
+        }
+
+        if (specChildren.length > 1 || whyText) {
+          bodyNodes.push(el('div', { className: 'task-spec-panel', 'data-task-spec': '1' }, specChildren));
         }
 
         if (proposal.challengeNote) {
@@ -16379,6 +16604,30 @@
               res.dispatchStatus === 'dispatched'
                 ? `Dispatched build on ${res.branch}`
                 : `Branch ready on ${res.branch} (handoff in Details)`,
+            );
+          }
+        } else if (action === 'save-spec') {
+          const updatedPaths = [
+            res.specWritten ? res.specPath : '',
+            res.featuresUpdated ? res.featuresPath : '',
+            res.backlogUpdated ? res.backlogPath : '',
+          ].filter(Boolean);
+          const skipped = Array.isArray(res.skippedDirtyFiles) ? res.skippedDirtyFiles : [];
+          if (skipped.length > 0 && updatedPaths.length === 0) {
+            showFeedback(
+              `Skipped dirty file${skipped.length === 1 ? '' : 's'}: ${skipped.join(', ')} (commit or clean first)`,
+              'warn',
+            );
+          } else if (skipped.length > 0) {
+            showFeedback(
+              `Saved ${updatedPaths.join(', ')} (skipped dirty: ${skipped.join(', ')})`,
+              'warn',
+            );
+          } else {
+            showFeedback(
+              updatedPaths.length > 0
+                ? `Saved spec to ${updatedPaths.join(', ')}`
+                : `Spec already up to date at ${res.specPath || 'docs/features/'}`,
             );
           }
         } else if (action === 'refine') {

@@ -38,6 +38,7 @@ import {
   readNonDefaultGitBranchFast,
 } from './fast-utils.mjs';
 import { extractTouchedFilesFromToolPayload } from './swarm-monitor.mjs';
+import { inspectRepoFeatureDocs } from './spec-store.mjs';
 
 let ledgerModPromise = null;
 function loadLedger() {
@@ -547,6 +548,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     }
 
     let sharedBacklogHint = '';
+    let repoFeaturesHint = '';
     if (info.workspaceRoot) {
       try {
         const { detectRepoSharedBacklog } = await loadFederatedBacklog();
@@ -563,14 +565,31 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       } catch {
         // never fail SessionStart hook on optional backlog detection
       }
+      try {
+        const repoDocs = inspectRepoFeatureDocs(info.workspaceRoot);
+        if (repoDocs && (repoDocs.hasFeaturesIndex || repoDocs.featureSpecs.length > 0)) {
+          const featParts = [];
+          if (repoDocs.hasFeaturesIndex) featParts.push(repoDocs.featuresIndexPath);
+          if (repoDocs.featureSpecs.length > 0) {
+            featParts.push(
+              `${repoDocs.featureSpecs.length} feature ${repoDocs.featureSpecs.length === 1 ? 'spec' : 'specs'} in docs/features/`,
+            );
+          }
+          repoFeaturesHint = `Repo features: ${featParts.join(' (')}${repoDocs.hasFeaturesIndex && repoDocs.featureSpecs.length > 0 ? ')' : ''}`;
+        }
+      } catch {
+        // never fail SessionStart hook on optional feature-doc detection
+      }
     }
 
+    const repoDocHints = [sharedBacklogHint, repoFeaturesHint].filter(Boolean).join(' · ');
+
     if (readyBranches === 0 && queued === 0 && proposed === 0 && pendingFeedbackItems === 0) {
-      if (!showOnboardingNotice && !sharedBacklogHint) {
+      if (!showOnboardingNotice && !repoDocHints) {
         return { stdout: {}, spawnedScan: false };
       }
       const msgParts = [];
-      if (sharedBacklogHint) msgParts.push(`${sharedBacklogHint}.`);
+      if (repoDocHints) msgParts.push(`${repoDocHints}.`);
       if (showOnboardingNotice) {
         msgParts.push(
           'Connect a Gemini API key in OS Keychain to score follow-ups with gemini-decision-2. Run `/speculate` or open',
@@ -578,7 +597,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
       const msg = showOnboardingNotice
         ? `Speculative Dev: ${msgParts.join(' ')} [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).`
-        : `Speculative Dev: ${sharedBacklogHint}. [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+        : `Speculative Dev: ${repoDocHints}. [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
       return {
         stdout: {
           injectSteps: [
@@ -611,8 +630,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const onboardingSuffix = showOnboardingNotice
       ? ' Connect a Gemini API key via `/speculate` to enable scoring.'
       : '';
-    const sharedBacklogSuffix = sharedBacklogHint ? ` · ${sharedBacklogHint}.` : '';
-    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}).${sharedBacklogSuffix}${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+    const repoDocSuffix = repoDocHints ? ` · ${repoDocHints}.` : '';
+    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}).${repoDocSuffix}${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
     return {
       stdout: {
         injectSteps: [

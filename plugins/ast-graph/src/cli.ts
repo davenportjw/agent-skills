@@ -29,6 +29,7 @@ import {
   buildIntentGraphPayload,
   captureAntigravitySessions,
   formatIntentGuardrailsLines,
+  syncFeaturesMarkdown,
   type IntentGuardrailsMatch,
 } from './intent-overlay.js';
 import { renderIntentGraphHtml } from './intent-ui.js';
@@ -1572,8 +1573,43 @@ export async function executeCliCommand(
       }
 
       case 'features': {
+        if (rawArgs.includes('--sync-md')) {
+          const outFlag = parseFlagValue(rawArgs, '--out');
+          const checkOnly = rawArgs.includes('--check');
+          const syncRes = syncFeaturesMarkdown(workspaceRoot, db, {
+            outRelPath: outFlag || undefined,
+            checkOnly,
+          });
+          const output = rawJson
+            ? JSON.stringify(syncRes, null, 2)
+            : [
+                `[repo=${path.basename(workspaceRoot)}] [AST FEATURES SYNC] ${syncRes.relPath} (${syncRes.checkOnly ? (syncRes.upToDate ? 'up to date' : 'out of date') : syncRes.written ? 'updated' : 'unchanged'})`,
+                SUMMARY_MARKER,
+                `Target File: ${syncRes.outPath}`,
+                `Features Synced: ${syncRes.overlayFeatureCount} from .intent-graph/overlay.json, ${syncRes.shippedSpecCount} shipped spec(s) in docs/features/`,
+              ].join('\n');
+          return { exitCode: syncRes.checkOnly && !syncRes.upToDate ? 1 : 0, output, data: syncRes };
+        }
         const data = buildFeaturesReport(workspaceRoot, db);
         return { exitCode: 0, output: formatOutWithNotice('features', data), data };
+      }
+
+      case 'sync-features': {
+        const outFlag = parseFlagValue(rawArgs, '--out');
+        const checkOnly = rawArgs.includes('--check');
+        const syncRes = syncFeaturesMarkdown(workspaceRoot, db, {
+          outRelPath: outFlag || undefined,
+          checkOnly,
+        });
+        const output = rawJson
+          ? JSON.stringify(syncRes, null, 2)
+          : [
+              `[repo=${path.basename(workspaceRoot)}] [AST FEATURES SYNC] ${syncRes.relPath} (${syncRes.checkOnly ? (syncRes.upToDate ? 'up to date' : 'out of date') : syncRes.written ? 'updated' : 'unchanged'})`,
+              SUMMARY_MARKER,
+              `Target File: ${syncRes.outPath}`,
+              `Features Synced: ${syncRes.overlayFeatureCount} from .intent-graph/overlay.json, ${syncRes.shippedSpecCount} shipped spec(s) in docs/features/`,
+            ].join('\n');
+        return { exitCode: syncRes.checkOnly && !syncRes.upToDate ? 1 : 0, output, data: syncRes };
       }
 
       case 'drift': {
@@ -1692,7 +1728,8 @@ export async function executeCliCommand(
             'callers <symbol> [--limit <n>] [--raw-json]',
             'callees <symbol> [--limit <n>] [--raw-json]',
             'blast | blast-radius <symbol> [--depth <n>] [--raw-json]',
-            'features [--raw-json]',
+            'features [--sync-md] [--out <file>] [--check] [--raw-json]',
+            'sync-features [--out <file>] [--check] [--raw-json]',
             'drift [--stale-hours <n>] [--raw-json]',
             'capture [--brain-dir <dir>] [--limit <n>] [--writes-only] [--raw-json]',
             'ui | graph-ui [--out <file>] [--open] [--raw-json]',

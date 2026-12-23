@@ -7,6 +7,12 @@ import type { BlastRadiusResult, SymbolNeighborhood } from './types.js';
 export const INTENT_OVERLAY_DIR = '.intent-graph';
 export const INTENT_OVERLAY_FILENAME = 'overlay.json';
 export const INTENT_OVERLAY_REL_PATH = `${INTENT_OVERLAY_DIR}/${INTENT_OVERLAY_FILENAME}`;
+export const FEATURES_MD_REL_PATH = 'docs/FEATURES.md';
+export const FEATURES_SPECS_DIR_REL_PATH = 'docs/features';
+export const SHIPPED_FEATURES_START = '<!-- ast-graph:shipped-features:start -->';
+export const SHIPPED_FEATURES_END = '<!-- ast-graph:shipped-features:end -->';
+export const PLANNED_FEATURES_START = '<!-- speculative-dev:planned-features:start -->';
+export const PLANNED_FEATURES_END = '<!-- speculative-dev:planned-features:end -->';
 
 export type IntentRuleStatus = 'active' | 'superseded';
 
@@ -439,21 +445,33 @@ function hasTraversalSegment(normPath: string): boolean {
 }
 
 function isPathInsideWorkspace(workspaceRoot: string, candidateAbs: string): boolean {
-  let root = path.resolve(workspaceRoot);
+  const resolvedRoot = path.resolve(workspaceRoot);
+  let realRoot = resolvedRoot;
   try {
-    root = fs.realpathSync(root);
+    realRoot = fs.realpathSync(resolvedRoot);
   } catch {
     // keep resolved root
   }
   const abs = path.resolve(candidateAbs);
-  if (!(abs === root || abs.startsWith(root + path.sep))) {
+  const insideLexical =
+    abs === resolvedRoot ||
+    abs.startsWith(resolvedRoot + path.sep) ||
+    abs === realRoot ||
+    abs.startsWith(realRoot + path.sep);
+  if (!insideLexical) {
     return false;
   }
-  // Also resolve symlinks if the target exists so symlink escapes (e.g. docs/etc-link -> /etc) are blocked
-  if (fs.existsSync(abs)) {
+  // Resolve symlinks on the target (or its nearest existing ancestor) so symlink escapes are always blocked
+  let probe = abs;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.existsSync(probe)) {
     try {
-      const realAbs = fs.realpathSync(abs);
-      return realAbs === root || realAbs.startsWith(root + path.sep);
+      const realProbe = fs.realpathSync(probe);
+      return realProbe === realRoot || realProbe.startsWith(realRoot + path.sep);
     } catch {
       return false;
     }
@@ -1524,5 +1542,333 @@ export function buildIntentGraphPayload(
     },
     nodes,
     edges,
+  };
+}
+
+export interface SyncFeaturesMarkdownOptions {
+  outRelPath?: string;
+  checkOnly?: boolean;
+}
+
+export interface SyncFeaturesMarkdownResult {
+  workspaceRoot: string;
+  outPath: string;
+  relPath: string;
+  hasOverlay: boolean;
+  overlayFeatureCount: number;
+  shippedSpecCount: number;
+  changed: boolean;
+  written: boolean;
+  checkOnly: boolean;
+  upToDate: boolean;
+}
+
+interface ShippedSpecMeta {
+  relPath: string;
+  slug: string;
+  title: string;
+  why: string;
+  whatItDoes: string[];
+}
+
+function hasSymlinkSegment(baseDir: string, relPath: string): boolean {
+  const parts = toPosixPath(relPath).split('/').filter(Boolean);
+  let cur = baseDir;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    if (!fs.existsSync(cur)) {
+      try {
+        if (fs.lstatSync(cur).isSymbolicLink()) return true;
+      } catch {
+        // non-existent segment is safe to create under baseDir
+      }
+      break;
+    }
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function clipAtWord(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  return `${(lastSpace > maxLen * 0.65 ? slice.slice(0, lastSpace) : slice).replace(/[,;:\s]+$/, '')}...`;
+}
+
+function joinClauses(items: string[], maxItems = 2, maxLen = 280): string {
+  const joined = items
+    .slice(0, maxItems)
+    .map((s) => s.replace(/[.!?]+\s*$/, '').trim())
+    .filter(Boolean)
+    .join('; ');
+  return clipAtWord(joined, maxLen);
+}
+
+function scanShippedFeatureSpecs(workspaceRoot: string): ShippedSpecMeta[] {
+  const dirAbs = path.join(workspaceRoot, FEATURES_SPECS_DIR_REL_PATH);
+  if (!fs.existsSync(dirAbs) || hasSymlinkSegment(workspaceRoot, FEATURES_SPECS_DIR_REL_PATH)) {
+    return [];
+  }
+  const results: ShippedSpecMeta[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+    const rel = `${FEATURES_SPECS_DIR_REL_PATH}/${entry.name}`;
+    if (hasSymlinkSegment(workspaceRoot, rel)) continue;
+    const abs = path.join(dirAbs, entry.name);
+    if (!isPathInsideWorkspace(workspaceRoot, abs)) continue;
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+      const raw = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
+      const lines = raw.split('\n');
+      let title = '';
+      let isShipped = false;
+      for (const line of lines.slice(0, 16)) {
+        if (!title) {
+          const h1 = line.match(/^#\s+(.+)$/);
+          if (h1) title = h1[1].trim();
+        }
+        const stMatch = line.match(/\*\*Status:\*\*\s*([A-Za-z ]+)/i);
+        if (stMatch && stMatch[1].trim().toLowerCase() === 'shipped') {
+          isShipped = true;
+        }
+      }
+      if (!isShipped) continue;
+      let section = '';
+      const whyLines: string[] = [];
+      const whatItDoes: string[] = [];
+      for (const line of lines) {
+        const h2 = line.match(/^##\s+(?:\d+\.\s*)?(.+)$/);
+        if (h2) {
+          const h = h2[1].trim().toLowerCase();
+          section = h.includes('why')
+            ? 'why'
+            : h.includes('what it does')
+              ? 'what'
+              : '';
+          continue;
+        }
+        if (section === 'why' && line.trim() && !line.trim().startsWith('>')) {
+          whyLines.push(line.trim());
+        } else if (section === 'what') {
+          const m = line.match(/^\s*[-*]\s+(.+)$/);
+          if (m && whatItDoes.length < 4) whatItDoes.push(m[1].trim());
+        }
+      }
+      results.push({
+        relPath: rel,
+        slug: path.basename(entry.name, '.md'),
+        title: title || path.basename(entry.name, '.md'),
+        why: clipAtWord(whyLines.join(' '), 260),
+        whatItDoes,
+      });
+    } catch {
+      // skip unreadable spec file
+    }
+  }
+  results.sort((a, b) => a.title.localeCompare(b.title));
+  return results;
+}
+
+function renderShippedFeaturesManagedBlock(
+  workspaceRoot: string,
+  db: AstGraphDatabase,
+): { block: string; hasOverlay: boolean; overlayFeatureCount: number; shippedSpecCount: number } {
+  const report = buildFeaturesReport(workspaceRoot, db);
+  const loaded = loadIntentOverlay(workspaceRoot);
+  const rawById = new Map<string, UserFeatureRecord>();
+  if (loaded) {
+    for (const f of loaded.features) {
+      rawById.set(f.id, f);
+    }
+  }
+  const shippedSpecs = scanShippedFeatureSpecs(workspaceRoot);
+  const specByNormTitle = new Map<string, ShippedSpecMeta>();
+  for (const s of shippedSpecs) {
+    specByNormTitle.set(s.title.toLowerCase(), s);
+  }
+  const usedSpecSlugs = new Set<string>();
+  const lines: string[] = [SHIPPED_FEATURES_START];
+
+  if (report.features.length > 0) {
+    for (const feat of report.features) {
+      const rawFeat = rawById.get(feat.id);
+      const matchedSpec = specByNormTitle.get(feat.name.toLowerCase());
+      if (matchedSpec) usedSpecSlugs.add(matchedSpec.slug);
+      const specLink = matchedSpec
+        ? ` ([spec](${matchedSpec.relPath.replace(/^docs\//i, '')}))`
+        : '';
+      lines.push(`### ${feat.name}${specLink}`);
+      if (feat.summary) {
+        lines.push('', feat.summary);
+      }
+      const activeRawRules = (rawFeat?.rules ?? []).filter((r) => r.status !== 'superseded');
+      if (activeRawRules.length > 0) {
+        lines.push('');
+        for (const r of activeRawRules.slice(0, 10)) {
+          const howPart = r.how ? ` *(${r.how})*` : '';
+          const detailPart =
+            r.detail && r.detail.toLowerCase() !== r.title.toLowerCase() ? `: ${r.detail}` : '';
+          lines.push(`- **${r.title}**${detailPart}${howPart}`);
+        }
+      }
+      const metaParts: string[] = [];
+      if (feat.activeRuleCount > 0) {
+        metaParts.push(`${feat.activeRuleCount} active behavior${feat.activeRuleCount === 1 ? '' : 's'}`);
+      }
+      if (feat.coveringTests.length > 0) {
+        metaParts.push(
+          `${feat.coveringTests.length} covering test${feat.coveringTests.length === 1 ? '' : 's'}`,
+        );
+      }
+      if (feat.resolvedSymbolCount > 0) {
+        metaParts.push(`${feat.resolvedSymbolCount} resolved AST symbol${feat.resolvedSymbolCount === 1 ? '' : 's'}`);
+      }
+      if (metaParts.length > 0) {
+        lines.push('', `_Coverage: ${metaParts.join(' · ')}._`);
+      }
+      lines.push('');
+    }
+  }
+
+  const extraShippedSpecs = shippedSpecs.filter((s) => !usedSpecSlugs.has(s.slug));
+  if (extraShippedSpecs.length > 0) {
+    if (report.features.length > 0) {
+      lines.push('### Shipped Feature Specs', '');
+    }
+    for (const s of extraShippedSpecs) {
+      const relFromDocs = s.relPath.replace(/^docs\//i, '');
+      lines.push(`- **[${s.title}](${relFromDocs})**`);
+      if (s.why) lines.push(`  - **Why:** ${s.why}`);
+      if (s.whatItDoes.length > 0) {
+        lines.push(`  - **What it does:** ${joinClauses(s.whatItDoes, 2, 280)}`);
+      }
+    }
+    lines.push('');
+  }
+
+  if (report.features.length === 0 && extraShippedSpecs.length === 0) {
+    lines.push(
+      '_No shipped features captured in `.intent-graph/overlay.json` or shipped `docs/features/*.md` yet. Run `/ast-graph:capture` or `ast-graph sync-features` after capturing product features._',
+    );
+  } else {
+    while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  }
+
+  lines.push(SHIPPED_FEATURES_END);
+  return {
+    block: lines.join('\n'),
+    hasOverlay: report.hasOverlay,
+    overlayFeatureCount: report.features.length,
+    shippedSpecCount: shippedSpecs.length,
+  };
+}
+
+/**
+ * Syncs shipped product features from `.intent-graph/overlay.json` (and shipped
+ * `docs/features/*.md` specs) into the managed `ast-graph:shipped-features` section
+ * of `<workspace>/docs/FEATURES.md`, preserving hand-written prose and `speculative-dev`'s
+ * planned-features block untouched.
+ */
+export function syncFeaturesMarkdown(
+  workspaceRoot: string,
+  db: AstGraphDatabase,
+  options: SyncFeaturesMarkdownOptions = {},
+): SyncFeaturesMarkdownResult {
+  const rawRel = (options.outRelPath || FEATURES_MD_REL_PATH).trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!rawRel || rawRel.startsWith('/') || hasTraversalSegment(rawRel) || !/\.md$/i.test(rawRel)) {
+    throw new Error(`Invalid features markdown output path: "${rawRel}" (expected repo-relative .md path).`);
+  }
+  if (hasSymlinkSegment(workspaceRoot, rawRel)) {
+    throw new Error(`Refusing to write through symlink path: "${rawRel}".`);
+  }
+  const outAbs = path.resolve(workspaceRoot, rawRel);
+  if (!isPathInsideWorkspace(workspaceRoot, outAbs)) {
+    throw new Error(`Output path "${rawRel}" escapes workspace root.`);
+  }
+
+  const rendered = renderShippedFeaturesManagedBlock(workspaceRoot, db);
+  const exists = fs.existsSync(outAbs);
+  const prevContent = exists ? fs.readFileSync(outAbs, 'utf8') : '';
+  let nextContent: string;
+
+  if (exists) {
+    const normalized = prevContent.replace(/\r\n/g, '\n');
+    const startIdx = normalized.indexOf(SHIPPED_FEATURES_START);
+    const endIdx = normalized.indexOf(SHIPPED_FEATURES_END);
+    if (startIdx >= 0 && endIdx > startIdx) {
+      nextContent = `${normalized.slice(0, startIdx)}${rendered.block}${normalized.slice(endIdx + SHIPPED_FEATURES_END.length)}`;
+    } else {
+      nextContent = `${normalized.trimEnd()}\n\n## Shipped Features\n\n${rendered.block}\n`;
+    }
+  } else {
+    const repoName = path.basename(workspaceRoot);
+    nextContent = [
+      `# ${repoName} Features & Capabilities`,
+      '',
+      '> Human-browsable catalog of shipped features, planned initiatives, and detailed specs (each capturing **Why**, **What It Does**, and a **Detailed Checklist**). For all open tasks including bugs, polish, and tech debt, see [docs/BACKLOG.md](BACKLOG.md).',
+      '',
+      '## Shipped Features',
+      '',
+      rendered.block,
+      '',
+      '## In-Progress & Planned Features',
+      '',
+      PLANNED_FEATURES_START,
+      '_No planned feature specs recorded in `docs/features/` yet._',
+      PLANNED_FEATURES_END,
+      '',
+      '## Other Work (Bugs, Polish & Roadmap)',
+      '',
+      '- Open bugs, polish, infrastructure, and non-feature backlog items are tracked in [docs/BACKLOG.md](BACKLOG.md).',
+      '- Individual feature & task specs live in [`docs/features/`](features/).',
+      '',
+    ].join('\n');
+  }
+
+  const changed = nextContent !== prevContent.replace(/\r\n/g, '\n');
+  const checkOnly = Boolean(options.checkOnly);
+  let written = false;
+
+  if (changed && !checkOnly) {
+    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+    const tmpPath = `${outAbs}.ast-feat-${process.pid}-${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, nextContent, 'utf8');
+      fs.renameSync(tmpPath, outAbs);
+      written = true;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  }
+
+  return {
+    workspaceRoot,
+    outPath: outAbs,
+    relPath: rawRel,
+    hasOverlay: rendered.hasOverlay,
+    overlayFeatureCount: rendered.overlayFeatureCount,
+    shippedSpecCount: rendered.shippedSpecCount,
+    changed,
+    written,
+    checkOnly,
+    upToDate: !changed,
   };
 }
