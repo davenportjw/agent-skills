@@ -4045,7 +4045,7 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
     return {
       ok: false,
       code: 'NOT_FOUND',
-      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+      error: `Repository "${rawRepoOrName}" is not watched yet; watch it in Settings or run "projects add <repo>" first.`,
     };
   }
   const now = options.now || new Date();
@@ -4252,7 +4252,7 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
     return {
       ok: false,
       code: 'NOT_FOUND',
-      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+      error: `Repository "${rawRepoOrName}" is not watched yet; watch it in Settings or run "projects add <repo>" first.`,
     };
   }
 
@@ -4368,7 +4368,7 @@ export function updateBacklogItem(rawRepoOrName, itemId, patch = {}, options = {
     return {
       ok: false,
       code: 'NOT_FOUND',
-      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+      error: `Repository "${rawRepoOrName}" is not watched yet; watch it in Settings or run "projects add <repo>" first.`,
     };
   }
   const res = updateBacklogItemInState(state, target.path, itemId, patch, { now: options.now });
@@ -4462,7 +4462,7 @@ export function removeBacklogItem(rawRepoOrName, itemId, options = {}) {
     return {
       ok: false,
       code: 'NOT_FOUND',
-      error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
+      error: `Repository "${rawRepoOrName}" is not watched yet; watch it in Settings or run "projects add <repo>" first.`,
     };
   }
   const res = removeBacklogItemInState(state, target.path, itemId);

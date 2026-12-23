@@ -173,6 +173,45 @@ test('2. Repo markdown writer creates docs/BACKLOG.md, appends cleanly into sect
     const mdAfterDup = fs.readFileSync(path.join(repoDir, 'docs', 'BACKLOG.md'), 'utf8');
     assert.equal((mdAfterDup.match(/- \[ \] Add health check endpoint/g) || []).length, 1);
 
+    // 2nd and 3rd consecutive items into self-created docs/BACKLOG.md MUST land in order UNDER `## Open` (never under `# Backlog` title!)
+    const second = appendRepoMarkdownBacklogItem(repoDir, 'docs/BACKLOG.md', {
+      title: 'Migrate config loader to strict schema',
+      technicalNotes: 'Validate nested fields on load',
+    });
+    const third = appendRepoMarkdownBacklogItem(repoDir, 'docs/BACKLOG.md', {
+      title: 'Document deployment rollback steps',
+    });
+    assert.equal(second.ok, true);
+    assert.equal(third.ok, true);
+    const mdSeq = fs.readFileSync(path.join(repoDir, 'docs', 'BACKLOG.md'), 'utf8');
+    const idxOpenHeading = mdSeq.indexOf('## Open');
+    const idx1 = mdSeq.indexOf('- [ ] Add health check endpoint for worker pool');
+    const idx2 = mdSeq.indexOf('- [ ] Migrate config loader to strict schema');
+    const idx3 = mdSeq.indexOf('- [ ] Document deployment rollback steps');
+    assert.ok(idxOpenHeading > 0, 'Expected ## Open section heading');
+    assert.ok(
+      idxOpenHeading < idx1 && idx1 < idx2 && idx2 < idx3,
+      `Expected all 3 items in chronological order under ## Open:\n${mdSeq}`,
+    );
+
+    // Existing file starting with H1 `# Backlog` followed by H2 `## Backlog` MUST insert under `## Backlog`, NOT under `# Backlog`!
+    fs.writeFileSync(
+      path.join(repoDir, 'BACKLOG.md'),
+      '# Backlog\n\n## Backlog\n\n- [ ] Fix flaky login test\n',
+    );
+    const h1h2Res = appendRepoMarkdownBacklogItem(repoDir, 'BACKLOG.md', {
+      title: 'Add session timeout telemetry',
+    });
+    assert.equal(h1h2Res.ok, true);
+    const h1h2Md = fs.readFileSync(path.join(repoDir, 'BACKLOG.md'), 'utf8');
+    const idxH2 = h1h2Md.indexOf('## Backlog');
+    const idxExist = h1h2Md.indexOf('- [ ] Fix flaky login test');
+    const idxAdded = h1h2Md.indexOf('- [ ] Add session timeout telemetry');
+    assert.ok(
+      idxH2 < idxExist && idxExist < idxAdded,
+      `Expected new item under ## Backlog after existing item:\n${h1h2Md}`,
+    );
+
     // Appending into existing ROADMAP.md under ## Backlog inserts inside section
     fs.writeFileSync(
       path.join(repoDir, 'ROADMAP.md'),
@@ -189,6 +228,74 @@ test('2. Repo markdown writer creates docs/BACKLOG.md, appends cleanly into sect
     assert.ok(idxNew > 0 && idxNew < idxCompleted, 'New item should be inserted inside ## Backlog before ## Completed');
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('2b. Regression: merged manifest+backlog notes never duplicate and similar titles in same markdown file never cross-close', () => {
+  const { base, repoDir } = makeTempGitRepo('exact-merge-guard');
+  const paths = makeTempPaths();
+  try {
+    const cfg = { statePath: paths.statePath, userConfigPath: paths.userConfigPath };
+    registerBacklogRepo(repoDir, cfg);
+
+    // 1. Add item with notes to manifest -> merged node must carry the note ONCE (never doubled)
+    const noteItem = addBacklogItem(
+      repoDir,
+      {
+        title: 'Rotate staging API keys',
+        technicalNotes: 'Use secret manager versions',
+        writeToRepo: 'both',
+      },
+      cfg,
+    );
+    assert.equal(noteItem.ok, true);
+
+    // 2. Add two similarly named items sharing 2-of-3 words ("Markdown target item" vs "Both target item")
+    const mdOnly = addBacklogItem(
+      repoDir,
+      { title: 'Markdown target item', writeToRepo: 'markdown' },
+      cfg,
+    );
+    assert.equal(mdOnly.ok, true);
+
+    const bothItem = addBacklogItem(
+      repoDir,
+      { title: 'Both target item', writeToRepo: 'both' },
+      cfg,
+    );
+    assert.equal(bothItem.ok, true);
+
+    const config = {
+      backlog: { enabled: true, autoCloseMarkdown: true, registeredRepos: [{ path: repoDir, name: 'exact-merge-guard' }] },
+      ambientContext: { smartDocs: true, reviewDebt: false, astGraph: false },
+    };
+    const wg = buildFederatedWorkGraph({ state: bothItem.state, config });
+
+    const rotateNode = wg.nodes.find((n) => n.title === 'Rotate staging API keys');
+    assert.ok(rotateNode);
+    const noteOccurrences = (rotateNode.technicalNotes.match(/Use secret manager versions/g) || []).length;
+    assert.equal(noteOccurrences, 1, `Expected note once, got: ${rotateNode.technicalNotes}`);
+
+    const mdNode = wg.nodes.find((n) => n.title === 'Markdown target item');
+    const bothNode = wg.nodes.find((n) => n.title === 'Both target item');
+    assert.ok(mdNode, 'Expected Markdown target item node');
+    assert.ok(bothNode, 'Expected Both target item node');
+    assert.equal(mdNode.sources.filter((s) => s.kind === 'doc').length, 1, 'Markdown node must not steal Both node line');
+    assert.equal(bothNode.sources.filter((s) => s.kind === 'doc').length, 1, 'Both node must own its own markdown line');
+    assert.equal(bothNode.sources.filter((s) => s.kind === 'manifest').length, 1);
+
+    // Closing "Markdown target item" MUST tick off ONLY "Markdown target item", leaving "Both target item" open!
+    const closed = closeWorkNodeInState({ state: bothItem.state, config, nodeId: mdNode.id });
+    assert.equal(closed.ok, true);
+    const mdText = fs.readFileSync(path.join(repoDir, 'docs', 'BACKLOG.md'), 'utf8');
+    assert.ok(mdText.includes('- [x] Markdown target item'));
+    assert.ok(mdText.includes('- [ ] Both target item'), `Both target item must remain unchecked:\n${mdText}`);
+    const manifestJson = JSON.parse(fs.readFileSync(path.join(repoDir, '.speculative', 'backlog.json'), 'utf8'));
+    const bothManifest = manifestJson.items.find((i) => i.title === 'Both target item');
+    assert.equal(bothManifest.status, 'todo');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });
 

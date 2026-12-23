@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { findGitRootFast } from './fast-utils.mjs';
@@ -293,6 +294,53 @@ function writeFileAtomicSafe(absPath, content) {
   }
 }
 
+function withRepoFileLock(absPath, fn) {
+  const keyHash = crypto.createHash('sha1').update(path.resolve(absPath)).digest('hex').slice(0, 16);
+  const lockPath = path.join(os.tmpdir(), `spec-dev-repo-${keyHash}.lock`);
+  const deadline = Date.now() + 2500;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 15000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) break;
+      // Short synchronous backoff (5ms) using Atomics.wait without busy-spinning CPU
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      } catch {
+        // fallback if SharedArrayBuffer unavailable
+      }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function findMatchingManifestIndex(items, matcher = {}) {
   const key = typeof matcher?.key === 'string' ? matcher.key.trim().toLowerCase() : '';
   const titleLower = typeof matcher?.title === 'string' ? matcher.title.trim().toLowerCase() : '';
@@ -444,6 +492,7 @@ export function upsertRepoBacklogManifestItem(repoPath, itemInput = {}, options 
     return { ok: false, code: 'INVALID_ITEM', error: 'Backlog item title must be at least 4 characters.' };
   }
 
+  return withRepoFileLock(path.join(primary, '.speculative', 'backlog.json'), () => {
   const read = readRepoManifestSafe(primary);
   if (!read.ok) return read;
 
@@ -553,6 +602,7 @@ export function upsertRepoBacklogManifestItem(repoPath, itemInput = {}, options 
     fileHash,
     ...gitStatus,
   };
+  });
 }
 
 export function updateRepoBacklogManifestItem(repoPath, matcher = {}, patch = {}, options = {}) {
@@ -560,6 +610,7 @@ export function updateRepoBacklogManifestItem(repoPath, matcher = {}, patch = {}
   if (!resolved.ok) return resolved;
   const { primary } = resolved;
 
+  return withRepoFileLock(path.join(primary, '.speculative', 'backlog.json'), () => {
   const read = readRepoManifestSafe(primary);
   if (!read.ok) return read;
   if (!read.exists) {
@@ -660,6 +711,7 @@ export function updateRepoBacklogManifestItem(repoPath, matcher = {}, patch = {}
     fileHash,
     ...gitStatus,
   };
+  });
 }
 
 export function removeRepoBacklogManifestItem(repoPath, matcher = {}, options = {}) {
@@ -667,6 +719,7 @@ export function removeRepoBacklogManifestItem(repoPath, matcher = {}, options = 
   if (!resolved.ok) return resolved;
   const { primary } = resolved;
 
+  return withRepoFileLock(path.join(primary, '.speculative', 'backlog.json'), () => {
   const read = readRepoManifestSafe(primary);
   if (!read.ok) return read;
   if (!read.exists) {
@@ -733,6 +786,7 @@ export function removeRepoBacklogManifestItem(repoPath, matcher = {}, options = 
     fileHash,
     ...gitStatus,
   };
+  });
 }
 
 export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInput = {}) {
@@ -752,6 +806,8 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
   const checked = validateRepoRelativeMarkdownPath(primary, targetRel);
   if (!checked.ok) return checked;
 
+  return withRepoFileLock(checked.absPath, () => {
+  const existsNow = fs.existsSync(checked.absPath);
   const noteRaw =
     typeof itemInput.technicalNotes === 'string' && itemInput.technicalNotes.trim()
       ? itemInput.technicalNotes
@@ -767,7 +823,7 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
   const checklistLine = `- [ ] ${title}`;
   const noteLine = cleanNote ? `  - ${cleanNote}` : '';
 
-  if (!checked.exists) {
+  if (!existsNow) {
     const newLines = [
       '# Backlog',
       '',
@@ -801,9 +857,11 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
   const targetNorm = cleanTitle(title, { maxLen: 150 }).toLowerCase();
   const targetTokens = normalizeWorkTokens(title);
 
-  // Deduplicate if an open matching checklist line already exists
+  // Deduplicate if an open matching checklist line already exists;
+  // only match section headings (## / ###), never level-1 document titles (# Backlog).
   let inFence = false;
   let backlogHeadingIdx = -1;
+  let backlogHeadingLevel = 2;
   let lastChecklistIdx = -1;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -812,9 +870,10 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
       continue;
     }
     if (inFence) continue;
-    const hMatch = line.match(/^\s*#{1,3}\s+(.+)$/);
-    if (hMatch && backlogHeadingIdx < 0 && /^(?:open(?:\s+backlog)?|backlog|up\s+next|todo)$/i.test(hMatch[1].trim())) {
+    const hMatch = line.match(/^\s*(#{2,3})\s+(.+)$/);
+    if (hMatch && backlogHeadingIdx < 0 && /^(?:open(?:\s+backlog)?|backlog|up\s+next|todo)$/i.test(hMatch[2].trim())) {
       backlogHeadingIdx = i;
+      backlogHeadingLevel = hMatch[1].length;
     }
     const openMatch = line.match(/^\s*[-*]\s*\[\s\]\s+(.+)$/);
     if (openMatch) {
@@ -847,7 +906,7 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
   let insertedAtLine = 0;
 
   if (backlogHeadingIdx >= 0) {
-    // Find the end of the Backlog/Open section (before next heading)
+    // Find the end of this Backlog/Open section (before next heading of equal or higher level)
     let sectionEnd = lines.length;
     let fence = false;
     for (let i = backlogHeadingIdx + 1; i < lines.length; i += 1) {
@@ -855,17 +914,31 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
         fence = !fence;
         continue;
       }
-      if (!fence && /^\s*#{1,3}\s+/.test(lines[i])) {
-        sectionEnd = i;
-        break;
+      if (!fence) {
+        const nextHeading = lines[i].match(/^\s*(#{1,6})\s+/);
+        if (nextHeading && nextHeading[1].length <= backlogHeadingLevel) {
+          sectionEnd = i;
+          break;
+        }
       }
     }
     let insertIdx = sectionEnd;
     while (insertIdx > backlogHeadingIdx + 1 && lines[insertIdx - 1].trim() === '') {
       insertIdx -= 1;
     }
-    lines.splice(insertIdx, 0, ...insertLines);
-    insertedAtLine = insertIdx + 1;
+    const toSplice = [];
+    // Keep a blank line between the section heading (or blockquote) and the first item in an empty section
+    if (insertIdx === backlogHeadingIdx + 1 || /^\s*>/.test(lines[insertIdx - 1] || '')) {
+      toSplice.push('');
+    }
+    const checklistOffset = toSplice.length;
+    toSplice.push(...insertLines);
+    // If inserting directly before another heading with no blank line separating them, add a trailing blank line
+    if (insertIdx < lines.length && lines[insertIdx].trim() !== '') {
+      toSplice.push('');
+    }
+    lines.splice(insertIdx, 0, ...toSplice);
+    insertedAtLine = insertIdx + checklistOffset + 1;
   } else if (lastChecklistIdx >= 0) {
     // Insert right after the last checklist item (and any indented sub-bullets under it)
     let insertIdx = lastChecklistIdx + 1;
@@ -879,8 +952,9 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
       lines.pop();
     }
     if (lines.length > 0) lines.push('');
+    const headingLineIdx = lines.length;
     lines.push('## Backlog', '', ...insertLines, '');
-    insertedAtLine = lines.length - insertLines.length;
+    insertedAtLine = headingLineIdx + 3;
   }
 
   let nextContent = lines.join(eol);
@@ -898,6 +972,7 @@ export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInp
     fileHash,
     ...gitStatus,
   };
+  });
 }
 
 export { normalizeFederatedClosureState };
@@ -1341,9 +1416,8 @@ function estimateWorkNodeSize(files = [], sourceKinds = [], summary = '') {
   return 'S';
 }
 
-function shouldMergeRawIntoNode(node, entry) {
+function isExactRawNodeMatch(node, entry) {
   if (node.repoPath !== entry.repoPath) return false;
-  // Exact normalized key, backlogKey, or case-insensitive title match (handles short titles cleanly)
   if (node.exactKey && entry.exactKey && node.exactKey === entry.exactKey) return true;
   if (node.backlogKey && entry.backlogKey && node.backlogKey === entry.backlogKey) return true;
   if (
@@ -1352,6 +1426,45 @@ function shouldMergeRawIntoNode(node, entry) {
     node.title.trim().toLowerCase() === entry.title.trim().toLowerCase()
   ) {
     return true;
+  }
+  return false;
+}
+
+function mergeUniqueNoteLines(existing = '', incoming = '', maxLen = 700) {
+  const existingLines = String(existing || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const incomingLines = String(incoming || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const seen = new Set(
+    existingLines.map((l) => l.replace(/^what'?s new:\s*/i, '').trim().toLowerCase()),
+  );
+  const out = [...existingLines];
+  for (const line of incomingLines) {
+    const norm = line.replace(/^what'?s new:\s*/i, '').trim().toLowerCase();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(line);
+  }
+  return out.join('\n').slice(0, maxLen);
+}
+
+function shouldMergeRawIntoNode(node, entry) {
+  if (node.repoPath !== entry.repoPath) return false;
+  if (isExactRawNodeMatch(node, entry)) return true;
+
+  // Never fuzzy-merge two distinct checklist lines from the same markdown file
+  // (exact duplicate lines already matched via isExactRawNodeMatch above).
+  if (
+    entry.kind === 'doc' &&
+    entry.sourceDoc &&
+    Array.isArray(node.sources) &&
+    node.sources.some((s) => s.kind === 'doc' && s.file === entry.sourceDoc)
+  ) {
+    return false;
   }
 
   const sim = computeTokenSimilarity(node.tokens, entry.tokens);
@@ -1367,12 +1480,12 @@ function shouldMergeRawIntoNode(node, entry) {
     if (sim.shared >= 2 && (sim.jaccard >= 0.42 || sim.overlap >= 0.65)) return true;
   }
 
-  // Backlog item explicitly pointing at the same markdown sourceDoc
+  // Backlog item explicitly pointing at the same markdown sourceDoc (require stronger jaccard so 2-of-3 shared generic words never collide)
   if (
     entry.sourceDoc &&
     node.sourceDocs.has(entry.sourceDoc) &&
     sim.shared >= 2 &&
-    sim.overlap >= 0.55
+    (sim.jaccard >= 0.55 || (sim.shared >= 3 && sim.overlap >= 0.65))
   ) {
     return true;
   }
@@ -1735,7 +1848,10 @@ export function buildFederatedWorkGraph({
         exactKey,
       };
 
-      const target = repoNodes.find((n) => shouldMergeRawIntoNode(n, entry));
+      // Prefer exact title/key match across all existing repoNodes before fuzzy fallback
+      const target =
+        repoNodes.find((n) => isExactRawNodeMatch(n, entry)) ||
+        repoNodes.find((n) => shouldMergeRawIntoNode(n, entry));
       if (target) {
         if (!target.sourceRefs.has(entry.sourceRef)) {
           target.sourceRefs.add(entry.sourceRef);
@@ -1759,9 +1875,7 @@ export function buildFederatedWorkGraph({
         if (entry.priority < target.priority) target.priority = entry.priority;
         if (!target.summary && entry.summary) target.summary = entry.summary;
         if (entry.technicalNotes && target.technicalNotes.length < 600) {
-          target.technicalNotes = target.technicalNotes
-            ? `${target.technicalNotes}\n${entry.technicalNotes}`.slice(0, 700)
-            : entry.technicalNotes;
+          target.technicalNotes = mergeUniqueNoteLines(target.technicalNotes, entry.technicalNotes, 700);
         }
         if (entry.astHub && (!target.astHub || entry.astHub.riskScore > target.astHub.riskScore)) {
           target.astHub = entry.astHub;

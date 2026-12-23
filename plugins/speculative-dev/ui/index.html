@@ -15085,6 +15085,7 @@
       }
       const chosenMd = (wgAddMdFile?.value || '').trim() || mdDefault;
 
+      const isSessionStartMd = /^(?:docs\/)?backlog\.md$/i.test(chosenMd);
       let tone = 'neutral';
       let msg = '';
       if (target === 'manifest') {
@@ -15097,7 +15098,9 @@
           msg = 'Writes .speculative/backlog.json — commit this file to share across agents & machines.';
         }
       } else if (target === 'markdown') {
-        msg = `Appends "- [ ] ..." to ${chosenMd} — auto-checked off when merged; commit to share.`;
+        msg = isSessionStartMd
+          ? `Appends "- [ ] ..." to ${chosenMd} — auto-checked off on merge and surfaced to agents via SessionStart.`
+          : `Appends "- [ ] ..." to ${chosenMd} — auto-checked off on merge (for SessionStart auto-discovery, use .speculative/backlog.json or docs/BACKLOG.md).`;
       } else if (target === 'both') {
         if (bt?.manifestIgnored) {
           tone = 'warn';
@@ -15257,7 +15260,10 @@
           if (!uiReloadTriggered) {
             showFeedback(formatRepoWriteFeedback(res.repo?.name, res));
           }
-          btnWgToggleAdd?.focus();
+          if (typeof window.scrollTo === 'function') {
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }
+          btnWgToggleAdd?.focus({ preventScroll: true });
         } catch (err) {
           showFeedback(err.message || 'Failed to add backlog item', true);
         } finally {
@@ -15538,10 +15544,16 @@
               actionBtns.push(doneBtn);
             }
 
-            const rawNotesLines = String(node.technicalNotes || '')
-              .split('\n')
-              .map((l) => l.replace(/^what'?s new:\s*/i, '').trim())
-              .filter((l) => l && !/^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(l));
+            const seenNotes = new Set();
+            const rawNotesLines = [];
+            for (const rawLine of String(node.technicalNotes || '').split('\n')) {
+              const cleaned = rawLine.replace(/^what'?s new:\s*/i, '').trim();
+              if (!cleaned || /^[^:\s]+\.md:\d+:\s*-\s*\[\s\]\s+/i.test(cleaned)) continue;
+              const normKey = cleaned.toLowerCase();
+              if (seenNotes.has(normKey)) continue;
+              seenNotes.add(normKey);
+              rawNotesLines.push(cleaned);
+            }
             const cleanNotes = rawNotesLines.join(' · ').slice(0, 260);
             const rawSummary = String(node.summary || '').trim();
             const isBoilerplateSummary =
