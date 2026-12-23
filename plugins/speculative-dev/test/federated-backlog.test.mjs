@@ -488,13 +488,16 @@ test('5. HTTP API (/api/work-graph, promote, close, reopen, reconcile), CSRF, ET
     close = created.close;
     const baseUrl = await listenEphemeral(server);
 
-    // 1. GET /api/state includes workGraph and preserves 304 ETag stability
+    // 1. GET /api/state includes slim workGraph nodes (omitting heavy technicalNotes/sources) and preserves 304 ETag stability
     const st1 = await fetch(`${baseUrl}/api/state`);
     assert.equal(st1.status, 200);
     const etag1 = st1.headers.get('etag');
     assert.ok(etag1);
     const view1 = await st1.json();
     assert.equal(view1.workGraph?.nodes?.length, 1);
+    assert.equal(view1.workGraph.nodes[0].technicalNotes, undefined);
+    assert.equal(view1.workGraph.nodes[0].sources, undefined);
+    assert.ok(Array.isArray(view1.workGraph.nodes[0].sourceKinds));
 
     const st2 = await fetch(`${baseUrl}/api/state`, { headers: { 'If-None-Match': etag1 } });
     assert.equal(st2.status, 304);

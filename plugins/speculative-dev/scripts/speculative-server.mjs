@@ -775,6 +775,34 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
+  function slimWorkGraphForView(wg) {
+    if (!wg || typeof wg !== 'object') return wg;
+    return {
+      ...wg,
+      nodes: Array.isArray(wg.nodes)
+        ? wg.nodes.map((n) => ({
+            id: n.id,
+            key: n.key,
+            repoPath: n.repoPath,
+            repoName: n.repoName,
+            title: n.title,
+            summary: n.summary,
+            primarySource: n.primarySource,
+            sourceKinds: n.sourceKinds,
+            files: n.files,
+            intentFeature: n.intentFeature,
+            priority: n.priority,
+            ideaSize: n.ideaSize,
+            status: n.status,
+            blockedBy: n.blockedBy,
+            unblocksCount: n.unblocksCount,
+            astFootprint: n.astFootprint,
+            linkedProposal: n.linkedProposal,
+          }))
+        : [],
+    };
+  }
+
   function buildServerWorkGraphSnapshot(state, config, { force = false } = {}) {
     const nowMs = Date.now();
     const key = [
@@ -898,7 +926,7 @@ export function createSpeculativeServer(options = {}) {
     return {
       ...baseView,
       monitor,
-      workGraph,
+      workGraph: slimWorkGraphForView(workGraph),
       scheduler,
       mergeTrain,
     };
@@ -966,7 +994,7 @@ export function createSpeculativeServer(options = {}) {
       rotTracker,
       ambient: ambientSnap,
       monitor,
-      workGraph,
+      workGraph: slimWorkGraphForView(workGraph),
       scheduler,
       mergeTrain,
     };
