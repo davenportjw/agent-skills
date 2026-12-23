@@ -232,6 +232,22 @@ test('Tier 1b: refineSpeculativeProposal runs 1-shot headless ideator rewrite an
     });
     assert.equal(disabledRes.ok, false);
     assert.equal(disabledRes.code, 'IDEATOR_DISABLED');
+
+    // Sanitize raw CLI stderr/temp paths on failure
+    saveUserConfig({ mode: 'propose', ideator: { enabled: true } }, userConfigPath);
+    const cliErrRes = await refineSpeculativeProposal('prop-1', 'Make it smaller', {
+      statePath,
+      userConfigPath,
+      agyExecImpl: async () => ({
+        stdout: '',
+        stderr: 'agy --json-schema /var/folders/tmp/schema-123.json failed',
+        exitCode: 1,
+      }),
+    });
+    assert.equal(cliErrRes.ok, false);
+    assert.equal(cliErrRes.code, 'REFINE_FAILED');
+    assert.equal(cliErrRes.error.includes('/var/folders'), false);
+    assert.equal(cliErrRes.error.includes('--json-schema'), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -311,6 +327,17 @@ test('Tier 1c: resumeSpeculativeBuild revises a ready_branch in place, clears st
     assert.ok(dispatchedPrompt.includes('Revise speculative branch:'));
     assert.ok(dispatchedPrompt.includes('Export value = 3 and add a JSDoc comment.'));
     assert.ok(dispatchedPrompt.includes('initial speculative impl'));
+
+    // Immediate duplicate identical revision must be rejected with DUPLICATE_REVISION (no double token charge)
+    const dupRes = await resumeSpeculativeBuild('prop-1', {
+      statePath,
+      userConfigPath,
+      instructions: 'Export value = 3 and add a JSDoc comment.',
+      requireInstructions: true,
+      dispatchConversation: false,
+    });
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.code, 'DUPLICATE_REVISION');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -356,6 +383,7 @@ test('Tier 2: startProposalDiscussion dispatches plan-only Antigravity chat, reu
     assert.equal(disc1.proposal.discussion.conversationId, 'conv-disc-1111');
     assert.equal(calls.length, 1);
     assert.ok(calls[0].body.title.startsWith('Discuss: '));
+    assert.equal(calls[0].body.model, undefined, 'Discussions should use Antigravity default model unless discussionModel configured');
     assert.deepEqual(calls[0].body.tags, ['speculative-dev', 'speculative-discussion']);
     assert.ok(calls[0].body.prompt[0].text.includes('Compare modal vs overlay UX'));
 
@@ -572,7 +600,11 @@ test('UI drawer includes auto-sizing modification box, Refine/Apply/Discuss acti
   assert.match(html, /\.drawer-guidance-details\s*\{[^}]*flex-shrink:\s*0;/);
   assert.doesNotMatch(html, /\.drawer-guidance-details\s*\{[^}]*overflow:\s*hidden;/);
   assert.doesNotMatch(html, /\.drawer-guidance-details\s*>\s*summary::after/);
+  assert.match(html, /\.drawer-path-row > button,\s*\.drawer-path-row > a \{\s*flex-shrink:\s*0;/);
   assert.match(html, /\.drawer-guidance-textarea\s*\{[^}]*field-sizing:\s*content;/);
+  assert.match(html, /GUIDANCE_DRAFTS_STORAGE_KEY/);
+  assert.match(html, /Worktree ready/);
+  assert.equal(html.includes('Discuss in chat'), false, 'Should not duplicate Discuss button inside guidance box');
   assert.match(html, /function buildProposalGuidanceSection\(/);
   assert.match(html, /function resolveDiscussionChatUrl\(/);
   assert.match(html, /data-guidance-for/);

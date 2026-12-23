@@ -2578,6 +2578,7 @@ export function createSpeculativeServer(options = {}) {
                         result.code === 'NOT_BUILDING' ||
                         result.code === 'BUILDER_ACTIVE' ||
                         result.code === 'RESUME_IN_PROGRESS' ||
+                        result.code === 'DUPLICATE_REVISION' ||
                         result.code === 'CONCURRENCY_LIMIT' ||
                         result.code === 'NO_WORKTREE'
                       ? 409

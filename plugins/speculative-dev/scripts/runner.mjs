@@ -2862,13 +2862,13 @@ async function dispatchAntigravityConversation(proposal, prompt, worktreeInfo, c
   const titlePrefix = typeof options.titlePrefix === 'string' ? options.titlePrefix : 'Speculative';
   const tags = Array.isArray(options.tags) && options.tags.length > 0 ? options.tags : ['speculative-dev'];
   const model =
-    typeof options.model === 'string' && options.model.trim()
-      ? options.model.trim()
-      : config.budget?.builderModel || 'flash';
+    options.model !== undefined
+      ? String(options.model || '').trim()
+      : String(config.budget?.builderModel || 'flash').trim();
   const errorLabel = typeof options.errorLabel === 'string' ? options.errorLabel : 'builder';
   const body = {
     title: `${titlePrefix}: ${String(proposal.title || 'branch').slice(0, 72)}`,
-    model,
+    ...(model ? { model } : {}),
     tags,
     prompt: [{ text: prompt }],
   };
@@ -6251,6 +6251,23 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
   }
 
   const build = proposal.build || {};
+  if (
+    cleanInstructions &&
+    options.force !== true &&
+    build.lastRevisionInstructions &&
+    build.lastRevisionInstructions === cleanInstructions &&
+    build.lastRevisedAt
+  ) {
+    const prevMs = Date.parse(build.lastRevisedAt);
+    if (Number.isFinite(prevMs) && Math.abs(now.getTime() - prevMs) < 15_000) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_REVISION',
+        error:
+          'Those exact change instructions were just submitted. Wait a moment or update your instructions before applying again.',
+      };
+    }
+  }
   const worktreePath = String(build.worktreePath || '').trim();
   if (!worktreePath || !fs.existsSync(worktreePath)) {
     const mergedCheck = detectAlreadyMergedSpecBranch(
@@ -6581,11 +6598,18 @@ export async function refineSpeculativeProposal(proposalId, instructions, option
     thinkingLevel: options.thinkingLevel || 'low',
   });
   if (!refineRes || !refineRes.ok || !refineRes.refined) {
+    const status = refineRes?.status || 'cli_error';
+    const userError =
+      status === 'disabled'
+        ? 'Proposal refinement is unavailable while the headless ideator is disabled.'
+        : status === 'timeout'
+          ? 'Proposal refinement timed out. Try again or build directly with your instructions.'
+          : 'Could not refine proposal right now. Try again or build directly with your instructions.';
     return {
       ok: false,
-      code: refineRes?.status === 'disabled' ? 'IDEATOR_DISABLED' : 'REFINE_FAILED',
-      status: refineRes?.status || 'cli_error',
-      error: refineRes?.error || 'Could not refine proposal.',
+      code: status === 'disabled' ? 'IDEATOR_DISABLED' : 'REFINE_FAILED',
+      status,
+      error: userError,
     };
   }
 
@@ -6761,7 +6785,7 @@ export async function startProposalDiscussion(proposalId, options = {}) {
       ...options,
       titlePrefix: 'Discuss',
       tags: ['speculative-dev', 'speculative-discussion'],
-      model: config.budget?.discussionModel || config.budget?.builderModel || 'flash',
+      model: String(config.budget?.discussionModel || '').trim(),
       errorLabel: 'chat',
     },
   );

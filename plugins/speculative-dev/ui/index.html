@@ -4519,7 +4519,13 @@
       color: var(--ui-muted);
     }
 
+    .drawer-path-row > button,
+    .drawer-path-row > a {
+      flex-shrink: 0;
+    }
+
     .drawer-path-code {
+      flex: 1 1 auto;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -5749,6 +5755,7 @@
     const discardFeedbackDrafts = new Map();
     const ratingFeedbackState = new Map();
     const PROPOSAL_GUIDANCE_MAX_LEN = 2000;
+    const GUIDANCE_DRAFTS_STORAGE_KEY = 'speculative_dev_guidance_drafts_v1';
     const proposalGuidanceState = new Map();
     let pendingRatingFocusId = '';
     let discoveredRepos = [];
@@ -6644,7 +6651,7 @@
         }
         const ds = proposal.build?.dispatchStatus;
         return {
-          label: ds === 'dispatched' ? 'Building' : 'Branch ready',
+          label: ds === 'dispatched' ? 'Building' : 'Worktree ready',
           cls: 'pill building',
         };
       }
@@ -7682,26 +7689,65 @@
       return '';
     }
 
+    function persistGuidanceDrafts() {
+      if (typeof writeUiPref !== 'function') return;
+      try {
+        const obj = {};
+        let count = 0;
+        for (const [pid, entry] of proposalGuidanceState.entries()) {
+          if (!pid || !entry?.dirty) continue;
+          const text = String(entry.text || '').slice(0, PROPOSAL_GUIDANCE_MAX_LEN);
+          if (!text.trim()) continue;
+          obj[pid] = text;
+          count += 1;
+          if (count >= 20) break;
+        }
+        writeUiPref(GUIDANCE_DRAFTS_STORAGE_KEY, count > 0 ? JSON.stringify(obj) : '');
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+
+    function hydrateGuidanceDraft(proposalId) {
+      if (!proposalId || typeof readUiPref !== 'function') return '';
+      try {
+        const raw = readUiPref(GUIDANCE_DRAFTS_STORAGE_KEY, '');
+        if (!raw) return '';
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && typeof parsed[proposalId] === 'string') {
+          return parsed[proposalId].slice(0, PROPOSAL_GUIDANCE_MAX_LEN);
+        }
+      } catch {
+        // ignore malformed storage
+      }
+      return '';
+    }
+
     function getProposalGuidanceDraft(proposal) {
       if (!proposal || !proposal.id) return '';
       const entry = proposalGuidanceState.get(proposal.id);
       if (entry && entry.dirty) return String(entry.text || '');
-      return String(proposal.userInstructions || '');
+      const persisted = hydrateGuidanceDraft(proposal.id);
+      if (persisted) return persisted;
+      const isPreBuild = proposal.status === 'proposed' || proposal.status === 'queued';
+      return isPreBuild ? String(proposal.userInstructions || '') : '';
     }
 
     function ensureProposalGuidanceDraft(proposal) {
+      const isPreBuild = proposal.status === 'proposed' || proposal.status === 'queued';
       let entry = proposalGuidanceState.get(proposal.id);
       if (!entry) {
-        const saved = String(proposal.userInstructions || '');
+        const persisted = hydrateGuidanceDraft(proposal.id);
+        const saved = isPreBuild ? String(proposal.userInstructions || '') : '';
         entry = {
-          text: saved,
-          open: Boolean(saved),
-          dirty: false,
+          text: persisted || saved,
+          open: Boolean(persisted || saved),
+          dirty: Boolean(persisted),
           fallbackPrompt: '',
         };
         proposalGuidanceState.set(proposal.id, entry);
       } else if (!entry.dirty) {
-        entry.text = String(proposal.userInstructions || '');
+        entry.text = isPreBuild ? String(proposal.userInstructions || '') : '';
       }
       return entry;
     }
@@ -7857,33 +7903,30 @@
         actionsRow.append(btnRevise);
       }
 
-      const btnDiscuss = el(
-        'button',
-        {
-          type: 'button',
-          className: isDiscussing ? 'compact-btn is-busy' : 'compact-btn',
-          'data-action': 'discuss-proposal',
-          title: discussionUrl
-            ? 'Start a new discussion chat seeded with your note (or open the existing discussion above)'
-            : 'Open a native Antigravity chat seeded with this proposal without creating a worktree',
-          disabled: isBusy,
-          ...(isDiscussing ? { 'aria-busy': 'true' } : {}),
-        },
-        isDiscussing
-          ? [createInlineSpinner(), 'Opening...']
-          : [discussionUrl ? 'New chat' : 'Discuss in chat'],
-      );
-      if (!isDiscussing) {
-        btnDiscuss.addEventListener('click', () => {
-          const text = String(textareaEl.value || '').trim();
-          const payload = {
-            ...(text ? { instructions: text } : {}),
-            ...(discussionUrl ? { newSession: true } : {}),
-          };
-          runProposalAction(proposal.id, 'discuss', btnDiscuss, payload);
-        });
+      if (discussionUrl) {
+        const btnNewChat = el(
+          'button',
+          {
+            type: 'button',
+            className: isDiscussing ? 'compact-btn is-busy' : 'compact-btn',
+            'data-action': 'discuss-proposal',
+            title: 'Start a fresh discussion chat seeded with your note (existing discussion link is above)',
+            disabled: isBusy,
+            ...(isDiscussing ? { 'aria-busy': 'true' } : {}),
+          },
+          isDiscussing ? [createInlineSpinner(), 'Opening...'] : ['New chat'],
+        );
+        if (!isDiscussing) {
+          btnNewChat.addEventListener('click', () => {
+            const text = String(textareaEl.value || '').trim();
+            runProposalAction(proposal.id, 'discuss', btnNewChat, {
+              ...(text ? { instructions: text } : {}),
+              newSession: true,
+            });
+          });
+        }
+        actionsRow.append(btnNewChat);
       }
-      actionsRow.append(btnDiscuss);
 
       const btnClear = el('button', {
         type: 'button',
@@ -7898,6 +7941,7 @@
         entry.dirty = true;
         entry.fallbackPrompt = '';
         textareaEl.value = '';
+        persistGuidanceDrafts();
         syncActionStates();
         textareaEl.focus();
       });
@@ -7906,6 +7950,7 @@
       textareaEl.addEventListener('input', () => {
         entry.text = textareaEl.value;
         entry.dirty = true;
+        persistGuidanceDrafts();
         syncActionStates();
       });
 
@@ -7923,6 +7968,16 @@
       });
 
       const bodyChildren = [labelEl, textareaEl, actionsRow];
+
+      if (isReadyOrBuilding && (proposal.build?.lastRevisionInstructions || proposal.userInstructions)) {
+        bodyChildren.push(
+          el('div', {
+            className: 'drawer-refinement-note',
+            'data-last-instructions-for': proposal.id,
+            textContent: `Last instructions: ${proposal.build?.lastRevisionInstructions || proposal.userInstructions}`,
+          }),
+        );
+      }
 
       if (proposal.refinement?.changeSummary) {
         bodyChildren.push(
@@ -11634,6 +11689,7 @@
             draftEntry.dirty = false;
             draftEntry.fallbackPrompt = '';
           }
+          persistGuidanceDrafts();
         } else if (action === 'refine') {
           proposalGuidanceState.set(proposalId, {
             text: String(res.proposal?.userInstructions || ''),
@@ -11641,6 +11697,7 @@
             dirty: false,
             fallbackPrompt: '',
           });
+          persistGuidanceDrafts();
         } else if (action === 'revise') {
           proposalGuidanceState.set(proposalId, {
             text: '',
@@ -11648,12 +11705,14 @@
             dirty: false,
             fallbackPrompt: '',
           });
+          persistGuidanceDrafts();
         } else if (action === 'discuss') {
           const entry = proposalGuidanceState.get(proposalId);
           if (entry) {
             entry.dirty = false;
             entry.fallbackPrompt = '';
           }
+          persistGuidanceDrafts();
         }
         if (action === 'verify') {
           locallyReportedVerifyIds.add(proposalId);
@@ -11808,7 +11867,11 @@
           showFeedback(busyMsg);
         } else {
           const errMsg = err.message || `Failed to ${action} proposal`;
-          if (action === 'discuss' && typeof err?.data?.handoffPrompt === 'string' && err.data.handoffPrompt.trim()) {
+          const hasDiscussFallback =
+            action === 'discuss' &&
+            typeof err?.data?.handoffPrompt === 'string' &&
+            Boolean(err.data.handoffPrompt.trim());
+          if (hasDiscussFallback) {
             const existing = proposalGuidanceState.get(proposalId) || {
               text: '',
               open: true,
@@ -11830,7 +11893,7 @@
             nextView?.activeProposals?.find((p) => p.id === proposalId)?.status ||
             currentView?.activeProposals?.find((p) => p.id === proposalId)?.status ||
             '';
-          if (nextStatus) {
+          if (nextStatus && !hasDiscussFallback) {
             proposalInlineNotices.set(proposalId, {
               status: nextStatus,
               text: errMsg,
