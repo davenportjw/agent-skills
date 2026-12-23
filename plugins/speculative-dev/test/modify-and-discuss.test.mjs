@@ -568,6 +568,10 @@ test('CLI supports build --instructions, refine, revise, and discuss subcommands
 
 test('UI drawer includes auto-sizing modification box, Refine/Apply/Discuss actions, and SSE-safe focus restore', () => {
   const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+  assert.match(html, /\.drawer-body > \* \{\s*flex-shrink:\s*0;/);
+  assert.match(html, /\.drawer-guidance-details\s*\{[^}]*flex-shrink:\s*0;/);
+  assert.doesNotMatch(html, /\.drawer-guidance-details\s*\{[^}]*overflow:\s*hidden;/);
+  assert.doesNotMatch(html, /\.drawer-guidance-details\s*>\s*summary::after/);
   assert.match(html, /\.drawer-guidance-textarea\s*\{[^}]*field-sizing:\s*content;/);
   assert.match(html, /function buildProposalGuidanceSection\(/);
   assert.match(html, /function resolveDiscussionChatUrl\(/);
