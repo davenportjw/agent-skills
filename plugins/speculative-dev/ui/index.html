@@ -7547,14 +7547,17 @@
       }
     }
 
-    function showFeedback(text, isError = false) {
+    function showFeedback(text, tone = false) {
       clearTimeout(feedbackTimer);
+      const isError = tone === true || tone === 'error';
+      const isWarn = tone === 'warn';
+      const baseNoticeClass = isError ? 'notice error' : isWarn ? 'notice' : 'notice info';
       const useDrawerBanner = Boolean(proposalDrawer && proposalDrawer.open && drawerFeedback);
       if (useDrawerBanner) {
         feedbackBanner.textContent = '';
         feedbackBanner.hidden = true;
         drawerFeedback.textContent = text;
-        drawerFeedback.className = isError ? 'notice error drawer-feedback' : 'notice info drawer-feedback';
+        drawerFeedback.className = `${baseNoticeClass} drawer-feedback`;
         drawerFeedback.setAttribute('role', isError ? 'alert' : 'status');
         drawerFeedback.setAttribute('aria-live', isError ? 'assertive' : 'polite');
         drawerFeedback.hidden = false;
@@ -7564,13 +7567,13 @@
           drawerFeedback.hidden = true;
         }
         feedbackBanner.textContent = text;
-        feedbackBanner.className = isError ? 'notice error' : 'notice info';
+        feedbackBanner.className = baseNoticeClass;
         feedbackBanner.hidden = false;
       }
       feedbackTimer = setTimeout(() => {
         feedbackBanner.hidden = true;
         if (drawerFeedback) drawerFeedback.hidden = true;
-      }, isError ? 8500 : 6500);
+      }, isError || isWarn ? 8500 : 6500);
     }
 
     function showUiUpdateBanner(text, { showReloadButton = false } = {}) {
@@ -7913,6 +7916,12 @@
         }
         if (isCrossReviewNeedsAttention(proposal)) {
           return { label: 'Cross-review needed', cls: 'pill building' };
+        }
+        if (
+          proposal.build?.autoVerifyStatus === 'needs_attention' &&
+          !isBuildInterruptedOnRestart(proposal)
+        ) {
+          return { label: 'Needs review', cls: 'pill building' };
         }
         const ds = proposal.build?.dispatchStatus;
         return {
@@ -15572,13 +15581,17 @@
             if (inOpenDrawer) {
               if (drawerBody) drawerBody.scrollTop = 0;
               const holdKind = res.proposal?.build?.holdKind || '';
+              const isCapHold = holdKind === 'ast_risk_cap' || holdKind === 'diff_cap';
+              const testsRan = Number(res.verification?.testsRan ?? res.proposal?.build?.testsRan ?? 0);
               const drawerMsg =
                 res.outcome === 'empty_diff'
                   ? 'No code changes in this branch yet — see the notice above.'
-                  : holdKind === 'ast_risk_cap' || holdKind === 'diff_cap'
-                    ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                  : isCapHold
+                    ? testsRan > 0
+                      ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                      : 'Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
                     : 'Checks finished — branch still needs review (see notice above).';
-              showFeedback(drawerMsg, true);
+              showFeedback(drawerMsg, isCapHold || res.outcome === 'empty_diff' ? 'warn' : true);
             } else if (!cardVisible) {
               showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
             } else {

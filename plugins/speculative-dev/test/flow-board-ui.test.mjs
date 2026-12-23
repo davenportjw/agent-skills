@@ -1018,8 +1018,10 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
   assert.equal(cardPrimaryRow.children[1].classList.contains('primary'), false);
   assert.equal(cardPrimaryRow.children[1].getAttribute('data-action'), 'recheck-cap');
 
-  // 2. Detail Drawer renders status notice BEFORE Impact summary with unique drawer-scoped ID
+  // 2. Detail Drawer renders status notice BEFORE Impact summary with unique drawer-scoped ID and matching Needs review header pill
   sandbox.renderProposalDrawer(riskHeldProposal);
+  assert.match(drawerHeaderMeta.textContent, /Needs review/);
+  assert.equal(drawerHeaderMeta.textContent.includes('Worktree ready'), false);
   const drawerNoticeIdx = drawerBody.children.findIndex(
     (node) => node.getAttribute('id') === 'drawer-proposal-notice-spec_risk_cap_1',
   );
@@ -1088,12 +1090,19 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
 
   // 5. showFeedback routes announcements into #drawer-feedback when modal is open (never inert #feedback-banner)
   proposalDrawer.open = true;
-  sandbox.showFeedback('Diff exceeded AST risk cap — click Verify anyway.', true);
+  sandbox.showFeedback('Diff still exceeds the cap — click Verify anyway.', 'warn');
   assert.equal(drawerFeedback.hidden, false);
-  assert.equal(drawerFeedback.textContent, 'Diff exceeded AST risk cap — click Verify anyway.');
+  assert.equal(drawerFeedback.classList.contains('error'), false, 'Warn tone must use calm amber notice styling, not red error');
+  assert.equal(drawerFeedback.classList.contains('info'), false);
+  assert.equal(drawerFeedback.getAttribute('role'), 'status');
+  assert.equal(drawerFeedback.getAttribute('aria-live'), 'polite');
+  assert.equal(feedbackBanner.hidden, true, 'Background inert feedback banner must stay hidden while modal is open');
+
+  sandbox.showFeedback('Hard check failure.', true);
+  assert.equal(drawerFeedback.classList.contains('error'), true);
   assert.equal(drawerFeedback.getAttribute('role'), 'alert');
   assert.equal(drawerFeedback.getAttribute('aria-live'), 'assertive');
-  assert.equal(feedbackBanner.hidden, true, 'Background inert feedback banner must stay hidden while modal is open');
+  assert.equal(feedbackBanner.hidden, true);
 
   // Closing the drawer clears drawerFeedback
   sandbox.closeProposalDrawer();
