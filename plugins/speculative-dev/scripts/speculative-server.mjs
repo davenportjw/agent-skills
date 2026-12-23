@@ -57,6 +57,7 @@ import {
 import {
   buildMonitorSnapshot,
   createMonitorRegistry,
+  normalizeRepoRelativeFile,
   resolveRepoCanonicalKey,
 } from './swarm-monitor.mjs';
 import {
@@ -1942,6 +1943,10 @@ export function createSpeculativeServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/monitor/handoff') {
         const body = await readJsonBody(req);
+        if (body.conversationId !== undefined && typeof body.conversationId !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_CONVERSATION_ID', error: 'conversationId must be a string.' });
+          return;
+        }
         const convId = String(body.conversationId || '').trim();
         const config = loadConfig({ userConfigPath, defaultsPath });
         const curState = readState(statePath);
@@ -1949,14 +1954,24 @@ export function createSpeculativeServer(options = {}) {
         const stream = convId
           ? mon.streams.find((s) => s.conversationId === convId || s.id === `session:${convId}`)
           : null;
+        if (body.repoPath !== undefined && typeof body.repoPath !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath must be a string.' });
+          return;
+        }
         const rawRepoPath = String(body.repoPath || stream?.repoPath || '').trim();
-        const canonicalRepo = resolveRepoCanonicalKey(rawRepoPath);
+        const resolvedGitRoot =
+          rawRepoPath && !rawRepoPath.includes('\0') ? findGitRootFast(path.resolve(rawRepoPath)) : '';
+        const canonicalRepo = resolvedGitRoot ? resolveRepoCanonicalKey(resolvedGitRoot) : '';
         if (!canonicalRepo) {
           sendJson(res, 400, {
             ok: false,
             code: 'INVALID_REPO',
             error: 'A valid git repository path is required to hand off a chat stream.',
           });
+          return;
+        }
+        if (body.title !== undefined && typeof body.title !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_TITLE', error: 'title must be a string.' });
           return;
         }
         const rawTitle = String(body.title || stream?.title || '').trim();
@@ -1970,22 +1985,42 @@ export function createSpeculativeServer(options = {}) {
         }
         const nowIso = new Date().toISOString();
         const repoName = path.basename(canonicalRepo);
-        const branchContext = String(body.branch || stream?.branch || '').trim();
+        const branchContext =
+          typeof body.branch === 'string' && body.branch.trim()
+            ? body.branch.trim()
+            : String(stream?.branch || '').trim();
         const rawFilesInput =
           Array.isArray(body.files) && body.files.length > 0
             ? body.files
             : Array.isArray(body.targetFiles) && body.targetFiles.length > 0
               ? body.targetFiles
               : stream?.activeFiles || [];
-        const targetFiles = rawFilesInput
-          .map((f) => String(f || '').trim())
-          .filter(Boolean)
-          .slice(0, 12);
-        const notes = String(body.notes || '').trim().slice(0, 800);
+        const targetFiles = Array.from(
+          new Set(
+            rawFilesInput
+              .filter((f) => typeof f === 'string')
+              .map((f) => normalizeRepoRelativeFile(f, canonicalRepo))
+              .filter(Boolean),
+          ),
+        ).slice(0, 12);
+        const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 800) : '';
+        const dedupeFingerprint = `handoff:${canonicalRepo}:${convId || 'manual'}:${rawTitle.toLowerCase().slice(0, 48)}`;
+        const existingHandoff = (Array.isArray(curState.proposals) ? curState.proposals : []).find(
+          (p) =>
+            p &&
+            p.sourceKind === 'human_handoff' &&
+            p.fingerprint === dedupeFingerprint &&
+            ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+        );
+        if (existingHandoff && body.buildNow !== true) {
+          const view = getFreshView();
+          sendJson(res, 200, { ok: true, deduplicated: true, proposal: existingHandoff, view });
+          return;
+        }
         const proposalId = `prop_handoff_${crypto.randomBytes(4).toString('hex')}`;
         const newProposal = {
           id: proposalId,
-          fingerprint: `handoff:${canonicalRepo}:${convId || proposalId}:${rawTitle.toLowerCase().slice(0, 48)}`,
+          fingerprint: dedupeFingerprint,
           title: rawTitle.slice(0, 120),
           rationale:
             notes ||
@@ -2045,7 +2080,11 @@ export function createSpeculativeServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/monitor/takeover') {
         const body = await readJsonBody(req);
-        const proposalId = String(body.proposalId || '').trim();
+        if (typeof body.proposalId !== 'string' || !body.proposalId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROPOSAL_ID', error: 'proposalId must be a non-empty string.' });
+          return;
+        }
+        const proposalId = body.proposalId.trim();
         const curState = readState(statePath);
         const proposal = (curState.proposals || []).find((p) => p && p.id === proposalId);
         if (!proposal) {
@@ -2157,7 +2196,11 @@ export function createSpeculativeServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/monitor/hold-collision') {
         const body = await readJsonBody(req);
-        const proposalId = String(body.proposalId || '').trim();
+        if (typeof body.proposalId !== 'string' || !body.proposalId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROPOSAL_ID', error: 'proposalId must be a non-empty string.' });
+          return;
+        }
+        const proposalId = body.proposalId.trim();
         const curState = readState(statePath);
         const target = (curState.proposals || []).find((p) => p && p.id === proposalId);
         if (!target) {

@@ -477,7 +477,18 @@ function intersectArrays(a = [], b = []) {
 
 function formatShortFileList(files = [], limit = 2) {
   if (!files.length) return '';
-  const shown = files.slice(0, limit).map((f) => path.basename(f));
+  const slice = files.slice(0, limit);
+  const baseCounts = new Map();
+  for (const f of slice) {
+    const b = path.basename(f);
+    baseCounts.set(b, (baseCounts.get(b) || 0) + 1);
+  }
+  const shown = slice.map((f) => {
+    const b = path.basename(f);
+    if ((baseCounts.get(b) || 0) <= 1) return b;
+    const parts = String(f).split('/').filter(Boolean);
+    return parts.length >= 2 ? `${parts[parts.length - 2]}/${b}` : f;
+  });
   const extra = files.length > limit ? ` +${files.length - limit}` : '';
   return `${shown.join(', ')}${extra}`;
 }
@@ -567,7 +578,10 @@ export function detectStreamCollisions(streams = []) {
         kind = 'direct_file';
         severity = 'high';
         overlapFiles = directFiles.slice(0, 6);
-        summary = `Both editing ${formatShortFileList(overlapFiles)}`;
+        const eitherQueued = a.status === 'queued' || b.status === 'queued';
+        summary = eitherQueued
+          ? `Overlapping target ${formatShortFileList(overlapFiles)}`
+          : `Both editing ${formatShortFileList(overlapFiles)}`;
       } else if (semanticFiles.length > 0 || sharedRoutes.length > 0) {
         kind = 'ast_caller';
         severity = 'medium';
@@ -928,18 +942,25 @@ export function buildMonitorSnapshot({
     const repoName = repoKey ? path.basename(repoKey) : workspaceRoot ? path.basename(workspaceRoot) : '';
     const branch = pulse?.branch || sess?.branch || '';
 
-    const title =
-      String(
-        ls?.annotations?.title ||
-          ls?.state?.summary ||
-          pulse?.label ||
-          sess?.label ||
-          sess?.lastUserInput ||
-          (isSwarmOrSubagent ? `Worker ${convId.slice(0, 8)}` : `Chat ${convId.slice(0, 8)}`),
-      )
-        .trim()
-        .replace(/\s+/g, ' ')
-        .slice(0, 120);
+    const rawTitle = String(
+      ls?.annotations?.title ||
+        ls?.state?.summary ||
+        pulse?.label ||
+        sess?.label ||
+        sess?.lastUserInput ||
+        '',
+    )
+      .trim()
+      .replace(/\s+/g, ' ');
+    // Skip internal automated review/verifier sessions (e.g. cross-review.mjs prompts)
+    if (!isSwarmOrSubagent && /^#\s*ROLE BANNER\b/i.test(rawTitle)) {
+      continue;
+    }
+
+    const title = (
+      rawTitle ||
+      (isSwarmOrSubagent ? `Worker ${convId.slice(0, 8)}` : `Chat ${convId.slice(0, 8)}`)
+    ).slice(0, 120);
 
     humanCandidates.push({
       convId,

@@ -8447,6 +8447,8 @@
     const monitorStripCounts = document.getElementById('monitor-strip-counts');
     const btnToggleMonitor = document.getElementById('btn-toggle-monitor');
     const monitorStreamList = document.getElementById('monitor-stream-list');
+    let collisionRadarShowAll = false;
+    let monitorShowAllStreams = false;
     let monitorExpandedOverride = (() => {
       const saved = readUiPref('speculative_monitor_expanded', '');
       if (saved === 'true') return true;
@@ -8594,7 +8596,8 @@
       }
 
       const rows = [];
-      for (const col of collisions.slice(0, 6)) {
+      const maxShown = collisionRadarShowAll ? collisions.length : 2;
+      for (const col of collisions.slice(0, maxShown)) {
         const sevLabel =
           col.kind === 'direct_file'
             ? 'Direct file'
@@ -8611,6 +8614,7 @@
               type: 'button',
               className: 'compact-btn',
               textContent: 'Hold build',
+              title: `Hold queued build: ${prop.title || col.holdableProposalId}`,
               'aria-label': `Hold colliding build ${prop.title || col.holdableProposalId}`,
             });
             btnHold.addEventListener('click', () => handleHoldCollision(col, btnHold));
@@ -8648,6 +8652,20 @@
           ]),
         );
       }
+      if (collisions.length > 2) {
+        const moreBtn = el('button', {
+          type: 'button',
+          className: 'ghost-btn compact-btn',
+          textContent: collisionRadarShowAll
+            ? 'Show fewer'
+            : `Show ${collisions.length - 2} more overlap${collisions.length - 2 === 1 ? '' : 's'}`,
+        });
+        moreBtn.addEventListener('click', () => {
+          collisionRadarShowAll = !collisionRadarShowAll;
+          if (currentView) renderCollisionRadar(currentView.monitor || null, currentView);
+        });
+        rows.push(el('li', { className: 'collision-row-actions' }, [moreBtn]));
+      }
       collisionRadarList.replaceChildren(...rows);
       collisionRadarBanner.hidden = false;
     }
@@ -8661,10 +8679,12 @@
         return;
       }
       const sum = monitor?.summary || {};
+      const collidingQueued = streams.filter((s) => s.status === 'queued').length;
       const parts = [];
       if (sum.humanChats > 0) parts.push(`${sum.humanChats} human`);
       if (sum.swarmWorkers > 0) parts.push(`${sum.swarmWorkers} swarm`);
       if (sum.specBuilds > 0) parts.push(`${sum.specBuilds} build${sum.specBuilds === 1 ? '' : 's'}`);
+      if (collidingQueued > 0) parts.push(`${collidingQueued} colliding queued`);
       if (sum.fleetJobs > 0) parts.push(`${sum.fleetJobs} fleet`);
       if (sum.needsYou > 0) parts.push(`${sum.needsYou} needs you`);
       if (sum.collisionCount > 0) {
@@ -8687,7 +8707,8 @@
       monitorStreamList.hidden = !isExpanded;
 
       const items = [];
-      for (const stream of streams.slice(0, 12)) {
+      const streamCap = monitorShowAllStreams ? streams.length : 12;
+      for (const stream of streams.slice(0, streamCap)) {
         const phaseInfo = formatMonitorPhase(stream);
         const streamCols = Array.isArray(stream.collisions) ? stream.collisions : [];
         const hasHighCol = streamCols.some((c) => c.severity === 'high');
@@ -8827,6 +8848,21 @@
             ],
           ),
         );
+      }
+
+      if (streams.length > 12) {
+        const moreStreamsBtn = el('button', {
+          type: 'button',
+          className: 'ghost-btn compact-btn',
+          textContent: monitorShowAllStreams
+            ? 'Show fewer'
+            : `Show ${streams.length - 12} more stream${streams.length - 12 === 1 ? '' : 's'}`,
+        });
+        moreStreamsBtn.addEventListener('click', () => {
+          monitorShowAllStreams = !monitorShowAllStreams;
+          if (currentView) renderMonitorStrip(currentView.monitor || null, currentView);
+        });
+        items.push(el('li', { className: 'monitor-stream-actions' }, [moreStreamsBtn]));
       }
 
       monitorStreamList.replaceChildren(...items);

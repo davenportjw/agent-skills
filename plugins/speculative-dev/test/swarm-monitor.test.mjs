@@ -570,6 +570,60 @@ test('Live server streams unified human/swarm/spec/fleet telemetry, preserves ET
     assert.deepEqual(handoffBody.proposal.targetFiles, ['src/core.js']);
     assert.deepEqual(handoffBody.proposal.linkedSessionIds, ['conv-human-live']);
 
+    // Duplicate handoff for same conversation + title is idempotent
+    const handoffDupRes = await fetch(`${baseUrl}/api/monitor/handoff`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({
+        conversationId: 'conv-human-live',
+        title: 'Finish core.js refactor tests',
+      }),
+    });
+    assert.equal(handoffDupRes.status, 200);
+    const handoffDupBody = await handoffDupRes.json();
+    assert.equal(handoffDupBody.deduplicated, true);
+    assert.equal(handoffDupBody.proposal.id, handoffBody.proposal.id);
+
+    // Security/validation checks: reject non-git repoPath, strip traversal files, reject non-string proposalId
+    const badRepoRes = await fetch(`${baseUrl}/api/monitor/handoff`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ repoPath: os.tmpdir(), title: 'Not a git repo' }),
+    });
+    assert.equal(badRepoRes.status, 400);
+
+    const travRes = await fetch(`${baseUrl}/api/monitor/handoff`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({
+        repoPath: repoDir,
+        title: 'Sanitize file paths',
+        files: ['../../../etc/passwd', '/etc/hosts', 'src/core.js'],
+      }),
+    });
+    assert.equal(travRes.status, 200);
+    const travBody = await travRes.json();
+    assert.deepEqual(travBody.proposal.files, ['src/core.js']);
+
+    const arrIdRes = await fetch(`${baseUrl}/api/monitor/hold-collision`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ proposalId: ['prop_collide_q'] }),
+    });
+    assert.equal(arrIdRes.status, 400);
+
     // 6. POST /api/monitor/takeover creates a pre-briefed chat in worktree and persists conversationId
     const takeoverRes = await fetch(`${baseUrl}/api/monitor/takeover`, {
       method: 'POST',
