@@ -442,7 +442,7 @@ export function inspectReadyBranchTrainState(proposal, options = {}) {
       (status === 'needs_heal' ||
         status === 'checks_stale' ||
         status === 'conflicted' ||
-        (status === 'needs_audit' && commitsBehind > 0)),
+        (status === 'needs_audit' && (commitsBehind > 0 || checksStale))),
     canMergeNow: status === 'clean' || status === 'already_merged',
     astFootprint: null,
     overlapCount: 0,

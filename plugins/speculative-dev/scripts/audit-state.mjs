@@ -160,15 +160,17 @@ export function readWorktreeAuditStatus(worktreePath, options = {}) {
   }
 
   // Prefer fresh candidates matching expectedCommit first, then newest valid auditedAt.
-  // Fail closed on tied/missing timestamps: prefer REWORK_REQUESTED over stale APPROVED.
+  // Fail closed when timestamps tie OR either candidate lacks a valid timestamp:
+  // prefer REWORK_REQUESTED over APPROVED so a missing timestamp can never mask rework.
   candidates.sort((a, b) => {
     if (a.fresh !== b.fresh) return a.fresh ? -1 : 1;
     const tA = Date.parse(a.auditedAt || '') || 0;
     const tB = Date.parse(b.auditedAt || '') || 0;
-    if (tA !== tB) return tB - tA;
+    if (tA > 0 && tB > 0 && tA !== tB) return tB - tA;
     const aRework = a.verdict === 'REWORK_REQUESTED';
     const bRework = b.verdict === 'REWORK_REQUESTED';
     if (aRework !== bRework) return aRework ? -1 : 1;
+    if (tA !== tB) return tB - tA;
     if (a.source !== b.source) return a.source === 'worktree_manifest' ? -1 : 1;
     return String(b.reviewId).localeCompare(String(a.reviewId));
   });

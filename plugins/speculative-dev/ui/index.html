@@ -9668,7 +9668,15 @@
         } else if (res.alreadyMerged) {
           showFeedback(`"${title || proposalId}" is already merged — ready to finalize.`);
         } else {
-          showFeedback(`Rebased and re-verified "${title || proposalId}" cleanly.`);
+          const mtAfter =
+            typeof getMergeTrainItem === 'function' ? getMergeTrainItem(proposalId, res.view || currentView) : null;
+          if (mtAfter?.status === 'needs_audit') {
+            showFeedback(
+              `Rebased and re-verified "${title || proposalId}" — still needs a fresh APPROVED audit before merging.`,
+            );
+          } else {
+            showFeedback(`Rebased and re-verified "${title || proposalId}" cleanly.`);
+          }
         }
       } catch (err) {
         if (err?.view) renderView(err.view);
