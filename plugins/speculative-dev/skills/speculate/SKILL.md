@@ -174,9 +174,9 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs serve
 
 ## Chat & Mobile UI Across All Key Screens (`<agent-embed>` + `ask_question`)
 
-When the user asks for `/speculate`, Mission Control, Inbox triage, Flow Board / active builds, Merge Train, Backlog & Waves, or Settings & Budget in chat — especially on **mobile** where the Right Auxiliary Pane sidecar is unavailable — render the matching screen card inside a native `ask_question` input flow:
+When the user asks for `/speculate`, Mission Control, Inbox triage, Flow Board / active builds, Merge Train, Backlog & Waves, or Settings & Budget in chat — especially on **mobile** where the Right Auxiliary Pane sidecar is unavailable — render the interactive 6-tab `<agent-embed>` card directly inside a native `ask_question` flow (so users can tap all 6 tabs + filter by repo right inside the card AND tap action buttons below to run real CLI commands):
 
-1. Pick the matching `--view`:
+1. Pick the initial `--view` tab (all 6 tabs and the top-12 repo filter are clickable inside every rendered card for instant read-only browsing, while `--view` controls which tab opens first and which `askQuestionFlow` action buttons appear below):
    - `overview` (default) — Live `You · Human` vs `AI Agents` streams, `Needs you` alerts, and screen jump shortcuts.
    - `inbox` — Top proposed ideas with expandable `<details>` rationale/files + **multi-select** `ask_question` triage (`Build`, `Queue`, `Rate +1`, `Discard`, or `Other` for custom refine instructions).
    - `board` — Active/attention builds, ready & queued items + quick steering note presets (or `Other` for custom guidance).
