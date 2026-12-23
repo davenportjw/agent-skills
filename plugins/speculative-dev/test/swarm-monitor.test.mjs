@@ -785,6 +785,14 @@ test('Mission Control: subagent worktree detection resolves real repo & wave tit
     assert.equal(meta.waveGroup, 'Wave 125');
     assert.equal(fs.realpathSync(meta.parentRepoRoot), fs.realpathSync(repoDir));
 
+    // Ordinary non-worktree repos named worker-api or subagent-tools MUST NOT be misclassified as AI subagents!
+    const normalWorkerRepo = path.join(tmpDir, 'worker-api');
+    fs.mkdirSync(path.join(normalWorkerRepo, '.git'), { recursive: true });
+    assert.equal(detectSubagentWorkspaceMeta(normalWorkerRepo).isSubagentWorkspace, false);
+    const normalSubagentRepo = path.join(tmpDir, 'subagent-tools');
+    fs.mkdirSync(path.join(normalSubagentRepo, '.git'), { recursive: true });
+    assert.equal(detectSubagentWorkspaceMeta(normalSubagentRepo).isSubagentWorkspace, false);
+
     // 2. buildMonitorSnapshot classifies subagent as swarm_worker (driver: ai), NOT human_chat
     const now = new Date();
     const state = readState(path.join(tmpDir, 'empty-state.json'));
@@ -856,6 +864,8 @@ test('Mission Control: subagent worktree detection resolves real repo & wave tit
     // Queued-vs-building overlap is marked isLive: false (auto-deferred), not a live-vs-live conflict
     assert.equal(snap.summary.liveCollisionCount, 0);
     assert.equal(snap.summary.queuedCollisionCount, 1);
+    const runningStream = snap.streams.find((s) => s.proposalId === 'prop-running-1');
+    assert.ok(runningStream.collisions.every((c) => c.isLive === false), 'Queued overlap ref must carry isLive: false');
     assert.equal(snap.summary.liveHumanCount, 1);
     assert.equal(snap.summary.liveAiCount, 2); // 1 subagent + 1 running spec_build
     assert.ok(snap.summary.activeRepos.some((r) => r.repoName === 'turflight' && r.humanCount === 1 && r.aiCount === 2));
@@ -890,7 +900,17 @@ test('Mission Control: subagent worktree detection resolves real repo & wave tit
     });
     assert.equal(badNote.status, 400);
 
-    // Valid steer -> persists note + updates .speculative-brief.md + surfaces on monitor stream
+    // Non-building (queued) proposal -> 409 NOT_BUILDING
+    const wrongStatus = await fetch(`${baseUrl}/api/monitor/steer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: JSON.stringify({ proposalId: 'prop-queued-1', note: 'Should reject queued' }),
+    });
+    assert.equal(wrongStatus.status, 409);
+    assert.equal((await wrongStatus.json()).code, 'NOT_BUILDING');
+
+    // Valid steer -> persists note + userGuidance + updates .speculative-brief.md + preserves updatedAt
+    const updatedAtBefore = state.proposals[0].updatedAt;
     const steerRes = await fetch(`${baseUrl}/api/monitor/steer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
@@ -900,6 +920,9 @@ test('Mission Control: subagent worktree detection resolves real repo & wave tit
     const steerBody = await steerRes.json();
     assert.equal(steerBody.ok, true);
     assert.equal(steerBody.briefUpdated, true);
+    assert.equal(steerBody.deliveryMode, 'saved_to_brief_and_guidance');
+    assert.equal(steerBody.proposal.updatedAt, updatedAtBefore);
+    assert.match(steerBody.proposal.userGuidance, /Focus only on physics loop, skip HUD/);
     assert.equal(steerBody.proposal.build.steeringNotes.length, 1);
     assert.match(fs.readFileSync(path.join(specWtDir, '.speculative-brief.md'), 'utf8'), /Focus only on physics loop, skip HUD/);
     const steeredStream = steerBody.view.monitor.streams.find((s) => s.proposalId === 'prop-running-1');

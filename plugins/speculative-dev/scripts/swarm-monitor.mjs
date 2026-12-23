@@ -104,6 +104,13 @@ export function detectSubagentWorkspaceMeta(workspaceRoot = '') {
   if (!subMatch || !subMatch[1]) {
     return { isSubagentWorkspace: false, taskTitle: '', workerName: '', waveGroup: '', parentRepoRoot: '' };
   }
+  // Require a verified linked git worktree (`/.worktrees/<slug>` or `.git` file pointing to
+  // `/.git/worktrees/...`) so ordinary repos named `worker-api` or `subagent-tools` are NEVER
+  // misclassified as AI subagents.
+  const parentRepoRoot = resolveLinkedWorktreeParentRoot(clean);
+  if (!parentRepoRoot) {
+    return { isSubagentWorkspace: false, taskTitle: '', workerName: '', waveGroup: '', parentRepoRoot: '' };
+  }
   let slug = subMatch[1];
   let roleSuffix = '';
   const tailRoleMatch = slug.match(/-(self|flash|pro|builder|scout|research|verifier|monitor|worker)-[0-9a-f]{6,}$/i);
@@ -122,7 +129,6 @@ export function detectSubagentWorkspaceMeta(workspaceRoot = '') {
     taskTitle = `${waveMatch[1]} · ${waveMatch[2]}`;
   }
   if (!taskTitle) taskTitle = base.slice(0, 60);
-  const parentRepoRoot = resolveLinkedWorktreeParentRoot(clean);
   return {
     isSubagentWorkspace: true,
     taskTitle: taskTitle.slice(0, 120),
@@ -582,12 +588,12 @@ function buildCollisionRecommendation(a, b, severity) {
   }
   if (queuedStream) {
     if (severity === 'high') {
-      return `Queued build "${queuedStream.title}" targets a file another stream is editing — hold it until that lands.`;
+      return `Queued build "${queuedStream.title}" targets a file another stream is editing — auto-deferred by scheduler (or click Hold build to move back to Inbox).`;
     }
     if (severity === 'medium') {
-      return `Queued build "${queuedStream.title}" shares an AST caller/callee boundary with an active stream — hold or run targeted tests after landing.`;
+      return `Queued build "${queuedStream.title}" shares an AST caller/callee boundary with an active stream — auto-deferred by scheduler.`;
     }
-    return `Queued build "${queuedStream.title}" shares a feature area with an active stream — review before starting.`;
+    return `Queued build "${queuedStream.title}" shares a feature area with an active stream — auto-deferred by scheduler.`;
   }
   if (severity === 'high') {
     return 'Two active streams edit the same file — serialize or land one branch first.';
@@ -723,6 +729,7 @@ export function detectStreamCollisions(streams = []) {
         id: collision.id,
         severity,
         kind,
+        isLive: isLiveCollision,
         otherStreamId: b.id,
         otherTitle: b.title,
         otherKind: b.kind,
@@ -733,6 +740,7 @@ export function detectStreamCollisions(streams = []) {
         id: collision.id,
         severity,
         kind,
+        isLive: isLiveCollision,
         otherStreamId: a.id,
         otherTitle: a.title,
         otherKind: a.kind,

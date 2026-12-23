@@ -2777,12 +2777,12 @@ export function createSpeculativeServer(options = {}) {
             if (!target) {
               return { ok: false, status: 404, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
             }
-            if (!['building', 'queued', 'ready_branch', 'proposed'].includes(target.status)) {
+            if (target.status !== 'building') {
               return {
                 ok: false,
                 status: 409,
-                code: 'ALREADY_RESOLVED',
-                error: `Cannot steer proposal "${proposalId}" in status "${target.status}".`,
+                code: 'NOT_BUILDING',
+                error: `Guidance notes can only be attached to active building worktrees (current status: "${target.status}").`,
               };
             }
             const steeringEntry = { text: noteText, createdAt: nowIso };
@@ -2793,19 +2793,22 @@ export function createSpeculativeServer(options = {}) {
             if (wtPath && isSpecWorktreePath(wtPath) && fs.existsSync(wtPath)) {
               try {
                 const briefPath = path.join(wtPath, '.speculative-brief.md');
-                const addendum = `\n\n## Live Steering Update (${nowIso})\n${noteText}\n`;
+                const addendum = `\n\n## Guidance Note (${nowIso})\n${noteText}\n`;
                 fs.appendFileSync(briefPath, addendum, 'utf8');
                 briefUpdated = true;
               } catch {
                 briefUpdated = false;
               }
             }
+            const prevGuidance = String(target.userGuidance || '').trim();
+            const nextGuidance = prevGuidance ? `${prevGuidance}\n${noteText}` : noteText;
             let updatedProposal = null;
             const nextProposals = (curState.proposals || []).map((p) => {
               if (!p || p.id !== proposalId) return p;
+              // Preserve `p.updatedAt` so the active build's elapsed-time indicator does not reset.
               updatedProposal = {
                 ...p,
-                updatedAt: nowIso,
+                userGuidance: nextGuidance.slice(-1500),
                 build: {
                   ...(p.build || {}),
                   steeringNotes: nextNotes,
@@ -2820,6 +2823,7 @@ export function createSpeculativeServer(options = {}) {
               proposal: updatedProposal,
               steeringNote: steeringEntry,
               briefUpdated,
+              deliveryMode: 'saved_to_brief_and_guidance',
               chatUrl: updatedProposal?.build?.conversationId
                 ? `conversation://${updatedProposal.build.conversationId}`
                 : '',
@@ -2841,6 +2845,7 @@ export function createSpeculativeServer(options = {}) {
           proposal: steerResult.proposal,
           steeringNote: steerResult.steeringNote,
           briefUpdated: steerResult.briefUpdated,
+          deliveryMode: steerResult.deliveryMode,
           chatUrl: steerResult.chatUrl,
           view,
         });

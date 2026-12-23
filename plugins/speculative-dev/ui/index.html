@@ -4884,9 +4884,21 @@
 
     .monitor-lanes-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      grid-template-columns: minmax(220px, 1fr) minmax(300px, 2fr);
       gap: 10px;
       align-items: start;
+    }
+
+    @media (max-width: 680px) {
+      .monitor-lanes-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .monitor-lane[data-lane="ai"] .monitor-lane-items {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 6px;
     }
 
     .monitor-lane {
@@ -5049,8 +5061,25 @@
     }
 
     .flow-board[data-density="compact"] .flow-card {
-      padding: 8px 10px;
-      gap: 5px;
+      padding: 6px 8px;
+      gap: 3px;
+    }
+
+    .flow-board[data-density="compact"] .flow-card .card-footer {
+      padding-top: 2px;
+      margin-top: 0;
+    }
+
+    .flow-board[data-density="full"] .flow-card .card-impact {
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .flow-board[data-density="full"] .flow-card {
+      padding: 12px 14px;
+      gap: 8px;
     }
 
     .col-fold-btn {
@@ -10154,6 +10183,7 @@
       return view.monitor.collisions.filter(
         (c) =>
           c &&
+          c.isLive !== false &&
           (Array.isArray(c.proposalIds) && c.proposalIds.includes(proposalId) ||
             (Array.isArray(c.streamIds) && c.streamIds.includes(`build:${proposalId}`))),
       );
@@ -10509,12 +10539,19 @@
     const needsYouMain = document.getElementById('needs-you-main');
     const needsYouActions = document.getElementById('needs-you-actions');
     const openSteerStreamIds = new Set();
+    const steerDrafts = new Map();
+    let pendingSteerFocusId = '';
     let monitorShowRecentChats = false;
     let collisionRadarShowQueued = false;
 
     async function handleMonitorSteer(stream, noteText, inputEl, btn) {
       const clean = String(noteText || '').trim();
-      if (!stream?.proposalId || !clean) return;
+      if (!stream?.proposalId) return;
+      if (!clean) {
+        showFeedback('Enter a guidance note before saving.', true);
+        if (inputEl) inputEl.focus();
+        return;
+      }
       if (btn) btn.disabled = true;
       if (inputEl) inputEl.disabled = true;
       try {
@@ -10523,10 +10560,15 @@
           note: clean,
         });
         openSteerStreamIds.delete(stream.id);
+        steerDrafts.delete(stream.id);
         if (res.view) renderView(res.view);
-        showFeedback(`Sent steering note to "${stream.title}".`);
+        showFeedback(
+          res.briefUpdated
+            ? `Saved guidance note for "${stream.title}" — added to worktree brief for next resume/revision.`
+            : `Saved guidance note for "${stream.title}" for next resume/revision.`,
+        );
       } catch (err) {
-        showFeedback(err.message || 'Failed to send steering note', true);
+        showFeedback(err.message || 'Failed to save guidance note', true);
       } finally {
         if (btn) btn.disabled = false;
         if (inputEl) inputEl.disabled = false;
@@ -10749,7 +10791,7 @@
             ? { label: streamMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'Rework' : 'Needs audit', tone: 'warn' }
             : formatMonitorPhase(stream);
       const streamCols = (Array.isArray(stream.collisions) ? stream.collisions : []).filter(
-        (c) => c && (c.isLive !== false || stream.status !== 'queued'),
+        (c) => c && c.isLive === true,
       );
       const hasHighCol = streamCols.some((c) => c.severity === 'high');
       const driver = stream.driver === 'human' || stream.kind === 'human_chat' ? 'human' : 'ai';
@@ -10853,12 +10895,16 @@
           type: 'button',
           className: 'compact-btn',
           'aria-expanded': String(steerOpen),
-          textContent: steerOpen ? 'Cancel' : 'Steer',
-          title: 'Send a 1-line steering note to this running AI build',
+          textContent: steerOpen ? 'Cancel' : 'Note',
+          title: 'Add a guidance note to this build worktree brief for next resume or revision',
         });
         btnSteer.addEventListener('click', () => {
-          if (openSteerStreamIds.has(stream.id)) openSteerStreamIds.delete(stream.id);
-          else openSteerStreamIds.add(stream.id);
+          if (openSteerStreamIds.has(stream.id)) {
+            openSteerStreamIds.delete(stream.id);
+          } else {
+            openSteerStreamIds.add(stream.id);
+            pendingSteerFocusId = stream.id;
+          }
           if (currentView) renderMonitorStrip(currentView.monitor || null, currentView);
         });
         actionNodes.push(btnSteer);
@@ -10893,7 +10939,7 @@
         el('h3', { className: 'monitor-stream-title', textContent: stream.title, title: stream.title }),
         metaNodes.length > 0 ? el('div', { className: 'monitor-stream-meta' }, metaNodes) : null,
         stream.lastSteeringNote
-          ? el('p', { className: 'monitor-stream-note', textContent: `Steered: ${stream.lastSteeringNote}` })
+          ? el('p', { className: 'monitor-stream-note', textContent: `Note (next revision): ${stream.lastSteeringNote}` })
           : null,
         stream.needsYouReason
           ? el('p', { className: 'monitor-stream-note', textContent: stream.needsYouReason })
@@ -10905,13 +10951,18 @@
         const steerInput = el('input', {
           type: 'text',
           className: 'monitor-steer-input',
-          placeholder: 'Redirect note (e.g. keep diff small, skip CSS)…',
-          'aria-label': `Steering note for ${stream.title}`,
+          'data-steer-input-for': stream.id,
+          value: steerDrafts.get(stream.id) || '',
+          placeholder: 'Guidance note for next revision / resume…',
+          'aria-label': `Guidance note for ${stream.title}`,
+        });
+        steerInput.addEventListener('input', () => {
+          steerDrafts.set(stream.id, steerInput.value);
         });
         const steerSend = el('button', {
           type: 'button',
           className: 'compact-btn',
-          textContent: 'Send',
+          textContent: 'Save note',
         });
         const steerForm = el('form', { className: 'monitor-steer-form' }, [steerInput, steerSend]);
         steerForm.addEventListener('submit', (ev) => {
@@ -11063,8 +11114,45 @@
         el('ul', { className: 'monitor-lane-items', role: 'list' }, aiItems),
       ]);
 
+      const activeEl = document.activeElement;
+      let capturedSteerFocus = null;
+      if (
+        activeEl &&
+        monitorStreamList.contains(activeEl) &&
+        activeEl.matches?.('input[data-steer-input-for]')
+      ) {
+        const focusSid = activeEl.getAttribute('data-steer-input-for') || '';
+        if (focusSid) {
+          steerDrafts.set(focusSid, activeEl.value);
+          capturedSteerFocus = {
+            id: focusSid,
+            start: activeEl.selectionStart,
+            end: activeEl.selectionEnd,
+            dir: activeEl.selectionDirection || undefined,
+          };
+        }
+      }
+
       monitorStreamList.replaceChildren(el('div', { className: 'monitor-lanes-grid' }, [humanLane, aiLane]));
       monitorStrip.hidden = false;
+
+      const focusTargetId = pendingSteerFocusId || capturedSteerFocus?.id || '';
+      if (focusTargetId) {
+        pendingSteerFocusId = '';
+        for (const inp of monitorStreamList.querySelectorAll('input[data-steer-input-for]')) {
+          if (inp.getAttribute('data-steer-input-for') === focusTargetId && !inp.disabled) {
+            inp.focus({ preventScroll: true });
+            try {
+              if (capturedSteerFocus && capturedSteerFocus.id === focusTargetId && typeof capturedSteerFocus.start === 'number') {
+                inp.setSelectionRange(capturedSteerFocus.start, capturedSteerFocus.end, capturedSteerFocus.dir);
+              }
+            } catch {
+              // ignore selection errors
+            }
+            break;
+          }
+        }
+      }
     }
 
     function renderProposalCard(proposal, view = currentView) {
@@ -13832,7 +13920,7 @@
       }
       if (btnDensityToggle) {
         btnDensityToggle.setAttribute('aria-pressed', String(compactBoardDensity));
-        btnDensityToggle.textContent = compactBoardDensity ? 'Compact' : 'Expanded';
+        btnDensityToggle.textContent = 'Compact';
       }
 
       const filterTags = [];
@@ -14879,7 +14967,7 @@
             });
             moreWgBtn.addEventListener('click', () => {
               wgVisibleLimit += 25;
-              if (currentView) renderWorkGraph(currentView);
+              if (currentView) renderFederatedBacklog(currentView);
             });
             rows.push(el('li', { className: 'wg-more-row' }, [moreWgBtn]));
           }
