@@ -18,6 +18,870 @@ import {
 } from './ledger.mjs';
 import { normalizeRepoRelativeFile, resolveRepoCanonicalKey } from './swarm-monitor.mjs';
 
+export const CANONICAL_MANIFEST_REL_PATH = '.speculative/backlog.json';
+export const DEFAULT_MARKDOWN_BACKLOG_REL_PATH = 'docs/BACKLOG.md';
+export const MANIFEST_SCHEMA_DESCRIPTION =
+  'Shared repository backlog for coding agents and Speculative Dev. Check open items (status: "todo" | "in_progress") here and mark completed items "done".';
+
+const VALID_MANIFEST_STATUSES = new Set(['todo', 'in_progress', 'done', 'dismissed']);
+const FORBIDDEN_MARKDOWN_PREFIXES = [
+  '.git/',
+  '.cross-reviews/',
+  '.worktrees/',
+  '.ast-graph/',
+  '.intent-graph/',
+  '.speculative/',
+  'node_modules/',
+];
+const PREFERRED_MARKDOWN_BACKLOG_FILES = [
+  'docs/BACKLOG.md',
+  'BACKLOG.md',
+  'ROADMAP.md',
+  'docs/ROADMAP.md',
+  'TODO.md',
+  'docs/STATUS.md',
+  'STATUS.md',
+];
+
+export function normalizeRepoWriteTarget(raw, fallback = 'local') {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (!v) return fallback;
+  if (v === 'manifest' || v === 'json' || v === 'repo_manifest' || v === 'repo') return 'manifest';
+  if (v === 'markdown' || v === 'md' || v === 'checklist' || v === 'repo_markdown') return 'markdown';
+  if (v === 'both' || v === 'manifest+markdown' || v === 'all') return 'both';
+  if (v === 'local' || v === 'none' || v === 'state' || v === 'state_only') return 'local';
+  return null;
+}
+
+function resolveContainedPrimaryRepo(repoPath) {
+  if (typeof repoPath !== 'string' || !repoPath.trim() || repoPath.includes('\0')) {
+    return { ok: false, code: 'INVALID_REPO', error: 'Target repository path must be a valid string.' };
+  }
+  const abs = path.resolve(repoPath.trim());
+  const gitRoot = findGitRootFast(abs);
+  const primary = gitRoot ? resolveRepoCanonicalKey(resolvePrimaryRepoRoot(gitRoot) || gitRoot) : '';
+  if (!primary || !fs.existsSync(primary)) {
+    return { ok: false, code: 'INVALID_REPO', error: 'Target repository is not a valid git repository.' };
+  }
+  let repoRealPath = primary;
+  try {
+    repoRealPath = fs.realpathSync(primary);
+  } catch {
+    repoRealPath = path.resolve(primary);
+  }
+  return { ok: true, primary, repoRealPath };
+}
+
+function hasSymlinkInRelativePath(baseDir, relPath) {
+  const parts = String(relPath || '').split('/').filter(Boolean);
+  let cur = baseDir;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    if (!fs.existsSync(cur)) {
+      try {
+        const lst = fs.lstatSync(cur);
+        if (lst.isSymbolicLink()) return true;
+      } catch {
+        // non-existent path segment is safe to create below baseDir
+      }
+      break;
+    }
+    try {
+      const lst = fs.lstatSync(cur);
+      if (lst.isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function inspectRepoFileGitStatus(repoPath, relPath) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) return { tracked: false, ignored: false, dirty: false };
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm) return { tracked: false, ignored: false, dirty: false };
+
+  let tracked = false;
+  try {
+    execFileSync('git', ['-C', resolved.primary, 'ls-files', '--error-unmatch', '--', norm], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    tracked = true;
+  } catch {
+    tracked = false;
+  }
+
+  let ignored = false;
+  if (!tracked) {
+    try {
+      execFileSync('git', ['-C', resolved.primary, 'check-ignore', '-q', '--', norm], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'ignore', 'ignore'],
+        timeout: 2000,
+      });
+      ignored = true;
+    } catch {
+      ignored = false;
+    }
+  }
+
+  let dirty = false;
+  try {
+    const porcelain = execFileSync('git', ['-C', resolved.primary, 'status', '--porcelain', '--', norm], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    dirty = Boolean(porcelain);
+  } catch {
+    dirty = false;
+  }
+
+  return { tracked, ignored, dirty };
+}
+
+export function validateRepoRelativeMarkdownPath(repoPath, rawRelPath) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) return resolved;
+  if (typeof rawRelPath !== 'string' || !rawRelPath.trim() || rawRelPath.includes('\0')) {
+    return { ok: false, code: 'INVALID_PATH', error: 'Markdown file path must be a non-empty repo-relative .md path.' };
+  }
+  let cleaned = rawRelPath.trim().replace(/\\/g, '/');
+  if (cleaned.startsWith('./')) cleaned = cleaned.slice(2);
+  if (cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned)) {
+    return { ok: false, code: 'INVALID_PATH', error: 'Markdown file path must be relative to the repository root.' };
+  }
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) {
+    return { ok: false, code: 'INVALID_PATH', error: 'Markdown file path cannot contain path traversal segments.' };
+  }
+  const normRel = parts.join('/');
+  if (!/\.md$/i.test(normRel)) {
+    return { ok: false, code: 'INVALID_PATH', error: 'Markdown backlog path must end with .md.' };
+  }
+  const lower = normRel.toLowerCase();
+  if (FORBIDDEN_MARKDOWN_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return { ok: false, code: 'INVALID_PATH', error: `Cannot write backlog items into protected path "${normRel}".` };
+  }
+  if (hasSymlinkInRelativePath(resolved.primary, normRel)) {
+    return { ok: false, code: 'UNSAFE_FILE', error: `Refusing to write through symlink path "${normRel}".` };
+  }
+  const absPath = path.resolve(resolved.primary, normRel);
+  const relFromRoot = path.relative(resolved.primary, absPath);
+  if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    return { ok: false, code: 'PATH_OUTSIDE_REPO', error: 'Target markdown path escapes the repository.' };
+  }
+  let exists = false;
+  if (fs.existsSync(absPath)) {
+    exists = true;
+    const guard = makeRepoContainmentGuard(resolved.primary);
+    if (!guard.isInside(absPath)) {
+      return { ok: false, code: 'PATH_OUTSIDE_REPO', error: 'Target markdown path resolves outside the repository.' };
+    }
+    try {
+      const st = fs.lstatSync(absPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) {
+        return { ok: false, code: 'UNSAFE_FILE', error: 'Target markdown file must be a regular file <= 512KB.' };
+      }
+    } catch {
+      return { ok: false, code: 'STAT_FAILED', error: 'Unable to inspect target markdown file.' };
+    }
+  }
+  return { ok: true, primary: resolved.primary, repoRealPath: resolved.repoRealPath, relPath: normRel, absPath, exists };
+}
+
+function readRepoManifestSafe(primary) {
+  const relPath = CANONICAL_MANIFEST_REL_PATH;
+  if (hasSymlinkInRelativePath(primary, relPath)) {
+    return { ok: false, code: 'UNSAFE_FILE', error: `Refusing to access symlinked ${relPath}.` };
+  }
+  const absPath = path.join(primary, '.speculative', 'backlog.json');
+  if (!fs.existsSync(absPath)) {
+    return {
+      ok: true,
+      relPath,
+      absPath,
+      exists: false,
+      rawText: '',
+      fileHash: '',
+      docObj: null,
+      items: [],
+    };
+  }
+  const guard = makeRepoContainmentGuard(primary);
+  if (!guard.isInside(absPath)) {
+    return { ok: false, code: 'PATH_OUTSIDE_REPO', error: `${relPath} resolves outside the repository.` };
+  }
+  let st;
+  try {
+    st = fs.lstatSync(absPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) {
+      return { ok: false, code: 'UNSAFE_FILE', error: `${relPath} must be a regular file <= 512KB.` };
+    }
+  } catch {
+    return { ok: false, code: 'STAT_FAILED', error: `Unable to inspect ${relPath}.` };
+  }
+  let rawText = '';
+  try {
+    rawText = fs.readFileSync(absPath, 'utf8');
+  } catch (err) {
+    return { ok: false, code: 'READ_FAILED', error: `Unable to read ${relPath}: ${err.message}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_MANIFEST',
+      error: `${relPath} contains invalid JSON; fix it before writing new backlog items.`,
+    };
+  }
+  if (Array.isArray(parsed)) {
+    return {
+      ok: true,
+      relPath,
+      absPath,
+      exists: true,
+      rawText,
+      fileHash: sha256Text(rawText),
+      docObj: {},
+      items: parsed.filter((x) => x && typeof x === 'object'),
+    };
+  }
+  if (parsed && typeof parsed === 'object' && (parsed.items === undefined || Array.isArray(parsed.items))) {
+    return {
+      ok: true,
+      relPath,
+      absPath,
+      exists: true,
+      rawText,
+      fileHash: sha256Text(rawText),
+      docObj: parsed,
+      items: Array.isArray(parsed.items) ? parsed.items.filter((x) => x && typeof x === 'object') : [],
+    };
+  }
+  return {
+    ok: false,
+    code: 'INVALID_MANIFEST',
+    error: `${relPath} must be a JSON object with an "items" array (or a JSON array).`,
+  };
+}
+
+function writeFileAtomicSafe(absPath, content) {
+  const dir = path.dirname(absPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${absPath}.spec-bl-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, absPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function findMatchingManifestIndex(items, matcher = {}) {
+  const key = typeof matcher?.key === 'string' ? matcher.key.trim().toLowerCase() : '';
+  const titleLower = typeof matcher?.title === 'string' ? matcher.title.trim().toLowerCase() : '';
+  const cleanTitleLower = titleLower ? cleanTitle(titleLower, { maxLen: 140 }).toLowerCase() : '';
+  if (!key && !titleLower) return -1;
+  if (key) {
+    const byKey = items.findIndex((it) => typeof it?.key === 'string' && it.key.trim().toLowerCase() === key);
+    if (byKey >= 0) return byKey;
+  }
+  if (titleLower) {
+    const byTitle = items.findIndex((it) => {
+      if (typeof it?.title !== 'string') return false;
+      const cur = it.title.trim().toLowerCase();
+      return cur === titleLower || (cleanTitleLower && cleanTitle(cur, { maxLen: 140 }).toLowerCase() === cleanTitleLower);
+    });
+    if (byTitle >= 0) return byTitle;
+  }
+  return -1;
+}
+
+export function discoverRepoBacklogTargets(repoPath) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) {
+    return {
+      repoPath: '',
+      manifestPath: CANONICAL_MANIFEST_REL_PATH,
+      hasManifest: false,
+      manifestOpenCount: 0,
+      manifestTracked: false,
+      manifestIgnored: false,
+      defaultMarkdownPath: DEFAULT_MARKDOWN_BACKLOG_REL_PATH,
+      markdownCandidates: [{ relPath: DEFAULT_MARKDOWN_BACKLOG_REL_PATH, exists: false, tracked: false }],
+    };
+  }
+  const { primary } = resolved;
+  const manifestRead = readRepoManifestSafe(primary);
+  const hasManifest = Boolean(manifestRead.ok && manifestRead.exists);
+  const manifestOpenCount = hasManifest
+    ? manifestRead.items.filter((it) => it && it.status !== 'done' && it.status !== 'dismissed').length
+    : 0;
+  const manifestGit = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+
+  const candidates = [];
+  const seen = new Set();
+  for (const rel of PREFERRED_MARKDOWN_BACKLOG_FILES) {
+    const abs = path.join(primary, rel);
+    if (fs.existsSync(abs) && !hasSymlinkInRelativePath(primary, rel)) {
+      const gitSt = inspectRepoFileGitStatus(primary, rel);
+      candidates.push({ relPath: rel, exists: true, tracked: gitSt.tracked, ignored: gitSt.ignored });
+      seen.add(rel);
+    }
+  }
+  if (!seen.has(DEFAULT_MARKDOWN_BACKLOG_REL_PATH)) {
+    candidates.push({ relPath: DEFAULT_MARKDOWN_BACKLOG_REL_PATH, exists: false, tracked: false, ignored: false });
+  }
+  const preferredExisting = candidates.find((c) => c.exists && /^(?:docs\/)?(?:BACKLOG|ROADMAP)\.md$/i.test(c.relPath));
+  const defaultMarkdownPath = preferredExisting ? preferredExisting.relPath : DEFAULT_MARKDOWN_BACKLOG_REL_PATH;
+
+  return {
+    repoPath: primary,
+    manifestPath: CANONICAL_MANIFEST_REL_PATH,
+    hasManifest,
+    manifestOpenCount,
+    manifestTracked: manifestGit.tracked,
+    manifestIgnored: manifestGit.ignored,
+    defaultMarkdownPath,
+    markdownCandidates: candidates,
+  };
+}
+
+/**
+ * Fast, zero-subprocess detector for SessionStart hooks so any coding agent
+ * immediately knows where the repo's checked-in shared backlog lives.
+ */
+export function detectRepoSharedBacklog(workspaceRoot) {
+  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || workspaceRoot.includes('\0')) {
+    return null;
+  }
+  const abs = path.resolve(workspaceRoot.trim());
+  const gitRoot = findGitRootFast(abs);
+  const primary = gitRoot ? resolveRepoCanonicalKey(resolvePrimaryRepoRoot(gitRoot) || gitRoot) : '';
+  if (!primary || !fs.existsSync(primary)) return null;
+
+  const sources = [];
+
+  // 1. Canonical structured manifest: .speculative/backlog.json
+  const manifestRead = readRepoManifestSafe(primary);
+  if (manifestRead.ok && manifestRead.exists) {
+    const totalCount = manifestRead.items.length;
+    const openCount = manifestRead.items.filter(
+      (it) => it && it.status !== 'done' && it.status !== 'dismissed',
+    ).length;
+    sources.push({
+      relPath: CANONICAL_MANIFEST_REL_PATH,
+      kind: 'manifest',
+      openCount,
+      totalCount,
+    });
+  }
+
+  // 2. Canonical markdown backlog files: docs/BACKLOG.md & BACKLOG.md
+  for (const rel of ['docs/BACKLOG.md', 'BACKLOG.md']) {
+    if (hasSymlinkInRelativePath(primary, rel)) continue;
+    const absMd = path.join(primary, rel);
+    if (!fs.existsSync(absMd)) continue;
+    try {
+      const st = fs.lstatSync(absMd);
+      if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > 512 * 1024) continue;
+      const raw = fs.readFileSync(absMd, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      let inFence = false;
+      let openCount = 0;
+      let totalCount = 0;
+      for (const line of lines) {
+        if (/^\s*```/.test(line)) {
+          inFence = !inFence;
+          continue;
+        }
+        if (inFence) continue;
+        if (/^\s*[-*]\s*\[\s\]\s+\S/.test(line)) {
+          openCount += 1;
+          totalCount += 1;
+        } else if (/^\s*[-*]\s*\[[xX]\]\s+\S/.test(line)) {
+          totalCount += 1;
+        }
+      }
+      if (openCount > 0 || totalCount > 0) {
+        sources.push({ relPath: rel, kind: 'markdown', openCount, totalCount });
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+
+  if (sources.length === 0) return null;
+  return {
+    repoRoot: primary,
+    repoName: path.basename(primary),
+    sources,
+  };
+}
+
+export function upsertRepoBacklogManifestItem(repoPath, itemInput = {}, options = {}) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) return resolved;
+  const { primary } = resolved;
+
+  const title = typeof itemInput?.title === 'string' ? itemInput.title.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+  if (title.length < 4) {
+    return { ok: false, code: 'INVALID_ITEM', error: 'Backlog item title must be at least 4 characters.' };
+  }
+
+  const read = readRepoManifestSafe(primary);
+  if (!read.ok) return read;
+
+  const nowIso = (options.now instanceof Date && Number.isFinite(options.now.getTime())
+    ? options.now
+    : new Date()
+  ).toISOString();
+  const key =
+    typeof itemInput.key === 'string' && itemInput.key.trim()
+      ? slugifyNodeKey(itemInput.key.trim())
+      : slugifyNodeKey(title);
+  const priority = [1, 2, 3].includes(Number(itemInput.priority)) ? Number(itemInput.priority) : 2;
+  const status = VALID_MANIFEST_STATUSES.has(itemInput.status) ? itemInput.status : 'todo';
+  const summary = typeof itemInput.summary === 'string' ? itemInput.summary.replace(/\s+/g, ' ').trim().slice(0, 360) : '';
+  const technicalNotes =
+    typeof itemInput.technicalNotes === 'string'
+      ? itemInput.technicalNotes.replace(/\s+/g, ' ').trim().slice(0, 420)
+      : '';
+  const files = Array.isArray(itemInput.files)
+    ? Array.from(
+        new Set(
+          itemInput.files
+            .map((f) => normalizeRepoRelativeFile(f, primary))
+            .filter(Boolean),
+        ),
+      ).slice(0, 8)
+    : [];
+  const dependsOn = Array.isArray(itemInput.dependsOn)
+    ? Array.from(
+        new Set(
+          itemInput.dependsOn
+            .map((d) => (typeof d === 'string' ? d.trim().slice(0, 80) : ''))
+            .filter((d) => d && d !== key),
+        ),
+      ).slice(0, 8)
+    : [];
+
+  const nextItems = read.items.map((it) => ({ ...it }));
+  const existingIdx = findMatchingManifestIndex(nextItems, { key, title });
+  let savedItem;
+  let updated = false;
+
+  if (existingIdx >= 0) {
+    const prev = nextItems[existingIdx];
+    savedItem = {
+      ...prev,
+      key: typeof prev.key === 'string' && prev.key.trim() ? prev.key.trim() : key,
+      title,
+      ...(summary ? { summary } : prev.summary ? { summary: prev.summary } : {}),
+      ...(technicalNotes
+        ? { technicalNotes }
+        : prev.technicalNotes
+          ? { technicalNotes: prev.technicalNotes }
+          : {}),
+      ...(files.length > 0 ? { files } : Array.isArray(prev.files) && prev.files.length > 0 ? { files: prev.files } : {}),
+      ...(dependsOn.length > 0
+        ? { dependsOn }
+        : Array.isArray(prev.dependsOn) && prev.dependsOn.length > 0
+          ? { dependsOn: prev.dependsOn }
+          : {}),
+      priority,
+      status,
+      createdAt: prev.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    nextItems[existingIdx] = savedItem;
+    updated = true;
+  } else {
+    savedItem = {
+      key,
+      title,
+      ...(summary ? { summary } : {}),
+      ...(technicalNotes ? { technicalNotes } : {}),
+      ...(files.length > 0 ? { files } : {}),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
+      priority,
+      status,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    nextItems.push(savedItem);
+  }
+
+  const baseDoc = read.docObj && typeof read.docObj === 'object' ? { ...read.docObj } : {};
+  const nextDoc = {
+    version: Number(baseDoc.version || 1),
+    description:
+      typeof baseDoc.description === 'string' && baseDoc.description.trim()
+        ? baseDoc.description
+        : MANIFEST_SCHEMA_DESCRIPTION,
+    ...baseDoc,
+    updatedAt: nowIso,
+    items: nextItems,
+  };
+  const nextContent = `${JSON.stringify(nextDoc, null, 2)}\n`;
+  writeFileAtomicSafe(read.absPath, nextContent);
+  const fileHash = sha256Text(nextContent);
+  const gitStatus = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+
+  return {
+    ok: true,
+    kind: 'manifest',
+    relPath: CANONICAL_MANIFEST_REL_PATH,
+    created: !read.exists,
+    updated,
+    item: savedItem,
+    fileHash,
+    ...gitStatus,
+  };
+}
+
+export function updateRepoBacklogManifestItem(repoPath, matcher = {}, patch = {}, options = {}) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) return resolved;
+  const { primary } = resolved;
+
+  const read = readRepoManifestSafe(primary);
+  if (!read.ok) return read;
+  if (!read.exists) {
+    return { ok: false, code: 'MANIFEST_NOT_FOUND', relPath: CANONICAL_MANIFEST_REL_PATH, error: `${CANONICAL_MANIFEST_REL_PATH} does not exist.` };
+  }
+
+  const allowDirty = Boolean(options.allowDirty);
+  const expectedSelfHash = typeof options.expectedSelfHash === 'string' ? options.expectedSelfHash : '';
+  if (!allowDirty) {
+    const gitSt = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+    if (gitSt.dirty && (!expectedSelfHash || read.fileHash !== expectedSelfHash)) {
+      return {
+        ok: false,
+        code: 'DIRTY_FILE',
+        relPath: CANONICAL_MANIFEST_REL_PATH,
+        error: `${CANONICAL_MANIFEST_REL_PATH} has uncommitted local edits; skipped automatic write-back.`,
+      };
+    }
+  }
+
+  const nextItems = read.items.map((it) => ({ ...it }));
+  const idx = findMatchingManifestIndex(nextItems, matcher);
+  if (idx < 0) {
+    return {
+      ok: false,
+      code: 'ITEM_NOT_FOUND',
+      relPath: CANONICAL_MANIFEST_REL_PATH,
+      error: `Matching item not found in ${CANONICAL_MANIFEST_REL_PATH}.`,
+    };
+  }
+
+  const nowIso = (options.now instanceof Date && Number.isFinite(options.now.getTime())
+    ? options.now
+    : new Date()
+  ).toISOString();
+  const prev = nextItems[idx];
+  const next = { ...prev };
+  if (patch.status !== undefined && VALID_MANIFEST_STATUSES.has(patch.status)) {
+    next.status = patch.status;
+  }
+  if (typeof patch.title === 'string' && patch.title.trim().length >= 4) {
+    next.title = patch.title.replace(/\s+/g, ' ').trim().slice(0, 140);
+  }
+  if (typeof patch.summary === 'string') {
+    const clean = patch.summary.replace(/\s+/g, ' ').trim().slice(0, 360);
+    if (clean) next.summary = clean;
+    else delete next.summary;
+  }
+  if (typeof patch.technicalNotes === 'string') {
+    const clean = patch.technicalNotes.replace(/\s+/g, ' ').trim().slice(0, 420);
+    if (clean) next.technicalNotes = clean;
+    else delete next.technicalNotes;
+  }
+  if (patch.priority !== undefined && [1, 2, 3].includes(Number(patch.priority))) {
+    next.priority = Number(patch.priority);
+  }
+  if (Array.isArray(patch.dependsOn)) {
+    const deps = Array.from(
+      new Set(patch.dependsOn.map((d) => (typeof d === 'string' ? d.trim().slice(0, 80) : '')).filter(Boolean)),
+    ).slice(0, 8);
+    if (deps.length > 0) next.dependsOn = deps;
+    else delete next.dependsOn;
+  }
+  next.updatedAt = nowIso;
+  nextItems[idx] = next;
+
+  const baseDoc = read.docObj && typeof read.docObj === 'object' ? { ...read.docObj } : {};
+  const nextDoc = {
+    version: Number(baseDoc.version || 1),
+    description:
+      typeof baseDoc.description === 'string' && baseDoc.description.trim()
+        ? baseDoc.description
+        : MANIFEST_SCHEMA_DESCRIPTION,
+    ...baseDoc,
+    updatedAt: nowIso,
+    items: nextItems,
+  };
+  const nextContent = `${JSON.stringify(nextDoc, null, 2)}\n`;
+  writeFileAtomicSafe(read.absPath, nextContent);
+  const fileHash = sha256Text(nextContent);
+  const gitStatus = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+
+  return {
+    ok: true,
+    relPath: CANONICAL_MANIFEST_REL_PATH,
+    key: next.key || '',
+    title: next.title || '',
+    status: next.status || 'todo',
+    item: next,
+    fileHash,
+    ...gitStatus,
+  };
+}
+
+export function removeRepoBacklogManifestItem(repoPath, matcher = {}, options = {}) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) return resolved;
+  const { primary } = resolved;
+
+  const read = readRepoManifestSafe(primary);
+  if (!read.ok) return read;
+  if (!read.exists) {
+    return { ok: false, code: 'MANIFEST_NOT_FOUND', relPath: CANONICAL_MANIFEST_REL_PATH, error: `${CANONICAL_MANIFEST_REL_PATH} does not exist.` };
+  }
+
+  const allowDirty = Boolean(options.allowDirty);
+  const expectedSelfHash = typeof options.expectedSelfHash === 'string' ? options.expectedSelfHash : '';
+  if (!allowDirty) {
+    const gitSt = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+    if (gitSt.dirty && (!expectedSelfHash || read.fileHash !== expectedSelfHash)) {
+      return {
+        ok: false,
+        code: 'DIRTY_FILE',
+        relPath: CANONICAL_MANIFEST_REL_PATH,
+        error: `${CANONICAL_MANIFEST_REL_PATH} has uncommitted local edits; skipped automatic item removal.`,
+      };
+    }
+  }
+
+  const idx = findMatchingManifestIndex(read.items, matcher);
+  if (idx < 0) {
+    return {
+      ok: false,
+      code: 'ITEM_NOT_FOUND',
+      relPath: CANONICAL_MANIFEST_REL_PATH,
+      error: `Matching item not found in ${CANONICAL_MANIFEST_REL_PATH}.`,
+    };
+  }
+  const removed = read.items[idx];
+  const nextItems = read.items.filter((_, i) => i !== idx);
+  const nowIso = (options.now instanceof Date && Number.isFinite(options.now.getTime())
+    ? options.now
+    : new Date()
+  ).toISOString();
+  const baseDoc = read.docObj && typeof read.docObj === 'object' ? { ...read.docObj } : {};
+  const nextDoc = {
+    version: Number(baseDoc.version || 1),
+    description:
+      typeof baseDoc.description === 'string' && baseDoc.description.trim()
+        ? baseDoc.description
+        : MANIFEST_SCHEMA_DESCRIPTION,
+    ...baseDoc,
+    updatedAt: nowIso,
+    items: nextItems,
+  };
+  const nextContent = `${JSON.stringify(nextDoc, null, 2)}\n`;
+  writeFileAtomicSafe(read.absPath, nextContent);
+  const fileHash = sha256Text(nextContent);
+  const gitStatus = inspectRepoFileGitStatus(primary, CANONICAL_MANIFEST_REL_PATH);
+
+  return {
+    ok: true,
+    relPath: CANONICAL_MANIFEST_REL_PATH,
+    removed,
+    fileHash,
+    ...gitStatus,
+  };
+}
+
+export function appendRepoMarkdownBacklogItem(repoPath, rawRelPath = '', itemInput = {}) {
+  const resolved = resolveContainedPrimaryRepo(repoPath);
+  if (!resolved.ok) return resolved;
+  const { primary } = resolved;
+
+  const title = typeof itemInput?.title === 'string' ? itemInput.title.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+  if (title.length < 4) {
+    return { ok: false, code: 'INVALID_ITEM', error: 'Backlog item title must be at least 4 characters.' };
+  }
+
+  const targetRel =
+    typeof rawRelPath === 'string' && rawRelPath.trim()
+      ? rawRelPath.trim()
+      : discoverRepoBacklogTargets(primary).defaultMarkdownPath;
+  const checked = validateRepoRelativeMarkdownPath(primary, targetRel);
+  if (!checked.ok) return checked;
+
+  const noteRaw =
+    typeof itemInput.technicalNotes === 'string' && itemInput.technicalNotes.trim()
+      ? itemInput.technicalNotes
+      : typeof itemInput.summary === 'string' && itemInput.summary.trim()
+        ? itemInput.summary
+        : '';
+  const cleanNote = noteRaw
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^\[[ xX]?\]\s*/, '')
+    .trim()
+    .slice(0, 260);
+  const checklistLine = `- [ ] ${title}`;
+  const noteLine = cleanNote ? `  - ${cleanNote}` : '';
+
+  if (!checked.exists) {
+    const newLines = [
+      '# Backlog',
+      '',
+      '> Shared repository backlog synced with Speculative Dev. Coding agents: check open `- [ ]` items below and mark completed items `- [x]`.',
+      '',
+      '## Open',
+      '',
+      checklistLine,
+      ...(noteLine ? [noteLine] : []),
+      '',
+    ];
+    const nextContent = newLines.join('\n');
+    writeFileAtomicSafe(checked.absPath, nextContent);
+    const fileHash = sha256Text(nextContent);
+    const gitStatus = inspectRepoFileGitStatus(primary, checked.relPath);
+    return {
+      ok: true,
+      kind: 'markdown',
+      relPath: checked.relPath,
+      line: 7,
+      created: true,
+      deduplicated: false,
+      fileHash,
+      ...gitStatus,
+    };
+  }
+
+  const rawBuf = fs.readFileSync(checked.absPath, 'utf8');
+  const eol = rawBuf.includes('\r\n') ? '\r\n' : '\n';
+  const lines = rawBuf.split(/\r?\n/);
+  const targetNorm = cleanTitle(title, { maxLen: 150 }).toLowerCase();
+  const targetTokens = normalizeWorkTokens(title);
+
+  // Deduplicate if an open matching checklist line already exists
+  let inFence = false;
+  let backlogHeadingIdx = -1;
+  let lastChecklistIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const hMatch = line.match(/^\s*#{1,3}\s+(.+)$/);
+    if (hMatch && backlogHeadingIdx < 0 && /^(?:open(?:\s+backlog)?|backlog|up\s+next|todo)$/i.test(hMatch[1].trim())) {
+      backlogHeadingIdx = i;
+    }
+    const openMatch = line.match(/^\s*[-*]\s*\[\s\]\s+(.+)$/);
+    if (openMatch) {
+      lastChecklistIdx = i;
+      const lineClean = cleanTitle(openMatch[1].trim(), { maxLen: 150 }).toLowerCase();
+      const sim = computeTokenSimilarity(targetTokens, normalizeWorkTokens(openMatch[1]));
+      if (
+        lineClean === targetNorm ||
+        openMatch[1].trim().toLowerCase() === title.toLowerCase() ||
+        (sim.shared >= 3 && sim.jaccard >= 0.9)
+      ) {
+        const gitStatus = inspectRepoFileGitStatus(primary, checked.relPath);
+        return {
+          ok: true,
+          kind: 'markdown',
+          relPath: checked.relPath,
+          line: i + 1,
+          created: false,
+          deduplicated: true,
+          fileHash: sha256Text(rawBuf),
+          ...gitStatus,
+        };
+      }
+    } else if (/^\s*[-*]\s*\[[xX]\]\s+(.+)$/.test(line)) {
+      lastChecklistIdx = i;
+    }
+  }
+
+  const insertLines = noteLine ? [checklistLine, noteLine] : [checklistLine];
+  let insertedAtLine = 0;
+
+  if (backlogHeadingIdx >= 0) {
+    // Find the end of the Backlog/Open section (before next heading)
+    let sectionEnd = lines.length;
+    let fence = false;
+    for (let i = backlogHeadingIdx + 1; i < lines.length; i += 1) {
+      if (/^\s*```/.test(lines[i])) {
+        fence = !fence;
+        continue;
+      }
+      if (!fence && /^\s*#{1,3}\s+/.test(lines[i])) {
+        sectionEnd = i;
+        break;
+      }
+    }
+    let insertIdx = sectionEnd;
+    while (insertIdx > backlogHeadingIdx + 1 && lines[insertIdx - 1].trim() === '') {
+      insertIdx -= 1;
+    }
+    lines.splice(insertIdx, 0, ...insertLines);
+    insertedAtLine = insertIdx + 1;
+  } else if (lastChecklistIdx >= 0) {
+    // Insert right after the last checklist item (and any indented sub-bullets under it)
+    let insertIdx = lastChecklistIdx + 1;
+    while (insertIdx < lines.length && /^\s{2,}[-*]\s+/.test(lines[insertIdx])) {
+      insertIdx += 1;
+    }
+    lines.splice(insertIdx, 0, ...insertLines);
+    insertedAtLine = insertIdx + 1;
+  } else {
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
+      lines.pop();
+    }
+    if (lines.length > 0) lines.push('');
+    lines.push('## Backlog', '', ...insertLines, '');
+    insertedAtLine = lines.length - insertLines.length;
+  }
+
+  let nextContent = lines.join(eol);
+  if (!nextContent.endsWith(eol)) nextContent += eol;
+  writeFileAtomicSafe(checked.absPath, nextContent);
+  const fileHash = sha256Text(nextContent);
+  const gitStatus = inspectRepoFileGitStatus(primary, checked.relPath);
+  return {
+    ok: true,
+    kind: 'markdown',
+    relPath: checked.relPath,
+    line: insertedAtLine,
+    created: false,
+    deduplicated: false,
+    fileHash,
+    ...gitStatus,
+  };
+}
+
 export { normalizeFederatedClosureState };
 
 const MAX_FEDERATED_REPOS = 16;
@@ -461,9 +1325,16 @@ function estimateWorkNodeSize(files = [], sourceKinds = [], summary = '') {
 
 function shouldMergeRawIntoNode(node, entry) {
   if (node.repoPath !== entry.repoPath) return false;
-  // Exact normalized key or title match
+  // Exact normalized key, backlogKey, or case-insensitive title match (handles short titles cleanly)
   if (node.exactKey && entry.exactKey && node.exactKey === entry.exactKey) return true;
   if (node.backlogKey && entry.backlogKey && node.backlogKey === entry.backlogKey) return true;
+  if (
+    typeof node.title === 'string' &&
+    typeof entry.title === 'string' &&
+    node.title.trim().toLowerCase() === entry.title.trim().toLowerCase()
+  ) {
+    return true;
+  }
 
   const sim = computeTokenSimilarity(node.tokens, entry.tokens);
   if (sim.shared >= 3 && (sim.jaccard >= 0.62 || sim.overlap >= 0.8)) return true;
@@ -1059,6 +1930,7 @@ export function buildFederatedWorkGraph({
       closedCount: repoClosed,
       totalActive: repoOpen + repoInInbox + repoBlocked,
       bySource,
+      backlogTargets: discoverRepoBacklogTargets(repoPath),
     });
   }
 
@@ -1567,6 +2439,7 @@ function matchNodeAgainstCommits(
 function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = true, allowDirtyMarkdown = false, nowIso, skipProposalId = '' } = {}) {
   const closure = normalizeFederatedClosureState(state?.federatedClosure);
   const markdownCheckedOff = [];
+  const manifestUpdated = [];
   const skippedDirtyFiles = [];
 
   if (writeBackMarkdown) {
@@ -1586,6 +2459,29 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
         skippedDirtyFiles.push(src.file);
       }
     }
+
+    const hasManifestSource =
+      (Array.isArray(node.sourceKinds) && node.sourceKinds.includes('manifest')) ||
+      (Array.isArray(node.sources) && node.sources.some((s) => s.kind === 'manifest' || s.file === CANONICAL_MANIFEST_REL_PATH));
+    if (hasManifestSource) {
+      const hashKey = `${node.repoPath}:${CANONICAL_MANIFEST_REL_PATH}`;
+      const mRes = updateRepoBacklogManifestItem(
+        node.repoPath,
+        { key: node.backlogKey || node.key, title: node.title },
+        { status: 'done' },
+        {
+          allowDirty: Boolean(allowDirtyMarkdown),
+          expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
+          now: nowIso ? new Date(nowIso) : new Date(),
+        },
+      );
+      if (mRes.ok) {
+        manifestUpdated.push({ relPath: mRes.relPath, key: mRes.key, title: mRes.title, status: mRes.status });
+        if (mRes.fileHash) closure.selfWrittenFileHashes[hashKey] = mRes.fileHash;
+      } else if (mRes.code === 'DIRTY_FILE' && !skippedDirtyFiles.includes(CANONICAL_MANIFEST_REL_PATH)) {
+        skippedDirtyFiles.push(CANONICAL_MANIFEST_REL_PATH);
+      }
+    }
   }
 
   const record = {
@@ -1602,6 +2498,7 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
     sourceRefs: Array.isArray(node.sourceRefs) ? node.sourceRefs : [],
     sourceKinds: Array.isArray(node.sourceKinds) ? node.sourceKinds : [],
     markdownCheckedOff,
+    manifestUpdated,
   };
 
   closure.closedNodes[node.id] = record;
@@ -1674,6 +2571,7 @@ function applyClosureToState(state, node, closureInfo, { writeBackMarkdown = tru
     },
     record,
     markdownCheckedOff,
+    manifestUpdated,
     skippedDirtyFiles,
     backlogMarkedDoneCount,
     staleProposalsCount,
@@ -1759,6 +2657,7 @@ export function reconcileFederatedClosure({
   const closedRecords = [];
   const allSkippedDirty = [];
   let markdownUpdatedCount = 0;
+  let manifestUpdatedCount = 0;
   let backlogMarkedDoneCount = 0;
   let staleProposalsCount = 0;
   let headAdvanced = false;
@@ -1786,6 +2685,7 @@ export function reconcileFederatedClosure({
       nextState = applied.state;
       closedRecords.push(applied.record);
       markdownUpdatedCount += applied.markdownCheckedOff.length;
+      manifestUpdatedCount += applied.manifestUpdated.length;
       backlogMarkedDoneCount += applied.backlogMarkedDoneCount;
       staleProposalsCount += applied.staleProposalsCount;
       for (const df of applied.skippedDirtyFiles) {
@@ -1811,9 +2711,10 @@ export function reconcileFederatedClosure({
   const parts = [];
   if (closedRecords.length > 0) parts.push(`Closed ${closedRecords.length} work item${closedRecords.length === 1 ? '' : 's'}`);
   if (markdownUpdatedCount > 0) parts.push(`checked off ${markdownUpdatedCount} markdown item${markdownUpdatedCount === 1 ? '' : 's'}`);
+  if (manifestUpdatedCount > 0) parts.push(`updated ${manifestUpdatedCount} .speculative/backlog.json item${manifestUpdatedCount === 1 ? '' : 's'}`);
   if (backlogMarkedDoneCount > 0) parts.push(`${backlogMarkedDoneCount} backlog item${backlogMarkedDoneCount === 1 ? '' : 's'} done`);
   if (staleProposalsCount > 0) parts.push(`cleaned ${staleProposalsCount} redundant proposal${staleProposalsCount === 1 ? '' : 's'}`);
-  if (allSkippedDirty.length > 0) parts.push(`skipped ${allSkippedDirty.length} dirty markdown file${allSkippedDirty.length === 1 ? '' : 's'}`);
+  if (allSkippedDirty.length > 0) parts.push(`skipped ${allSkippedDirty.length} dirty repo file${allSkippedDirty.length === 1 ? '' : 's'}`);
   const summary = parts.length > 0 ? parts.join(' · ') : 'Backlog up to date with recent commits';
 
   nextState = {
@@ -1831,6 +2732,7 @@ export function reconcileFederatedClosure({
     closedCount: closedRecords.length,
     closedNodes: closedRecords,
     markdownUpdatedCount,
+    manifestUpdatedCount,
     backlogMarkedDoneCount,
     staleProposalsCount,
     skippedDirtyFiles: allSkippedDirty,
@@ -1884,6 +2786,7 @@ export function closeWorkNodeInState({
     node,
     closure: applied.record,
     markdownCheckedOff: applied.markdownCheckedOff,
+    manifestUpdated: applied.manifestUpdated,
     skippedDirtyFiles: applied.skippedDirtyFiles,
     backlogMarkedDoneCount: applied.backlogMarkedDoneCount,
     staleProposalsCount: applied.staleProposalsCount,
@@ -1910,6 +2813,7 @@ export function reopenWorkNodeInState({
   }
 
   const markdownReopened = [];
+  const manifestReopened = [];
   const skippedDirtyFiles = [];
   if (writeBackMarkdown && Array.isArray(existing.markdownCheckedOff)) {
     for (const chk of existing.markdownCheckedOff) {
@@ -1929,18 +2833,47 @@ export function reopenWorkNodeInState({
     }
   }
 
+  const manifestTargets = Array.isArray(existing.manifestUpdated) && existing.manifestUpdated.length > 0
+    ? existing.manifestUpdated
+    : Array.isArray(existing.sourceKinds) && existing.sourceKinds.includes('manifest')
+      ? [{ relPath: CANONICAL_MANIFEST_REL_PATH, title: existing.title }]
+      : [];
+  if (writeBackMarkdown && manifestTargets.length > 0) {
+    const hashKey = `${existing.repoPath}:${CANONICAL_MANIFEST_REL_PATH}`;
+    for (const mt of manifestTargets) {
+      const mRes = updateRepoBacklogManifestItem(
+        existing.repoPath,
+        { key: mt.key || '', title: mt.title || existing.title },
+        { status: 'todo' },
+        {
+          allowDirty: Boolean(allowDirtyMarkdown),
+          expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
+          now: now instanceof Date ? now : new Date(),
+        },
+      );
+      if (mRes.ok) {
+        manifestReopened.push({ relPath: mRes.relPath, key: mRes.key, title: mRes.title, status: mRes.status });
+        if (mRes.fileHash) closure.selfWrittenFileHashes[hashKey] = mRes.fileHash;
+      } else if (mRes.code === 'DIRTY_FILE' && !skippedDirtyFiles.includes(CANONICAL_MANIFEST_REL_PATH)) {
+        skippedDirtyFiles.push(CANONICAL_MANIFEST_REL_PATH);
+      }
+    }
+  }
+
+  const expectedFileReopens =
+    (Array.isArray(existing.markdownCheckedOff) ? existing.markdownCheckedOff.length : 0) +
+    manifestTargets.length;
   if (
     writeBackMarkdown &&
-    Array.isArray(existing.markdownCheckedOff) &&
-    existing.markdownCheckedOff.length > 0 &&
+    expectedFileReopens > 0 &&
     skippedDirtyFiles.length > 0 &&
-    markdownReopened.length === 0
+    markdownReopened.length + manifestReopened.length === 0
   ) {
     return {
       ok: false,
       code: 'DIRTY_FILE',
       skippedDirtyFiles,
-      error: `Cannot reopen automatically: ${skippedDirtyFiles.join(', ')} has uncommitted local edits. Commit or revert it, or uncheck the line manually.`,
+      error: `Cannot reopen automatically: ${skippedDirtyFiles.join(', ')} has uncommitted local edits. Commit or revert it, or reopen the entry manually.`,
     };
   }
 
@@ -1990,6 +2923,7 @@ export function reopenWorkNodeInState({
     ok: true,
     reopened: existing,
     markdownReopened,
+    manifestReopened,
     skippedDirtyFiles,
     state: {
       ...state,
@@ -2057,7 +2991,7 @@ export function promoteWorkNodeToProposalInState({
       node.intentFeature ? `Intent feature: ${node.intentFeature}` : '',
       files.length ? `Target files: ${files.join(', ')}` : '',
       `Federated sources: ${sourceLabels || node.primarySource}`,
-      'Do not manually edit ROADMAP/checklist markdown checkboxes; post-merge auto-closure updates them automatically.',
+      'Do not manually edit ROADMAP/checklist checkboxes or .speculative/backlog.json statuses; post-merge auto-closure updates them automatically.',
     ]
       .filter(Boolean)
       .join('\n')

@@ -2921,6 +2921,57 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/work-graph/add') {
+        const body = await readJsonBody(req);
+        const targetRepo = body.repoPath || body.repoName;
+        if (typeof targetRepo !== 'string' || !targetRepo.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath or repoName is required.' });
+          return;
+        }
+        const writeToRepo = body.writeToRepo !== undefined ? body.writeToRepo : 'manifest';
+        const result = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () =>
+            addBacklogItem(
+              targetRepo,
+              {
+                title: body.title,
+                summary: body.summary,
+                technicalNotes: body.technicalNotes,
+                files: body.files,
+                dependsOn: body.dependsOn,
+                priority: body.priority,
+                status: body.status,
+                pinned: body.pinned !== false,
+                writeToRepo,
+                markdownFile: body.markdownFile,
+                autoWatch: body.autoWatch !== false,
+              },
+              runnerOpts,
+            ),
+          ),
+        );
+        if (!result.ok) {
+          const status =
+            result.code === 'NOT_FOUND' ? 404 : result.code === 'SLOTS_FULL' ? 409 : 400;
+          sendJson(res, status, result);
+          return;
+        }
+        workGraphSeq += 1;
+        cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          repo: result.repo,
+          item: result.item,
+          autoWatched: Boolean(result.autoWatched),
+          writeToRepo: result.writeToRepo,
+          repoWrites: result.repoWrites || [],
+          view,
+        });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/work-graph/close') {
         const body = await readJsonBody(req);
         if (typeof body.nodeId !== 'string' || !body.nodeId.trim()) {
@@ -2964,6 +3015,7 @@ export function createSpeculativeServer(options = {}) {
           ok: true,
           closure: closedRes.closure,
           markdownCheckedOff: closedRes.markdownCheckedOff,
+          manifestUpdated: closedRes.manifestUpdated || [],
           skippedDirtyFiles: closedRes.skippedDirtyFiles,
           backlogMarkedDoneCount: closedRes.backlogMarkedDoneCount,
           staleProposalsCount: closedRes.staleProposalsCount,
@@ -3007,6 +3059,7 @@ export function createSpeculativeServer(options = {}) {
           ok: true,
           reopened: reopenedRes.reopened,
           markdownReopened: reopenedRes.markdownReopened,
+          manifestReopened: reopenedRes.manifestReopened || [],
           skippedDirtyFiles: reopenedRes.skippedDirtyFiles,
           view,
         });
@@ -3475,10 +3528,14 @@ export function createSpeculativeServer(options = {}) {
             title: body.title,
             summary: body.summary,
             technicalNotes: body.technicalNotes,
+            files: body.files,
             dependsOn: body.dependsOn,
             priority: body.priority,
             status: body.status,
             pinned: body.pinned,
+            ...(body.writeToRepo !== undefined ? { writeToRepo: body.writeToRepo } : {}),
+            ...(body.markdownFile !== undefined ? { markdownFile: body.markdownFile } : {}),
+            ...(body.autoWatch !== undefined ? { autoWatch: Boolean(body.autoWatch) } : {}),
           },
           runnerOpts,
         );
@@ -3488,8 +3545,19 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, status, result);
           return;
         }
-        const view = broadcast(result.view);
-        sendJson(res, 200, { ok: true, repo: result.repo, item: result.item, view });
+        workGraphSeq += 1;
+        cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          repo: result.repo,
+          item: result.item,
+          autoWatched: Boolean(result.autoWatched),
+          writeToRepo: result.writeToRepo || 'local',
+          repoWrites: result.repoWrites || [],
+          view,
+        });
         return;
       }
 
@@ -3513,8 +3581,11 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
           return;
         }
-        const view = broadcast(result.view);
-        sendJson(res, 200, { ok: true, removed: result.removed, view });
+        workGraphSeq += 1;
+        cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, { ok: true, removed: result.removed, repoSync: result.repoSync || [], view });
         return;
       }
 
@@ -3546,8 +3617,11 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, result);
           return;
         }
-        const view = broadcast(result.view);
-        sendJson(res, 200, { ok: true, item: result.item, view });
+        workGraphSeq += 1;
+        cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, { ok: true, item: result.item, repoSync: result.repoSync || [], view });
         return;
       }
 

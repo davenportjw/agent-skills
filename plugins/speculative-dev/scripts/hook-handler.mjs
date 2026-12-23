@@ -49,6 +49,11 @@ function loadDecisionsClient() {
   return (decisionsModPromise ??= import('./decisions-client.mjs'));
 }
 
+let federatedBacklogModPromise = null;
+function loadFederatedBacklog() {
+  return (federatedBacklogModPromise ??= import('./federated-backlog.mjs'));
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_SCRIPT = path.join(__dirname, 'speculative-cli.mjs');
@@ -541,12 +546,39 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
     }
 
+    let sharedBacklogHint = '';
+    if (info.workspaceRoot) {
+      try {
+        const { detectRepoSharedBacklog } = await loadFederatedBacklog();
+        const shared = detectRepoSharedBacklog(info.workspaceRoot);
+        if (shared && Array.isArray(shared.sources) && shared.sources.length > 0) {
+          const activeSources = shared.sources.filter((s) => s.openCount > 0 || s.kind === 'manifest');
+          if (activeSources.length > 0) {
+            const formatted = activeSources
+              .map((s) => `${s.relPath} (${s.openCount} open)`)
+              .join(', ');
+            sharedBacklogHint = `Shared repo backlog: ${formatted}`;
+          }
+        }
+      } catch {
+        // never fail SessionStart hook on optional backlog detection
+      }
+    }
+
     if (readyBranches === 0 && queued === 0 && proposed === 0 && pendingFeedbackItems === 0) {
-      if (!showOnboardingNotice) {
+      if (!showOnboardingNotice && !sharedBacklogHint) {
         return { stdout: {}, spawnedScan: false };
       }
-      const msg =
-        'Speculative Dev: Connect a Gemini API key in OS Keychain to score follow-ups with gemini-decision-2. Run `/speculate` or open [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).';
+      const msgParts = [];
+      if (sharedBacklogHint) msgParts.push(`${sharedBacklogHint}.`);
+      if (showOnboardingNotice) {
+        msgParts.push(
+          'Connect a Gemini API key in OS Keychain to score follow-ups with gemini-decision-2. Run `/speculate` or open',
+        );
+      }
+      const msg = showOnboardingNotice
+        ? `Speculative Dev: ${msgParts.join(' ')} [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).`
+        : `Speculative Dev: ${sharedBacklogHint}. [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
       return {
         stdout: {
           injectSteps: [
@@ -579,7 +611,8 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const onboardingSuffix = showOnboardingNotice
       ? ' Connect a Gemini API key via `/speculate` to enable scoring.'
       : '';
-    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}).${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+    const sharedBacklogSuffix = sharedBacklogHint ? ` · ${sharedBacklogHint}.` : '';
+    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}).${sharedBacklogSuffix}${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
     return {
       stdout: {
         injectSteps: [

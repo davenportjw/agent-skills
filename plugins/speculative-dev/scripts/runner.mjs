@@ -66,9 +66,18 @@ import {
   pollFleetBuildStatus,
 } from './fleet-executor.mjs';
 import {
+  CANONICAL_MANIFEST_REL_PATH,
+  appendRepoMarkdownBacklogItem,
   buildFederatedWorkGraph,
+  normalizeFederatedClosureState,
+  normalizeRepoWriteTarget,
   promoteWorkNodeToProposalInState,
   reconcileFederatedClosure,
+  removeRepoBacklogManifestItem,
+  toggleMarkdownChecklistLine,
+  updateRepoBacklogManifestItem,
+  upsertRepoBacklogManifestItem,
+  validateRepoRelativeMarkdownPath,
 } from './federated-backlog.mjs';
 import {
   VALID_EXECUTOR_PREFERENCES,
@@ -4207,11 +4216,38 @@ export async function syncRepoBacklog(rawRepoOrName, options = {}) {
 }
 
 /**
- * Adds a manual (pinned by default) item to a watched repo's dependency register.
+ * Adds a manual (pinned by default) item to a watched repo's dependency register,
+ * optionally persisting it into the repository itself (`.speculative/backlog.json`
+ * and/or a repo markdown backlog checklist like `docs/BACKLOG.md` or `ROADMAP.md`).
  */
 export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
-  const { state, config, statePath } = loadSyncedStateAndConfig(options);
-  const target = resolveRegisteredRepoTarget(rawRepoOrName, config);
+  const writeTarget = normalizeRepoWriteTarget(
+    input?.writeToRepo ?? options?.writeToRepo,
+    'local',
+  );
+  if (!writeTarget) {
+    return {
+      ok: false,
+      code: 'INVALID_WRITE_TARGET',
+      error: 'writeToRepo must be one of: manifest, markdown, both, or local.',
+    };
+  }
+  const markdownFile =
+    typeof (input?.markdownFile ?? options?.markdownFile) === 'string'
+      ? String(input?.markdownFile ?? options?.markdownFile).trim()
+      : '';
+  const autoWatch = Boolean(input?.autoWatch || options?.autoWatch);
+
+  let { state, config, statePath } = loadSyncedStateAndConfig(options);
+  let target = resolveRegisteredRepoTarget(rawRepoOrName, config);
+  let autoWatched = false;
+  if (!target && autoWatch) {
+    const reg = registerBacklogRepo(rawRepoOrName, options);
+    if (!reg.ok) return reg;
+    autoWatched = !reg.alreadyRegistered;
+    ({ state, config, statePath } = loadSyncedStateAndConfig(options));
+    target = resolveRegisteredRepoTarget(reg.repo?.path || rawRepoOrName, config);
+  }
   if (!target) {
     return {
       ok: false,
@@ -4219,6 +4255,13 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
       error: `Repository "${rawRepoOrName}" is not watched yet; click Watch repo first.`,
     };
   }
+
+  // Validate any explicit markdown path before mutating state or writing manifest
+  if ((writeTarget === 'markdown' || writeTarget === 'both') && markdownFile) {
+    const mdCheck = validateRepoRelativeMarkdownPath(target.path, markdownFile);
+    if (!mdCheck.ok) return mdCheck;
+  }
+
   const res = addBacklogItemInState(state, target.path, target.name, input, {
     now: options.now,
     maxItemsPerRepo: config.backlog?.maxItemsPerRepo ?? 18,
@@ -4226,18 +4269,97 @@ export function addBacklogItem(rawRepoOrName, input = {}, options = {}) {
   if (res.code !== 'OK' || !res.item) {
     return { ok: false, code: res.code, error: res.error || 'Invalid backlog item.' };
   }
-  const saved = writeState(res.state, statePath);
+
+  const canonicalRepo = resolveRepoCanonicalKey(target.path) || target.path;
+  const closure = normalizeFederatedClosureState(res.state?.federatedClosure);
+  const repoWrites = [];
+  let sourceDoc = res.item.sourceDoc || '';
+  let finalKey = res.item.key;
+
+  if (writeTarget === 'manifest' || writeTarget === 'both') {
+    const mRes = upsertRepoBacklogManifestItem(canonicalRepo, res.item, { now: options.now });
+    if (!mRes.ok) return mRes;
+    if (mRes.fileHash) {
+      closure.selfWrittenFileHashes[`${canonicalRepo}:${CANONICAL_MANIFEST_REL_PATH}`] = mRes.fileHash;
+    }
+    sourceDoc = CANONICAL_MANIFEST_REL_PATH;
+    if (mRes.item?.key) finalKey = mRes.item.key;
+    repoWrites.push({
+      kind: 'manifest',
+      relPath: mRes.relPath,
+      created: Boolean(mRes.created),
+      updated: Boolean(mRes.updated),
+      tracked: Boolean(mRes.tracked),
+      ignored: Boolean(mRes.ignored),
+    });
+  }
+
+  if (writeTarget === 'markdown' || writeTarget === 'both') {
+    const mdRes = appendRepoMarkdownBacklogItem(canonicalRepo, markdownFile, res.item);
+    if (!mdRes.ok) return mdRes;
+    if (mdRes.fileHash) {
+      closure.selfWrittenFileHashes[`${canonicalRepo}:${mdRes.relPath}`] = mdRes.fileHash;
+    }
+    if (!sourceDoc) sourceDoc = mdRes.relPath;
+    repoWrites.push({
+      kind: 'markdown',
+      relPath: mdRes.relPath,
+      line: Number(mdRes.line || 0),
+      created: Boolean(mdRes.created),
+      deduplicated: Boolean(mdRes.deduplicated),
+      tracked: Boolean(mdRes.tracked),
+      ignored: Boolean(mdRes.ignored),
+    });
+  }
+
+  // Persist updated sourceDoc/key and selfWrittenFileHashes into state
+  let nextState = res.state;
+  let finalItem = res.item;
+  if (sourceDoc !== res.item.sourceDoc || finalKey !== res.item.key || repoWrites.length > 0) {
+    const repoKey = path.resolve(target.path);
+    const repoEntry = nextState.backlog?.repos?.[repoKey];
+    if (repoEntry && Array.isArray(repoEntry.items)) {
+      const nextItems = repoEntry.items.map((it) => {
+        if (!it || it.id !== res.item.id) return it;
+        finalItem = {
+          ...it,
+          ...(sourceDoc ? { sourceDoc } : {}),
+          ...(finalKey ? { key: finalKey } : {}),
+        };
+        return finalItem;
+      });
+      nextState = {
+        ...nextState,
+        backlog: {
+          ...nextState.backlog,
+          repos: {
+            ...nextState.backlog.repos,
+            [repoKey]: { ...repoEntry, items: nextItems },
+          },
+        },
+        federatedClosure: closure,
+      };
+    } else if (repoWrites.length > 0) {
+      nextState = { ...nextState, federatedClosure: closure };
+    }
+  }
+
+  const saved = writeState(nextState, statePath);
   return {
     ok: true,
     repo: target,
-    item: res.item,
+    item: finalItem,
+    autoWatched,
+    writeToRepo: writeTarget,
+    repoWrites,
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
 /**
- * Updates a backlog item (e.g. marking `done` to unblock downstream dependents).
+ * Updates a backlog item (e.g. marking `done` to unblock downstream dependents)
+ * and syncs changes back to `.speculative/backlog.json` or repo markdown when backed by a repo file.
  */
 export function updateBacklogItem(rawRepoOrName, itemId, patch = {}, options = {}) {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
@@ -4254,6 +4376,54 @@ export function updateBacklogItem(rawRepoOrName, itemId, patch = {}, options = {
     return { ok: false, code: res.code, error: res.error || 'Failed to update backlog item.' };
   }
   let nextState = res.state;
+  const repoSync = [];
+  if (options.syncRepo !== false) {
+    const canonicalRepo = resolveRepoCanonicalKey(target.path) || target.path;
+    const closure = normalizeFederatedClosureState(nextState?.federatedClosure);
+    let closureChanged = false;
+    if (res.item.sourceDoc === CANONICAL_MANIFEST_REL_PATH) {
+      const hashKey = `${canonicalRepo}:${CANONICAL_MANIFEST_REL_PATH}`;
+      const mRes = updateRepoBacklogManifestItem(
+        canonicalRepo,
+        { key: res.item.key, title: res.item.title },
+        patch,
+        {
+          allowDirty: options.allowDirtyRepo !== false,
+          expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
+          now: options.now,
+        },
+      );
+      if (mRes.ok) {
+        if (mRes.fileHash) {
+          closure.selfWrittenFileHashes[hashKey] = mRes.fileHash;
+          closureChanged = true;
+        }
+        repoSync.push({ kind: 'manifest', relPath: mRes.relPath, status: mRes.status });
+      }
+    } else if (
+      typeof res.item.sourceDoc === 'string' &&
+      /\.md$/i.test(res.item.sourceDoc) &&
+      (patch.status === 'done' || patch.status === 'todo')
+    ) {
+      const hashKey = `${canonicalRepo}:${res.item.sourceDoc}`;
+      const mdRes = toggleMarkdownChecklistLine(canonicalRepo, res.item.sourceDoc, res.item.title, {
+        checked: patch.status === 'done',
+        allowDirty: false,
+        expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
+      });
+      if (mdRes.ok) {
+        if (mdRes.fileHash) {
+          closure.selfWrittenFileHashes[hashKey] = mdRes.fileHash;
+          closureChanged = true;
+        }
+        repoSync.push({ kind: 'markdown', relPath: mdRes.relPath, line: mdRes.line, checked: mdRes.checked });
+      }
+    }
+    if (closureChanged) {
+      nextState = { ...nextState, federatedClosure: closure };
+    }
+  }
+
   // If marked done or dismissed, mark any matching proposed inbox card stale cleanly
   if (res.item.status === 'done' || res.item.status === 'dismissed') {
     const linked = nextState.proposals.filter(
@@ -4275,13 +4445,15 @@ export function updateBacklogItem(rawRepoOrName, itemId, patch = {}, options = {
     ok: true,
     repo: target,
     item: res.item,
+    repoSync,
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
 }
 
 /**
- * Removes a backlog item from a watched repository's dependency register.
+ * Removes a backlog item from a watched repository's dependency register
+ * and removes its corresponding entry from `.speculative/backlog.json` if backed by the repo manifest.
  */
 export function removeBacklogItem(rawRepoOrName, itemId, options = {}) {
   const { state, config, statePath } = loadSyncedStateAndConfig(options);
@@ -4297,11 +4469,35 @@ export function removeBacklogItem(rawRepoOrName, itemId, options = {}) {
   if (res.code !== 'OK' || !res.removed) {
     return { ok: false, code: res.code, error: res.error || 'Backlog item not found.' };
   }
-  const saved = writeState(res.state, statePath);
+  let nextState = res.state;
+  const repoSync = [];
+  if (options.syncRepo !== false && res.removed.sourceDoc === CANONICAL_MANIFEST_REL_PATH) {
+    const canonicalRepo = resolveRepoCanonicalKey(target.path) || target.path;
+    const closure = normalizeFederatedClosureState(nextState?.federatedClosure);
+    const hashKey = `${canonicalRepo}:${CANONICAL_MANIFEST_REL_PATH}`;
+    const mRes = removeRepoBacklogManifestItem(
+      canonicalRepo,
+      { key: res.removed.key, title: res.removed.title },
+      {
+        allowDirty: options.allowDirtyRepo !== false,
+        expectedSelfHash: closure.selfWrittenFileHashes[hashKey] || '',
+        now: options.now,
+      },
+    );
+    if (mRes.ok) {
+      if (mRes.fileHash) {
+        closure.selfWrittenFileHashes[hashKey] = mRes.fileHash;
+        nextState = { ...nextState, federatedClosure: closure };
+      }
+      repoSync.push({ kind: 'manifest', relPath: mRes.relPath, removed: true });
+    }
+  }
+  const saved = writeState(nextState, statePath);
   return {
     ok: true,
     repo: target,
     removed: res.removed,
+    repoSync,
     state: saved,
     view: buildViewPayload(saved, config, options.env, authOpts(options)),
   };
