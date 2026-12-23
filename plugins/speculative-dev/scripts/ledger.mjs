@@ -11,6 +11,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeTargetedTestCommand } from './ast-graph-bridge.mjs';
+import {
+  DEFAULT_CROSS_REVIEW_CONFIG,
+  normalizeCrossReviewConfig,
+} from './cross-review-gate.mjs';
 import { isSafeConversationId } from './fast-utils.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import {
@@ -53,6 +57,7 @@ export {
   AUTO_BUILD_SIZE_LEVELS,
   AUTO_MERGE_SIZE_LEVELS,
   DEFAULT_AUTOSHIP_CONFIG,
+  DEFAULT_CROSS_REVIEW_CONFIG,
   IDEA_SIZE_CATALOG,
   IDEA_SIZE_RANK,
   SIZE_TIER_MAX_DIFF_LINES,
@@ -61,6 +66,7 @@ export {
   normalizeAutoBuildMaxSize,
   normalizeAutoMergeMaxSize,
   normalizeAutoshipConfig,
+  normalizeCrossReviewConfig,
   resolveMaxDiffLinesForSize,
   normalizeIdeaSize,
 };
@@ -934,6 +940,16 @@ export function loadConfig(options = {}) {
     backlog: normalizeBacklogConfig({ ...(defaults.backlog || {}), ...(user.backlog || {}) }),
     ambientContext: { ...(defaults.ambientContext || {}), ...(user.ambientContext || {}) },
     executor: normalizeExecutorConfig({ ...(defaults.executor || {}), ...(user.executor || {}) }),
+    crossReview: normalizeCrossReviewConfig(
+      { ...(defaults.crossReview || {}), ...(user.crossReview || {}) },
+      defaults.crossReview || DEFAULT_CROSS_REVIEW_CONFIG,
+    ),
+    crossReviewExplicit: Boolean(
+      user &&
+        typeof user.crossReview === 'object' &&
+        user.crossReview !== null &&
+        Object.keys(user.crossReview).length > 0,
+    ),
   };
 }
 
@@ -953,6 +969,9 @@ export function saveUserConfig(patch, userConfigPath = DEFAULT_USER_CONFIG_PATH)
     backlog: { ...(current.backlog || {}), ...(patch.backlog || {}) },
     ambientContext: { ...(current.ambientContext || {}), ...(patch.ambientContext || {}) },
     executor: { ...(current.executor || {}), ...(patch.executor || {}) },
+    ...(current.crossReview || patch.crossReview
+      ? { crossReview: { ...(current.crossReview || {}), ...(patch.crossReview || {}) } }
+      : {}),
   };
   writeJsonAtomic(userConfigPath, next);
   return next;
@@ -4637,6 +4656,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     autoMergeMaxDiffLines: autoship.autoMergeMaxDiffLines,
     requireCleanPrimaryTree: autoship.requireCleanPrimaryTree,
     requireTestsPassed: autoship.requireTestsPassed,
+    requireCrossReview: autoship.requireCrossReview,
+    crossReviewRequired: normalizeCrossReviewConfig(config.crossReview).required,
     maxSessionsContext: Number(config.ideator?.maxSessionsContext ?? 8),
     sizeTierMaxDiffLines: { ...SIZE_TIER_MAX_DIFF_LINES },
     maxConcurrentBuilds: budget.maxConcurrentBuilds,
@@ -4889,6 +4910,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       crossRepo: config.ambientContext?.crossRepo !== false,
     },
     executor: normalizeExecutorConfig(config.executor),
+    crossReview: normalizeCrossReviewConfig(config.crossReview),
     knownRepos,
     calibration: prior,
     stats: state.stats,

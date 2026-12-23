@@ -401,6 +401,10 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
+    'isProposalReviewing',
+    'isCrossReviewNeedsAttention',
+    'isCrossReviewReworkNeedsAttention',
+    'formatShortVerifierName',
     'resolveIdeaSize',
     'resolveProposalRepo',
     'formatOriginLabel',
@@ -565,7 +569,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   resumeBtn.listeners.get('click')[0]();
   assert.deepEqual(actionCalls.at(-1), { id: 'spec_b2', action: 'resume', payload: undefined });
 
-  // 5. Ready to Merge Hero Card
+  // 5. Ready to Merge Hero Card (with approved cross-model review)
   const readyCard = sandbox.renderProposalCard({
     id: 'spec_r1',
     status: 'ready_branch',
@@ -577,12 +581,55 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
       branch: 'spec/diff-cap-tests',
       baseBranch: 'main',
       mergeReadiness: { clean: true, baseBranch: 'main', commitsAhead: 1, headCommit: 'abc1234def' },
+      crossReview: {
+        ok: true,
+        status: 'approved',
+        verdict: 'APPROVED',
+        authorFamily: 'gemini',
+        verifierFamily: 'claude',
+        verifierModel: 'claude-opus-5-5-medium',
+        round: 1,
+        productUsed: true,
+      },
     },
   });
   assert.equal(readyCard.classList.contains('card-ready'), true);
-  assert.match(readyCard.textContent, /Clean to merge into main · 1 commit/);
+  assert.match(readyCard.textContent, /Clean to merge into main · 1 commit · Opus approved/);
   assert.match(readyCard.textContent, /\+42 lines/);
   assert.match(readyCard.textContent, /Merge/);
+
+  // 5b. Building card held for cross-review rework shows Run review + Fix findings CTAs
+  const reworkCard = sandbox.renderProposalCard({
+    id: 'spec_cr_hold',
+    status: 'building',
+    title: 'Fix auth token rotation race',
+    repoName: 'agent-skills',
+    ideaSize: 'S',
+    build: {
+      autoVerifyStatus: 'needs_attention',
+      holdKind: 'cross_review_rework',
+      verifyReason: 'Cross-model review (claude-opus-5-5-medium, r1) requested rework.',
+      crossReview: {
+        ok: false,
+        status: 'rework_requested',
+        verdict: 'REWORK_REQUESTED',
+        reviewId: '20261223T020000Z-r1-abc1234-99999999',
+        authorFamily: 'gemini',
+        verifierFamily: 'claude',
+        verifierModel: 'claude-opus-5-5-medium',
+        blockingFindings: '- Guard concurrent refresh mutex.',
+      },
+    },
+  });
+  const btnRunReview = reworkCard.querySelector('[data-action="run-cross-review"]');
+  const btnFixFindings = reworkCard.querySelector('[data-action="fix-cross-review"]');
+  assert.ok(btnRunReview, 'Cross-review rework card must render Run review button');
+  assert.ok(btnFixFindings, 'Cross-review rework card must render Fix findings button');
+  btnRunReview.listeners.get('click')[0]();
+  assert.deepEqual(actionCalls.at(-1), { id: 'spec_cr_hold', action: 'review', payload: undefined });
+  btnFixFindings.listeners.get('click')[0]();
+  assert.equal(actionCalls.at(-1).action, 'revise');
+  assert.match(actionCalls.at(-1).payload.instructions, /Guard concurrent refresh mutex/);
 
   // 6. Detail Drawer renders full untruncated Impact Summary, Challenge note, copy buttons, & tech breakdown
   sandbox.renderProposalDrawer({

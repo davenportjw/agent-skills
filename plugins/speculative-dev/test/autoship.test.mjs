@@ -137,6 +137,7 @@ test('XS size tier, normalization, ceiling checks, and Stage 1 auto-build size g
       autoMergeMaxDiffLines: 100,
       requireCleanPrimaryTree: true,
       requireTestsPassed: true,
+      requireCrossReview: true,
     },
   );
   assert.equal(
@@ -158,6 +159,16 @@ test('Stage 2 evaluateAutoMergeEligibility enforces every safety invariant fail-
     testsRan: 1,
     testExitCode: 0,
     mergeReadiness: { clean: true, mergeable: true, baseBranch: 'main' },
+    crossReview: {
+      ok: true,
+      verdict: 'APPROVED',
+      authorFamily: 'gemini',
+      verifierFamily: 'claude',
+      verifierModel: 'claude-opus-5-5-medium',
+      productProofWarning: false,
+      sameFamilyViolation: false,
+      repoMutated: false,
+    },
   };
   const baseCtx = {
     mode: 'auto-budget',
@@ -169,10 +180,15 @@ test('Stage 2 evaluateAutoMergeEligibility enforces every safety invariant fail-
       autoMergeMaxDiffLines: 100,
       requireCleanPrimaryTree: true,
       requireTestsPassed: true,
+      requireCrossReview: true,
     },
   };
 
   assert.equal(evaluateAutoMergeEligibility(baseProp, baseVer, baseCtx).eligible, true);
+  assert.equal(
+    evaluateAutoMergeEligibility(baseProp, { ...baseVer, crossReview: null }, baseCtx).eligible,
+    false,
+  );
   assert.equal(evaluateAutoMergeEligibility(baseProp, baseVer, { ...baseCtx, mode: 'propose' }).eligible, false);
   assert.equal(
     evaluateAutoMergeEligibility(baseProp, baseVer, {
@@ -304,7 +320,7 @@ test('End-to-end auto-merge lands clean XS branch on main and holds dirty tree o
   ];
   writeState(st, statePath);
 
-  // 1. Clean XS branch -> auto-merges into main, cleans worktree & branch, increments adopted + autoMerged
+  // 1. Clean XS branch -> auto-merges into main once an APPROVED opposite-family cross-review exists
   const launch1 = await launchSpeculativeBuild('spec_xs_merge', {
     ...opts,
     force: true,
@@ -315,7 +331,40 @@ test('End-to-end auto-merge lands clean XS branch on main and holds dirty tree o
     path.join(launch1.worktreePath, 'math.mjs'),
     'export function sub(a, b) { return a - b; }\n',
   );
-  const ver1 = flushWorktreeForProposal('spec_xs_merge', { ...opts, testCommand: 'npm test' });
+  execFileSync('git', ['-C', launch1.worktreePath, 'add', 'math.mjs'], { stdio: 'pipe' });
+  execFileSync('git', ['-C', launch1.worktreePath, 'commit', '-m', 'add sub'], { stdio: 'pipe' });
+  const head1Short = execFileSync('git', ['-C', launch1.worktreePath, 'rev-parse', '--short', 'HEAD'], {
+    encoding: 'utf8',
+  }).trim();
+  const crRunDir = path.join(launch1.worktreePath, '.cross-reviews', 'runs', '20261223T020000Z-r1-autoship-11111111');
+  fs.mkdirSync(crRunDir, { recursive: true });
+  const crManifest = {
+    review_id: '20261223T020000Z-r1-autoship-11111111',
+    root_review_id: '20261223T020000Z-r1-autoship-11111111',
+    round: 1,
+    created_at: new Date(Date.now() + 1000).toISOString(),
+    repo: path.basename(launch1.worktreePath),
+    repo_root: launch1.worktreePath,
+    git_head: head1Short,
+    tier: 'quick',
+    diff_metrics: { files: 1, lines: 1, changed_files: ['math.mjs'] },
+    author_family: 'gemini',
+    verifier_family: 'claude',
+    verifier_model: 'claude-opus-5-5-medium',
+    verdict: 'APPROVED',
+    product_used: true,
+    product_proof_warning: false,
+    run_dir: crRunDir,
+    review_md: path.join(crRunDir, 'review.md'),
+  };
+  fs.writeFileSync(path.join(crRunDir, 'manifest.json'), JSON.stringify(crManifest, null, 2) + '\n');
+  fs.writeFileSync(path.join(launch1.worktreePath, '.cross-reviews', 'index.jsonl'), JSON.stringify(crManifest) + '\n');
+
+  const ver1 = flushWorktreeForProposal('spec_xs_merge', {
+    ...opts,
+    testCommand: 'npm test',
+    globalLedgerPath: path.join(tmp, 'empty-ledger.jsonl'),
+  });
   assert.equal(ver1.ok, true);
   assert.equal(ver1.outcome, 'auto_merged');
   assert.equal(ver1.autoMerged, true);
@@ -339,8 +388,40 @@ test('End-to-end auto-merge lands clean XS branch on main and holds dirty tree o
     path.join(launch2.worktreePath, 'math.mjs'),
     'export function mul(a, b) { return a * b; }\n',
   );
+  execFileSync('git', ['-C', launch2.worktreePath, 'add', 'math.mjs'], { stdio: 'pipe' });
+  execFileSync('git', ['-C', launch2.worktreePath, 'commit', '-m', 'add mul'], { stdio: 'pipe' });
+  const head2Short = execFileSync('git', ['-C', launch2.worktreePath, 'rev-parse', '--short', 'HEAD'], {
+    encoding: 'utf8',
+  }).trim();
+  const crRunDir2 = path.join(launch2.worktreePath, '.cross-reviews', 'runs', '20261223T020001Z-r1-autoship-22222222');
+  fs.mkdirSync(crRunDir2, { recursive: true });
+  const crManifest2 = {
+    review_id: '20261223T020001Z-r1-autoship-22222222',
+    root_review_id: '20261223T020001Z-r1-autoship-22222222',
+    round: 1,
+    created_at: new Date(Date.now() + 2000).toISOString(),
+    repo: path.basename(launch2.worktreePath),
+    repo_root: launch2.worktreePath,
+    git_head: head2Short,
+    tier: 'quick',
+    diff_metrics: { files: 1, lines: 1, changed_files: ['math.mjs'] },
+    author_family: 'gemini',
+    verifier_family: 'claude',
+    verifier_model: 'claude-opus-5-5-medium',
+    verdict: 'APPROVED',
+    product_used: true,
+    product_proof_warning: false,
+    run_dir: crRunDir2,
+    review_md: path.join(crRunDir2, 'review.md'),
+  };
+  fs.writeFileSync(path.join(crRunDir2, 'manifest.json'), JSON.stringify(crManifest2, null, 2) + '\n');
+  fs.writeFileSync(path.join(launch2.worktreePath, '.cross-reviews', 'index.jsonl'), JSON.stringify(crManifest2) + '\n');
   fs.writeFileSync(path.join(repoDir, 'uncommitted-wip.txt'), 'local wip\n');
-  const ver2 = flushWorktreeForProposal('spec_xs_dirty', { ...opts, testCommand: 'npm test' });
+  const ver2 = flushWorktreeForProposal('spec_xs_dirty', {
+    ...opts,
+    testCommand: 'npm test',
+    globalLedgerPath: path.join(tmp, 'empty-ledger.jsonl'),
+  });
   assert.equal(ver2.ok, true);
   assert.equal(ver2.outcome, 'ready_branch');
   assert.equal(ver2.autoMerged, false);

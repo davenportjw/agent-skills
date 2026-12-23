@@ -1,0 +1,786 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  DEFAULT_CROSS_REVIEW_CONFIG,
+  buildContextZeroSpeculativePrompt,
+  buildCrossReviewBuilderInstruction,
+  extractBlockingFindingsSummary,
+  inferBuildAuthorFamily,
+  inspectWorktreeCrossReview,
+  isFrontierVerifierModel,
+  normalizeCrossReviewConfig,
+  normalizeCrossReviewFamily,
+  normalizeUnifiedDiffForComparison,
+} from '../scripts/cross-review-gate.mjs';
+import { evaluateAutoMergeEligibility } from '../scripts/decisions-client.mjs';
+import { emptyState, writeState } from '../scripts/ledger.mjs';
+import {
+  adoptProposal,
+  buildResumeSpeculativePrompt,
+  buildSpeculativePrompt,
+  flushWorktreeForProposal,
+  flushWorktreeForProposalAsync,
+  launchSpeculativeBuild,
+  pollActiveBuildsAndDrain,
+  runCrossReviewForProposal,
+  updateSpeculativeAutoship,
+} from '../scripts/runner.mjs';
+import { runCli } from '../scripts/speculative-cli.mjs';
+import { createSpeculativeServer } from '../scripts/speculative-server.mjs';
+
+function makeTempDir(prefix = 'spec-cr-gate-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function initTempGitRepo(baseDir) {
+  const repoDir = path.join(baseDir, 'demo-repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'pipe' });
+  fs.writeFileSync(
+    path.join(repoDir, 'package.json'),
+    JSON.stringify({ name: 'demo-repo', type: 'module', scripts: { test: 'node --test' } }, null, 2),
+  );
+  fs.writeFileSync(path.join(repoDir, 'math.mjs'), 'export function add(a, b) { return a + b; }\n');
+  fs.writeFileSync(
+    path.join(repoDir, 'math.test.mjs'),
+    "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add } from './math.mjs';\ntest('add', () => assert.equal(add(1, 2), 3));\n",
+  );
+  execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'pipe' });
+  return repoDir;
+}
+
+function writeCrossReviewBundle(worktreePath, overrides = {}) {
+  const reviewId = overrides.review_id || `20261223T020000Z-r${overrides.round || 1}-deadbee-12345678`;
+  const runDir = path.join(worktreePath, '.cross-reviews', 'runs', reviewId);
+  const evidenceDir = path.join(runDir, 'evidence');
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const reviewMdPath = path.join(runDir, 'review.md');
+  const reviewMdText =
+    overrides.reviewMdText ||
+    `VERDICT: ${overrides.verdict || 'APPROVED'}\n\n## Live Product Verification\n- Ran node --test (exit=0)\n\n## Blocking Findings\n### Product & UX\n- None.\n### Technical & Security\n- None.\n`;
+  fs.writeFileSync(reviewMdPath, reviewMdText, 'utf8');
+
+  let diffPatchPath = null;
+  if (typeof overrides.diffPatchText === 'string') {
+    diffPatchPath = path.join(runDir, 'diff.patch');
+    fs.writeFileSync(diffPatchPath, overrides.diffPatchText, 'utf8');
+  }
+
+  const head =
+    overrides.git_head !== undefined
+      ? overrides.git_head
+      : execFileSync('git', ['-C', worktreePath, 'rev-parse', '--short', 'HEAD'], {
+          encoding: 'utf8',
+        }).trim();
+
+  const manifest = {
+    review_id: reviewId,
+    root_review_id: overrides.root_review_id || reviewId,
+    parent_review_id: overrides.parent_review_id || null,
+    round: overrides.round || 1,
+    created_at: overrides.created_at || new Date().toISOString(),
+    repo: path.basename(worktreePath),
+    repo_root: worktreePath,
+    git_head: head,
+    tier: overrides.tier || 'lib',
+    diff_metrics:
+      overrides.diff_metrics !== undefined
+        ? overrides.diff_metrics
+        : { files: 1, lines: 12, changed_files: ['math.mjs'] },
+    author_family: overrides.author_family !== undefined ? overrides.author_family : 'gemini',
+    author_model: overrides.author_model || 'flash',
+    verifier_family: overrides.verifier_family !== undefined ? overrides.verifier_family : 'claude',
+    verifier_model: overrides.verifier_model !== undefined ? overrides.verifier_model : 'claude-opus-5-5-medium',
+    verifier_conversation_id: overrides.verifier_conversation_id || 'conv-opus-1',
+    verdict: overrides.verdict || 'APPROVED',
+    product_used: overrides.product_used !== undefined ? overrides.product_used : true,
+    product_proof_warning: Boolean(overrides.product_proof_warning),
+    evidence_count: overrides.evidence_count !== undefined ? overrides.evidence_count : 1,
+    repo_mutated_by_verifier: Boolean(overrides.repo_mutated_by_verifier),
+    duration_seconds: overrides.duration_seconds ?? 12.5,
+    usage: overrides.usage || { input_tokens: 1200, output_tokens: 450 },
+    run_dir: runDir,
+    review_md: reviewMdPath,
+    diff_patch: diffPatchPath,
+  };
+  fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  fs.appendFileSync(
+    path.join(worktreePath, '.cross-reviews', 'index.jsonl'),
+    JSON.stringify(manifest) + '\n',
+    'utf8',
+  );
+  return { reviewId, runDir, reviewMdPath, manifest };
+}
+
+function seedProposalInState(statePath, repoDir, overrides = {}) {
+  const state = emptyState();
+  const proposal = {
+    id: overrides.id || 'spec_cr_1',
+    title: overrides.title || 'Add subtract helper to math module',
+    slug: overrides.slug || 'add-subtract-helper',
+    repoPath: repoDir,
+    repoName: path.basename(repoDir),
+    status: overrides.status || 'proposed',
+    ideaSize: overrides.ideaSize || 'XS',
+    files: overrides.files || ['math.mjs', 'math.test.mjs'],
+    testHint: 'node --test math.test.mjs',
+    impactSummary: 'Adds subtract() helper with unit coverage.',
+    technicalNotes: 'Export subtract(a, b) in math.mjs and add a unit test in math.test.mjs.',
+    decision: overrides.decision || { pAdopt: 0.94, lane: 'auto_build', reviewTax: 0.35 },
+    gate: overrides.gate || { effectivePAdopt: 0.92, action: 'auto_build' },
+    ...overrides,
+  };
+  state.mode = 'auto-budget';
+  state.proposals = [proposal];
+  writeState(state, statePath);
+  return proposal;
+}
+
+test('cross-review-gate primitives normalize config, infer families, scrub findings, and build Context-Zero prompts', () => {
+  assert.equal(DEFAULT_CROSS_REVIEW_CONFIG.required, true);
+  assert.equal(DEFAULT_CROSS_REVIEW_CONFIG.autoRun, true);
+  assert.equal(DEFAULT_CROSS_REVIEW_CONFIG.requireProductProof, true);
+
+  const norm = normalizeCrossReviewConfig({ tier: 'bogus', maxAutoReworkRounds: 99, timeoutSeconds: 10 });
+  assert.equal(norm.tier, 'auto');
+  assert.equal(norm.maxAutoReworkRounds, 3);
+  assert.equal(norm.timeoutSeconds, 60);
+  assert.equal(norm.required, true);
+
+  assert.equal(normalizeCrossReviewFamily('flash'), 'gemini');
+  assert.equal(normalizeCrossReviewFamily('gemini-4-neon-high'), 'gemini');
+  assert.equal(normalizeCrossReviewFamily('claude-opus-5-5-medium'), 'claude');
+  assert.equal(inferBuildAuthorFamily({}, null, { budget: { builderModel: 'flash' } }), 'gemini');
+  assert.equal(inferBuildAuthorFamily({}, { authorModel: 'claude-opus-5-5-high' }, {}), 'claude');
+
+  assert.equal(isFrontierVerifierModel('claude-opus-5-5-medium', 'claude'), true);
+  assert.equal(isFrontierVerifierModel('gemini-4-neon-high', 'gemini'), true);
+  assert.equal(isFrontierVerifierModel('flash', 'gemini'), false);
+  assert.equal(isFrontierVerifierModel('claude-sonnet-4', 'claude'), false);
+  assert.equal(isFrontierVerifierModel('claude-opus-5-5-medium', 'gemini'), false);
+
+  const ctxPrompt = buildContextZeroSpeculativePrompt({
+    title: 'Add retry backoff',
+    impactSummary: 'Prevents burst retry storms.',
+    technicalNotes: 'Add capped exponential backoff in client.mjs.',
+  });
+  assert.match(ctxPrompt, /Add retry backoff/);
+  assert.match(ctxPrompt, /Prevents burst retry storms/);
+
+  const findings = extractBlockingFindingsSummary(
+    'VERDICT: REWORK_REQUESTED\n\n## Blocking Findings\n### Technical & Security\n- Leaked token Bearer secret_token_1234567890abcdef1234 in client.mjs#L10\n\n## Non-Blocking Notes\n- Polish\n',
+  );
+  assert.match(findings, /Leaked token \[REDACTED\]/);
+  assert.equal(
+    extractBlockingFindingsSummary('## Blocking Findings\n### Product & UX\n- None.\n### Technical & Security\n- None.\n'),
+    '',
+  );
+
+  const builderInstr = buildCrossReviewBuilderInstruction(
+    { title: 'Add subtract helper' },
+    { worktreePath: '/tmp/wt', branch: 'spec/add-subtract', baseCommit: 'abcdef1234567' },
+    {},
+  );
+  assert.match(builderInstr, /--diff-base abcdef1234567/);
+  assert.match(builderInstr, /--author-family gemini/);
+  assert.match(builderInstr, /cross-review\.mjs run/);
+});
+
+test('inspectWorktreeCrossReview enforces exact commit/diff freshness, opposite-family, product proof, and clean verifier invariants', () => {
+  const tmp = makeTempDir('spec-cr-inspect-');
+  const repoDir = initTempGitRepo(tmp);
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  const emptyLedger = path.join(tmp, 'global-ledger.jsonl');
+  seedProposalInState(statePath, repoDir);
+
+  return launchSpeculativeBuild('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+  }).then((launch) => {
+    assert.equal(launch.ok, true);
+    const wt = launch.worktreePath;
+    const baseCommit = launch.baseCommit;
+    const launchedAt = launch.proposal.build.launchedAt;
+
+    // Prompts & brief include mandatory cross-model review instructions with --diff-base
+    const prompt = buildSpeculativePrompt(launch.proposal, launch, { crossReview: DEFAULT_CROSS_REVIEW_CONFIG });
+    assert.match(prompt, new RegExp(`--diff-base ${baseCommit}`));
+    assert.match(prompt, /Cross-model review \(MANDATORY/);
+    const resumePrompt = buildResumeSpeculativePrompt(launch.proposal, launch, { crossReview: DEFAULT_CROSS_REVIEW_CONFIG }, {});
+    assert.match(resumePrompt, new RegExp(`--diff-base ${baseCommit}`));
+    assert.match(fs.readFileSync(launch.briefPath, 'utf8'), /## Mandatory Cross-Model Review/);
+
+    // Edit math.mjs and capture pre-commit diff BEFORE committing
+    fs.appendFileSync(path.join(wt, 'math.mjs'), 'export function sub(a, b) { return a - b; }\n');
+    fs.writeFileSync(path.join(wt, 'helper.mjs'), 'export const VERSION = 1;\n');
+    const preCommitTrackedDiff = execFileSync('git', ['-C', wt, 'diff', '--no-color', 'HEAD'], { encoding: 'utf8' });
+    const preCommitPatch =
+      preCommitTrackedDiff +
+      'diff --git a/helper.mjs b/helper.mjs\nnew file mode 100644\n--- /dev/null\n+++ b/helper.mjs\n@@ -0,0 +1 @@\n+export const VERSION = 1;\n';
+
+    // Commit changes
+    execFileSync('git', ['-C', wt, 'add', 'math.mjs', 'helper.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wt, 'commit', '-m', 'add sub and helper'], { stdio: 'pipe' });
+    const head1 = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // 1. Missing review -> fail closed
+    const rMissing = inspectWorktreeCrossReview(wt, {
+      headCommit: head1,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rMissing.ok, false);
+    assert.equal(rMissing.holdKind, 'cross_review_required');
+
+    // 2. Pre-commit APPROVED review whose diff.patch exactly matches baseCommit..head1 -> PASSES!
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020100Z-r1-precomm-11111111',
+      git_head: baseCommit.slice(0, 7),
+      diffPatchText: preCommitPatch,
+      created_at: new Date(Date.now() + 1000).toISOString(),
+    });
+    const rPreCommitOk = inspectWorktreeCrossReview(wt, {
+      headCommit: head1,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rPreCommitOk.ok, true, rPreCommitOk.reason);
+    assert.equal(rPreCommitOk.matchedVia, 'pre_commit_exact_diff');
+
+    // 3. Even 1 extra line committed after pre-commit review -> STALE (fail closed)
+    fs.appendFileSync(path.join(wt, 'math.mjs'), 'export function mul(a, b) { return a * b; }\n');
+    execFileSync('git', ['-C', wt, 'add', 'math.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wt, 'commit', '-m', 'unreviewed tweak'], { stdio: 'pipe' });
+    const head2 = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const rPreCommitStale = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rPreCommitStale.ok, false);
+    assert.equal(rPreCommitStale.holdKind, 'cross_review_stale');
+
+    // 4. Post-commit review with empty diff_metrics (ran without --diff-base) -> STALE (fail closed)
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020200Z-r1-emptydf-22222222',
+      git_head: head2.slice(0, 7),
+      diff_metrics: { files: 0, lines: 0, changed_files: [] },
+      created_at: new Date(Date.now() + 2000).toISOString(),
+    });
+    const rEmptyDiff = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rEmptyDiff.ok, false);
+    assert.equal(rEmptyDiff.holdKind, 'cross_review_stale');
+    assert.match(rEmptyDiff.reason, /empty diff/i);
+
+    // 5. Same-family violation (gemini -> gemini-4-neon-high) -> FAIL CLOSED
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020300Z-r1-samefam-33333333',
+      git_head: head2.slice(0, 7),
+      verifier_family: 'gemini',
+      verifier_model: 'gemini-4-neon-high',
+      created_at: new Date(Date.now() + 3000).toISOString(),
+    });
+    const rSameFam = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rSameFam.ok, false);
+    assert.equal(rSameFam.holdKind, 'cross_review_same_family');
+
+    // 6. PRODUCT_PROOF_MISSING -> FAIL CLOSED
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020400Z-r1-noproof-44444444',
+      git_head: head2.slice(0, 7),
+      product_used: false,
+      product_proof_warning: true,
+      created_at: new Date(Date.now() + 4000).toISOString(),
+    });
+    const rNoProof = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rNoProof.ok, false);
+    assert.equal(rNoProof.holdKind, 'cross_review_proof_missing');
+
+    // 7. REWORK_REQUESTED -> FAIL CLOSED with blocking findings excerpt
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020500Z-r1-rework0-55555555',
+      git_head: head2.slice(0, 7),
+      verdict: 'REWORK_REQUESTED',
+      reviewMdText:
+        'VERDICT: REWORK_REQUESTED\n\n## Live Product Verification\n- Ran node --test\n\n## Blocking Findings\n### Technical & Security\n- Missing NaN guard in mul().\n',
+      created_at: new Date(Date.now() + 5000).toISOString(),
+    });
+    const rRework = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rRework.ok, false);
+    assert.equal(rRework.holdKind, 'cross_review_rework');
+    assert.match(rRework.blockingFindings, /Missing NaN guard/);
+
+    // 8. Clean post-commit APPROVED for head2 -> PASSES!
+    writeCrossReviewBundle(wt, {
+      review_id: '20261223T020600Z-r2-approve-66666666',
+      round: 2,
+      parent_review_id: '20261223T020500Z-r1-rework0-55555555',
+      git_head: head2.slice(0, 7),
+      verdict: 'APPROVED',
+      created_at: new Date(Date.now() + 6000).toISOString(),
+    });
+    const rPass = inspectWorktreeCrossReview(wt, {
+      headCommit: head2,
+      baseCommit,
+      authorFamily: 'gemini',
+      launchedAt,
+      globalLedgerPath: emptyLedger,
+    });
+    assert.equal(rPass.ok, true, rPass.reason);
+    assert.equal(rPass.matchedVia, 'head_commit');
+    assert.equal(rPass.round, 2);
+
+    // 9. Omitted payload in pre-commit diff.patch -> normalizeUnifiedDiffForComparison fails closed
+    const omitted = normalizeUnifiedDiffForComparison(
+      'diff --git a/big.bin b/big.bin\n--- /dev/null\n+++ b/big.bin\n# [omitted from diff.patch: > 256 KB]\n',
+    );
+    assert.equal(omitted.ok, false);
+  });
+});
+
+test('flushWorktreeForProposal, flushWorktreeForProposalAsync auto-run, bounded rework dispatch, auto-merge, and adoptProposal gates', async () => {
+  const tmp = makeTempDir('spec-cr-e2e-');
+  const repoDir = initTempGitRepo(tmp);
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  const emptyLedger = path.join(tmp, 'global-ledger.jsonl');
+  seedProposalInState(statePath, repoDir);
+
+  const launch = await launchSpeculativeBuild('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+  });
+  assert.equal(launch.ok, true);
+  fs.appendFileSync(path.join(launch.worktreePath, 'math.mjs'), 'export function sub(a, b) { return a - b; }\n');
+
+  // 1. Sync flushWorktreeForProposal with requireCrossReview=true holds branch (never marks ready_branch, never flushes!)
+  const syncHeld = flushWorktreeForProposal('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+  });
+  assert.equal(syncHeld.ok, false);
+  assert.equal(syncHeld.outcome, 'needs_attention');
+  assert.equal(syncHeld.proposal.build.holdKind, 'cross_review_required');
+  assert.equal(fs.existsSync(launch.worktreePath), true);
+
+  // 2. Async flushWorktreeForProposalAsync auto-runs crossReviewImpl; REWORK_REQUESTED triggers 1 bounded auto-rework round
+  const dispatchedReworks = [];
+  const mockFetch = async (_url, init) => {
+    dispatchedReworks.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({ conversation: { id: 'conv-rework-1' } });
+      },
+    };
+  };
+  const crCalls = [];
+  const reworkRes = await flushWorktreeForProposalAsync('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    env: {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-test',
+    },
+    fetchImpl: mockFetch,
+    crossReviewImpl: async (ctx) => {
+      crCalls.push(ctx);
+      writeCrossReviewBundle(ctx.worktreePath, {
+        review_id: '20261223T021000Z-r1-rework-aaaaaaaa',
+        verdict: 'REWORK_REQUESTED',
+        reviewMdText:
+          'VERDICT: REWORK_REQUESTED\n\n## Live Product Verification\n- Ran tests\n\n## Blocking Findings\n### Technical & Security\n- Add test for sub().\n',
+        usage: { input_tokens: 1500, output_tokens: 500 },
+      });
+      return { exitCode: 0 };
+    },
+  });
+  assert.equal(reworkRes.outcome, 'rework_dispatched');
+  assert.equal(reworkRes.reworkRound, 1);
+  assert.equal(crCalls.length, 1);
+  assert.equal(crCalls[0].authorFamily, 'gemini');
+  assert.equal(crCalls[0].baseCommit, launch.baseCommit);
+  assert.equal(dispatchedReworks.length, 1);
+  assert.match(dispatchedReworks[0].prompt[0].text, /Add test for sub\(\)/);
+  assert.equal(reworkRes.proposal.build.crossReviewTokensUsed, 2000);
+
+  // 3. Second REWORK_REQUESTED exceeds maxAutoReworkRounds (1) -> stops auto-reworking, preserves worktree as needs_attention
+  const heldAfterMaxRework = await flushWorktreeForProposalAsync('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    env: {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-test',
+    },
+    fetchImpl: mockFetch,
+    crossReviewImpl: async (ctx) => {
+      assert.equal(ctx.parentReviewId, '20261223T021000Z-r1-rework-aaaaaaaa');
+      writeCrossReviewBundle(ctx.worktreePath, {
+        review_id: '20261223T021100Z-r2-rework-bbbbbbbb',
+        round: 2,
+        parent_review_id: ctx.parentReviewId,
+        verdict: 'REWORK_REQUESTED',
+        created_at: new Date(Date.now() + 2000).toISOString(),
+      });
+      return { exitCode: 0 };
+    },
+  });
+  assert.equal(heldAfterMaxRework.outcome, 'needs_attention');
+  assert.equal(heldAfterMaxRework.proposal.build.holdKind, 'cross_review_rework');
+  assert.equal(dispatchedReworks.length, 1, 'must not auto-dispatch past maxAutoReworkRounds');
+  assert.equal(fs.existsSync(launch.worktreePath), true);
+
+  // 4. Enable Stage-2 auto-merge and approve via cross-review -> auto-merges cleanly into main!
+  updateSpeculativeAutoship({ autoBuildMaxSize: 'XS', autoMergeMaxSize: 'XS' }, { statePath, userConfigPath });
+  const approvedAutoMerge = await flushWorktreeForProposalAsync('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    testCommand: 'node --test math.test.mjs',
+    crossReviewImpl: async (ctx) => {
+      writeCrossReviewBundle(ctx.worktreePath, {
+        review_id: '20261223T021200Z-r3-approv-cccccccc',
+        round: 3,
+        parent_review_id: ctx.parentReviewId,
+        verdict: 'APPROVED',
+        created_at: new Date(Date.now() + 4000).toISOString(),
+      });
+      return { exitCode: 0 };
+    },
+  });
+  assert.equal(approvedAutoMerge.ok, true);
+  assert.equal(approvedAutoMerge.outcome, 'auto_merged');
+  assert.equal(approvedAutoMerge.proposal.build.crossReview.verdict, 'APPROVED');
+  assert.equal(approvedAutoMerge.proposal.build.crossReview.reviewId, '20261223T021200Z-r3-approv-cccccccc');
+});
+
+test('evaluateAutoMergeEligibility rejects missing, REWORK_REQUESTED, proof-missing, and same-family cross-reviews', () => {
+  const prop = {
+    id: 'spec_am_1',
+    ideaSize: 'XS',
+    decision: { pAdopt: 0.94, lane: 'auto_build', reviewTax: 0.3 },
+    gate: { effectivePAdopt: 0.92 },
+  };
+  const baseVer = {
+    ok: true,
+    diffLines: 15,
+    testsRan: 1,
+    testExitCode: 0,
+    mergeReadiness: { clean: true, mergeable: true, baseBranch: 'main' },
+  };
+  const ctx = { mode: 'auto-budget', autoshipConfig: { autoBuildMaxSize: 'S', autoMergeMaxSize: 'XS' } };
+
+  const missing = evaluateAutoMergeEligibility(prop, baseVer, ctx);
+  assert.equal(missing.eligible, false);
+  assert.match(missing.reason, /cross-model review/i);
+
+  const rework = evaluateAutoMergeEligibility(
+    prop,
+    { ...baseVer, crossReview: { ok: false, verdict: 'REWORK_REQUESTED', reason: 'Fix bugs' } },
+    ctx,
+  );
+  assert.equal(rework.eligible, false);
+
+  const proofMissing = evaluateAutoMergeEligibility(
+    prop,
+    { ...baseVer, crossReview: { ok: true, verdict: 'APPROVED', productProofWarning: true } },
+    ctx,
+  );
+  assert.equal(proofMissing.eligible, false);
+
+  const sameFamily = evaluateAutoMergeEligibility(
+    prop,
+    { ...baseVer, crossReview: { ok: true, verdict: 'APPROVED', sameFamilyViolation: true } },
+    ctx,
+  );
+  assert.equal(sameFamily.eligible, false);
+
+  const approved = evaluateAutoMergeEligibility(
+    prop,
+    { ...baseVer, crossReview: { ok: true, verdict: 'APPROVED', productProofWarning: false, sameFamilyViolation: false } },
+    ctx,
+  );
+  assert.equal(approved.eligible, true);
+});
+
+test('adoptProposal, HTTP /api/proposals/:id/review & /adopt, CLI review, and UI markup enforce mandatory cross-model review', async () => {
+  const tmp = makeTempDir('spec-cr-http-');
+  const repoDir = initTempGitRepo(tmp);
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  const emptyLedger = path.join(tmp, 'global-ledger.jsonl');
+  seedProposalInState(statePath, repoDir);
+
+  const launch = await launchSpeculativeBuild('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+  });
+  fs.appendFileSync(path.join(launch.worktreePath, 'math.mjs'), 'export function sub(a, b) { return a - b; }\n');
+
+  // Simulate a legacy pre-upgrade ready_branch with NO cross-review
+  const preLegacy = flushWorktreeForProposal('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: false,
+    testCommand: 'node --test math.test.mjs',
+  });
+  assert.equal(preLegacy.outcome, 'ready_branch');
+
+  // Direct adoptProposal with cross-review enforced MUST block and demote to needs_attention
+  const blockedAdopt = adoptProposal('spec_cr_1', {
+    statePath,
+    userConfigPath,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+  });
+  assert.equal(blockedAdopt.ok, false);
+  assert.equal(blockedAdopt.code, 'CROSS_REVIEW_REQUIRED');
+  assert.equal(blockedAdopt.proposal.status, 'building');
+  assert.equal(blockedAdopt.proposal.build.holdKind, 'cross_review_required');
+
+  // HTTP server: POST /api/proposals/:id/review rejects invalid tier, then approves and allows /adopt!
+  let reviewRuns = 0;
+  const { server, csrfToken } = createSpeculativeServer({
+    statePath,
+    userConfigPath,
+    ambient: false,
+    buildPoll: false,
+    reconcileOnStartup: false,
+    requireCrossReview: true,
+    globalLedgerPath: emptyLedger,
+    crossReviewImpl: async (ctx) => {
+      reviewRuns += 1;
+      writeCrossReviewBundle(ctx.worktreePath, {
+        review_id: `20261223T022000Z-r${reviewRuns}-httpok0-dddddddd`,
+        round: reviewRuns,
+        verdict: 'APPROVED',
+        created_at: new Date(Date.now() + reviewRuns * 1000).toISOString(),
+      });
+      return { exitCode: 0 };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-speculative-csrf': csrfToken,
+    Origin: baseUrl,
+  };
+
+  try {
+    // UI HTML contract check
+    const htmlRes = await fetch(baseUrl);
+    const html = await htmlRes.text();
+    assert.match(html, /id="gate-merge-cross-review"/);
+    assert.match(html, /data-action': 'run-cross-review'/);
+    assert.match(html, /data-action': 'fix-cross-review'/);
+    assert.match(html, /Running cross-model review/);
+    assert.match(html, /data-cross-review-summary/);
+
+    // Invalid tier -> 400
+    const badTierRes = await fetch(`${baseUrl}/api/proposals/spec_cr_1/review`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tier: 'bogus' }),
+    });
+    assert.equal(badTierRes.status, 400);
+
+    // Valid POST /review -> runs cross-review + promotes to ready_branch
+    const revRes = await fetch(`${baseUrl}/api/proposals/spec_cr_1/review`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tier: 'quick' }),
+    });
+    assert.equal(revRes.status, 200);
+    const revJson = await revRes.json();
+    assert.equal(revJson.ok, true);
+    assert.equal(revJson.outcome, 'ready_branch');
+    assert.equal(revJson.crossReview.verdict, 'APPROVED');
+
+    // Now POST /adopt succeeds and merges into main!
+    const adoptRes = await fetch(`${baseUrl}/api/proposals/spec_cr_1/adopt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(adoptRes.status, 200);
+    const adoptJson = await adoptRes.json();
+    assert.equal(adoptJson.ok, true);
+    assert.equal(adoptJson.merged, true);
+    assert.equal(adoptJson.proposal.build.crossReview.verdict, 'APPROVED');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // CLI `review` + `status` check on a fresh proposal
+  seedProposalInState(statePath, repoDir, { id: 'spec_cr_cli', slug: 'cli-cr-test' });
+  const launchCli = await launchSpeculativeBuild('spec_cr_cli', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+  });
+  fs.appendFileSync(path.join(launchCli.worktreePath, 'math.mjs'), 'export function div(a, b) { return a / b; }\n');
+
+  let cliOut = '';
+  const rc = await runCli(
+    ['review', 'spec_cr_cli', '--json', '--state', statePath, '--config', userConfigPath],
+    {
+      notify: false,
+      requireCrossReview: true,
+      globalLedgerPath: emptyLedger,
+      stdout: (s) => {
+        cliOut += s;
+      },
+      crossReviewImpl: async (ctx) => {
+        writeCrossReviewBundle(ctx.worktreePath, {
+          review_id: '20261223T023000Z-r1-cliok00-eeeeeeee',
+          verdict: 'APPROVED',
+        });
+        return { exitCode: 0 };
+      },
+    },
+  );
+  assert.equal(rc, 0, cliOut);
+  const parsedCli = JSON.parse(cliOut);
+  assert.equal(parsedCli.ok, true);
+  assert.equal(parsedCli.crossReview.verdict, 'APPROVED');
+
+  let statusOut = '';
+  const statusRc = await runCli(['status', '--state', statePath, '--config', userConfigPath], {
+    notify: false,
+    stdout: (s) => {
+      statusOut += s;
+    },
+  });
+  assert.equal(statusRc, 0);
+  assert.match(statusOut, /Cross-review: APPROVED \(gemini -> claude-opus-5-5-medium/);
+});
+
+test('pollActiveBuildsAndDrain preserves collected remote fleet worktree when cross-review holds for rework', async () => {
+  const tmp = makeTempDir('spec-cr-fleet-');
+  const repoDir = initTempGitRepo(tmp);
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  const emptyLedger = path.join(tmp, 'global-ledger.jsonl');
+  seedProposalInState(statePath, repoDir, { id: 'spec_cr_fleet', slug: 'fleet-cr-hold' });
+
+  const launch = await launchSpeculativeBuild('spec_cr_fleet', {
+    statePath,
+    userConfigPath,
+    dispatchConversation: false,
+  });
+  const wt = launch.worktreePath;
+  // Simulate remote fleet branch already fetched/collected with a commit
+  fs.appendFileSync(path.join(wt, 'math.mjs'), 'export function neg(a) { return -a; }\n');
+  execFileSync('git', ['-C', wt, 'add', 'math.mjs'], { stdio: 'pipe' });
+  execFileSync('git', ['-C', wt, 'commit', '-m', 'fleet change'], { stdio: 'pipe' });
+  const fleetTip = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['-C', repoDir, 'branch', '-f', 'fleet/spec-import-job-cr-1', fleetTip], { stdio: 'pipe' });
+  // Reset worktree back to baseCommit so collectFleetBuildIntoWorktree imports fleet/spec-import-job-cr-1 cleanly
+  execFileSync('git', ['-C', wt, 'reset', '--hard', launch.baseCommit], { stdio: 'pipe' });
+
+  // Mark proposal as an in-flight fleet build
+  const curState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  curState.proposals[0].build = {
+    ...curState.proposals[0].build,
+    executor: 'fleet',
+    fleetJobId: 'job-cr-1',
+    fleetWorker: 'linux-worker-1',
+    fleetBranch: 'fleet/job-cr-1',
+  };
+  writeState(curState, statePath);
+
+  const pollRes = await pollActiveBuildsAndDrain({
+    statePath,
+    userConfigPath,
+    minAgeMs: 0,
+    drain: false,
+    promoteDeferred: false,
+    requireCrossReview: true,
+    autoRework: false,
+    globalLedgerPath: emptyLedger,
+    existsSyncImpl: () => true,
+    fleetExecImpl: async (_bin, args) => {
+      if (args[0] === 'status') {
+        return {
+          stdout: JSON.stringify({ job_id: 'job-cr-1', status: 'done', head_sha: fleetTip }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'collect') {
+        return { stdout: JSON.stringify({ has_commits: true, head_sha: fleetTip }), stderr: '' };
+      }
+      return { stdout: '{}', stderr: '' };
+    },
+    crossReviewImpl: async (ctx) => {
+      writeCrossReviewBundle(ctx.worktreePath, {
+        review_id: '20261223T024000Z-r1-fleetbk-ffffffff',
+        verdict: 'REWORK_REQUESTED',
+        reviewMdText:
+          'VERDICT: REWORK_REQUESTED\n\n## Live Product Verification\n- Ran tests\n\n## Blocking Findings\n### Technical & Security\n- Handle -0 edge case in neg().\n',
+      });
+      return { exitCode: 0 };
+    },
+  });
+
+  assert.equal(pollRes.ok, true);
+  const updated = pollRes.state.proposals.find((p) => p.id === 'spec_cr_fleet');
+  assert.equal(updated.status, 'building', 'fleet worktree held for cross-review must NOT be flushed red');
+  assert.equal(updated.build.holdKind, 'cross_review_rework');
+  assert.equal(fs.existsSync(wt), true, 'collected fleet worktree must be preserved for rework');
+});

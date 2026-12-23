@@ -32,6 +32,7 @@ import {
   resolveDecisionsAuth,
   resolveVertexAdcToken,
 } from './decisions-client.mjs';
+import { VALID_CROSS_REVIEW_TIERS } from './cross-review-gate.mjs';
 import { probeFleetJobs } from './fleet-executor.mjs';
 import { findGitRootFast, hasUserTurnFast, scanBrainActivity } from './harvester.mjs';
 import { resolveAgyModelSlug } from './ideator.mjs';
@@ -97,6 +98,7 @@ import {
   restoreDiscardBlockItem,
   restoreProposal,
   resumeSpeculativeBuild,
+  runCrossReviewForProposal,
   runProposalRotSweep,
   runSpeculativeScan,
   runValidityCheck,
@@ -395,6 +397,7 @@ export function createSpeculativeServer(options = {}) {
   }
   const sseClients = new Set();
   const activeVerifications = new Set();
+  const activeReviews = new Set();
   const activeResumes = new Set();
   const activeRefines = new Set();
   const activeDiscussions = new Set();
@@ -579,6 +582,7 @@ export function createSpeculativeServer(options = {}) {
       lastScanSummary: ambientState.lastScanSummary || state?.lastScanSummary || '',
       lastValiditySummary: ambientState.lastValiditySummary || state?.lastValiditySummary || '',
       verifyingProposalIds: Array.from(activeVerifications),
+      reviewingProposalIds: Array.from(activeReviews),
       scanCooldownMinutes: cooldownMin,
       nextScanEligibleAt,
       validityCheckMinutes: validityIntervalMin,
@@ -964,6 +968,9 @@ export function createSpeculativeServer(options = {}) {
     resolveAdcTokenImpl: options.resolveAdcTokenImpl,
     execFileSyncImpl: options.execFileSyncImpl,
     platform: options.platform,
+    crossReviewImpl: options.crossReviewImpl,
+    requireCrossReview: options.requireCrossReview,
+    globalLedgerPath: options.globalLedgerPath,
   };
 
   function resolveSafeOptionalWorkspace(rawWorkspace) {
@@ -1579,6 +1586,12 @@ export function createSpeculativeServer(options = {}) {
         ...(pollNow ? { now: pollNow } : {}),
         activeVerifications,
         onVerificationChange: () => {
+          if (!closed && sseClients.size > 0) {
+            broadcast(getFreshView());
+          }
+        },
+        activeReviews,
+        onReviewChange: () => {
           if (!closed && sseClients.size > 0) {
             broadcast(getFreshView());
           }
@@ -3307,7 +3320,7 @@ export function createSpeculativeServer(options = {}) {
       }
 
       const proposalMatch = pathname.match(
-        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|adopt|discard|restore|rate|pin|tournament)$/,
+        /^\/api\/proposals\/([^/]+)\/(build|resume|revise|refine|discuss|queue|unqueue|promote|verify|review|adopt|discard|restore|rate|pin|tournament)$/,
       );
       if (req.method === 'POST' && proposalMatch) {
         let proposalId;
@@ -3380,6 +3393,15 @@ export function createSpeculativeServer(options = {}) {
               ok: false,
               code: 'VERIFY_IN_PROGRESS',
               error: `Verification is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          if (activeReviews.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'REVIEW_IN_PROGRESS',
+              error: `Cross-model review is already running for proposal "${proposalId}".`,
               view: getFreshView(),
             });
             return;
@@ -3667,6 +3689,15 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          if (activeReviews.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'REVIEW_IN_PROGRESS',
+              error: `Cross-model review is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
           activeVerifications.add(proposalId);
           if (!closed && sseClients.size > 0) {
             broadcast(getFreshView());
@@ -3678,6 +3709,12 @@ export function createSpeculativeServer(options = {}) {
               ...runnerOpts,
               guardActiveBuilder: true,
               force: body.force === true,
+              activeReviews,
+              onReviewChange: () => {
+                if (!closed && sseClients.size > 0) {
+                  broadcast(getFreshView());
+                }
+              },
               ...(body.ignoreAstRisk === true ? { ignoreAstRiskCap: true } : {}),
               ...(body.ignoreDiffCap === true ? { ignoreDiffCap: true } : {}),
             });
@@ -3746,9 +3783,130 @@ export function createSpeculativeServer(options = {}) {
                 }
               : {}),
             ...(result.autoMergeReason ? { autoMergeReason: result.autoMergeReason } : {}),
+            ...(result.crossReview || result.verification?.crossReview
+              ? { crossReview: result.crossReview || result.verification?.crossReview }
+              : {}),
+            ...(result.reworkRound ? { reworkRound: result.reworkRound } : {}),
             verification: result.verification,
             mergeReadiness:
               result.verification?.mergeReadiness || result.proposal?.build?.mergeReadiness || null,
+            proposal: result.proposal,
+            drainedCount,
+            view,
+          });
+          return;
+        }
+
+        if (action === 'review') {
+          if (body.force !== undefined && typeof body.force !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'Invalid force flag. Expected boolean.' });
+            return;
+          }
+          if (body.verifyAfter !== undefined && typeof body.verifyAfter !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'Invalid verifyAfter flag. Expected boolean.' });
+            return;
+          }
+          let tierOverride;
+          if (body.tier !== undefined && body.tier !== '') {
+            if (typeof body.tier !== 'string' || !VALID_CROSS_REVIEW_TIERS.includes(body.tier.trim().toLowerCase())) {
+              sendJson(res, 400, {
+                ok: false,
+                error: `Invalid tier "${body.tier}". Expected one of: ${VALID_CROSS_REVIEW_TIERS.join(', ')}.`,
+              });
+              return;
+            }
+            tierOverride = body.tier.trim().toLowerCase();
+          }
+          if (activeVerifications.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'VERIFY_IN_PROGRESS',
+              error: `Checks are already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          if (activeReviews.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'REVIEW_IN_PROGRESS',
+              error: `Cross-model review is already running for proposal "${proposalId}".`,
+              view: getFreshView(),
+            });
+            return;
+          }
+          activeReviews.add(proposalId);
+          if (!closed && sseClients.size > 0) {
+            broadcast(getFreshView());
+          }
+          let result;
+          let reviewThrew = false;
+          try {
+            result = await runCrossReviewForProposal(proposalId, {
+              ...runnerOpts,
+              guardActiveBuilder: true,
+              force: body.force === true,
+              ...(tierOverride ? { tier: tierOverride } : {}),
+              ...(body.verifyAfter !== undefined ? { verifyAfter: body.verifyAfter } : {}),
+              activeReviews,
+              onReviewChange: () => {
+                if (!closed && sseClients.size > 0) {
+                  broadcast(getFreshView());
+                }
+              },
+            });
+          } catch (err) {
+            reviewThrew = true;
+            throw err;
+          } finally {
+            activeReviews.delete(proposalId);
+            if (reviewThrew && !closed && sseClients.size > 0) {
+              broadcast(getFreshView());
+            }
+          }
+          if (result.code === 'NOT_FOUND') {
+            const view = broadcast(getFreshView());
+            sendJson(res, 404, { ...result, view });
+            return;
+          }
+          if (result.code === 'ALREADY_RESOLVED' || result.code === 'BUILDER_ACTIVE') {
+            const view = broadcast(getFreshView());
+            sendJson(res, 409, { ...result, view });
+            return;
+          }
+          if (result.code === 'NO_WORKTREE') {
+            const view = broadcast(getFreshView());
+            sendJson(res, 400, { ...result, view });
+            return;
+          }
+          let drainedCount = 0;
+          let latestView = result.view;
+          if (
+            result.outcome === 'ready_branch' ||
+            result.outcome === 'flushed_red' ||
+            result.outcome === 'auto_merged' ||
+            result.outcome === 'adopted'
+          ) {
+            const drain = await drainBuildQueue({
+              ...runnerOpts,
+              dispatchConversation: options.dispatchConversation,
+            });
+            drainedCount = drain.launchedCount;
+            if (drainedCount > 0) latestView = drain.view;
+          }
+          const view = broadcast(latestView);
+          sendJson(res, 200, {
+            ok: Boolean(result.ok),
+            outcome: result.outcome,
+            crossReview: result.crossReview || result.verification?.crossReview || null,
+            ...(result.verification ? { verification: result.verification } : {}),
+            ...(result.autoMerged
+              ? {
+                  autoMerged: true,
+                  mergeCommit: result.mergeCommit || '',
+                  targetBranch: result.targetBranch || '',
+                }
+              : {}),
             proposal: result.proposal,
             drainedCount,
             view,
@@ -3766,6 +3924,15 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          if (activeReviews.has(proposalId)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'REVIEW_IN_PROGRESS',
+              error: `Cross-model review is currently running for proposal "${proposalId}". Wait for it to finish before merging.`,
+              view: getFreshView(),
+            });
+            return;
+          }
           const result = adoptProposal(proposalId, {
             ...runnerOpts,
             reason: typeof body.reason === 'string' ? body.reason : '',
@@ -3779,13 +3946,15 @@ export function createSpeculativeServer(options = {}) {
                     result.code === 'NOT_READY' ||
                     result.code === 'NOT_CLEAN_TO_MERGE' ||
                     result.code === 'CHECKS_STALE' ||
+                    result.code === 'CROSS_REVIEW_REQUIRED' ||
                     result.code === 'MERGE_BLOCKED' ||
                     result.code === 'MERGE_FAILED'
                   ? 409
                   : 400;
-            const errView = result.code === 'CHECKS_STALE' && result.view
-              ? broadcast(result.view)
-              : getFreshView();
+            const errView =
+              (result.code === 'CHECKS_STALE' || result.code === 'CROSS_REVIEW_REQUIRED') && result.view
+                ? broadcast(result.view)
+                : getFreshView();
             sendJson(res, status, { ...result, view: errView });
             return;
           }
