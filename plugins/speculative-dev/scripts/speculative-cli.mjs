@@ -18,7 +18,7 @@
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
- *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]
+ *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]
  *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue
  *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]
  *                                                  Run opposite-family cross-model review on a speculative worktree
@@ -668,7 +668,7 @@ function usageText() {
     '  queue [list|add <id> [--reason "..."] [--instructions "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--no-drain]',
+    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]',
     '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue',
     '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]',
     '                                                 Run opposite-family cross-model review on a speculative worktree',
@@ -2081,6 +2081,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       force: Boolean(flags.force),
       ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
       ...(flags['ignore-diff-cap'] ? { ignoreDiffCap: true } : {}),
+      ...(flags['ignore-uncovered-tests'] ? { ignoreUncoveredTests: true } : {}),
       testCommand: flags['test-cmd'] !== undefined ? String(flags['test-cmd']) : undefined,
       maxDiffLines: flags['max-diff'] !== undefined ? Number(flags['max-diff']) : undefined,
     });

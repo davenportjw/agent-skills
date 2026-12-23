@@ -4501,6 +4501,16 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          if (
+            body.ignoreUncoveredTests !== undefined &&
+            typeof body.ignoreUncoveredTests !== 'boolean'
+          ) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid ignoreUncoveredTests flag. Expected boolean.',
+            });
+            return;
+          }
           if (activeVerifications.has(proposalId)) {
             sendJson(res, 409, {
               ok: false,
@@ -4538,6 +4548,7 @@ export function createSpeculativeServer(options = {}) {
               },
               ...(body.ignoreAstRisk === true ? { ignoreAstRiskCap: true } : {}),
               ...(body.ignoreDiffCap === true ? { ignoreDiffCap: true } : {}),
+              ...(body.ignoreUncoveredTests === true ? { ignoreUncoveredTests: true } : {}),
             });
           } catch (err) {
             verificationThrew = true;

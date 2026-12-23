@@ -886,7 +886,9 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       })
     ).json();
     assert.equal(rBlockedHub.ok, false);
-    assert.equal(rBlockedHub.outcome, 'flushed_red');
+    assert.equal(rBlockedHub.outcome, 'needs_attention');
+    assert.equal(rBlockedHub.proposal?.build?.holdKind, 'ast_risk_blocked');
+    assert.equal(fs.existsSync(wt2.worktreePath), true, 'Blocked hub must preserve worktree as alert instead of flushing');
     assert.match(rBlockedHub.verification?.reason || '', /untestedHub/);
 
     // Sequence 4: Risk-cap hold -> Verify anyway (ignoreAstRisk: true) -> Merge (adopt) succeeds cleanly!
@@ -1093,7 +1095,9 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       })
     ).json();
     assert.equal(rBlockedByDiffIgnore.ok, false);
-    assert.equal(rBlockedByDiffIgnore.outcome, 'flushed_red');
+    assert.equal(rBlockedByDiffIgnore.outcome, 'needs_attention');
+    assert.equal(rBlockedByDiffIgnore.proposal?.build?.holdKind, 'ast_risk_blocked');
+    assert.equal(fs.existsSync(wt7.worktreePath), true, 'Blocked hub must preserve worktree as alert instead of flushing');
     assert.match(rBlockedByDiffIgnore.verification?.reason || '', /untestedHub/);
 
     // Sequence 8: AST risk-cap hold -> Verify anyway (ignoreAstRisk: true) -> cross-review blocked -> Run review succeeds without bouncing back to ast_risk_cap

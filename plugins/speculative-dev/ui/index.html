@@ -8186,6 +8186,30 @@
       return b.holdKind === 'diff_cap';
     }
 
+    function isUncoveredTestsNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'uncovered_tests';
+    }
+
+    function isAstRiskBlockedNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'ast_risk_blocked';
+    }
+
+    function isTestFailedNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return b.holdKind === 'test_failed';
+    }
+
     function hasAnyVerifyingProposal(view = currentView) {
       for (const actions of inFlightProposalActions.values()) {
         if (actions?.has('verify')) return true;
@@ -8223,6 +8247,21 @@
         }
         if (isCrossReviewNeedsAttention(proposal)) {
           return { label: 'Cross-review needed', cls: 'pill building' };
+        }
+        if (isUncoveredTestsNeedsAttention(proposal)) {
+          return { label: 'Tests need review', cls: 'pill stale' };
+        }
+        if (isTestFailedNeedsAttention(proposal)) {
+          return { label: 'Checks failed', cls: 'pill stale' };
+        }
+        if (isAstRiskBlockedNeedsAttention(proposal)) {
+          return { label: 'AST review needed', cls: 'pill stale' };
+        }
+        if (
+          proposal.build?.autoVerifyStatus === 'needs_attention' &&
+          proposal.build?.holdKind === 'merge_conflict'
+        ) {
+          return { label: 'Merge conflict', cls: 'pill stale' };
         }
         if (
           proposal.build?.autoVerifyStatus === 'needs_attention' &&
@@ -9983,7 +10022,18 @@
         const crossReviewHeld = isCrossReviewNeedsAttention(proposal);
         const crossReviewRework = isCrossReviewReworkNeedsAttention(proposal);
         const riskCapHeld = isRiskCapNeedsAttention(proposal);
-        const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
+        const astRiskBlockedHeld = !riskCapHeld && isAstRiskBlockedNeedsAttention(proposal);
+        const diffCapHeld = !riskCapHeld && !astRiskBlockedHeld && isDiffCapNeedsAttention(proposal);
+        const uncoveredTestsHeld =
+          !riskCapHeld && !astRiskBlockedHeld && !diffCapHeld && isUncoveredTestsNeedsAttention(proposal);
+        const testFailedHeld =
+          !riskCapHeld &&
+          !astRiskBlockedHeld &&
+          !diffCapHeld &&
+          !uncoveredTestsHeld &&
+          isTestFailedNeedsAttention(proposal);
+        const specialHold =
+          riskCapHeld || astRiskBlockedHeld || diffCapHeld || uncoveredTestsHeld || testFailedHeld;
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
         const noticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
@@ -10099,7 +10149,7 @@
               }),
             );
           }
-        } else if (chatUrl && !riskCapHeld && !diffCapHeld) {
+        } else if (chatUrl && !specialHold) {
           primaryButtons.push(
             el('a', {
               className: 'btn-link primary',
@@ -10115,7 +10165,7 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
-        } else if (riskCapHeld || diffCapHeld) {
+        } else if (riskCapHeld || diffCapHeld || uncoveredTestsHeld) {
           const btnVerifyAnyway = riskCapHeld
             ? el('button', {
                 className: 'primary',
@@ -10125,27 +10175,97 @@
                 title: 'Accept diff size over the AST risk-weighted cap and verify branch',
                 textContent: 'Verify anyway',
               })
-            : el('button', {
-                className: 'primary',
-                type: 'button',
-                'data-action': 'verify-ignore-diff-cap',
-                'aria-describedby': noticeId,
-                title: 'Accept diff size over the size-tier cap and verify branch',
-                textContent: 'Verify anyway',
-              });
+            : uncoveredTestsHeld
+              ? el('button', {
+                  className: 'primary',
+                  type: 'button',
+                  'data-action': 'verify-ignore-uncovered-tests',
+                  'aria-describedby': noticeId,
+                  title: 'Accept manually verified tests and continue checks',
+                  textContent: 'Verify anyway',
+                })
+              : el('button', {
+                  className: 'primary',
+                  type: 'button',
+                  'data-action': 'verify-ignore-diff-cap',
+                  'aria-describedby': noticeId,
+                  title: 'Accept diff size over the size-tier cap and verify branch',
+                  textContent: 'Verify anyway',
+                });
           btnVerifyAnyway.addEventListener('click', () =>
             runProposalAction(
               proposal.id,
               'verify',
               btnVerifyAnyway,
-              riskCapHeld ? { ignoreAstRisk: true } : { ignoreDiffCap: true },
+              riskCapHeld
+                ? { ignoreAstRisk: true }
+                : uncoveredTestsHeld
+                  ? { ignoreUncoveredTests: true }
+                  : { ignoreDiffCap: true },
             ),
           );
           primaryButtons.push(btnVerifyAnyway);
           const btnRecheck = el('button', {
             type: 'button',
             'data-action': 'recheck-cap',
-            title: 'Re-run standard checks (enforces diff cap; use after trimming the diff)',
+            title: 'Re-run standard checks in the preserved worktree',
+            textContent: 'Run checks',
+          });
+          btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
+          primaryButtons.push(btnRecheck);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
+        } else if (testFailedHeld || astRiskBlockedHeld) {
+          const fixPrompt = astRiskBlockedHeld
+            ? [
+                'Add covering tests for the high-risk untested symbol(s) flagged by the AST blast-radius gate:',
+                proposal.build?.verifyReason || 'Add targeted tests covering the modified hub symbol(s).',
+                'Run the new tests, commit the changes, and leave the worktree clean.',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            : [
+                'Fix the failing verification check in this preserved worktree:',
+                proposal.build?.verifyReason || 'Re-run tests and fix all failures.',
+                'Re-run the failing tests, commit the fix, and leave the worktree clean.',
+              ]
+                .filter(Boolean)
+                .join('\n\n');
+          const isFixing = isActionBusy('revise');
+          const btnFix = el(
+            'button',
+            {
+              type: 'button',
+              className: isFixing ? 'primary is-busy' : 'primary',
+              'data-action': astRiskBlockedHeld ? 'fix-ast-risk-blocked' : 'fix-failed-checks',
+              'aria-describedby': noticeId,
+              title: astRiskBlockedHeld
+                ? 'Dispatch builder to add covering tests for the high-risk hub in the preserved worktree'
+                : 'Dispatch builder to fix the failing check in the preserved worktree',
+              ...(isFixing
+                ? { disabled: true, 'aria-busy': 'true' }
+                : { textContent: astRiskBlockedHeld ? 'Add tests' : 'Fix checks' }),
+            },
+            isFixing ? [createInlineSpinner(), 'Starting...'] : [],
+          );
+          if (!isFixing) {
+            btnFix.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'revise', btnFix, { instructions: fixPrompt }),
+            );
+          }
+          primaryButtons.push(btnFix);
+          const btnRecheck = el('button', {
+            type: 'button',
+            'data-action': 'recheck-failed',
+            title: 'Re-run checks in the preserved worktree',
             textContent: 'Run checks',
           });
           btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
@@ -12515,7 +12635,7 @@
     function collectDoneItems(view = currentView, options = {}) {
       const repoFilter = String(options.repoFilter || '').trim();
       const sizeFilter = String(options.sizeFilter || 'ALL').trim().toUpperCase();
-      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 6;
+      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 50;
       const resolved = Array.isArray(view?.resolvedProposals) ? view.resolvedProposals : [];
       const rawCompleted = Array.isArray(view?.completedProposals)
         ? view.completedProposals
@@ -12545,7 +12665,18 @@
         seen.add(p.id);
         failed.push(p);
       }
-      const items = [...completed, ...failed];
+      const doneTimestamp = (p) => {
+        const raw =
+          p?.resolvedAt ||
+          p?.build?.flushedAt ||
+          p?.build?.verifiedAt ||
+          p?.updatedAt ||
+          p?.createdAt ||
+          '';
+        const ms = Date.parse(raw);
+        return Number.isFinite(ms) ? ms : 0;
+      };
+      const items = [...completed, ...failed].sort((a, b) => doneTimestamp(b) - doneTimestamp(a));
       return {
         completed,
         failed,
@@ -16434,17 +16565,29 @@
             if (inOpenDrawer) {
               if (drawerBody) drawerBody.scrollTop = 0;
               const holdKind = res.proposal?.build?.holdKind || '';
-              const isCapHold = holdKind === 'ast_risk_cap' || holdKind === 'diff_cap';
+              const isCapHold =
+                holdKind === 'ast_risk_cap' ||
+                holdKind === 'ast_risk_blocked' ||
+                holdKind === 'diff_cap';
+              const isUncoveredHold = holdKind === 'uncovered_tests';
+              const isTestFailedHold = holdKind === 'test_failed';
               const testsRan = Number(res.verification?.testsRan ?? res.proposal?.build?.testsRan ?? 0);
               const drawerMsg =
                 res.outcome === 'empty_diff'
                   ? 'No code changes in this branch yet — see the notice above.'
-                  : isCapHold
-                    ? testsRan > 0
-                      ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
-                      : 'Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
-                    : 'Checks finished — branch still needs review (see notice above).';
-              showFeedback(drawerMsg, isCapHold || res.outcome === 'empty_diff' ? 'warn' : true);
+                  : isUncoveredHold
+                    ? 'Worktree preserved — changed test files could not be auto-run. Run manually or click Verify anyway.'
+                    : isTestFailedHold
+                      ? 'Worktree preserved — verification checks failed. Click Fix checks or inspect the notice above.'
+                      : isCapHold
+                        ? testsRan > 0
+                          ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                          : 'Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                        : 'Checks finished — branch still needs review (see notice above).';
+              showFeedback(
+                drawerMsg,
+                isCapHold || isUncoveredHold || res.outcome === 'empty_diff' ? 'warn' : true,
+              );
             } else if (!cardVisible) {
               showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
             } else {
