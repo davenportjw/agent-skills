@@ -293,6 +293,30 @@ export async function probeFleetWorkers(executorConfig = {}, options = {}) {
   }
 }
 
+export async function probeFleetJobs(executorConfig = {}, options = {}) {
+  if (!isFleetExecAllowedInEnv(options)) {
+    return { ok: false, jobs: [], error: 'Fleet execution disabled in test environment.' };
+  }
+  const bin = resolveFleetBinary(executorConfig, options);
+  if (!bin.ok) {
+    return { ok: false, jobs: [], error: bin.error };
+  }
+  try {
+    const { stdout } = await runFleetCli(bin.binPath, ['jobs', '--json'], {
+      ...options,
+      timeoutMs: Number(options.probeTimeoutMs || 6000),
+    });
+    const parsed = JSON.parse(String(stdout || '[]').trim() || '[]');
+    return { ok: true, jobs: Array.isArray(parsed) ? parsed : [], error: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      jobs: [],
+      error: err?.stderr?.trim() || err?.message || 'Failed to probe agy-fleet jobs.',
+    };
+  }
+}
+
 export function selectFleetWorkerForProposal(workers = [], classification = {}, repoKeyHint = '') {
   const reqOS = String(classification.requiredOS || '').trim().toLowerCase();
   const reqTags = normalizeStringList(classification.requiredTags).map((t) => t.toLowerCase());

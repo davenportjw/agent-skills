@@ -4515,6 +4515,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      min-width: 0;
       font-size: 11px;
       color: var(--ui-muted);
     }
@@ -4664,6 +4665,321 @@
     .discussion-chip {
       border-color: var(--ui-accent);
       color: var(--ui-accent);
+    }
+
+    /* Phase 1: Unified Live Swarm Monitor & AST Collision Radar */
+    .collision-banner {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      border-radius: 10px;
+      border: 1px solid color-mix(in srgb, var(--ui-warn) 42%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-warn) 8%, var(--ui-card));
+    }
+
+    .collision-banner[data-severity="high"] {
+      border-color: color-mix(in srgb, var(--ui-err) 45%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-err) 7%, var(--ui-card));
+    }
+
+    .collision-banner[hidden] {
+      display: none;
+    }
+
+    .collision-banner-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .collision-banner-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      margin: 0;
+    }
+
+    .collision-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .collision-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .collision-row-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 220px;
+    }
+
+    .collision-row-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--ui-fg);
+    }
+
+    .collision-row-sub {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .collision-row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .monitor-strip {
+      margin-bottom: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      overflow: hidden;
+    }
+
+    .monitor-strip[hidden] {
+      display: none;
+    }
+
+    .monitor-strip-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      flex-wrap: wrap;
+    }
+
+    .monitor-strip-summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+      font-size: 12px;
+      color: var(--ui-fg);
+    }
+
+    .monitor-live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ui-ok);
+      flex-shrink: 0;
+    }
+
+    .monitor-live-dot[data-tone="warn"] {
+      background: var(--ui-warn);
+    }
+
+    .monitor-live-dot[data-tone="err"] {
+      background: var(--ui-err);
+    }
+
+    .monitor-strip-title {
+      font-size: 12px;
+      font-weight: 600;
+      margin: 0;
+      color: var(--ui-fg);
+    }
+
+    .monitor-strip-counts {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+    }
+
+    .monitor-toggle-btn {
+      min-block-size: 26px;
+      padding: 3px 9px;
+      font-size: 11.5px;
+    }
+
+    .monitor-stream-list {
+      list-style: none;
+      margin: 0;
+      padding: 0 10px 10px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 8px;
+    }
+
+    .monitor-stream-list[hidden] {
+      display: none;
+    }
+
+    .monitor-stream-item {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      min-width: 0;
+    }
+
+    .monitor-stream-item[data-has-collision="true"] {
+      border-color: color-mix(in srgb, var(--ui-warn) 55%, var(--ui-border));
+    }
+
+    .monitor-stream-item[data-collision-severity="high"] {
+      border-color: color-mix(in srgb, var(--ui-err) 55%, var(--ui-border));
+    }
+
+    .monitor-stream-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .monitor-stream-badges {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .monitor-kind-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      color: var(--ui-fg);
+    }
+
+    .monitor-kind-pill[data-kind="human_chat"] {
+      border-color: color-mix(in srgb, var(--ui-accent) 40%, var(--ui-border));
+      color: var(--ui-accent);
+    }
+
+    .monitor-kind-pill[data-kind="swarm_worker"] {
+      border-color: color-mix(in srgb, var(--ui-ok) 40%, var(--ui-border));
+      color: var(--ui-ok);
+    }
+
+    .monitor-phase-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--ui-muted);
+    }
+
+    .monitor-phase-pill[data-tone="ok"] {
+      color: var(--ui-ok);
+    }
+
+    .monitor-phase-pill[data-tone="warn"] {
+      color: var(--ui-warn);
+      font-weight: 600;
+    }
+
+    .monitor-phase-pill[data-tone="err"] {
+      color: var(--ui-err);
+      font-weight: 600;
+    }
+
+    .monitor-stream-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      margin: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .monitor-stream-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
+
+    .monitor-footprint-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-size: 10.5px;
+      background: var(--ui-card);
+      border: 1px solid var(--ui-border);
+      color: var(--ui-muted);
+    }
+
+    .monitor-stream-note {
+      font-size: 11px;
+      color: var(--ui-warn);
+      margin: 0;
+    }
+
+    .monitor-stream-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: auto;
+    }
+
+    .monitor-stream-actions button,
+    .monitor-stream-actions a {
+      min-block-size: 24px;
+    }
+
+    .pill.collision-high {
+      background: color-mix(in srgb, var(--ui-err) 14%, transparent);
+      border-color: color-mix(in srgb, var(--ui-err) 45%, var(--ui-border));
+      color: var(--ui-err);
+    }
+
+    .pill.collision-medium {
+      background: color-mix(in srgb, var(--ui-warn) 14%, transparent);
+      border-color: color-mix(in srgb, var(--ui-warn) 45%, var(--ui-border));
+      color: var(--ui-warn);
+    }
+
+    .drawer-collision-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--ui-warn) 45%, var(--ui-border));
+      background: color-mix(in srgb, var(--ui-warn) 8%, var(--ui-card));
+      font-size: 12px;
     }
   </style>
 </head>
@@ -4817,6 +5133,26 @@
         <div class="actions">
           <button id="btn-drain-queue" class="compact-btn" type="button">Start next</button>
         </div>
+      </section>
+
+      <section id="collision-radar-banner" class="collision-banner" role="status" aria-live="polite" hidden>
+        <div class="collision-banner-head">
+          <h2 id="collision-radar-title" class="collision-banner-title">AST Collision Radar</h2>
+          <span id="collision-radar-sub" class="monitor-strip-counts"></span>
+        </div>
+        <ul id="collision-radar-list" class="collision-list" role="list"></ul>
+      </section>
+
+      <section id="monitor-strip" class="monitor-strip" aria-label="Live streams" hidden>
+        <div class="monitor-strip-head">
+          <div class="monitor-strip-summary">
+            <span id="monitor-live-dot" class="monitor-live-dot" aria-hidden="true"></span>
+            <h2 class="monitor-strip-title">Live streams</h2>
+            <span id="monitor-strip-counts" class="monitor-strip-counts"></span>
+          </div>
+          <button id="btn-toggle-monitor" class="ghost-btn monitor-toggle-btn" type="button" aria-expanded="false" aria-controls="monitor-stream-list">Show streams</button>
+        </div>
+        <ul id="monitor-stream-list" class="monitor-stream-list" role="list" hidden></ul>
       </section>
 
       <div class="flow-bar">
@@ -8636,6 +8972,441 @@
       return row;
     }
 
+    const collisionRadarBanner = document.getElementById('collision-radar-banner');
+    const collisionRadarTitle = document.getElementById('collision-radar-title');
+    const collisionRadarSub = document.getElementById('collision-radar-sub');
+    const collisionRadarList = document.getElementById('collision-radar-list');
+    const monitorStrip = document.getElementById('monitor-strip');
+    const monitorLiveDot = document.getElementById('monitor-live-dot');
+    const monitorStripCounts = document.getElementById('monitor-strip-counts');
+    const btnToggleMonitor = document.getElementById('btn-toggle-monitor');
+    const monitorStreamList = document.getElementById('monitor-stream-list');
+    let collisionRadarShowAll = false;
+    let monitorShowAllStreams = false;
+    let monitorExpandedOverride = (() => {
+      const saved = readUiPref('speculative_monitor_expanded', '');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+      return null;
+    })();
+
+    if (btnToggleMonitor) {
+      btnToggleMonitor.addEventListener('click', () => {
+        const next = btnToggleMonitor.getAttribute('aria-expanded') !== 'true';
+        monitorExpandedOverride = next;
+        writeUiPref('speculative_monitor_expanded', String(next));
+        if (currentView) renderMonitorStrip(currentView.monitor || null, currentView);
+      });
+    }
+
+    function formatMonitorInitiator(kind = '') {
+      switch (kind) {
+        case 'human_chat':
+          return 'Human';
+        case 'swarm_worker':
+          return 'Swarm';
+        case 'fleet_job':
+          return 'Fleet';
+        case 'spec_build':
+          return 'Build';
+        default:
+          return 'Stream';
+      }
+    }
+
+    function formatMonitorPhase(stream = {}) {
+      const phase = String(stream?.phase || 'idle');
+      if (phase === 'needs_you') return { label: 'Needs you', tone: 'warn' };
+      if (phase === 'interrupted') return { label: 'Paused', tone: 'warn' };
+      if (phase === 'tool_running') {
+        const tool = String(stream?.toolName || '').trim();
+        return { label: tool ? `Running ${tool}` : 'Running tool', tone: 'ok' };
+      }
+      if (phase === 'thinking') return { label: 'Thinking', tone: 'ok' };
+      if (phase === 'building') return { label: 'Building', tone: 'ok' };
+      if (phase === 'verifying') return { label: 'Checking', tone: 'ok' };
+      if (phase === 'ready') return { label: 'Ready', tone: 'ok' };
+      if (phase === 'queued') return { label: 'Queued', tone: 'muted' };
+      if (phase === 'recent') return { label: 'Recent', tone: 'muted' };
+      return { label: 'Idle', tone: 'muted' };
+    }
+
+    function getProposalCollisions(proposalId, view = currentView) {
+      if (!proposalId || !view?.monitor || !Array.isArray(view.monitor.collisions)) return [];
+      return view.monitor.collisions.filter(
+        (c) =>
+          c &&
+          (Array.isArray(c.proposalIds) && c.proposalIds.includes(proposalId) ||
+            (Array.isArray(c.streamIds) && c.streamIds.includes(`build:${proposalId}`))),
+      );
+    }
+
+    async function handleMonitorHandOff(stream, btn) {
+      if (!stream) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await postJson('/api/monitor/handoff', {
+          conversationId: stream.conversationId || '',
+          repoPath: stream.repoPath || '',
+          branch: stream.branch || '',
+          title: stream.title || 'Follow-up from chat',
+          targetFiles: Array.isArray(stream.activeFiles) ? stream.activeFiles : [],
+        });
+        if (res.view) renderView(res.view);
+        showFeedback(
+          res.deduplicated
+            ? `Already in Inbox: "${stream.title}".`
+            : `Handed off "${stream.title}" into Inbox — ready to build or queue.`,
+        );
+      } catch (err) {
+        showFeedback(err.message || 'Failed to hand off stream', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function handleMonitorTakeOver(stream, btn) {
+      if (!stream?.proposalId) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await postJson('/api/monitor/takeover', {
+          proposalId: stream.proposalId,
+        });
+        if (res.view) renderView(res.view);
+        if (res.chatUrl) {
+          showFeedback(`Opened takeover chat for "${stream.title}".`);
+          try {
+            window.location.href = res.chatUrl;
+          } catch {
+            // ignore non-navigable custom scheme in headless tests
+          }
+        } else if (res.handoffCommand) {
+          showFeedback(`Take over in worktree: ${res.handoffCommand}`);
+        } else {
+          showFeedback(`Ready to take over "${stream.title}".`);
+        }
+      } catch (err) {
+        showFeedback(err.message || 'Failed to take over build', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function handleHoldCollision(collision, btn) {
+      if (!collision?.holdableProposalId) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await postJson('/api/monitor/hold-collision', {
+          proposalId: collision.holdableProposalId,
+          collisionId: collision.id,
+          reason: `${collision.summary}: ${collision.recommendation || 'Held due to active stream overlap.'}`,
+        });
+        if (res.view) renderView(res.view);
+        showFeedback('Held colliding build until the active stream settles.');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to hold colliding build', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function renderCollisionRadar(monitor, view = currentView) {
+      if (!collisionRadarBanner || !collisionRadarList) return;
+      const collisions = Array.isArray(monitor?.collisions) ? monitor.collisions : [];
+      if (collisions.length === 0) {
+        collisionRadarBanner.hidden = true;
+        collisionRadarList.replaceChildren();
+        return;
+      }
+      const highCount = collisions.filter((c) => c.severity === 'high').length;
+      collisionRadarBanner.dataset.severity = highCount > 0 ? 'high' : 'medium';
+      if (collisionRadarTitle) {
+        collisionRadarTitle.textContent =
+          collisions.length === 1
+            ? 'AST Collision Radar · 1 live overlap'
+            : `AST Collision Radar · ${collisions.length} live overlaps`;
+      }
+      if (collisionRadarSub) {
+        collisionRadarSub.textContent =
+          highCount > 0
+            ? `${highCount} direct file conflict${highCount === 1 ? '' : 's'}`
+            : 'Semantic AST / feature overlap';
+      }
+
+      const rows = [];
+      const maxShown = collisionRadarShowAll ? collisions.length : 2;
+      for (const col of collisions.slice(0, maxShown)) {
+        const sevLabel =
+          col.kind === 'direct_file'
+            ? 'Direct file'
+            : col.kind === 'ast_caller'
+              ? 'AST caller'
+              : 'Feature';
+        const titles = Array.isArray(col.streamTitles) ? col.streamTitles.filter(Boolean) : [];
+        const pairText = titles.length >= 2 ? `${titles[0]} ↔ ${titles[1]}` : titles[0] || '';
+        const actionNodes = [];
+        if (col.holdableProposalId) {
+          const prop = findProposalById(col.holdableProposalId, view);
+          if (prop && (prop.status === 'queued' || prop.status === 'proposed')) {
+            const btnHold = el('button', {
+              type: 'button',
+              className: 'compact-btn',
+              textContent: 'Hold build',
+              title: `Hold queued build: ${prop.title || col.holdableProposalId}`,
+              'aria-label': `Hold colliding build ${prop.title || col.holdableProposalId}`,
+            });
+            btnHold.addEventListener('click', () => handleHoldCollision(col, btnHold));
+            actionNodes.push(btnHold);
+          }
+        }
+        const inspectId = Array.isArray(col.proposalIds) && col.proposalIds[0] ? col.proposalIds[0] : '';
+        if (inspectId) {
+          const btnInspect = el('button', {
+            type: 'button',
+            className: 'ghost-btn compact-btn',
+            textContent: 'Inspect',
+            'aria-label': `Inspect colliding proposal ${inspectId}`,
+          });
+          btnInspect.addEventListener('click', () => openProposalDrawer(inspectId));
+          actionNodes.push(btnInspect);
+        }
+        rows.push(
+          el('li', { className: 'collision-row', 'data-collision-id': col.id }, [
+            el('div', { className: 'collision-row-main' }, [
+              el('div', { className: 'collision-row-line' }, [
+                el('span', {
+                  className: col.severity === 'high' ? 'pill collision-high' : 'pill collision-medium',
+                  textContent: sevLabel,
+                }),
+                el('strong', { textContent: col.summary || 'Active overlap' }),
+                col.repoName ? el('span', { className: 'card-repo', textContent: col.repoName }) : null,
+              ]),
+              pairText ? el('span', { className: 'collision-row-sub', textContent: pairText }) : null,
+              col.recommendation
+                ? el('span', { className: 'collision-row-sub', textContent: col.recommendation })
+                : null,
+            ]),
+            actionNodes.length > 0 ? el('div', { className: 'collision-row-actions' }, actionNodes) : null,
+          ]),
+        );
+      }
+      if (collisions.length > 2) {
+        const moreBtn = el('button', {
+          type: 'button',
+          className: 'ghost-btn compact-btn',
+          textContent: collisionRadarShowAll
+            ? 'Show fewer'
+            : `Show ${collisions.length - 2} more overlap${collisions.length - 2 === 1 ? '' : 's'}`,
+        });
+        moreBtn.addEventListener('click', () => {
+          collisionRadarShowAll = !collisionRadarShowAll;
+          if (currentView) renderCollisionRadar(currentView.monitor || null, currentView);
+        });
+        rows.push(el('li', { className: 'collision-row-actions' }, [moreBtn]));
+      }
+      collisionRadarList.replaceChildren(...rows);
+      collisionRadarBanner.hidden = false;
+    }
+
+    function renderMonitorStrip(monitor, view = currentView) {
+      if (!monitorStrip || !monitorStreamList) return;
+      const streams = Array.isArray(monitor?.streams) ? monitor.streams : [];
+      if (streams.length === 0) {
+        monitorStrip.hidden = true;
+        monitorStreamList.replaceChildren();
+        return;
+      }
+      const sum = monitor?.summary || {};
+      const collidingQueued = streams.filter((s) => s.status === 'queued').length;
+      const parts = [];
+      if (sum.humanChats > 0) parts.push(`${sum.humanChats} human`);
+      if (sum.swarmWorkers > 0) parts.push(`${sum.swarmWorkers} swarm`);
+      if (sum.specBuilds > 0) parts.push(`${sum.specBuilds} build${sum.specBuilds === 1 ? '' : 's'}`);
+      if (collidingQueued > 0) parts.push(`${collidingQueued} colliding queued`);
+      if (sum.fleetJobs > 0) parts.push(`${sum.fleetJobs} fleet`);
+      if (sum.needsYou > 0) parts.push(`${sum.needsYou} needs you`);
+      if (sum.collisionCount > 0) {
+        parts.push(`${sum.collisionCount} collision${sum.collisionCount === 1 ? '' : 's'}`);
+      }
+      if (monitorStripCounts) {
+        monitorStripCounts.textContent = parts.join(' · ') || `${streams.length} active`;
+      }
+      if (monitorLiveDot) {
+        monitorLiveDot.dataset.tone =
+          sum.highCollisions > 0 ? 'err' : sum.needsYou > 0 || sum.collisionCount > 0 ? 'warn' : 'ok';
+      }
+
+      const defaultExpanded = Boolean(sum.needsYou > 0 || sum.collisionCount > 0 || sum.humanChats > 0 || sum.swarmWorkers > 0);
+      const isExpanded = monitorExpandedOverride !== null ? monitorExpandedOverride : defaultExpanded;
+      if (btnToggleMonitor) {
+        btnToggleMonitor.setAttribute('aria-expanded', String(isExpanded));
+        btnToggleMonitor.textContent = isExpanded ? 'Hide streams' : `Show streams (${streams.length})`;
+      }
+      monitorStreamList.hidden = !isExpanded;
+
+      const items = [];
+      const streamCap = monitorShowAllStreams ? streams.length : 12;
+      for (const stream of streams.slice(0, streamCap)) {
+        const phaseInfo = formatMonitorPhase(stream);
+        const streamCols = Array.isArray(stream.collisions) ? stream.collisions : [];
+        const hasHighCol = streamCols.some((c) => c.severity === 'high');
+        const badges = [
+          el('span', {
+            className: 'monitor-kind-pill',
+            'data-kind': stream.kind || 'stream',
+            textContent: formatMonitorInitiator(stream.kind),
+          }),
+          el('span', {
+            className: 'monitor-phase-pill',
+            'data-tone': phaseInfo.tone,
+            textContent: phaseInfo.label,
+          }),
+        ];
+        if (stream.workerName) {
+          badges.push(el('span', { className: 'monitor-footprint-chip mono', textContent: stream.workerName }));
+        }
+        if (streamCols.length > 0) {
+          badges.push(
+            el('span', {
+              className: hasHighCol ? 'pill collision-high' : 'pill collision-medium',
+              textContent: hasHighCol ? 'File overlap' : 'AST overlap',
+              title: streamCols[0].summary,
+            }),
+          );
+        }
+
+        const metaNodes = [];
+        if (stream.repoName) {
+          const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
+          dot.style.setProperty('--repo-hue', String(getRepoColorHue(stream.repoName)));
+          metaNodes.push(dot, el('span', { className: 'card-repo', textContent: stream.repoName }));
+        }
+        if (stream.branch) {
+          metaNodes.push(el('span', { className: 'mono', textContent: stream.branch }));
+        }
+        if (stream.astFootprint?.available) {
+          metaNodes.push(
+            el('span', {
+              className: 'monitor-footprint-chip mono',
+              textContent: stream.astFootprint.summary,
+              title: (stream.astFootprint.directFiles || []).join(', '),
+            }),
+          );
+        } else if (Array.isArray(stream.activeFiles) && stream.activeFiles.length > 0) {
+          metaNodes.push(
+            el('span', {
+              className: 'monitor-footprint-chip mono',
+              textContent: `${stream.activeFiles.length} file${stream.activeFiles.length === 1 ? '' : 's'}`,
+              title: stream.activeFiles.join(', '),
+            }),
+          );
+        }
+
+        const actionNodes = [];
+        if (stream.chatUrl) {
+          actionNodes.push(
+            el('a', {
+              className: 'session-chip session-link',
+              href: stream.chatUrl,
+              textContent: 'Open chat',
+              'aria-label': `Open chat for ${stream.title}`,
+            }),
+          );
+        }
+        if (stream.proposalId) {
+          const btnInspect = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Inspect',
+            'aria-label': `Inspect ${stream.title}`,
+          });
+          btnInspect.addEventListener('click', () => openProposalDrawer(stream.proposalId));
+          actionNodes.push(btnInspect);
+        }
+        if (stream.canTakeOver && stream.proposalId && !stream.chatUrl) {
+          const btnTakeOver = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Take over',
+            title: 'Open a takeover chat directly inside this worktree',
+            'aria-label': `Take over ${stream.title} in chat`,
+          });
+          btnTakeOver.addEventListener('click', () => handleMonitorTakeOver(stream, btnTakeOver));
+          actionNodes.push(btnTakeOver);
+        }
+        if (stream.proposalId && stream.status === 'queued' && streamCols.length > 0) {
+          const holdCol = {
+            id: streamCols[0].id || '',
+            holdableProposalId: stream.proposalId,
+            summary: streamCols[0].summary || 'Active overlap',
+            recommendation: 'Held due to active stream overlap.',
+          };
+          const btnHoldStream = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Hold build',
+            title: `Hold queued build: ${stream.title}`,
+            'aria-label': `Hold colliding build ${stream.title}`,
+          });
+          btnHoldStream.addEventListener('click', () => handleHoldCollision(holdCol, btnHoldStream));
+          actionNodes.push(btnHoldStream);
+        }
+        if (stream.canHandOff) {
+          const btnHandOff = el('button', {
+            type: 'button',
+            className: 'compact-btn',
+            textContent: 'Hand off',
+            title: 'Create a tracked background inbox item from this chat',
+            'aria-label': `Hand off ${stream.title} to background inbox`,
+          });
+          btnHandOff.addEventListener('click', () => handleMonitorHandOff(stream, btnHandOff));
+          actionNodes.push(btnHandOff);
+        }
+
+        items.push(
+          el(
+            'li',
+            {
+              className: 'monitor-stream-item',
+              'data-stream-id': stream.id,
+              'data-stream-kind': stream.kind,
+              'data-has-collision': String(streamCols.length > 0),
+              ...(hasHighCol ? { 'data-collision-severity': 'high' } : {}),
+            },
+            [
+              el('div', { className: 'monitor-stream-top' }, [
+                el('div', { className: 'monitor-stream-badges' }, badges),
+              ]),
+              el('h3', { className: 'monitor-stream-title', textContent: stream.title, title: stream.title }),
+              metaNodes.length > 0 ? el('div', { className: 'monitor-stream-meta' }, metaNodes) : null,
+              stream.needsYouReason
+                ? el('p', { className: 'monitor-stream-note', textContent: stream.needsYouReason })
+                : null,
+              actionNodes.length > 0 ? el('div', { className: 'monitor-stream-actions' }, actionNodes) : null,
+            ],
+          ),
+        );
+      }
+
+      if (streams.length > 12) {
+        const moreStreamsBtn = el('button', {
+          type: 'button',
+          className: 'ghost-btn compact-btn',
+          textContent: monitorShowAllStreams
+            ? 'Show fewer'
+            : `Show ${streams.length - 12} more stream${streams.length - 12 === 1 ? '' : 's'}`,
+        });
+        moreStreamsBtn.addEventListener('click', () => {
+          monitorShowAllStreams = !monitorShowAllStreams;
+          if (currentView) renderMonitorStrip(currentView.monitor || null, currentView);
+        });
+        items.push(el('li', { className: 'monitor-stream-actions' }, [moreStreamsBtn]));
+      }
+
+      monitorStreamList.replaceChildren(...items);
+      monitorStrip.hidden = false;
+    }
+
     function renderProposalCard(proposal, view = currentView) {
       if (proposal.status === 'queued') {
         return renderQueuedRow(proposal, view);
@@ -8688,6 +9459,29 @@
           el('span', {
             className: 'pill unscored',
             textContent: proposal.gate.threadContinued ? 'thread continued' : 'waiting for thread',
+          }),
+        );
+      }
+      if (proposal.status === 'proposed' && proposal.gate?.heldByCollision) {
+        eyebrowChildren.push(
+          el('span', {
+            className: 'pill collision-medium',
+            textContent: 'held: collision',
+            title: proposal.gate.reason || 'Held due to active AST/file collision',
+          }),
+        );
+      }
+      const cardCollisions =
+        typeof getProposalCollisions === 'function' ? getProposalCollisions(proposal.id, view) : [];
+      if (cardCollisions.length > 0) {
+        const topCol = cardCollisions[0];
+        const otherTitle =
+          (topCol.streamTitles || []).find((t) => t && t !== proposal.title) || 'active stream';
+        eyebrowChildren.push(
+          el('span', {
+            className: topCol.severity === 'high' ? 'pill collision-high' : 'pill collision-medium',
+            textContent: `Collision · ${topCol.kind === 'direct_file' ? 'file' : 'AST'}`,
+            title: `${topCol.summary} with ${otherTitle}`,
           }),
         );
       }
@@ -8948,6 +9742,56 @@
         const provRow = buildCardProvenanceRow(proposal);
         if (provRow) {
           bodyNodes.push(provRow);
+        }
+
+        const drawerCollisions =
+          typeof getProposalCollisions === 'function' ? getProposalCollisions(proposal.id, view) : [];
+        const drawerStream = (view?.monitor?.streams || []).find((s) => s && s.proposalId === proposal.id);
+        if (drawerCollisions.length > 0 || drawerStream?.astFootprint?.available) {
+          const overlapNodes = [];
+          if (drawerStream?.astFootprint?.available) {
+            const fp = drawerStream.astFootprint;
+            overlapNodes.push(
+              el('div', {
+                className: 'meta-row mono',
+                textContent: `AST footprint: ${fp.summary}${fp.intentFeatures?.length ? ` · Features: ${fp.intentFeatures.join(', ')}` : ''}`,
+              }),
+            );
+          }
+          for (const col of drawerCollisions) {
+            const counterpartTitle =
+              (Array.isArray(col.streamTitles) ? col.streamTitles : []).find(
+                (t) => t && t !== proposal.title,
+              ) || '';
+            const rowNodes = [
+              el('span', {
+                className: col.severity === 'high' ? 'pill collision-high' : 'pill collision-medium',
+                textContent: col.kind === 'direct_file' ? 'Direct file' : col.kind === 'ast_caller' ? 'AST caller' : 'Feature',
+              }),
+              el('span', {
+                textContent: counterpartTitle ? `${col.summary} · with ${counterpartTitle}` : col.summary,
+              }),
+            ];
+            if (col.holdableProposalId) {
+              const holdProp = findProposalById(col.holdableProposalId, view);
+              if (holdProp && (holdProp.status === 'queued' || holdProp.status === 'proposed')) {
+                const btnHoldDrawer = el('button', {
+                  type: 'button',
+                  className: 'compact-btn',
+                  textContent: 'Hold build',
+                  title: `Hold queued build: ${holdProp.title || col.holdableProposalId}`,
+                  'aria-label': `Hold colliding build ${holdProp.title || col.holdableProposalId}`,
+                });
+                btnHoldDrawer.addEventListener('click', () => handleHoldCollision(col, btnHoldDrawer));
+                rowNodes.push(btnHoldDrawer);
+              }
+            }
+            overlapNodes.push(el('div', { className: 'collision-row-line' }, rowNodes));
+            if (col.recommendation) {
+              overlapNodes.push(el('span', { className: 'collision-row-sub', textContent: col.recommendation }));
+            }
+          }
+          bodyNodes.push(el('div', { className: 'drawer-collision-box' }, overlapNodes));
         }
 
         for (const noticeNode of buildProposalStatusNotices(proposal, view)) {
@@ -10893,6 +11737,9 @@
           queueBanner.hidden = true;
         }
       }
+
+      renderCollisionRadar(view.monitor || null, view);
+      renderMonitorStrip(view.monitor || null, view);
 
       const stageCounts = {
         all: filteredActive.length,

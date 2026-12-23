@@ -32,6 +32,7 @@ import {
   resolveDecisionsAuth,
   resolveVertexAdcToken,
 } from './decisions-client.mjs';
+import { probeFleetJobs } from './fleet-executor.mjs';
 import { findGitRootFast, hasUserTurnFast, scanBrainActivity } from './harvester.mjs';
 import { resolveAgyModelSlug } from './ideator.mjs';
 import {
@@ -53,6 +54,12 @@ import {
   tryClaimSpawnInflight,
   writeState,
 } from './ledger.mjs';
+import {
+  buildMonitorSnapshot,
+  createMonitorRegistry,
+  normalizeRepoRelativeFile,
+  resolveRepoCanonicalKey,
+} from './swarm-monitor.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -276,6 +283,7 @@ function computeViewEtag(view, hasStateFile = true) {
     ...view,
     updatedAt: hasStateFile ? view.updatedAt : null,
     ambient: view.ambient ? { ...view.ambient, lastCheckAt: null } : null,
+    monitor: view.monitor ? { ...view.monitor, updatedAt: null } : null,
   };
   return crypto.createHash('sha1').update(JSON.stringify(stable)).digest('hex').slice(0, 16);
 }
@@ -379,6 +387,21 @@ export function createSpeculativeServer(options = {}) {
   const activeResumes = new Set();
   const activeRefines = new Set();
   const activeDiscussions = new Set();
+  const monitorRegistry = createMonitorRegistry(options.monitorOptions || {});
+  const monitorGitCache = new Map();
+  let cachedLsConversations = Array.isArray(options.initialLsConversations)
+    ? options.initialLsConversations
+    : [];
+  let cachedFleetJobs = Array.isArray(options.initialFleetJobs)
+    ? options.initialFleetJobs
+    : [];
+  let externalMonitorSeq = 0;
+  let lastExternalMonitorRefreshMs = 0;
+  let externalMonitorInFlight = false;
+  let monitorBroadcastTimer = null;
+  let cachedMonitorKey = '';
+  let cachedMonitorSnap = null;
+  let cachedMonitorAtMs = 0;
   const authOpts = {};
   if (typeof options.readKeychainImpl === 'function') {
     authOpts.readKeychainImpl = options.readKeychainImpl;
@@ -552,6 +575,165 @@ export function createSpeculativeServer(options = {}) {
     };
   }
 
+  function scheduleMonitorBroadcast() {
+    if (closed || sseClients.size === 0 || monitorBroadcastTimer) return;
+    monitorBroadcastTimer = setTimeout(() => {
+      monitorBroadcastTimer = null;
+      if (!closed && sseClients.size > 0) {
+        try {
+          broadcast(getFreshView());
+        } catch {
+          // non-fatal
+        }
+      }
+    }, 150);
+    monitorBroadcastTimer.unref?.();
+  }
+
+  async function refreshExternalMonitorSources({ force = false } = {}) {
+    if (closed || externalMonitorInFlight) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastExternalMonitorRefreshMs < 15_000) return;
+    const inTestRunner = Boolean(
+      process.env.NODE_TEST_CONTEXT ||
+        env.NODE_TEST_CONTEXT ||
+        process.env.VITEST ||
+        process.env.JEST_WORKER_ID,
+    );
+    const hasCustomLs = typeof options.listConversationsImpl === 'function';
+    const hasCustomFleet = typeof options.probeFleetJobsImpl === 'function';
+    if (inTestRunner && !hasCustomLs && !hasCustomFleet && options.enableExternalMonitorInTests !== true) {
+      return;
+    }
+
+    externalMonitorInFlight = true;
+    lastExternalMonitorRefreshMs = nowMs;
+    let changed = false;
+    try {
+      const cfg = loadConfig({ userConfigPath, defaultsPath });
+      // 1. Optional live Antigravity ConversationService/ListConversations
+      if (hasCustomLs) {
+        try {
+          const list = await options.listConversationsImpl();
+          if (Array.isArray(list)) {
+            const nextJson = JSON.stringify(list);
+            if (nextJson !== JSON.stringify(cachedLsConversations)) {
+              cachedLsConversations = list;
+              changed = true;
+            }
+          }
+        } catch {
+          // fail open
+        }
+      } else {
+        const lsAddr = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+        const lsCsrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+        const fetchFn = options.fetchImpl || globalThis.fetch;
+        if (lsAddr && lsCsrf && typeof fetchFn === 'function') {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 2500);
+          try {
+            const r = await fetchFn(
+              `http://${lsAddr}/product.v1.ConversationService/ListConversations`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Connect-Protocol-Version': '1',
+                  'x-antigravity-csrf-token': lsCsrf,
+                },
+                body: JSON.stringify({ pageSize: 20, includeArchived: false }),
+                signal: ctrl.signal,
+              },
+            );
+            if (r.ok) {
+              const parsed = await r.json().catch(() => null);
+              const list = Array.isArray(parsed?.conversations) ? parsed.conversations : [];
+              if (JSON.stringify(list) !== JSON.stringify(cachedLsConversations)) {
+                cachedLsConversations = list;
+                changed = true;
+              }
+            }
+          } catch {
+            // fail open
+          } finally {
+            clearTimeout(t);
+          }
+        }
+      }
+
+      // 2. Optional remote `agy-fleet jobs --json`
+      if (hasCustomFleet) {
+        try {
+          const res = await options.probeFleetJobsImpl(cfg.executor || {});
+          const jobs = Array.isArray(res?.jobs) ? res.jobs : Array.isArray(res) ? res : [];
+          if (JSON.stringify(jobs) !== JSON.stringify(cachedFleetJobs)) {
+            cachedFleetJobs = jobs;
+            changed = true;
+          }
+        } catch {
+          // fail open
+        }
+      } else if (cfg.executor?.mode === 'hybrid' || cfg.executor?.mode === 'fleet' || cfg.executor?.fleetBin) {
+        try {
+          const res = await probeFleetJobs(cfg.executor || {}, {
+            env,
+            probeTimeoutMs: 4000,
+          });
+          if (res.ok && Array.isArray(res.jobs)) {
+            if (JSON.stringify(res.jobs) !== JSON.stringify(cachedFleetJobs)) {
+              cachedFleetJobs = res.jobs;
+              changed = true;
+            }
+          }
+        } catch {
+          // fail open
+        }
+      }
+
+      if (changed) {
+        externalMonitorSeq += 1;
+        cachedMonitorKey = '';
+        scheduleMonitorBroadcast();
+      }
+    } finally {
+      externalMonitorInFlight = false;
+    }
+  }
+
+  function buildServerMonitorSnapshot(state, config) {
+    const nowMs = Date.now();
+    const key = [
+      statMtimeMs(statePath),
+      statMtimeMs(userConfigPath),
+      monitorRegistry.getSeq(),
+      externalMonitorSeq,
+      Array.from(activeVerifications).sort().join(','),
+      state?.updatedAt || '',
+    ].join('|');
+    if (cachedMonitorSnap && cachedMonitorKey === key && nowMs - cachedMonitorAtMs < 2000) {
+      return cachedMonitorSnap;
+    }
+    const snap = buildMonitorSnapshot({
+      state,
+      config,
+      pulses: monitorRegistry.getPulses(nowMs),
+      lsConversations: cachedLsConversations,
+      fleetJobs: cachedFleetJobs,
+      verifyingProposalIds: Array.from(activeVerifications),
+      now: new Date(nowMs),
+      gitCache: monitorGitCache,
+      queryFootprintImpl: options.queryFootprintImpl,
+      readDirtyFilesImpl: options.readDirtyFilesImpl,
+      readBranchFilesImpl: options.readBranchFilesImpl,
+      includeDirtyGit: options.includeDirtyGit !== false,
+    });
+    cachedMonitorKey = key;
+    cachedMonitorSnap = snap;
+    cachedMonitorAtMs = nowMs;
+    return snap;
+  }
+
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
     const state = readState(statePath);
@@ -559,18 +741,23 @@ export function createSpeculativeServer(options = {}) {
     if (userRaw && (userRaw.mode === 'propose' || userRaw.mode === 'auto-budget')) {
       state.mode = userRaw.mode;
     }
-    return buildViewPayload(state, config, env, {
+    const baseView = buildViewPayload(state, config, env, {
       ...(hasAuthOpts ? authOpts : {}),
       inFlightTokensApprox: ambientState.inFlightAgyTokensApprox,
       agyInFlightTokensApprox: ambientState.inFlightAgyTokensApprox,
       decisionInFlightTokensApprox: ambientState.inFlightDecisionTokensApprox,
       ambient: buildAmbientSnapshot(state, config),
     });
+    return {
+      ...baseView,
+      monitor: buildServerMonitorSnapshot(state, config),
+    };
   }
 
   function withAmbient(view) {
     if (!view || typeof view !== 'object') return getFreshView();
     const config = loadConfig({ userConfigPath, defaultsPath });
+    const diskState = readState(statePath);
     const inFlightAgy = Math.max(0, Math.round(Number(ambientState.inFlightAgyTokensApprox || 0)));
     const inFlightDecision = Math.max(0, Math.round(Number(ambientState.inFlightDecisionTokensApprox || 0)));
     const agyUsed = Number(view.budget?.agyTokensUsed ?? view.budget?.tokensUsed ?? 0);
@@ -618,11 +805,12 @@ export function createSpeculativeServer(options = {}) {
           nextSweepAt: ambientSnap.nextRotSweepAt,
         }
       : view.rotTracker;
-    return { ...view, budget, validityCheck, rotTracker, ambient: ambientSnap };
+    const monitor = buildServerMonitorSnapshot(diskState, config);
+    return { ...view, budget, validityCheck, rotTracker, ambient: ambientSnap, monitor };
   }
 
   function computeDiskSig() {
-    return `${todayKey()}:${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}:${getUiHash()}`;
+    return `${todayKey()}:${statMtimeMs(statePath)}:${statMtimeMs(userConfigPath)}:${getUiHash()}:${monitorRegistry.getSeq()}:${externalMonitorSeq}`;
   }
 
   let lastDiskSig = computeDiskSig();
@@ -1584,6 +1772,24 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/monitor') {
+        void refreshExternalMonitorSources();
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const state = readState(statePath);
+        const monitor = buildServerMonitorSnapshot(state, config);
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, { ok: true, monitor });
+        return;
+      }
+
       if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/projects/discover') {
         const repos = discoverBacklogRepos({
           ...runnerOpts,
@@ -1651,15 +1857,35 @@ export function createSpeculativeServer(options = {}) {
         // Read-only disk refresh + optional ambient scan trigger called by local CLI/hooks; mutating routes require CSRF token.
         if (pathname === '/api/notify') {
           const body = await readJsonBody(req).catch(() => ({}));
+          if (body && (body.conversationId || body.sessionId)) {
+            monitorRegistry.recordPulse(body);
+            cachedMonitorKey = '';
+          }
           const isHookHeartbeat =
             body &&
-            (body.event === 'pre-invocation' || body.event === 'stop') &&
+            (body.monitorOnly === true ||
+              body.event === 'pre-invocation' ||
+              body.event === 'stop' ||
+              body.event === 'pre-tool-use' ||
+              body.event === 'post-tool-use' ||
+              body.event === 'permission-request') &&
             body.refreshAuth !== true;
-          // Hook heartbeats fire on every LLM turn/stop and must preserve the 60s Keychain cache so
+          // Hook heartbeats fire on every LLM turn/tool/stop and must preserve the 60s Keychain cache so
           // the sidecar does not fork `/usr/bin/security` on every turn; CLI auth commands omit `event`
           // or pass `refreshAuth: true` and still clear the cache immediately.
           if (!isHookHeartbeat) {
             clearKeychainCache();
+          }
+          if (body && body.monitorOnly === true) {
+            scheduleMonitorBroadcast();
+            sendJson(res, 200, {
+              ok: true,
+              monitorRecorded: Boolean(body.conversationId || body.sessionId),
+              scanScheduled: false,
+              validityScheduled: false,
+              ambientListening: ambientState.listening,
+            });
+            return;
           }
           let scanScheduled = false;
           let validityScheduled = false;
@@ -1717,6 +1943,311 @@ export function createSpeculativeServer(options = {}) {
           });
           return;
         }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/monitor/handoff') {
+        const body = await readJsonBody(req);
+        if (body.conversationId !== undefined && typeof body.conversationId !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_CONVERSATION_ID', error: 'conversationId must be a string.' });
+          return;
+        }
+        const convId = String(body.conversationId || '').trim();
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const curState = readState(statePath);
+        const mon = buildServerMonitorSnapshot(curState, config);
+        const stream = convId
+          ? mon.streams.find((s) => s.conversationId === convId || s.id === `session:${convId}`)
+          : null;
+        if (body.repoPath !== undefined && typeof body.repoPath !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath must be a string.' });
+          return;
+        }
+        const rawRepoPath = String(body.repoPath || stream?.repoPath || '').trim();
+        const resolvedGitRoot =
+          rawRepoPath && !rawRepoPath.includes('\0') ? findGitRootFast(path.resolve(rawRepoPath)) : '';
+        const canonicalRepo = resolvedGitRoot ? resolveRepoCanonicalKey(resolvedGitRoot) : '';
+        if (!canonicalRepo) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_REPO',
+            error: 'A valid git repository path is required to hand off a chat stream.',
+          });
+          return;
+        }
+        if (body.title !== undefined && typeof body.title !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_TITLE', error: 'title must be a string.' });
+          return;
+        }
+        const rawTitle = String(body.title || stream?.title || '').trim();
+        if (!rawTitle) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_TITLE',
+            error: 'A non-empty title is required to hand off work.',
+          });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const repoName = path.basename(canonicalRepo);
+        const branchContext =
+          typeof body.branch === 'string' && body.branch.trim()
+            ? body.branch.trim()
+            : String(stream?.branch || '').trim();
+        const rawFilesInput =
+          Array.isArray(body.files) && body.files.length > 0
+            ? body.files
+            : Array.isArray(body.targetFiles) && body.targetFiles.length > 0
+              ? body.targetFiles
+              : stream?.activeFiles || [];
+        const targetFiles = Array.from(
+          new Set(
+            rawFilesInput
+              .filter((f) => typeof f === 'string')
+              .map((f) => normalizeRepoRelativeFile(f, canonicalRepo))
+              .filter(Boolean),
+          ),
+        ).slice(0, 12);
+        const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 800) : '';
+        const dedupeFingerprint = `handoff:${canonicalRepo}:${convId || 'manual'}:${rawTitle.toLowerCase().slice(0, 48)}`;
+        const existingHandoff = (Array.isArray(curState.proposals) ? curState.proposals : []).find(
+          (p) =>
+            p &&
+            p.sourceKind === 'human_handoff' &&
+            p.fingerprint === dedupeFingerprint &&
+            ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+        );
+        if (existingHandoff && body.buildNow !== true) {
+          const view = getFreshView();
+          sendJson(res, 200, { ok: true, deduplicated: true, proposal: existingHandoff, view });
+          return;
+        }
+        const proposalId = `prop_handoff_${crypto.randomBytes(4).toString('hex')}`;
+        const newProposal = {
+          id: proposalId,
+          fingerprint: dedupeFingerprint,
+          title: rawTitle.slice(0, 120),
+          rationale:
+            notes ||
+            `Handed off from live human chat${convId ? ` (${convId.slice(0, 8)})` : ''} to finish in an isolated background worktree.`,
+          impactSummary:
+            notes ||
+            `Continue and verify work from live chat${branchContext ? ` on ${branchContext}` : ''} in an isolated worktree.`,
+          technicalNotes: notes || (targetFiles.length ? `Active files: ${targetFiles.join(', ')}` : ''),
+          sourceKind: 'human_handoff',
+          angle: 'branch_momentum',
+          ideaSize: targetFiles.length > 3 ? 'M' : 'S',
+          repoPath: canonicalRepo,
+          repoName,
+          branchContext,
+          files: targetFiles,
+          targetFiles,
+          sourceSessionIds: convId ? [convId] : [],
+          linkedSessionIds: convId ? [convId] : [],
+          status: 'proposed',
+          pinned: true,
+          decisionStatus: 'manual',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const nextState = {
+          ...curState,
+          proposals: [newProposal, ...(Array.isArray(curState.proposals) ? curState.proposals : [])],
+          updatedAt: nowIso,
+        };
+        writeState(nextState, statePath);
+        cachedMonitorKey = '';
+
+        if (body.buildNow === true) {
+          const buildRes = await launchSpeculativeBuild(proposalId, {
+            ...runnerOpts,
+            force: true,
+            enqueueIfBusy: true,
+            queuePriority: 'manual',
+            dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
+          });
+          const view = broadcast(buildRes.view || getFreshView());
+          sendJson(res, 200, {
+            ok: true,
+            proposal: buildRes.proposal || newProposal,
+            queued: Boolean(buildRes.queued),
+            branch: buildRes.branch || '',
+            worktreePath: buildRes.worktreePath || '',
+            dispatchStatus: buildRes.dispatchStatus || '',
+            view,
+          });
+          return;
+        }
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, { ok: true, proposal: newProposal, view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/monitor/takeover') {
+        const body = await readJsonBody(req);
+        if (typeof body.proposalId !== 'string' || !body.proposalId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROPOSAL_ID', error: 'proposalId must be a non-empty string.' });
+          return;
+        }
+        const proposalId = body.proposalId.trim();
+        const curState = readState(statePath);
+        const proposal = (curState.proposals || []).find((p) => p && p.id === proposalId);
+        if (!proposal) {
+          sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` });
+          return;
+        }
+        const worktreePath = String(proposal.build?.worktreePath || '').trim();
+        const branch = String(proposal.build?.branch || proposal.branchContext || '').trim();
+        const existingConvId = String(proposal.build?.conversationId || '').trim();
+        if (existingConvId && body.forceNew !== true) {
+          sendJson(res, 200, {
+            ok: true,
+            mode: 'existing_chat',
+            conversationId: existingConvId,
+            chatUrl: `conversation://${existingConvId}`,
+            worktreePath,
+            branch,
+          });
+          return;
+        }
+        const lsAddr = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+        const lsCsrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+        const fetchFn = options.fetchImpl || globalThis.fetch;
+        const handoffCommand = worktreePath
+          ? `cd ${JSON.stringify(worktreePath)} && git status`
+          : branch
+            ? `git checkout ${JSON.stringify(branch)}`
+            : '';
+
+        if (lsAddr && lsCsrf && typeof fetchFn === 'function') {
+          const takeoverPrompt = [
+            `Taking over speculative build "${proposal.title}" directly in this conversation.`,
+            worktreePath ? `Worktree: ${worktreePath}` : '',
+            branch ? `Branch: ${branch}` : '',
+            proposal.build?.verifyReason ? `Current status note: ${proposal.build.verifyReason}` : '',
+            'Inspect git status/diff in the worktree and continue from the current state.',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 6000);
+          try {
+            const createBody = {
+              title: `Takeover: ${String(proposal.title || 'build').slice(0, 72)}`,
+              tags: ['speculative-dev', 'takeover'],
+              prompt: [{ text: takeoverPrompt }],
+            };
+            if (env.ANTIGRAVITY_PROJECT_ID) {
+              createBody.projectId = String(env.ANTIGRAVITY_PROJECT_ID).trim();
+            }
+            const r = await fetchFn(
+              `http://${lsAddr}/product.v1.ConversationService/CreateConversation`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Connect-Protocol-Version': '1',
+                  'x-antigravity-csrf-token': lsCsrf,
+                },
+                body: JSON.stringify(createBody),
+                signal: ctrl.signal,
+              },
+            );
+            const parsed = await r.json().catch(() => null);
+            const newConvId =
+              parsed?.conversation?.id || parsed?.conversationId || parsed?.id || '';
+            if (r.ok && newConvId) {
+              const nowIso = new Date().toISOString();
+              const updatedProposals = (curState.proposals || []).map((p) =>
+                p && p.id === proposalId
+                  ? {
+                      ...p,
+                      updatedAt: nowIso,
+                      build: { ...(p.build || {}), conversationId: newConvId },
+                    }
+                  : p,
+              );
+              writeState({ ...curState, proposals: updatedProposals, updatedAt: nowIso }, statePath);
+              cachedMonitorKey = '';
+              const view = broadcast(getFreshView());
+              sendJson(res, 200, {
+                ok: true,
+                mode: 'created_chat',
+                conversationId: newConvId,
+                chatUrl: `conversation://${newConvId}`,
+                worktreePath,
+                branch,
+                view,
+              });
+              return;
+            }
+          } catch {
+            // fall back cleanly to CLI handoff
+          } finally {
+            clearTimeout(t);
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          mode: 'cli_handoff',
+          conversationId: '',
+          chatUrl: '',
+          worktreePath,
+          branch,
+          handoffCommand,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/monitor/hold-collision') {
+        const body = await readJsonBody(req);
+        if (typeof body.proposalId !== 'string' || !body.proposalId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROPOSAL_ID', error: 'proposalId must be a non-empty string.' });
+          return;
+        }
+        const proposalId = body.proposalId.trim();
+        const curState = readState(statePath);
+        const target = (curState.proposals || []).find((p) => p && p.id === proposalId);
+        if (!target) {
+          sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` });
+          return;
+        }
+        if (target.status !== 'queued' && target.status !== 'proposed') {
+          sendJson(res, 409, {
+            ok: false,
+            code: 'NOT_HOLDABLE',
+            error: `Only queued or proposed ideas can be held directly (current status: ${target.status}).`,
+          });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const reason =
+          String(body.reason || '').trim().slice(0, 240) ||
+          'Held due to live AST/file collision with an active stream.';
+        const collisionId = String(body.collisionId || '').trim().slice(0, 80);
+        let updatedProposal = null;
+        const nextProposals = (curState.proposals || []).map((p) => {
+          if (!p || p.id !== proposalId) return p;
+          const next = {
+            ...p,
+            status: 'proposed',
+            updatedAt: nowIso,
+            gate: {
+              ...(p.gate || {}),
+              action: 'propose',
+              heldByCollision: true,
+              ...(collisionId ? { heldCollisionId: collisionId } : {}),
+              reason,
+            },
+          };
+          delete next.queue;
+          updatedProposal = next;
+          return next;
+        });
+        writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
+        cachedMonitorKey = '';
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, { ok: true, proposal: updatedProposal, view });
+        return;
       }
 
       if (req.method === 'POST' && pathname === '/api/auth/refresh') {
@@ -3142,6 +3673,7 @@ export function createSpeculativeServer(options = {}) {
     closed = true;
     ambientState.listening = false;
     clearTimeout(debounceTimer);
+    clearTimeout(monitorBroadcastTimer);
     clearTimeout(ambientStartupTimer);
     clearTimeout(ambientLaunchTimer);
     clearTimeout(validityLaunchTimer);
@@ -3186,6 +3718,8 @@ export function createSpeculativeServer(options = {}) {
     triggerRotSweep,
     pollBrainActivity,
     pollBuildsOnce,
+    refreshExternalMonitorSources,
+    monitorRegistry,
     startupReconcilePromise,
     close: () =>
       new Promise((resolve) => {
