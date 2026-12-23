@@ -1094,6 +1094,7 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
     'formatElapsedDuration',
     'getRepoColorHue',
     'isBuildInterruptedOnRestart',
+    'isRemoteBuilderConversation',
     'resolveBuilderChatUrl',
     'resolveDiscussionChatUrl',
     'persistGuidanceDrafts',

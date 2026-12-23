@@ -11722,7 +11722,10 @@
                 }),
               ]),
             );
-          } else if (isRemoteBuilderConversation(proposal)) {
+          } else if (
+            typeof isRemoteBuilderConversation === 'function' &&
+            isRemoteBuilderConversation(proposal)
+          ) {
             const workerLabel = String(proposal.build?.fleetWorker || 'remote worker').trim();
             telNodes.push(
               el('div', { className: 'drawer-path-row' }, [
