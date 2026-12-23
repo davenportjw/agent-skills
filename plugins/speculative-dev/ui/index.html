@@ -4981,6 +4981,238 @@
       background: color-mix(in srgb, var(--ui-warn) 8%, var(--ui-card));
       font-size: 12px;
     }
+
+    /* Phase 2: Federated Backlog Workspace */
+    .pane-tab-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 16px;
+      padding: 0 5px;
+      margin-left: 5px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
+      color: var(--ui-accent);
+      vertical-align: middle;
+    }
+
+    .pane-tab-badge[hidden] {
+      display: none;
+    }
+
+    .wg-header-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .wg-header-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .wg-header-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      margin: 0;
+    }
+
+    .wg-header-sub {
+      font-size: 12px;
+      color: var(--ui-muted);
+    }
+
+    .wg-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .wg-filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .wg-source-filters,
+    .wg-repo-filters {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .wg-filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+      color: var(--ui-muted);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .wg-filter-chip[aria-pressed="true"] {
+      border-color: var(--ui-accent);
+      background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-card));
+      color: var(--ui-accent);
+      font-weight: 600;
+    }
+
+    .wg-node-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .wg-node-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 11px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-card);
+    }
+
+    .wg-node-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .wg-node-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+      flex: 1 1 240px;
+    }
+
+    .wg-node-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ui-fg);
+      line-height: 1.35;
+    }
+
+    .wg-node-summary {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ui-muted);
+      line-height: 1.4;
+    }
+
+    .wg-node-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .wg-source-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      color: var(--ui-muted);
+    }
+
+    .wg-source-pill[data-kind="review"],
+    .wg-source-pill[data-kind="intent"] {
+      border-color: color-mix(in srgb, var(--ui-warn) 42%, var(--ui-border));
+      color: var(--ui-warn);
+    }
+
+    .wg-source-pill[data-kind="ast"] {
+      border-color: color-mix(in srgb, var(--ui-accent) 42%, var(--ui-border));
+      color: var(--ui-accent);
+    }
+
+    .wg-source-pill[data-kind="doc"],
+    .wg-source-pill[data-kind="backlog"],
+    .wg-source-pill[data-kind="manifest"] {
+      color: var(--ui-fg);
+    }
+
+    .wg-node-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .wg-node-actions button {
+      min-block-size: 26px;
+    }
+
+    .wg-closed-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .wg-closed-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-bg);
+      font-size: 12px;
+    }
+
+    .wg-closed-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+
+    .wg-closed-title {
+      font-weight: 500;
+      color: var(--ui-fg);
+    }
+
+    .wg-closed-meta {
+      font-size: 11px;
+      color: var(--ui-muted);
+    }
   </style>
 </head>
 <body>
@@ -4996,6 +5228,7 @@
         </div>
         <nav class="pane-nav" role="tablist" aria-label="Speculative Dev views">
           <button id="tab-inbox" class="pane-tab" type="button" role="tab" aria-selected="true" aria-controls="inbox-pane">Inbox</button>
+          <button id="tab-backlog" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="backlog-pane">Backlog<span id="tab-backlog-count" class="pane-tab-badge" hidden>0</span></button>
           <button id="tab-settings" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-pane">Settings</button>
           <button id="tab-how-it-works" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="how-it-works-pane">How it works</button>
         </nav>
@@ -5063,6 +5296,7 @@
     <div id="more-actions-popover" popover="auto" class="anchored-popover more-actions-popover">
       <div class="popover-actions-list">
         <button id="btn-check-validity" class="popover-action-btn" type="button" title="Run a quick validity scan across all active proposals and watched backlog items">Check validity</button>
+        <button id="btn-reconcile-backlog-menu" class="popover-action-btn" type="button" title="Scan recent commits across repos and auto-close matching backlog and markdown checklist items">Reconcile backlog</button>
         <button id="btn-popout-board" class="popover-action-btn" type="button" title="Open Flow Board in a full browser tab">Pop out board</button>
         <button id="btn-toggle-score-guide" class="popover-action-btn" type="button" title="Open the score, size, and review tax guide">Score &amp; size guide</button>
         <hr class="popover-sep">
@@ -5273,6 +5507,40 @@
         </details>
       </div>
     </div>
+
+    <section id="backlog-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-backlog" hidden>
+      <div class="wg-header-bar">
+        <div class="wg-header-text">
+          <h2 class="wg-header-title">Federated Backlog</h2>
+          <span id="wg-header-sub" class="wg-header-sub">Deduplicated work across markdown checklists, cross-reviews, AST hubs, intent drift, and code TODOs.</span>
+        </div>
+        <div class="wg-header-actions">
+          <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
+        </div>
+      </div>
+
+      <div class="wg-filter-row">
+        <div id="wg-source-filters" class="wg-source-filters" role="group" aria-label="Filter backlog by source">
+          <button type="button" class="wg-filter-chip" data-wg-source="all" aria-pressed="true">All</button>
+          <button type="button" class="wg-filter-chip" data-wg-source="doc" aria-pressed="false">Docs</button>
+          <button type="button" class="wg-filter-chip" data-wg-source="review" aria-pressed="false">Reviews</button>
+          <button type="button" class="wg-filter-chip" data-wg-source="ast_intent" aria-pressed="false">AST &amp; Intent</button>
+          <button type="button" class="wg-filter-chip" data-wg-source="backlog" aria-pressed="false">Tracked</button>
+          <button type="button" class="wg-filter-chip" data-wg-source="todo" aria-pressed="false">TODOs</button>
+        </div>
+        <div id="wg-repo-filters" class="wg-repo-filters" role="group" aria-label="Filter backlog by repository" hidden></div>
+      </div>
+
+      <ul id="wg-node-list" class="wg-node-list" role="list" aria-label="Open federated backlog items"></ul>
+      <div id="wg-empty-state" class="empty-state" hidden>No open backlog items match this filter. Watch a repo under Settings or switch filters.</div>
+
+      <details id="wg-closed-section" class="panel" data-detail-key="wg-closed" style="margin-top: 12px;" hidden>
+        <summary id="wg-closed-summary">Recently closed (0)</summary>
+        <div class="detail-body">
+          <ul id="wg-closed-list" class="wg-closed-list" role="list"></ul>
+        </div>
+      </details>
+    </section>
 
     <section id="settings-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <div class="settings-intro">
@@ -5829,13 +6097,26 @@
     const modeSwitch = document.getElementById('mode-switch');
     const btnScan = document.getElementById('btn-scan');
     const tabInbox = document.getElementById('tab-inbox');
+    const tabBacklog = document.getElementById('tab-backlog');
+    const tabBacklogCount = document.getElementById('tab-backlog-count');
     const tabSettings = document.getElementById('tab-settings');
     const tabHowItWorks = document.getElementById('tab-how-it-works');
     const inboxPane = document.getElementById('inbox-pane');
+    const backlogPane = document.getElementById('backlog-pane');
     const settingsPane = document.getElementById('settings-pane');
     const howItWorksPane = document.getElementById('how-it-works-pane');
     const btnBackInbox = document.getElementById('btn-back-inbox');
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
+    const btnReconcileBacklogMenu = document.getElementById('btn-reconcile-backlog-menu');
+    const btnWgReconcile = document.getElementById('btn-wg-reconcile');
+    const wgHeaderSub = document.getElementById('wg-header-sub');
+    const wgSourceFilters = document.getElementById('wg-source-filters');
+    const wgRepoFilters = document.getElementById('wg-repo-filters');
+    const wgNodeList = document.getElementById('wg-node-list');
+    const wgEmptyState = document.getElementById('wg-empty-state');
+    const wgClosedSection = document.getElementById('wg-closed-section');
+    const wgClosedSummary = document.getElementById('wg-closed-summary');
+    const wgClosedList = document.getElementById('wg-closed-list');
     const proposalsHeading = document.getElementById('proposals-heading');
     const sizeFilterBar = document.getElementById('size-filter-bar');
     const repoFilterBar = document.getElementById('repo-filter-bar');
@@ -6539,6 +6820,7 @@
 
     const PANE_TABS = [
       { id: 'inbox', tab: tabInbox, panel: inboxPane },
+      { id: 'backlog', tab: tabBacklog, panel: backlogPane },
       { id: 'settings', tab: tabSettings, panel: settingsPane },
       { id: 'how-it-works', tab: tabHowItWorks, panel: howItWorksPane },
     ];
@@ -6585,6 +6867,9 @@
               if (isSpecialPath) nextUrl.pathname = '/';
               nextUrl.searchParams.set('pane', 'settings');
             }
+          } else if (activeId === 'backlog') {
+            if (isSpecialPath) nextUrl.pathname = '/';
+            nextUrl.searchParams.set('pane', 'backlog');
           } else {
             nextUrl.searchParams.delete('pane');
             if (isSpecialPath) {
@@ -6631,12 +6916,12 @@
         if (p === '/how-it-works' || p === '/how-it-works/' || p === '/how-it-works.html') return 'how-it-works';
         if (p === '/settings' || p === '/settings/' || p === '/settings.html') return 'settings';
         const q = new URLSearchParams(window.location.search).get('pane');
-        if (q === 'how-it-works' || q === 'settings' || q === 'inbox') return q;
+        if (q === 'how-it-works' || q === 'settings' || q === 'backlog' || q === 'inbox') return q;
       } catch {
         // ignore
       }
       const savedTab = readUiPref('speculative_active_tab', 'inbox');
-      return ['inbox', 'settings', 'how-it-works'].includes(savedTab) ? savedTab : 'inbox';
+      return ['inbox', 'backlog', 'settings', 'how-it-works'].includes(savedTab) ? savedTab : 'inbox';
     })();
     setActivePane(initialPane, { syncUrl: false, persist: false });
 
@@ -12319,9 +12604,358 @@
 
       renderTasteAndMemory(view);
       renderProjectsAndBacklog(view);
+      if (typeof renderFederatedBacklog === 'function') {
+        renderFederatedBacklog(view);
+      }
 
       // Sync live pipeline telemetry inside the How it works pane
       updateHowItWorksLive(view);
+    }
+
+    let activeWgSourceFilter = 'all';
+    let activeWgRepoFilter = '';
+
+    const WG_SOURCE_LABELS = {
+      doc: 'Checklist',
+      manifest: 'Manifest',
+      backlog: 'Tracked',
+      review: 'Cross-review',
+      intent: 'Intent drift',
+      ast: 'AST hub',
+      todo: 'Code TODO',
+    };
+
+    function matchesWgSourceFilter(node, filter) {
+      if (!filter || filter === 'all') return true;
+      const kinds = Array.isArray(node?.sourceKinds) ? node.sourceKinds : [];
+      if (filter === 'ast_intent') return kinds.includes('ast') || kinds.includes('intent');
+      if (filter === 'backlog') return kinds.includes('backlog') || kinds.includes('manifest');
+      return kinds.includes(filter);
+    }
+
+    async function runWorkGraphReconcile(triggerBtn) {
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const res = await postJson('/api/work-graph/reconcile', {});
+        if (res.view) renderView(res.view);
+        showFeedback(res.summary || 'Backlog reconciled with recent commits.');
+      } catch (err) {
+        showFeedback(err.message || 'Failed to reconcile backlog', true);
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    if (btnWgReconcile) {
+      btnWgReconcile.addEventListener('click', () => runWorkGraphReconcile(btnWgReconcile));
+    }
+    if (btnReconcileBacklogMenu) {
+      btnReconcileBacklogMenu.addEventListener('click', () => {
+        hidePopoverSafe(moreActionsPopover);
+        runWorkGraphReconcile(btnWgReconcile);
+      });
+    }
+    if (wgSourceFilters) {
+      wgSourceFilters.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-wg-source]');
+        if (!btn) return;
+        activeWgSourceFilter = btn.getAttribute('data-wg-source') || 'all';
+        if (currentView) renderFederatedBacklog(currentView);
+      });
+    }
+    if (wgRepoFilters) {
+      wgRepoFilters.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-wg-repo]');
+        if (!btn) return;
+        const chosen = btn.getAttribute('data-wg-repo') || '';
+        activeWgRepoFilter = chosen && chosen === activeWgRepoFilter ? '' : chosen;
+        if (currentView) renderFederatedBacklog(currentView);
+      });
+    }
+
+    function renderFederatedBacklog(view = currentView) {
+      const wg = view?.workGraph;
+      const allNodes = Array.isArray(wg?.nodes) ? wg.nodes : [];
+      const recentClosed = Array.isArray(wg?.recentClosed) ? wg.recentClosed : [];
+      const counts = wg?.counts || { total: allNodes.length, open: 0, inInbox: 0, blocked: 0, closed: recentClosed.length };
+
+      if (tabBacklogCount) {
+        const actionableOpen = Number(counts.open || 0) + Number(counts.blocked || 0);
+        tabBacklogCount.textContent = String(actionableOpen);
+        tabBacklogCount.hidden = actionableOpen <= 0;
+      }
+
+      if (wgHeaderSub) {
+        const summaryParts = [
+          `${counts.open || 0} open`,
+          `${counts.inInbox || 0} in Inbox`,
+          `${counts.closed || 0} closed`,
+        ];
+        if (wg?.lastReconcileSummary) {
+          summaryParts.push(wg.lastReconcileSummary);
+        }
+        wgHeaderSub.textContent = summaryParts.join(' · ');
+      }
+
+      if (wgSourceFilters) {
+        const bySrc = counts.bySource || {};
+        const filterCounts = {
+          all: allNodes.length,
+          doc: bySrc.doc || 0,
+          review: bySrc.review || 0,
+          ast_intent: (bySrc.ast || 0) + (bySrc.intent || 0),
+          backlog: (bySrc.backlog || 0) + (bySrc.manifest || 0),
+          todo: bySrc.todo || 0,
+        };
+        const baseLabels = {
+          all: 'All',
+          doc: 'Docs',
+          review: 'Reviews',
+          ast_intent: 'AST & Intent',
+          backlog: 'Tracked',
+          todo: 'TODOs',
+        };
+        for (const btn of wgSourceFilters.querySelectorAll('[data-wg-source]')) {
+          const key = btn.getAttribute('data-wg-source') || 'all';
+          btn.setAttribute('aria-pressed', String(key === activeWgSourceFilter));
+          const n = filterCounts[key] || 0;
+          btn.textContent = n > 0 ? `${baseLabels[key] || key} (${n})` : (baseLabels[key] || key);
+        }
+      }
+
+      const repos = Array.isArray(wg?.repos) ? wg.repos : [];
+      if (wgRepoFilters) {
+        if (repos.length > 1) {
+          wgRepoFilters.hidden = false;
+          const chips = [
+            el('button', {
+              type: 'button',
+              className: 'wg-filter-chip',
+              'data-wg-repo': '',
+              'aria-pressed': String(!activeWgRepoFilter),
+              textContent: 'All repos',
+            }),
+          ];
+          for (const r of repos) {
+            chips.push(
+              el('button', {
+                type: 'button',
+                className: 'wg-filter-chip',
+                'data-wg-repo': r.repoName,
+                'aria-pressed': String(activeWgRepoFilter === r.repoName),
+                textContent: `${r.repoName} (${r.totalActive})`,
+              }),
+            );
+          }
+          wgRepoFilters.replaceChildren(...chips);
+        } else {
+          wgRepoFilters.hidden = true;
+          wgRepoFilters.replaceChildren();
+        }
+      }
+
+      const filtered = allNodes.filter((n) => {
+        if (activeWgRepoFilter && n.repoName !== activeWgRepoFilter) return false;
+        return matchesWgSourceFilter(n, activeWgSourceFilter);
+      });
+
+      if (wgNodeList && wgEmptyState) {
+        if (filtered.length === 0) {
+          wgNodeList.replaceChildren();
+          wgEmptyState.hidden = false;
+        } else {
+          wgEmptyState.hidden = true;
+          const rows = filtered.map((node) => {
+            const metaPills = [
+              el('span', { className: 'pill mono', textContent: node.repoName || 'repo' }),
+            ];
+            if (node.priority === 1) {
+              metaPills.push(el('span', { className: 'pill warn', textContent: 'P1' }));
+            }
+            if (node.ideaSize) {
+              metaPills.push(el('span', { className: 'pill mono', textContent: node.ideaSize }));
+            }
+            for (const sk of Array.isArray(node.sourceKinds) ? node.sourceKinds : []) {
+              metaPills.push(
+                el('span', {
+                  className: 'wg-source-pill',
+                  'data-kind': sk,
+                  textContent: WG_SOURCE_LABELS[sk] || sk,
+                }),
+              );
+            }
+            if (node.intentFeature) {
+              metaPills.push(
+                el('span', { className: 'monitor-footprint-chip', textContent: `Feature: ${node.intentFeature}` }),
+              );
+            }
+            if (node.astFootprint?.callersLabel) {
+              metaPills.push(
+                el('span', { className: 'monitor-footprint-chip mono', textContent: node.astFootprint.callersLabel }),
+              );
+            }
+            if (Array.isArray(node.files) && node.files.length > 0) {
+              const fileSummary = node.files
+                .slice(0, 2)
+                .map((f) => String(f).split('/').slice(-2).join('/'))
+                .join(', ');
+              metaPills.push(
+                el('span', {
+                  className: 'monitor-footprint-chip mono',
+                  title: node.files.join(', '),
+                  textContent: node.files.length > 2 ? `${fileSummary} +${node.files.length - 2}` : fileSummary,
+                }),
+              );
+            }
+
+            const actionBtns = [];
+            if (node.status === 'in_inbox' && node.linkedProposal?.id) {
+              actionBtns.push(
+                el('span', {
+                  className: 'pill ready',
+                  textContent: `In Inbox · ${String(node.linkedProposal.status || 'proposed').replace('_', ' ')}`,
+                }),
+              );
+              const openBtn = el('button', {
+                type: 'button',
+                className: 'compact-btn',
+                textContent: 'Open card',
+              });
+              openBtn.addEventListener('click', () => {
+                setActivePane('inbox');
+                if (typeof openProposalDrawer === 'function') {
+                  openProposalDrawer(node.linkedProposal.id);
+                }
+              });
+              actionBtns.push(openBtn);
+            } else {
+              if (node.status === 'blocked') {
+                actionBtns.push(el('span', { className: 'pill warn', textContent: 'Blocked' }));
+              }
+              const addBtn = el('button', {
+                type: 'button',
+                className: 'compact-btn',
+                textContent: 'Add to Inbox',
+              });
+              addBtn.addEventListener('click', async () => {
+                addBtn.disabled = true;
+                try {
+                  const res = await postJson('/api/work-graph/promote', { nodeId: node.id });
+                  if (res.view) renderView(res.view);
+                  showFeedback(res.deduplicated ? 'Already in Inbox.' : `Added "${node.title}" to Inbox.`);
+                } catch (err) {
+                  showFeedback(err.message || 'Failed to add to Inbox', true);
+                  addBtn.disabled = false;
+                }
+              });
+              actionBtns.push(addBtn);
+
+              const buildBtn = el('button', {
+                type: 'button',
+                className: 'compact-btn',
+                textContent: 'Build now',
+              });
+              buildBtn.addEventListener('click', async () => {
+                buildBtn.disabled = true;
+                try {
+                  const res = await postJson('/api/work-graph/promote', { nodeId: node.id, buildNow: true });
+                  if (res.view) renderView(res.view);
+                  showFeedback(
+                    res.queued
+                      ? `Queued "${node.title}" for isolated build.`
+                      : `Started isolated build for "${node.title}".`,
+                  );
+                } catch (err) {
+                  showFeedback(err.message || 'Failed to start build', true);
+                  buildBtn.disabled = false;
+                }
+              });
+              actionBtns.push(buildBtn);
+
+              const doneBtn = el('button', {
+                type: 'button',
+                className: 'ghost-btn compact-btn',
+                title: 'Mark done and check off clean linked markdown checklist items',
+                textContent: 'Mark done',
+              });
+              doneBtn.addEventListener('click', async () => {
+                doneBtn.disabled = true;
+                try {
+                  const res = await postJson('/api/work-graph/close', { nodeId: node.id });
+                  if (res.view) renderView(res.view);
+                  const mdCount = Array.isArray(res.markdownCheckedOff) ? res.markdownCheckedOff.length : 0;
+                  const dirtyCount = Array.isArray(res.skippedDirtyFiles) ? res.skippedDirtyFiles.length : 0;
+                  let msg = `Closed "${node.title}".`;
+                  if (mdCount > 0) msg += ` Checked off ${mdCount} markdown item${mdCount === 1 ? '' : 's'}.`;
+                  if (dirtyCount > 0) msg += ` Skipped ${dirtyCount} dirty markdown file${dirtyCount === 1 ? '' : 's'}.`;
+                  showFeedback(msg);
+                } catch (err) {
+                  showFeedback(err.message || 'Failed to close item', true);
+                  doneBtn.disabled = false;
+                }
+              });
+              actionBtns.push(doneBtn);
+            }
+
+            return el('li', { className: 'wg-node-card', 'data-work-node-id': node.id }, [
+              el('div', { className: 'wg-node-top' }, [
+                el('div', { className: 'wg-node-title-wrap' }, [
+                  el('h3', { className: 'wg-node-title', textContent: node.title }),
+                  ...(node.summary ? [el('p', { className: 'wg-node-summary', textContent: node.summary })] : []),
+                ]),
+                el('div', { className: 'wg-node-actions' }, actionBtns),
+              ]),
+              el('div', { className: 'wg-node-meta' }, metaPills),
+            ]);
+          });
+          wgNodeList.replaceChildren(...rows);
+        }
+      }
+
+      if (wgClosedSection && wgClosedSummary && wgClosedList) {
+        if (recentClosed.length === 0) {
+          wgClosedSection.hidden = true;
+          wgClosedList.replaceChildren();
+        } else {
+          wgClosedSection.hidden = false;
+          wgClosedSummary.textContent = `Recently closed (${recentClosed.length})`;
+          const closedRows = recentClosed.map((rec) => {
+            const metaParts = [rec.repoName || ''];
+            if (rec.commitSha) metaParts.push(`commit ${String(rec.commitSha).slice(0, 7)}`);
+            if (Array.isArray(rec.markdownCheckedOff) && rec.markdownCheckedOff.length > 0) {
+              metaParts.push(`checked off ${rec.markdownCheckedOff.map((m) => m.relPath).join(', ')}`);
+            }
+            if (rec.reason) metaParts.push(rec.reason);
+            const rowChildren = [
+              el('div', { className: 'wg-closed-main' }, [
+                el('span', { className: 'wg-closed-title', textContent: rec.title || rec.nodeId }),
+                el('span', { className: 'wg-closed-meta', textContent: metaParts.filter(Boolean).join(' · ') }),
+              ]),
+            ];
+            if (rec.canReopen) {
+              const reopenBtn = el('button', {
+                type: 'button',
+                className: 'ghost-btn compact-btn',
+                textContent: 'Reopen',
+              });
+              reopenBtn.addEventListener('click', async () => {
+                reopenBtn.disabled = true;
+                try {
+                  const res = await postJson('/api/work-graph/reopen', { nodeId: rec.nodeId });
+                  if (res.view) renderView(res.view);
+                  showFeedback(`Reopened "${rec.title || rec.nodeId}".`);
+                } catch (err) {
+                  showFeedback(err.message || 'Failed to reopen item', true);
+                  reopenBtn.disabled = false;
+                }
+              });
+              rowChildren.push(reopenBtn);
+            }
+            return el('li', { className: 'wg-closed-row', 'data-closed-node-id': rec.nodeId }, rowChildren);
+          });
+          wgClosedList.replaceChildren(...closedRows);
+        }
+      }
     }
 
     function updateHowItWorksLive(view = currentView) {

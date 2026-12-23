@@ -49,6 +49,7 @@ import {
   normalizeStringList,
   pollFleetBuildStatus,
 } from './fleet-executor.mjs';
+import { reconcileFederatedClosure } from './federated-backlog.mjs';
 import {
   buildCrossRepoContext,
   buildCrossSessionSnapshot,
@@ -136,6 +137,7 @@ import {
   updateReadyBranchMergeRotInState,
   upsertProposals,
   validatePreferencesPatch,
+  withStateFileLock,
   writeState,
 } from './ledger.mjs';
 
@@ -166,7 +168,7 @@ async function withKeyedMutex(lockMap, key, fn) {
   }
 }
 
-function withStateMutationLock(statePath, fn) {
+export function withStateMutationLock(statePath, fn) {
   return withKeyedMutex(STATE_MUTATION_LOCKS, statePath, fn);
 }
 
@@ -1507,8 +1509,9 @@ export async function runProposalRotSweep(options = {}) {
   const nowIso = now.toISOString();
   const force = options.force !== false;
 
-  const res = await withStateMutationLock(statePath, () => {
-    const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  const res = await withStateMutationLock(statePath, () =>
+    withStateFileLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
     if (!force) {
       const rotRaw = Number(latest.config.harvester?.rotSweepMinutes ?? 5);
       const rotIntervalMin = Number.isFinite(rotRaw) ? Math.max(0, Math.min(180, Math.round(rotRaw))) : 5;
@@ -1541,14 +1544,39 @@ export async function runProposalRotSweep(options = {}) {
       checkDeletedBranches: options.checkDeletedBranches,
       checkMergeRot: options.checkMergeRot,
     });
-    const shouldPersist = sweep.changed || options.persistTimestamp !== false;
-    let saved = sweep.state;
+    let sweptState = sweep.state;
+    let sweptChanged = Boolean(sweep.changed);
+    let sweptSummary = sweep.summary;
+    let federatedClosureRes = null;
+    if (options.reconcileFederated !== false) {
+      try {
+        federatedClosureRes = reconcileFederatedClosure({
+          state: sweptState,
+          config: latest.config,
+          now,
+          writeBackMarkdown: options.writeBackMarkdown,
+        });
+        if (federatedClosureRes?.ok && federatedClosureRes.state) {
+          sweptState = federatedClosureRes.state;
+          if (federatedClosureRes.changed) sweptChanged = true;
+          if (federatedClosureRes.closedCount > 0) {
+            sweptSummary = sweptSummary
+              ? `${sweptSummary} · ${federatedClosureRes.summary}`
+              : federatedClosureRes.summary;
+          }
+        }
+      } catch {
+        // non-fatal during background rot sweep
+      }
+    }
+    const shouldPersist = sweptChanged || options.persistTimestamp !== false;
+    let saved = sweptState;
     if (shouldPersist) {
       saved = writeState(
         {
-          ...sweep.state,
+          ...sweptState,
           lastRotSweepAt: nowIso,
-          lastRotSweepSummary: sweep.summary,
+          lastRotSweepSummary: sweptSummary,
         },
         statePath,
       );
@@ -1559,8 +1587,12 @@ export async function runProposalRotSweep(options = {}) {
       saved,
       config: latest.config,
       ...sweep,
+      changed: sweptChanged,
+      summary: sweptSummary,
+      federatedClosedCount: federatedClosureRes?.closedCount || 0,
     };
-  });
+    }),
+  );
 
   return {
     ok: true,
@@ -8061,6 +8093,22 @@ function tryAutoMergeVerifiedBranch(
     });
     if (upd.code === 'OK') nextState = upd.state;
   }
+  let autoCloseRes = null;
+  try {
+    autoCloseRes = reconcileFederatedClosure({
+      state: nextState,
+      config,
+      mergedProposal: resolved.proposal,
+      mergeCommit,
+      now: nowDate,
+      writeBackMarkdown: options.writeBackMarkdown,
+    });
+    if (autoCloseRes?.ok && autoCloseRes.state) {
+      nextState = autoCloseRes.state;
+    }
+  } catch {
+    // non-fatal post-merge closure
+  }
   const saved = writeState(nextState, statePath);
   const updated = saved.proposals.find((p) => p.id === proposalId) || resolved.proposal;
   return {
@@ -9523,6 +9571,38 @@ export function adoptProposal(proposalId, options = {}) {
     });
     if (upd.code === 'OK') nextState = upd.state;
   }
+  let federatedClosure = null;
+  if (merged || alreadyMerged) {
+    try {
+      const writeBackMd =
+        options.writeBackMarkdown !== undefined
+          ? options.writeBackMarkdown
+          : mergeMethod === 'plumbing_merge'
+            ? false
+            : undefined;
+      const rec = reconcileFederatedClosure({
+        state: nextState,
+        config,
+        mergedProposal: proposal,
+        mergeCommit,
+        now: options.now,
+        writeBackMarkdown: writeBackMd,
+      });
+      if (rec?.ok && rec.state) {
+        nextState = rec.state;
+        federatedClosure = {
+          closedCount: rec.closedCount,
+          markdownUpdatedCount: rec.markdownUpdatedCount,
+          backlogMarkedDoneCount: rec.backlogMarkedDoneCount,
+          staleProposalsCount: rec.staleProposalsCount,
+          skippedDirtyFiles: rec.skippedDirtyFiles,
+          summary: rec.summary,
+        };
+      }
+    } catch {
+      // non-fatal post-merge closure
+    }
+  }
   const saved = writeState(nextState, statePath);
   const repoRoot = proposal.build?.repoRoot || proposal.repoPath || '';
   const branch = proposal.build?.branch || '';
@@ -9552,6 +9632,7 @@ export function adoptProposal(proposalId, options = {}) {
     mergedIntoBranch,
     mergeMethod,
     cleanedWorktree,
+    ...(federatedClosure ? { federatedClosure } : {}),
     ...(mergeWarning ? { mergeWarning } : {}),
     mergeReadiness: liveMergeReadiness,
     state: saved,

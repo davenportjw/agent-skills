@@ -135,6 +135,13 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlo
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog add turflight "Next deliverable" --depends prereq-key --priority 1
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs backlog done turflight <itemId>
 
+# Federated Backlog across markdown checklists, .speculative/backlog.json, cross-review debt, AST hubs, intent drift & TODOs
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph list [--repo <name>] [--source doc|review|ast|intent|backlog|todo]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph promote <nodeId> [--build]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph close <nodeId> [--no-markdown]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph reopen <nodeId>
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph reconcile [--repo <dir>]
+
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
 

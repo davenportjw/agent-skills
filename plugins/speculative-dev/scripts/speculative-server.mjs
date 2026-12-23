@@ -52,6 +52,7 @@ import {
   resolveProposalExpiryAnchorMs,
   todayKey,
   tryClaimSpawnInflight,
+  withStateFileLock,
   writeState,
 } from './ledger.mjs';
 import {
@@ -60,6 +61,14 @@ import {
   normalizeRepoRelativeFile,
   resolveRepoCanonicalKey,
 } from './swarm-monitor.mjs';
+import {
+  buildFederatedWorkGraph,
+  closeWorkNodeInState,
+  collectFederatedRepoPaths,
+  promoteWorkNodeToProposalInState,
+  reconcileFederatedClosure,
+  reopenWorkNodeInState,
+} from './federated-backlog.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -101,6 +110,7 @@ import {
   updateSpeculativeAutoship,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
+  withStateMutationLock,
 } from './runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -284,6 +294,7 @@ function computeViewEtag(view, hasStateFile = true) {
     updatedAt: hasStateFile ? view.updatedAt : null,
     ambient: view.ambient ? { ...view.ambient, lastCheckAt: null } : null,
     monitor: view.monitor ? { ...view.monitor, updatedAt: null } : null,
+    workGraph: view.workGraph ? { ...view.workGraph, updatedAt: null } : null,
   };
   return crypto.createHash('sha1').update(JSON.stringify(stable)).digest('hex').slice(0, 16);
 }
@@ -402,6 +413,10 @@ export function createSpeculativeServer(options = {}) {
   let cachedMonitorKey = '';
   let cachedMonitorSnap = null;
   let cachedMonitorAtMs = 0;
+  let workGraphSeq = 0;
+  let cachedWorkGraphKey = '';
+  let cachedWorkGraphSnap = null;
+  let cachedWorkGraphAtMs = 0;
   const authOpts = {};
   if (typeof options.readKeychainImpl === 'function') {
     authOpts.readKeychainImpl = options.readKeychainImpl;
@@ -734,6 +749,33 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
+  function buildServerWorkGraphSnapshot(state, config, { force = false } = {}) {
+    const nowMs = Date.now();
+    const key = [
+      statMtimeMs(statePath),
+      statMtimeMs(userConfigPath),
+      state?.updatedAt || '',
+      workGraphSeq,
+    ].join('|');
+    if (!force && cachedWorkGraphSnap && cachedWorkGraphKey === key && nowMs - cachedWorkGraphAtMs < 4000) {
+      return cachedWorkGraphSnap;
+    }
+    const snap = buildFederatedWorkGraph({
+      state,
+      config,
+      now: new Date(nowMs),
+      includeTodos: options.includeWorkGraphTodos !== false,
+      includeAstFootprints: options.includeWorkGraphAstFootprints !== false,
+      queryInsightsImpl: options.queryInsightsImpl,
+      queryFootprintImpl: options.queryFootprintImpl,
+      readTodosImpl: options.readTodosImpl,
+    });
+    cachedWorkGraphKey = key;
+    cachedWorkGraphSnap = snap;
+    cachedWorkGraphAtMs = nowMs;
+    return snap;
+  }
+
   function getFreshView() {
     const config = loadConfig({ userConfigPath, defaultsPath });
     const state = readState(statePath);
@@ -751,6 +793,7 @@ export function createSpeculativeServer(options = {}) {
     return {
       ...baseView,
       monitor: buildServerMonitorSnapshot(state, config),
+      workGraph: buildServerWorkGraphSnapshot(state, config),
     };
   }
 
@@ -806,7 +849,8 @@ export function createSpeculativeServer(options = {}) {
         }
       : view.rotTracker;
     const monitor = buildServerMonitorSnapshot(diskState, config);
-    return { ...view, budget, validityCheck, rotTracker, ambient: ambientSnap, monitor };
+    const workGraph = buildServerWorkGraphSnapshot(diskState, config);
+    return { ...view, budget, validityCheck, rotTracker, ambient: ambientSnap, monitor, workGraph };
   }
 
   function computeDiskSig() {
@@ -1790,6 +1834,38 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/work-graph') {
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const state = readState(statePath);
+        const forceRefresh = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+        const wg = buildServerWorkGraphSnapshot(state, config, { force: forceRefresh });
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        const repoFilter = String(url.searchParams.get('repo') || '').trim().toLowerCase();
+        const sourceFilter = String(url.searchParams.get('source') || '').trim().toLowerCase();
+        let nodes = wg.nodes || [];
+        if (repoFilter) {
+          nodes = nodes.filter(
+            (n) =>
+              String(n.repoName || '').toLowerCase() === repoFilter ||
+              String(n.repoPath || '').toLowerCase() === repoFilter,
+          );
+        }
+        if (sourceFilter && sourceFilter !== 'all') {
+          nodes = nodes.filter((n) => Array.isArray(n.sourceKinds) && n.sourceKinds.includes(sourceFilter));
+        }
+        const filtered = { ...wg, nodes };
+        sendJson(res, 200, { ok: true, workGraph: filtered, ...filtered });
+        return;
+      }
+
       if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/projects/discover') {
         const repos = discoverBacklogRepos({
           ...runnerOpts,
@@ -2247,6 +2323,239 @@ export function createSpeculativeServer(options = {}) {
         cachedMonitorKey = '';
         const view = broadcast(getFreshView());
         sendJson(res, 200, { ok: true, proposal: updatedProposal, view });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/work-graph/promote') {
+        const body = await readJsonBody(req);
+        if (typeof body.nodeId !== 'string' || !body.nodeId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
+          return;
+        }
+        const promoted = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const config = loadConfig({ userConfigPath, defaultsPath });
+            const curState = readState(statePath);
+            const p = promoteWorkNodeToProposalInState({
+              state: curState,
+              config,
+              nodeId: body.nodeId.trim(),
+              queryInsightsImpl: options.queryInsightsImpl,
+              readTodosImpl: options.readTodosImpl,
+            });
+            if (p.ok && !p.deduplicated) {
+              writeState(p.state, statePath);
+              workGraphSeq += 1;
+              cachedWorkGraphKey = '';
+              cachedMonitorKey = '';
+            }
+            return p;
+          }),
+        );
+        if (!promoted.ok) {
+          sendJson(res, promoted.code === 'NOT_FOUND' ? 404 : 400, promoted);
+          return;
+        }
+        if (body.buildNow === true) {
+          const buildRes = await launchSpeculativeBuild(promoted.proposal.id, {
+            ...runnerOpts,
+            force: true,
+            enqueueIfBusy: true,
+            queuePriority: 'manual',
+            dispatchConversation: body.dispatchConversation ?? options.dispatchConversation,
+          });
+          workGraphSeq += 1;
+          cachedWorkGraphKey = '';
+          cachedMonitorKey = '';
+          const view = broadcast(buildRes.view || getFreshView());
+          sendJson(res, 200, {
+            ok: true,
+            deduplicated: Boolean(promoted.deduplicated),
+            proposal: buildRes.proposal || promoted.proposal,
+            queued: Boolean(buildRes.queued),
+            branch: buildRes.branch || '',
+            worktreePath: buildRes.worktreePath || '',
+            dispatchStatus: buildRes.dispatchStatus || '',
+            view,
+          });
+          return;
+        }
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          deduplicated: Boolean(promoted.deduplicated),
+          proposal: promoted.proposal,
+          node: promoted.node,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/work-graph/close') {
+        const body = await readJsonBody(req);
+        if (typeof body.nodeId !== 'string' || !body.nodeId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
+          return;
+        }
+        if (body.reason !== undefined && typeof body.reason !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REASON', error: 'reason must be a string.' });
+          return;
+        }
+        const closedRes = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const config = loadConfig({ userConfigPath, defaultsPath });
+            const curState = readState(statePath);
+            const c = closeWorkNodeInState({
+              state: curState,
+              config,
+              nodeId: body.nodeId.trim(),
+              reason: body.reason || '',
+              closedBy: 'manual',
+              writeBackMarkdown: body.writeBackMarkdown !== false,
+              allowDirtyMarkdown: false,
+              queryInsightsImpl: options.queryInsightsImpl,
+              readTodosImpl: options.readTodosImpl,
+            });
+            if (c.ok) {
+              writeState(c.state, statePath);
+              workGraphSeq += 1;
+              cachedWorkGraphKey = '';
+              cachedMonitorKey = '';
+            }
+            return c;
+          }),
+        );
+        if (!closedRes.ok) {
+          sendJson(res, closedRes.code === 'NOT_FOUND' ? 404 : 400, closedRes);
+          return;
+        }
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          closure: closedRes.closure,
+          markdownCheckedOff: closedRes.markdownCheckedOff,
+          skippedDirtyFiles: closedRes.skippedDirtyFiles,
+          backlogMarkedDoneCount: closedRes.backlogMarkedDoneCount,
+          staleProposalsCount: closedRes.staleProposalsCount,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/work-graph/reopen') {
+        const body = await readJsonBody(req);
+        if (typeof body.nodeId !== 'string' || !body.nodeId.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
+          return;
+        }
+        const reopenedRes = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const curState = readState(statePath);
+            const r = reopenWorkNodeInState({
+              state: curState,
+              nodeId: body.nodeId.trim(),
+              writeBackMarkdown: body.writeBackMarkdown !== false,
+              allowDirtyMarkdown: false,
+            });
+            if (r.ok) {
+              writeState(r.state, statePath);
+              workGraphSeq += 1;
+              cachedWorkGraphKey = '';
+              cachedMonitorKey = '';
+            }
+            return r;
+          }),
+        );
+        if (!reopenedRes.ok) {
+          const status =
+            reopenedRes.code === 'NOT_FOUND' ? 404 : reopenedRes.code === 'DIRTY_FILE' ? 409 : 400;
+          sendJson(res, status, reopenedRes);
+          return;
+        }
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          reopened: reopenedRes.reopened,
+          markdownReopened: reopenedRes.markdownReopened,
+          skippedDirtyFiles: reopenedRes.skippedDirtyFiles,
+          view,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/work-graph/reconcile') {
+        const body = await readJsonBody(req);
+        if (body.repoPath !== undefined && typeof body.repoPath !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath must be a string.' });
+          return;
+        }
+        const recResult = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const config = loadConfig({ userConfigPath, defaultsPath });
+            const curState = readState(statePath);
+            const repoPaths = [];
+            if (typeof body.repoPath === 'string' && body.repoPath.trim()) {
+              const rawRepo = body.repoPath.trim();
+              if (!path.isAbsolute(rawRepo)) {
+                return {
+                  ok: false,
+                  status: 400,
+                  code: 'INVALID_REPO',
+                  error: 'repoPath must be an absolute path to a watched or active repository.',
+                };
+              }
+              const safeWs = resolveSafeOptionalWorkspace(rawRepo);
+              const canonical = safeWs ? resolveRepoCanonicalKey(safeWs) : '';
+              const allowedRepos = collectFederatedRepoPaths({ state: curState, config });
+              if (!canonical || !allowedRepos.includes(canonical)) {
+                return {
+                  ok: false,
+                  status: 400,
+                  code: 'UNWATCHED_REPO',
+                  error: 'repoPath must point to a watched or active repository in Speculative Dev.',
+                };
+              }
+              repoPaths.push(canonical);
+            }
+            const rec = reconcileFederatedClosure({
+              state: curState,
+              config,
+              repoPaths,
+              writeBackMarkdown: body.writeBackMarkdown,
+              allowDirtyMarkdown: false,
+              readCommitsImpl: options.readCommitsImpl,
+              queryInsightsImpl: options.queryInsightsImpl,
+              readTodosImpl: options.readTodosImpl,
+            });
+            writeState(rec.state, statePath);
+            workGraphSeq += 1;
+            cachedWorkGraphKey = '';
+            cachedMonitorKey = '';
+            return { ok: true, rec };
+          }),
+        );
+        if (!recResult.ok) {
+          sendJson(res, recResult.status || 400, {
+            ok: false,
+            code: recResult.code,
+            error: recResult.error,
+          });
+          return;
+        }
+        const rec = recResult.rec;
+        const view = broadcast(getFreshView());
+        sendJson(res, 200, {
+          ok: true,
+          changed: rec.changed,
+          closedCount: rec.closedCount,
+          closedNodes: rec.closedNodes,
+          markdownUpdatedCount: rec.markdownUpdatedCount,
+          backlogMarkedDoneCount: rec.backlogMarkedDoneCount,
+          staleProposalsCount: rec.staleProposalsCount,
+          skippedDirtyFiles: rec.skippedDirtyFiles,
+          summary: rec.summary,
+          view,
+        });
         return;
       }
 

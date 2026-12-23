@@ -64,7 +64,16 @@ import {
   readJsonSafe,
   readState,
   saveUserConfig,
+  withStateFileLock,
+  writeState,
 } from './ledger.mjs';
+import {
+  buildFederatedWorkGraph,
+  closeWorkNodeInState,
+  promoteWorkNodeToProposalInState,
+  reconcileFederatedClosure,
+  reopenWorkNodeInState,
+} from './federated-backlog.mjs';
 import {
   addBacklogItem,
   addMemoryRule,
@@ -103,6 +112,7 @@ import {
   updateSpeculativeAutoship,
   updateSpeculativeBudget,
   updateSpeculativePreferences,
+  withStateMutationLock,
 } from './runner.mjs';
 import { createSpeculativeServer } from './speculative-server.mjs';
 
@@ -590,6 +600,8 @@ function usageText() {
     '  backlog [list [repo]|add <repo> "<title>" [--depends k1,k2] [--priority 1|2|3] [--notes "..."]]',
     '          [done <repo> <id>|todo <repo> <id>|remove <repo> <id>]',
     '                                                 Inspect or update dependency-ordered backlog items',
+    '  work-graph [list [--repo <r>] [--source <s>]|promote <id> [--build]|close <id> [--no-markdown]|reopen <id>|reconcile [--repo <dir>]]',
+    '                                                 Inspect deduplicated federated backlog across docs/reviews/AST/TODOs & run commit auto-closure',
     '  restore <id>                                   Restore a stale proposal back to active inbox',
     '  dismiss-stale [--reason "..."]                 Dismiss all stale proposals awaiting review',
     '  clear                                          Clear all proposals & scan caches (useful when testing)',
@@ -2649,6 +2661,209 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       return 0;
     }
     errOut(`Unknown backlog subcommand "${sub}". Expected: list, add, done, todo, in_progress, or remove.`);
+    return 1;
+  }
+
+  if (command === 'work-graph' || command === 'workgraph') {
+    const sub = (args[0] || 'list').toLowerCase();
+    const config = loadConfig({ userConfigPath });
+    const state = readState(statePath);
+    if (sub === 'list') {
+      const wg = buildFederatedWorkGraph({ state, config });
+      let nodes = wg.nodes || [];
+      if (flags.repo) {
+        const rf = String(flags.repo).trim().toLowerCase();
+        nodes = nodes.filter(
+          (n) => String(n.repoName || '').toLowerCase() === rf || String(n.repoPath || '').toLowerCase() === rf,
+        );
+      }
+      if (flags.source && String(flags.source).toLowerCase() !== 'all') {
+        const sf = String(flags.source).trim().toLowerCase();
+        nodes = nodes.filter((n) => Array.isArray(n.sourceKinds) && n.sourceKinds.includes(sf));
+      }
+      if (flags.json) {
+        out(JSON.stringify({ ok: true, ...wg, nodes }, null, 2));
+      } else if (nodes.length === 0) {
+        out('No open federated work items found across watched/active repositories.');
+      } else {
+        out(
+          `Federated Backlog (${nodes.length} open/tracked · ${wg.counts.closed} closed across ${wg.repos.length} repo${wg.repos.length === 1 ? '' : 's'}):`,
+        );
+        for (const n of nodes) {
+          const srcs = (n.sourceKinds || []).join('+');
+          const statusTag = n.status === 'in_inbox' ? `[in inbox: ${n.linkedProposal?.status || 'proposed'}]` : `[${n.status}]`;
+          out(`  ${n.id}  P${n.priority}  ${statusTag}  (${n.repoName} · ${srcs})  ${n.title}`);
+        }
+      }
+      return 0;
+    }
+    if (sub === 'promote') {
+      const nodeId = args[1];
+      if (!nodeId) {
+        errOut('Missing nodeId. Usage: speculative-cli.mjs work-graph promote <nodeId> [--build]');
+        return 1;
+      }
+      const res = await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const latestState = readState(statePath);
+          const p = promoteWorkNodeToProposalInState({ state: latestState, config, nodeId });
+          if (p.ok && !p.deduplicated) writeState(p.state, statePath);
+          return p;
+        }),
+      );
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      let buildInfo = null;
+      if (flags.build) {
+        buildInfo = await launchSpeculativeBuild(res.proposal.id, {
+          ...runnerOpts,
+          force: true,
+          enqueueIfBusy: true,
+          queuePriority: 'manual',
+        });
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (flags.json) {
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              deduplicated: Boolean(res.deduplicated),
+              proposalId: res.proposal.id,
+              ...(buildInfo ? { branch: buildInfo.branch || '', queued: Boolean(buildInfo.queued) } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        out(
+          `${res.deduplicated ? 'Already in Inbox' : 'Promoted to Inbox'}: ${res.proposal.id} (${res.proposal.title})${buildInfo?.branch ? ` -> ${buildInfo.branch}` : ''}`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'close') {
+      const nodeId = args[1];
+      if (!nodeId) {
+        errOut('Missing nodeId. Usage: speculative-cli.mjs work-graph close <nodeId> [--reason "..."] [--no-markdown]');
+        return 1;
+      }
+      const res = await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const latestState = readState(statePath);
+          const c = closeWorkNodeInState({
+            state: latestState,
+            config,
+            nodeId,
+            reason: flags.reason || '',
+            writeBackMarkdown: !flags['no-markdown'],
+          });
+          if (c.ok) writeState(c.state, statePath);
+          return c;
+        }),
+      );
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (flags.json) {
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              nodeId,
+              markdownCheckedOff: res.markdownCheckedOff,
+              skippedDirtyFiles: res.skippedDirtyFiles,
+              backlogMarkedDoneCount: res.backlogMarkedDoneCount,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        const mdNote = res.markdownCheckedOff.length
+          ? ` · checked off ${res.markdownCheckedOff.length} markdown line(s)`
+          : '';
+        const dirtyNote = res.skippedDirtyFiles?.length
+          ? ` · skipped dirty markdown file(s): ${res.skippedDirtyFiles.join(', ')}`
+          : '';
+        out(`Closed ${nodeId} (${res.node.title})${mdNote}${dirtyNote}.`);
+      }
+      return 0;
+    }
+    if (sub === 'reopen') {
+      const nodeId = args[1];
+      if (!nodeId) {
+        errOut('Missing nodeId. Usage: speculative-cli.mjs work-graph reopen <nodeId>');
+        return 1;
+      }
+      const res = await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const latestState = readState(statePath);
+          const r = reopenWorkNodeInState({
+            state: latestState,
+            nodeId,
+            writeBackMarkdown: !flags['no-markdown'],
+          });
+          if (r.ok) writeState(r.state, statePath);
+          return r;
+        }),
+      );
+      if (!res.ok) {
+        errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+        return 1;
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (flags.json) {
+        out(JSON.stringify({ ok: true, nodeId, markdownReopened: res.markdownReopened }, null, 2));
+      } else {
+        out(`Reopened ${nodeId} (${res.reopened.title}).`);
+      }
+      return 0;
+    }
+    if (sub === 'reconcile') {
+      const repoPaths = flags.repo ? [path.resolve(String(flags.repo))] : [];
+      const res = await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const latestState = readState(statePath);
+          const rec = reconcileFederatedClosure({
+            state: latestState,
+            config,
+            repoPaths,
+            writeBackMarkdown: flags['no-markdown'] ? false : undefined,
+          });
+          writeState(rec.state, statePath);
+          return rec;
+        }),
+      );
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
+      if (flags.json) {
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              changed: res.changed,
+              closedCount: res.closedCount,
+              markdownUpdatedCount: res.markdownUpdatedCount,
+              backlogMarkedDoneCount: res.backlogMarkedDoneCount,
+              staleProposalsCount: res.staleProposalsCount,
+              skippedDirtyFiles: res.skippedDirtyFiles,
+              summary: res.summary,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        out(res.summary);
+      }
+      return 0;
+    }
+    errOut(`Unknown work-graph subcommand "${sub}". Expected: list, promote, close, reopen, or reconcile.`);
     return 1;
   }
 
