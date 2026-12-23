@@ -701,3 +701,90 @@ test('UI Phase 3 static invariants: valid JS, postJson only, zero innerHTML, no 
     'Never nest interactive <button> inside <summary>',
   );
 });
+
+test('Regression: directory-contains-file overlap serializes waves with clear path labels, and full slots / token cap explain unavailability', () => {
+  const tmp = makeTempDir();
+  try {
+    const repo = initGitRepo(path.join(tmp, 'sim'));
+    const pDir = makeProposal({
+      id: 'prop_dir',
+      title: 'Shadow-Canary Replay Gate',
+      repoPath: repo,
+      files: ['crates/sim-core/src'],
+    });
+    const pNested = makeProposal({
+      id: 'prop_nested',
+      title: 'Youth Arm-Care Governor',
+      repoPath: repo,
+      files: ['crates/sim-core/src/modes/spiral_forge.rs'],
+    });
+    const pRunning = makeProposal({
+      id: 'prop_running_full',
+      title: 'Already running build',
+      repoPath: repo,
+      files: ['src/other.mjs'],
+      status: 'building',
+      build: { repoRoot: repo, branch: 'spec/running' },
+    });
+
+    // First verify directory-contains-file overlap serializes even when 2 parallel slots are available
+    const schedOverlap = buildDagSchedule({
+      state: { proposals: [pDir, pNested] },
+      config: { budget: { maxConcurrentBuilds: 2 } },
+      monitor: { streams: [] },
+      workGraph: { nodes: [], recentClosed: [] },
+      astFootprintImpl: () => null,
+    });
+    assert.equal(schedOverlap.waves.length, 2);
+    assert.deepEqual(
+      schedOverlap.waves[0].items.map((i) => i.proposalId),
+      ['prop_dir'],
+      'Directory target and nested file target must serialize into separate waves',
+    );
+    assert.deepEqual(
+      schedOverlap.waves[1].items.map((i) => i.proposalId),
+      ['prop_nested'],
+    );
+    assert.match(
+      schedOverlap.waves[1].items[0].waitReasons.join(' '),
+      /Directory\/file overlap on modes\/spiral_forge\.rs/,
+    );
+
+    // Next verify full slots (1/1 running) reports truthful Wave 1 label & availabilityReason
+    const sched = buildDagSchedule({
+      state: { proposals: [pRunning, pDir, pNested] },
+      config: { budget: { maxConcurrentBuilds: 1 } },
+      monitor: { streams: [] },
+      workGraph: { nodes: [], recentClosed: [] },
+      astFootprintImpl: () => null,
+    });
+    assert.equal(sched.waves[0].runnableNow, false, 'Wave 1 is not runnableNow when 1/1 slots are busy');
+    assert.equal(sched.canLaunchWaveNow, false);
+    assert.doesNotMatch(sched.waves[0].label, /Safe to run now/);
+    assert.match(sched.availabilityReason, /build slot.*currently running/i);
+
+    // Also verify trailing-slash directory overlap reports 3 segments (not bare "src/")
+    const pDirSlash1 = makeProposal({
+      id: 'prop_slash_1',
+      title: 'Dir slash 1',
+      repoPath: repo,
+      files: ['crates/sim-core/src/'],
+    });
+    const pDirSlash2 = makeProposal({
+      id: 'prop_slash_2',
+      title: 'Dir slash 2',
+      repoPath: repo,
+      files: ['crates/sim-core/src/'],
+    });
+    const schedSlash = buildDagSchedule({
+      state: { proposals: [pDirSlash1, pDirSlash2] },
+      config: { maxConcurrentBuilds: 2 },
+      monitor: { streams: [] },
+      workGraph: { nodes: [], recentClosed: [] },
+      astFootprintImpl: () => null,
+    });
+    assert.match(schedSlash.waves[1].items[0].waitReasons.join(' '), /crates\/sim-core\/src\//);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

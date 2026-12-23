@@ -786,15 +786,40 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
-  function buildServerSchedulerSnapshot(state, config, monitor, workGraph) {
-    return buildDagSchedule({
+  let cachedSchedulerKey = '';
+  let cachedSchedulerSnap = null;
+  let cachedSchedulerAtMs = 0;
+
+  function buildServerSchedulerSnapshot(state, config, monitor, workGraph, { force = false } = {}) {
+    const nowMs = Date.now();
+    const key = [
+      statMtimeMs(statePath),
+      statMtimeMs(userConfigPath),
+      state?.updatedAt || '',
+      monitorRegistry.getSeq(),
+      externalMonitorSeq,
+      workGraphSeq,
+    ].join('|');
+    if (
+      !force &&
+      cachedSchedulerSnap &&
+      cachedSchedulerKey === key &&
+      nowMs - cachedSchedulerAtMs < 4000
+    ) {
+      return cachedSchedulerSnap;
+    }
+    const snap = buildDagSchedule({
       state,
       config,
       monitor,
       workGraph,
-      now: new Date(),
+      now: new Date(nowMs),
       astFootprintImpl: options.astFootprintImpl || options.queryFootprintImpl,
     });
+    cachedSchedulerKey = key;
+    cachedSchedulerSnap = snap;
+    cachedSchedulerAtMs = nowMs;
+    return snap;
   }
 
   function getFreshView() {
@@ -1910,7 +1935,7 @@ export function createSpeculativeServer(options = {}) {
         const forceRefresh = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
         const monitor = buildServerMonitorSnapshot(state, config);
         const wg = buildServerWorkGraphSnapshot(state, config, { force: forceRefresh });
-        const scheduler = buildServerSchedulerSnapshot(state, config, monitor, wg);
+        const scheduler = buildServerSchedulerSnapshot(state, config, monitor, wg, { force: forceRefresh });
         if (req.method === 'HEAD') {
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',
@@ -2129,6 +2154,7 @@ export function createSpeculativeServer(options = {}) {
         }
         cachedMonitorKey = '';
         cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
         const view = body.dryRun ? getFreshView() : broadcast(result.view || getFreshView());
         sendJson(res, 200, {
           ok: true,
@@ -2296,6 +2322,7 @@ export function createSpeculativeServer(options = {}) {
 
         cachedMonitorKey = '';
         cachedWorkGraphKey = '';
+        cachedSchedulerKey = '';
         if (persisted.deduplicated && body.buildNow !== true) {
           const view = getFreshView();
           sendJson(res, 200, {
@@ -3483,6 +3510,7 @@ export function createSpeculativeServer(options = {}) {
           dispatchConversation: options.dispatchConversation,
         });
         cachedMonitorKey = '';
+        cachedSchedulerKey = '';
         const view = broadcast(drain.view);
         sendJson(res, 200, {
           ok: true,
@@ -3534,6 +3562,7 @@ export function createSpeculativeServer(options = {}) {
             return;
           }
           cachedMonitorKey = '';
+          cachedSchedulerKey = '';
           const view = broadcast(result.view);
           sendJson(res, 200, {
             ok: true,

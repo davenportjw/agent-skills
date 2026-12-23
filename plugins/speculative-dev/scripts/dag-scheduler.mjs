@@ -50,10 +50,53 @@ function intersectArrays(a = [], b = []) {
 function formatShortFileList(files = [], max = 2) {
   if (!Array.isArray(files) || files.length === 0) return '';
   const shown = files.slice(0, max).map((f) => {
-    const parts = String(f).split('/');
-    return parts.length > 2 ? parts.slice(-2).join('/') : String(f);
+    const raw = String(f || '');
+    const hadTrailingSlash = raw.endsWith('/');
+    const clean = raw.replace(/\/+$/, '');
+    const parts = clean.split('/').filter(Boolean);
+    const tailLen = hadTrailingSlash || !path.extname(clean) ? 3 : 2;
+    const base = parts.length > tailLen ? parts.slice(-tailLen).join('/') : parts.join('/');
+    return hadTrailingSlash && base ? `${base}/` : base || raw;
   });
   return files.length > max ? `${shown.join(', ')} +${files.length - max}` : shown.join(', ');
+}
+
+function isDirectoryTargetPath(p = '') {
+  const raw = String(p || '').trim();
+  if (!raw) return false;
+  if (raw.endsWith('/')) return true;
+  const base = raw.split('/').pop() || '';
+  return Boolean(base) && !base.includes('.');
+}
+
+function findDirectoryContainmentOverlaps(aFiles = [], bFiles = []) {
+  if (!Array.isArray(aFiles) || !Array.isArray(bFiles) || aFiles.length === 0 || bFiles.length === 0) {
+    return [];
+  }
+  const overlaps = [];
+  const seen = new Set();
+  for (const rawA of aFiles) {
+    const cleanA = String(rawA || '').replace(/\/+$/, '');
+    if (!cleanA) continue;
+    const aIsDir = isDirectoryTargetPath(rawA);
+    for (const rawB of bFiles) {
+      const cleanB = String(rawB || '').replace(/\/+$/, '');
+      if (!cleanB || cleanA === cleanB) continue;
+      const bIsDir = isDirectoryTargetPath(rawB);
+      if (aIsDir && cleanB.startsWith(`${cleanA}/`)) {
+        if (!seen.has(cleanB)) {
+          seen.add(cleanB);
+          overlaps.push(cleanB);
+        }
+      } else if (bIsDir && cleanA.startsWith(`${cleanB}/`)) {
+        if (!seen.has(cleanA)) {
+          seen.add(cleanA);
+          overlaps.push(cleanA);
+        }
+      }
+    }
+  }
+  return overlaps;
 }
 
 function normalizeFilesForRepo(rawFiles = [], repoPath = '') {
@@ -193,6 +236,17 @@ export function detectPairwiseItemConflict(a, b) {
       overlapFiles: directFiles.slice(0, 6),
       overlapRoutes: [],
       summary: `Direct file overlap on ${formatShortFileList(directFiles)}`,
+    };
+  }
+
+  const dirOverlaps = findDirectoryContainmentOverlaps(aFiles, bFiles);
+  if (dirOverlaps.length > 0) {
+    return {
+      kind: 'directory_overlap',
+      severity: 'high',
+      overlapFiles: dirOverlaps.slice(0, 6),
+      overlapRoutes: [],
+      summary: `Directory/file overlap on ${formatShortFileList(dirOverlaps)}`,
     };
   }
 
@@ -830,18 +884,19 @@ export function buildDagSchedule({
     // still emit an empty Wave 1 descriptor only when there are subsequent waves so Wave 2 stays
     // clearly marked as waiting on live streams!
     if (waveItems.length > 0) {
-      const isRunnableNow = waveIndex === 1;
-      const launchableCount = isRunnableNow
-        ? budget.tokenLimitReached
-          ? 0
-          : Math.min(waveItems.length, Math.max(0, budget.concurrentSlotsRemaining))
-        : 0;
+      const slotsFree = Math.max(0, Number(budget.concurrentSlotsRemaining || 0));
+      const isRunnableNow = waveIndex === 1 && !budget.tokenLimitReached && slotsFree > 0;
+      const launchableCount =
+        waveIndex === 1 && !budget.tokenLimitReached ? Math.min(waveItems.length, slotsFree) : 0;
+      const wave1Label = budget.tokenLimitReached
+        ? 'Wave 1 · Ready next (daily AGY limit reached)'
+        : slotsFree <= 0
+          ? 'Wave 1 · Next up when a build slot frees'
+          : 'Wave 1 · Safe to run now';
       waves.push({
         id: `wave-${waveIndex}`,
         index: waveIndex,
-        label: isRunnableNow
-          ? `Wave 1 · Safe to run now`
-          : `Wave ${waveIndex} · Runs next`,
+        label: waveIndex === 1 ? wave1Label : `Wave ${waveIndex} · Runs next`,
         runnableNow: isRunnableNow,
         launchableCount,
         items: waveItems,
@@ -885,13 +940,21 @@ export function buildDagSchedule({
   const fleetRoutedCount = allScheduledItems.filter((it) => it.executorRoute?.target === 'fleet').length;
   const localRoutedCount = allScheduledItems.length - fleetRoutedCount;
 
+  const slotsFree = Math.max(0, Number(budget.concurrentSlotsRemaining || 0));
+  const availabilityReason = budget.tokenLimitReached
+    ? 'Daily AGY token limit reached — new waves resume tomorrow.'
+    : slotsFree <= 0
+      ? `All ${maxWaveWidth} build slot${maxWaveWidth === 1 ? '' : 's'} currently running (${Number(budget.runningBuilds || 0)}/${maxWaveWidth}) — Wave 1 can launch once a slot frees.`
+      : '';
+
   return {
     updatedAt: nowDate.toISOString(),
     maxConcurrentBuilds: maxWaveWidth,
     runningBuilds: Number(budget.runningBuilds || 0),
-    slotsAvailable: Math.max(0, Number(budget.concurrentSlotsRemaining || 0)),
+    slotsAvailable: slotsFree,
     tokenLimitReached: Boolean(budget.tokenLimitReached),
     canLaunchWaveNow: wave1LaunchableCount > 0,
+    availabilityReason,
     activeExclusionsCount: exclusions.length,
     waves,
     blocked,

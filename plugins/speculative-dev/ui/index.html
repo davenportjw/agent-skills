@@ -13234,7 +13234,13 @@
 
       const summaryParts = ['Execution waves'];
       if (wave1) {
-        summaryParts.push(`Wave 1: ${wave1.items.length} parallel safe`);
+        if (sched?.tokenLimitReached) {
+          summaryParts.push(`Wave 1: ${wave1.items.length} ready (daily limit reached)`);
+        } else if (Number(sched?.slotsAvailable || 0) <= 0) {
+          summaryParts.push(`Wave 1: ${wave1.items.length} queued next (${sched.runningBuilds}/${sched.maxConcurrentBuilds} slots running)`);
+        } else {
+          summaryParts.push(`Wave 1: ${wave1.items.length} parallel safe`);
+        }
       } else {
         summaryParts.push('Wave 1: waiting on active streams');
       }
@@ -13246,6 +13252,15 @@
       dagWavesSummary.textContent = summaryParts.join(' · ');
 
       const sections = [];
+      if (sched?.availabilityReason) {
+        sections.push(
+          el('p', {
+            className: 'dag-wave-wait',
+            style: 'margin-bottom: 8px;',
+            textContent: sched.availabilityReason,
+          }),
+        );
+      }
       for (const wave of waves) {
         const rows = wave.items.map((it) => {
           const metaPills = [
