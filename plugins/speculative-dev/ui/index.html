@@ -5012,6 +5012,111 @@
       margin-bottom: 10px;
     }
 
+    .dag-waves-panel {
+      margin-bottom: 12px;
+    }
+
+    .dag-wave-group {
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--ui-card);
+      margin-bottom: 8px;
+    }
+
+    .dag-wave-group:last-child {
+      margin-bottom: 0;
+    }
+
+    .dag-wave-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ui-fg);
+    }
+
+    .dag-wave-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .dag-wave-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: color-mix(in srgb, var(--ui-bg) 60%, var(--ui-card));
+      border: 1px solid color-mix(in srgb, var(--ui-border) 70%, transparent);
+    }
+
+    .dag-wave-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .dag-wave-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ui-fg);
+    }
+
+    .dag-wave-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .dag-wave-wait {
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      margin: 0;
+    }
+
+    .drawer-executor-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 6px;
+    }
+
+    .drawer-executor-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .executor-chip {
+      font-size: 11.5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--ui-border);
+      background: transparent;
+      color: var(--ui-muted);
+      cursor: pointer;
+    }
+
+    .executor-chip[aria-pressed="true"] {
+      border-color: var(--ui-accent);
+      background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
+      color: var(--ui-fg);
+      font-weight: 600;
+    }
+
     .wg-header-text {
       display: flex;
       flex-direction: column;
@@ -5515,9 +5620,15 @@
           <span id="wg-header-sub" class="wg-header-sub">Deduplicated work across markdown checklists, cross-reviews, AST hubs, intent drift, and code TODOs.</span>
         </div>
         <div class="wg-header-actions">
+          <button id="btn-wg-launch-wave" class="compact-btn" type="button" title="Launch Wave 1 conflict-free items in parallel up to available build slots" hidden>Run wave</button>
           <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
         </div>
       </div>
+
+      <details id="dag-waves-section" class="panel dag-waves-panel" data-detail-key="dag-waves" hidden>
+        <summary id="dag-waves-summary">Execution waves</summary>
+        <div id="dag-waves-body" class="detail-body"></div>
+      </details>
 
       <div class="wg-filter-row">
         <div id="wg-source-filters" class="wg-source-filters" role="group" aria-label="Filter backlog by source">
@@ -6108,7 +6219,11 @@
     const btnBackInbox = document.getElementById('btn-back-inbox');
     const btnSettingsBackInbox = document.getElementById('btn-settings-back-inbox');
     const btnReconcileBacklogMenu = document.getElementById('btn-reconcile-backlog-menu');
+    const btnWgLaunchWave = document.getElementById('btn-wg-launch-wave');
     const btnWgReconcile = document.getElementById('btn-wg-reconcile');
+    const dagWavesSection = document.getElementById('dag-waves-section');
+    const dagWavesSummary = document.getElementById('dag-waves-summary');
+    const dagWavesBody = document.getElementById('dag-waves-body');
     const wgHeaderSub = document.getElementById('wg-header-sub');
     const wgSourceFilters = document.getElementById('wg-source-filters');
     const wgRepoFilters = document.getElementById('wg-repo-filters');
@@ -9226,6 +9341,11 @@
       if (proposal.queue?.forNextDay) {
         metaChildren.push(el('span', { className: 'pill unscored', textContent: 'next day' }));
       }
+      if (proposal.executorPreference === 'fleet') {
+        metaChildren.push(el('span', { className: 'pill ready', textContent: 'Fleet' }));
+      } else if (proposal.executorPreference === 'local') {
+        metaChildren.push(el('span', { className: 'pill unscored', textContent: 'Local' }));
+      }
 
       const row = el(
         'article',
@@ -9248,11 +9368,15 @@
         openProposalDrawer(proposal.id);
       });
 
-      if (proposal.queue?.lastError) {
-        return el('div', { className: 'queued-row-wrap' }, [
-          row,
-          el('p', { className: 'queue-note error', textContent: `Last error: ${proposal.queue.lastError}` }),
-        ]);
+      if (proposal.queue?.lastError || proposal.queue?.deferredReason) {
+        const notes = [];
+        if (proposal.queue?.deferredReason) {
+          notes.push(el('p', { className: 'queue-note', textContent: proposal.queue.deferredReason }));
+        }
+        if (proposal.queue?.lastError) {
+          notes.push(el('p', { className: 'queue-note error', textContent: `Last error: ${proposal.queue.lastError}` }));
+        }
+        return el('div', { className: 'queued-row-wrap' }, [row, ...notes]);
       }
       return row;
     }
@@ -10000,8 +10124,96 @@
               ]),
             );
           }
+          if (proposal.status === 'building' || proposal.status === 'ready_branch') {
+            const takeOverRowChildren = [
+              el('span', {
+                textContent:
+                  proposal.handoffState?.status === 'taken_over'
+                    ? 'Taken over in chat'
+                    : 'Interactive handoff',
+              }),
+            ];
+            const btnTakeOverDrawer = el('button', {
+              type: 'button',
+              className: 'compact-btn',
+              textContent: 'Take over',
+              'aria-label': `Take over ${proposal.title || proposal.id} in chat`,
+            });
+            btnTakeOverDrawer.addEventListener('click', () => {
+              if (typeof handleMonitorTakeOver === 'function') {
+                handleMonitorTakeOver(
+                  { proposalId: proposal.id, title: proposal.title || proposal.id },
+                  btnTakeOverDrawer,
+                );
+              }
+            });
+            takeOverRowChildren.push(btnTakeOverDrawer);
+            telNodes.push(el('div', { className: 'drawer-path-row' }, takeOverRowChildren));
+          }
           if (telNodes.length > 0) {
             bodyNodes.push(el('div', { className: 'drawer-telemetry-box' }, telNodes));
+          }
+        }
+
+        if (proposal.status === 'proposed' || proposal.status === 'queued') {
+          const curPref = String(proposal.executorPreference || 'auto').toLowerCase();
+          const prefGroup = el('div', {
+            className: 'drawer-executor-group',
+            role: 'group',
+            'aria-label': 'Execution target preference',
+          });
+          for (const opt of [
+            { id: 'auto', label: 'Auto' },
+            { id: 'local', label: 'Local' },
+            { id: 'fleet', label: 'Fleet' },
+          ]) {
+            const chip = el('button', {
+              type: 'button',
+              className: 'executor-chip',
+              'data-executor-pref': opt.id,
+              'aria-pressed': String(curPref === opt.id),
+              textContent: opt.label,
+            });
+            chip.addEventListener('click', async () => {
+              if (curPref === opt.id) return;
+              chip.disabled = true;
+              try {
+                const res = await postJson(
+                  `/api/proposals/${encodeURIComponent(proposal.id)}/executor`,
+                  { preference: opt.id },
+                );
+                if (res.view) renderView(res.view);
+                showFeedback(`Run target set to ${opt.label} for "${proposal.title}".`);
+              } catch (err) {
+                showFeedback(err.message || 'Failed to update run target', true);
+                chip.disabled = false;
+              }
+            });
+            prefGroup.append(chip);
+          }
+          bodyNodes.push(
+            el('div', { className: 'drawer-executor-row' }, [
+              el('span', { className: 'drawer-section-label', textContent: 'Run target' }),
+              prefGroup,
+            ]),
+          );
+        }
+
+        if (proposal.handoffContext) {
+          const hc = proposal.handoffContext;
+          const hcParts = [];
+          if (hc.branch) hcParts.push(`branch ${hc.branch}`);
+          if (Array.isArray(hc.dirtyFiles) && hc.dirtyFiles.length > 0) {
+            hcParts.push(`${hc.dirtyFiles.length} uncommitted file${hc.dirtyFiles.length === 1 ? '' : 's'}`);
+          }
+          if (hc.astSummary) hcParts.push(hc.astSummary);
+          if (hcParts.length > 0) {
+            bodyNodes.push(
+              el('div', { className: 'drawer-section' }, [
+                el('span', { className: 'drawer-section-label', textContent: 'Handoff context' }),
+                el('p', { className: 'meta-row mono', textContent: hcParts.join(' · ') }),
+              ]),
+            );
           }
         }
 
@@ -12646,6 +12858,30 @@
       }
     }
 
+    async function runLaunchExecutionWave(triggerBtn) {
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const res = await postJson('/api/scheduler/launch-wave', {
+          ...(activeWgRepoFilter ? { repo: activeWgRepoFilter } : {}),
+        });
+        if (res.view) renderView(res.view);
+        if (res.launchedCount > 0) {
+          showFeedback(
+            `Started Wave 1 (${res.launchedCount} conflict-free parallel build${res.launchedCount === 1 ? '' : 's'}).`,
+          );
+        } else {
+          showFeedback(res.reason || 'No runnable Wave 1 items available right now.');
+        }
+      } catch (err) {
+        showFeedback(err.message || 'Failed to launch execution wave', true);
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    if (btnWgLaunchWave) {
+      btnWgLaunchWave.addEventListener('click', () => runLaunchExecutionWave(btnWgLaunchWave));
+    }
     if (btnWgReconcile) {
       btnWgReconcile.addEventListener('click', () => runWorkGraphReconcile(btnWgReconcile));
     }
@@ -12956,6 +13192,159 @@
           wgClosedList.replaceChildren(...closedRows);
         }
       }
+
+      if (typeof renderDagWaves === 'function') {
+        renderDagWaves(view);
+      }
+    }
+
+    function renderDagWaves(view = currentView) {
+      const sched = view?.scheduler;
+      if (!dagWavesSection || !dagWavesSummary || !dagWavesBody) return;
+      const rawWaves = Array.isArray(sched?.waves) ? sched.waves : [];
+      const rawBlocked = Array.isArray(sched?.blocked) ? sched.blocked : [];
+      const matchesRepo = (it) => !activeWgRepoFilter || it.repoName === activeWgRepoFilter;
+      const waves = rawWaves
+        .map((w) => ({ ...w, items: (Array.isArray(w.items) ? w.items : []).filter(matchesRepo) }))
+        .filter((w) => w.items.length > 0);
+      const blocked = rawBlocked.filter(matchesRepo);
+
+      const wave1 = waves.find((w) => w.index === 1) || null;
+      const wave1Launchable = wave1
+        ? sched?.tokenLimitReached
+          ? 0
+          : Math.min(wave1.items.length, Math.max(0, Number(sched?.slotsAvailable || 0)))
+        : 0;
+
+      if (btnWgLaunchWave) {
+        if (wave1Launchable > 0) {
+          btnWgLaunchWave.hidden = false;
+          btnWgLaunchWave.textContent =
+            wave1Launchable === 1 ? 'Run wave (1)' : `Run wave (${wave1Launchable})`;
+        } else {
+          btnWgLaunchWave.hidden = true;
+        }
+      }
+
+      if (waves.length === 0 && blocked.length === 0) {
+        dagWavesSection.hidden = true;
+        dagWavesBody.replaceChildren();
+        return;
+      }
+
+      const summaryParts = ['Execution waves'];
+      if (wave1) {
+        if (sched?.tokenLimitReached) {
+          summaryParts.push(`Wave 1: ${wave1.items.length} ready (daily limit reached)`);
+        } else if (Number(sched?.slotsAvailable || 0) <= 0) {
+          summaryParts.push(`Wave 1: ${wave1.items.length} queued next (${sched.runningBuilds}/${sched.maxConcurrentBuilds} slots running)`);
+        } else if (wave1Launchable < wave1.items.length) {
+          summaryParts.push(`Wave 1: ${wave1Launchable} of ${wave1.items.length} can start now`);
+        } else {
+          summaryParts.push(`Wave 1: ${wave1.items.length} parallel safe`);
+        }
+      } else {
+        summaryParts.push('Wave 1: waiting on active streams');
+      }
+      const laterCount = waves
+        .filter((w) => w.index > 1)
+        .reduce((acc, w) => acc + w.items.length, 0);
+      if (laterCount > 0) summaryParts.push(`${laterCount} queued next`);
+      if (blocked.length > 0) summaryParts.push(`${blocked.length} blocked`);
+      dagWavesSummary.textContent = summaryParts.join(' · ');
+
+      const sections = [];
+      if (sched?.availabilityReason) {
+        sections.push(
+          el('p', {
+            className: 'dag-wave-wait',
+            style: 'margin-bottom: 8px;',
+            textContent: sched.availabilityReason,
+          }),
+        );
+      }
+      for (const wave of waves) {
+        const rows = wave.items.map((it) => {
+          const metaPills = [
+            el('span', { className: 'pill mono', textContent: it.repoName || 'repo' }),
+            el('span', { className: 'pill mono', textContent: it.ideaSize || 'S' }),
+            el('span', {
+              className: it.executorRoute?.target === 'fleet' ? 'pill ready' : 'pill unscored',
+              textContent: it.executorRoute?.target === 'fleet' ? 'Fleet' : 'Local',
+              title: it.executorRoute?.reason || '',
+            }),
+          ];
+          if (Number(it.unblocksCount || 0) > 0) {
+            metaPills.push(
+              el('span', {
+                className: 'pill warn',
+                textContent: `Unblocks ${it.unblocksCount}`,
+              }),
+            );
+          }
+          const rowChildren = [
+            el('div', { className: 'dag-wave-row-top' }, [
+              el('span', { className: 'dag-wave-title', textContent: it.title }),
+              el('div', { className: 'dag-wave-meta' }, metaPills),
+            ]),
+          ];
+          if (Array.isArray(it.waitReasons) && it.waitReasons.length > 0) {
+            rowChildren.push(
+              el('p', {
+                className: 'dag-wave-wait',
+                textContent: it.waitReasons.join(' · '),
+              }),
+            );
+          }
+          return el(
+            'li',
+            { className: 'dag-wave-row', 'data-schedule-id': it.scheduleId },
+            rowChildren,
+          );
+        });
+
+        sections.push(
+          el('div', { className: 'dag-wave-group', 'data-wave-index': String(wave.index) }, [
+            el('div', { className: 'dag-wave-head' }, [
+              el('span', { textContent: wave.label }),
+              el('span', {
+                className: 'pill mono',
+                textContent: `${wave.items.length} item${wave.items.length === 1 ? '' : 's'}`,
+              }),
+            ]),
+            el('ul', { className: 'dag-wave-list', role: 'list' }, rows),
+          ]),
+        );
+      }
+
+      if (blocked.length > 0) {
+        const blockedRows = blocked.map((it) =>
+          el('li', { className: 'dag-wave-row', 'data-schedule-id': it.scheduleId }, [
+            el('div', { className: 'dag-wave-row-top' }, [
+              el('span', { className: 'dag-wave-title', textContent: it.title }),
+              el('div', { className: 'dag-wave-meta' }, [
+                el('span', { className: 'pill mono', textContent: it.repoName || 'repo' }),
+                el('span', { className: 'pill warn', textContent: 'Blocked' }),
+              ]),
+            ]),
+            ...(it.waitReasons?.length
+              ? [el('p', { className: 'dag-wave-wait', textContent: it.waitReasons.join(' · ') })]
+              : []),
+          ]),
+        );
+        sections.push(
+          el('div', { className: 'dag-wave-group', 'data-wave-index': 'blocked' }, [
+            el('div', { className: 'dag-wave-head' }, [
+              el('span', { textContent: 'Blocked by prerequisites' }),
+              el('span', { className: 'pill warn', textContent: String(blocked.length) }),
+            ]),
+            el('ul', { className: 'dag-wave-list', role: 'list' }, blockedRows),
+          ]),
+        );
+      }
+
+      dagWavesBody.replaceChildren(...sections);
+      dagWavesSection.hidden = false;
     }
 
     function updateHowItWorksLive(view = currentView) {

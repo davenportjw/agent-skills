@@ -142,6 +142,12 @@ node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-g
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph reopen <nodeId>
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs work-graph reconcile [--repo <dir>]
 
+# Inspect AST-aware conflict-free parallel execution waves, launch Wave 1, pin executor target, or print a takeover brief
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs schedule show [--repo <name>] [--json]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs schedule launch-wave [--max N] [--repo <name>] [--dry-run]
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs executor-pin <proposalId> <auto|local|fleet>
+node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs takeover <proposalId>
+
 # View empirical hit rate, posterior prior, and token ROI
 node ~/.gemini/config/plugins/speculative-dev/scripts/speculative-cli.mjs stats
 
