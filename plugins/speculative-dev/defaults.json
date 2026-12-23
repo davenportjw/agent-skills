@@ -22,7 +22,17 @@
     "autoMergeMaxReviewTax": 0.85,
     "autoMergeMaxDiffLines": 100,
     "requireCleanPrimaryTree": true,
-    "requireTestsPassed": true
+    "requireTestsPassed": true,
+    "requireCrossReview": true
+  },
+  "crossReview": {
+    "required": true,
+    "autoRun": true,
+    "scriptPath": "~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs",
+    "tier": "auto",
+    "maxAutoReworkRounds": 1,
+    "timeoutSeconds": 600,
+    "requireProductProof": true
   },
   "ideator": {
     "enabled": true,

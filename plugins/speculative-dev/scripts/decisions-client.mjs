@@ -88,6 +88,7 @@ export const DEFAULT_AUTOSHIP_CONFIG = Object.freeze({
   autoMergeMaxDiffLines: 100,
   requireCleanPrimaryTree: true,
   requireTestsPassed: true,
+  requireCrossReview: true,
 });
 
 export function normalizeIdeaSize(raw, fallback = '') {
@@ -160,6 +161,10 @@ export function normalizeAutoshipConfig(raw = {}, defaults = DEFAULT_AUTOSHIP_CO
     src.requireTestsPassed !== undefined
       ? Boolean(src.requireTestsPassed)
       : base.requireTestsPassed !== false;
+  const requireCrossReview =
+    src.requireCrossReview !== undefined
+      ? Boolean(src.requireCrossReview)
+      : base.requireCrossReview !== false;
   return {
     autoBuildMaxSize,
     autoMergeMaxSize,
@@ -168,6 +173,7 @@ export function normalizeAutoshipConfig(raw = {}, defaults = DEFAULT_AUTOSHIP_CO
     autoMergeMaxDiffLines,
     requireCleanPrimaryTree,
     requireTestsPassed,
+    requireCrossReview,
   };
 }
 
@@ -2026,6 +2032,27 @@ export function evaluateAutoMergeEligibility(proposal = {}, verification = {}, c
         eligible: false,
         enabled: true,
         reason: 'Held: auto-merge requires at least one passing automated test command.',
+      };
+    }
+  }
+
+  if (autoship.requireCrossReview) {
+    const cr = verification?.crossReview || proposal?.build?.crossReview || null;
+    const crApproved = Boolean(
+      cr &&
+        cr.ok === true &&
+        String(cr.verdict || '').toUpperCase() === 'APPROVED' &&
+        cr.productProofWarning !== true &&
+        cr.sameFamilyViolation !== true &&
+        cr.repoMutated !== true,
+    );
+    if (!crApproved) {
+      return {
+        eligible: false,
+        enabled: true,
+        reason: cr?.reason
+          ? `Held: auto-merge requires an APPROVED opposite-family cross-model review (${cr.reason}).`
+          : 'Held: auto-merge requires an APPROVED opposite-family cross-model review.',
       };
     }
   }

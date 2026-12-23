@@ -960,13 +960,52 @@
     }
 
     .completed-card {
-      padding: 10px;
-      border-radius: 8px;
+      padding: 10px 11px;
+      border-radius: 9px;
       border: 1px solid var(--ui-border);
-      background: var(--ui-bg);
+      background: var(--ui-card);
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    .completed-card:hover {
+      border-color: color-mix(in srgb, var(--ui-fg) 26%, var(--ui-border));
+    }
+
+    .completed-card:focus-visible,
+    .completed-card.is-kb-focused {
+      outline: 2px solid var(--ui-focus);
+      outline-offset: 2px;
+    }
+
+    .completed-card.card-done-merged {
+      border-color: color-mix(in srgb, var(--ui-ok) 34%, var(--ui-border));
+    }
+
+    .completed-card.card-done-failed {
+      border-color: color-mix(in srgb, var(--ui-err) 30%, var(--ui-border));
+    }
+
+    .done-card-reason {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--ui-muted);
+      line-height: 1.4;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+
+    .done-col-more-btn {
+      width: 100%;
+      justify-content: center;
+      margin-top: 2px;
     }
 
     .stale-header-row {
@@ -3699,7 +3738,7 @@
       font-weight: 500;
     }
 
-    button.stage-pill:hover:not(:disabled) {
+    button.stage-pill:hover:not(:disabled):not([aria-pressed="true"]) {
       background: var(--ui-subtle);
       color: var(--ui-fg);
     }
@@ -3826,11 +3865,12 @@
       min-width: 0;
     }
 
-    /* Priority order in stacked sidecar/list mode: Ready -> Building -> Queued -> Inbox */
+    /* Priority order in stacked sidecar/list mode: Ready -> Building -> Queued -> Inbox -> Done */
     .flow-column[data-column="ready_branch"] { order: 1; }
     .flow-column[data-column="building"] { order: 2; }
     .flow-column[data-column="queued"] { order: 3; }
     .flow-column[data-column="proposed"] { order: 4; }
+    .flow-column[data-column="done"] { order: 5; }
 
     .flow-board[data-layout="list"] .flow-column[data-empty="true"],
     .flow-board[data-layout="auto"] .flow-column[data-empty="true"] {
@@ -3869,6 +3909,7 @@
     .flow-column[data-column="building"] .flow-col-dot { background: var(--ui-warn); }
     .flow-column[data-column="queued"] .flow-col-dot { background: var(--ui-accent); }
     .flow-column[data-column="proposed"] .flow-col-dot { background: var(--ui-muted); }
+    .flow-column[data-column="done"] .flow-col-dot { background: color-mix(in srgb, var(--ui-ok) 75%, var(--ui-accent)); }
 
     .flow-col-title {
       margin: 0;
@@ -3904,13 +3945,14 @@
       text-align: center;
     }
 
-    /* Forced Board layout (always 4 columns, horizontally scrollable if narrow) */
+    /* Forced Board layout (always 5 columns, horizontally scrollable if narrow) */
     .flow-board[data-layout="board"] {
       display: grid;
-      grid-template-columns: repeat(4, minmax(230px, 1fr));
+      grid-template-columns: repeat(5, minmax(215px, 1fr));
       gap: 12px;
       align-items: start;
       overflow-x: auto;
+      scrollbar-gutter: stable;
       padding-bottom: 4px;
     }
 
@@ -3929,6 +3971,7 @@
     .flow-board[data-layout="board"] .flow-column[data-column="queued"] { order: 2; }
     .flow-board[data-layout="board"] .flow-column[data-column="building"] { order: 3; }
     .flow-board[data-layout="board"] .flow-column[data-column="ready_branch"] { order: 4; }
+    .flow-board[data-layout="board"] .flow-column[data-column="done"] { order: 5; }
 
     .flow-board[data-layout="board"] .flow-col-head {
       background: transparent;
@@ -3940,9 +3983,11 @@
     @media (min-width: 1080px) {
       .flow-board[data-layout="auto"] {
         display: grid;
-        grid-template-columns: repeat(4, minmax(235px, 1fr));
+        grid-template-columns: repeat(5, minmax(215px, 1fr));
         gap: 12px;
         align-items: start;
+        overflow-x: auto;
+        scrollbar-gutter: stable;
       }
 
       .flow-board[data-layout="auto"] .flow-column {
@@ -3960,6 +4005,7 @@
       .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 2; }
       .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 3; }
       .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 4; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="done"] { order: 5; }
 
       .flow-board[data-layout="auto"] .flow-col-head {
         background: transparent;
@@ -3970,7 +4016,7 @@
     /* Authoritative CSS Container Queries:
        <720px: 1-col priority stack (sidecar)
        720px-1039px: 2-col responsive board (tablet / medium pane)
-       >=1040px: 4-col full Kanban Flow Board */
+       >=1040px: 5-col full Kanban Flow Board */
     @container flow (max-width: 719px) {
       .flow-board[data-layout="auto"] {
         display: flex;
@@ -3994,6 +4040,7 @@
       .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 2; }
       .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 3; }
       .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 4; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="done"] { order: 5; }
 
       .flow-board[data-layout="auto"] .flow-col-head {
         background: var(--ui-bg);
@@ -4024,6 +4071,7 @@
       .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 2; }
       .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 3; }
       .flow-board[data-layout="auto"] .flow-column[data-column="proposed"] { order: 4; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="done"] { order: 5; }
 
       .flow-board[data-layout="auto"] .flow-col-head {
         background: transparent;
@@ -4034,9 +4082,11 @@
     @container flow (min-width: 1040px) {
       .flow-board[data-layout="auto"] {
         display: grid;
-        grid-template-columns: repeat(4, minmax(235px, 1fr));
+        grid-template-columns: repeat(5, minmax(215px, 1fr));
         gap: 12px;
         align-items: start;
+        overflow-x: auto;
+        scrollbar-gutter: stable;
       }
 
       .flow-board[data-layout="auto"] .flow-column {
@@ -4054,6 +4104,7 @@
       .flow-board[data-layout="auto"] .flow-column[data-column="queued"] { order: 2; }
       .flow-board[data-layout="auto"] .flow-column[data-column="building"] { order: 3; }
       .flow-board[data-layout="auto"] .flow-column[data-column="ready_branch"] { order: 4; }
+      .flow-board[data-layout="auto"] .flow-column[data-column="done"] { order: 5; }
 
       .flow-board[data-layout="auto"] .flow-col-head {
         background: transparent;
@@ -5622,8 +5673,8 @@
         <div class="flow-bar-controls">
           <span id="proposals-heading" class="proposals-heading">Proposals (0)</span>
           <div id="flow-layout-toggle" class="layout-toggle" role="group" aria-label="Board layout">
-            <button type="button" class="layout-toggle-btn" data-layout="auto" aria-pressed="true" title="4-column board when wide, priority list when narrow">Auto</button>
-            <button type="button" class="layout-toggle-btn" data-layout="board" aria-pressed="false" title="Always show 4-column Flow Board">Board</button>
+            <button type="button" class="layout-toggle-btn" data-layout="auto" aria-pressed="true" title="5-column board when wide, priority list when narrow">Auto</button>
+            <button type="button" class="layout-toggle-btn" data-layout="board" aria-pressed="false" title="Always show 5-column Flow Board">Board</button>
             <button type="button" class="layout-toggle-btn" data-layout="list" aria-pressed="false" title="Always show stacked priority list">List</button>
           </div>
           <div id="size-filter-bar" class="size-filter-bar" role="group" aria-label="Filter proposals by idea size">
@@ -5961,11 +6012,15 @@
                 <input id="gate-merge-tests" name="requireTestsPassed" type="checkbox" checked>
                 Require passing automated tests
               </label>
+              <label for="gate-merge-cross-review" title="All branches require opposite-family cross-model review before Merge; this keeps Stage-2 auto-merge aligned.">
+                <input id="gate-merge-cross-review" name="requireCrossReview" type="checkbox" checked>
+                Require cross-model review for auto-merge
+              </label>
             </div>
             <div class="budget-actions-row">
               <button id="btn-save-autoship" type="submit">Save gates</button>
               <span id="autoship-save-status" class="token-meter-breakdown" role="status" aria-live="polite"></span>
-              <span class="token-meter-breakdown">Branches that miss any auto-merge gate stay in Ready branch for 1-click Adopt.</span>
+              <span class="token-meter-breakdown">Branches that miss auto-merge gates wait in Ready to Merge; branches without an approved cross-model review stay in Building.</span>
             </div>
           </form>
         </div>
@@ -6393,6 +6448,7 @@
     const gateMergeDiff = document.getElementById('gate-merge-diff');
     const gateMergeCleanTree = document.getElementById('gate-merge-clean-tree');
     const gateMergeTests = document.getElementById('gate-merge-tests');
+    const gateMergeCrossReview = document.getElementById('gate-merge-cross-review');
     const syncDot = document.getElementById('sync-dot');
     const syncLabel = document.getElementById('sync-label');
     const modeSummary = document.getElementById('mode-summary');
@@ -6945,12 +7001,20 @@
       return parts[parts.length - 1] || '';
     }
 
-    function updateRepoFilterButtons(allActive = [], sizeScoped = allActive) {
+    function updateRepoFilterButtons(allActive = [], sizeScoped = allActive, extraItems = []) {
       if (!repoFilterBar) return false;
       const allRepos = new Set();
       for (const p of allActive) {
         const repo = resolveProposalRepo(p);
         if (repo) allRepos.add(repo);
+      }
+      const extraCounts = new Map();
+      for (const p of Array.isArray(extraItems) ? extraItems : []) {
+        const repo = resolveProposalRepo(p);
+        if (repo) {
+          allRepos.add(repo);
+          extraCounts.set(repo, (extraCounts.get(repo) || 0) + 1);
+        }
       }
       if (allRepos.size < 2 && !activeRepoFilter) {
         repoFilterBar.hidden = true;
@@ -6983,6 +7047,15 @@
           ),
           ...repos.map((repo) => {
             const count = counts.get(repo) || 0;
+            const doneExtra = extraCounts.get(repo) || 0;
+            const isDoneOnly = count === 0 && doneExtra > 0;
+            const badgeText = isDoneOnly ? `${doneExtra} done` : String(count);
+            const chipTitle = isDoneOnly
+              ? `${repo} · ${doneExtra} finished in Done`
+              : repo;
+            const chipAria = isDoneOnly
+              ? `Filter repository ${repo} (${doneExtra} done)`
+              : `Filter repository ${repo} (${count})`;
             return el(
               'button',
               {
@@ -6990,12 +7063,12 @@
                 className: 'repo-filter-chip',
                 'data-repo-filter': repo,
                 'aria-pressed': String(activeRepoFilter === repo),
-                'aria-label': `Filter repository ${repo} (${count})`,
-                title: repo,
+                'aria-label': chipAria,
+                title: chipTitle,
               },
               [
                 el('span', { className: 'repo-filter-label', textContent: repo }),
-                el('span', { className: 'repo-filter-count', textContent: String(count) }),
+                el('span', { className: 'repo-filter-count', textContent: badgeText }),
               ],
             );
           }),
@@ -7428,6 +7501,41 @@
       return Array.isArray(serverList) && serverList.includes(proposalId);
     }
 
+    function isProposalReviewing(proposalId, view = currentView) {
+      if (!proposalId) return false;
+      if (hasInFlightProposalAction(proposalId, 'review')) return true;
+      const serverList = view?.ambient?.reviewingProposalIds;
+      return Array.isArray(serverList) && serverList.includes(proposalId);
+    }
+
+    function isCrossReviewNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return typeof b.holdKind === 'string' && b.holdKind.startsWith('cross_review_');
+    }
+
+    function isCrossReviewReworkNeedsAttention(proposal) {
+      return isCrossReviewNeedsAttention(proposal) && proposal.build?.holdKind === 'cross_review_rework';
+    }
+
+    function needsCrossReviewBeforeMerge(proposal, view = currentView) {
+      if (!proposal || proposal.status !== 'ready_branch') return false;
+      if (view?.crossReview?.required === false) return false;
+      const cr = proposal.build?.crossReview;
+      return !(cr && cr.ok === true && String(cr.verdict || '').toUpperCase() === 'APPROVED');
+    }
+
+    function formatShortVerifierName(cr) {
+      if (!cr) return '';
+      const raw = String(cr.verifierModel || cr.verifierFamily || '').trim();
+      if (!raw) return 'opposite model';
+      if (/opus/i.test(raw)) return 'Opus';
+      if (/gemini/i.test(raw)) return 'Gemini';
+      return raw;
+    }
+
     function isRiskCapNeedsAttention(proposal) {
       if (!proposal || proposal.status !== 'building') return false;
       const b = proposal.build;
@@ -7481,11 +7589,23 @@
         if (hasInFlightProposalAction(proposal.id, 'adopt')) {
           return { label: 'Merging', cls: 'pill verifying' };
         }
+        if (isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running') {
+          return { label: 'Reviewing', cls: 'pill verifying' };
+        }
+        if (needsCrossReviewBeforeMerge(proposal, view)) {
+          return { label: 'Review required', cls: 'pill building' };
+        }
         return { label: 'Ready to merge', cls: 'pill ready' };
       }
       if (proposal.status === 'building') {
+        if (isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running') {
+          return { label: 'Reviewing', cls: 'pill verifying' };
+        }
         if (isProposalVerifying(proposal.id, view)) {
           return { label: 'Checking', cls: 'pill verifying' };
+        }
+        if (isCrossReviewNeedsAttention(proposal)) {
+          return { label: 'Cross-review needed', cls: 'pill building' };
         }
         const ds = proposal.build?.dispatchStatus;
         return {
@@ -7498,6 +7618,32 @@
           label: `Queued #${proposal.queuePosition ?? 1}`,
           cls: 'pill queued',
         };
+      }
+      if (proposal.status === 'adopted') {
+        if (proposal.build?.autoMerged) {
+          return { label: 'Auto-merged', cls: 'pill ready' };
+        }
+        if (
+          proposal.build?.merged ||
+          proposal.build?.alreadyMergedExternally ||
+          proposal.build?.mergeReadiness?.merged ||
+          proposal.build?.mergeReadiness?.alreadyMerged
+        ) {
+          return { label: 'Merged', cls: 'pill ready' };
+        }
+        return { label: 'Complete', cls: 'pill ready' };
+      }
+      if (proposal.status === 'flushed_red') {
+        return { label: 'Failed checks', cls: 'pill stale' };
+      }
+      if (proposal.status === 'discarded') {
+        return { label: 'Discarded', cls: 'pill unscored' };
+      }
+      if (proposal.status === 'steered') {
+        return { label: 'Steered', cls: 'pill unscored' };
+      }
+      if (proposal.status === 'expired') {
+        return { label: 'Expired', cls: 'pill unscored' };
       }
       if (!proposal.decision) {
         return { label: 'Unscored', cls: 'pill unscored' };
@@ -7971,7 +8117,7 @@
           );
         }
       }
-      if (prov.kind === 'code') {
+      if (prov.kind === 'code' && !proposal.historyRecovered) {
         provBoxChildren.push(
           el('div', { className: 'provenance-detail-line' }, [
             el('span', { className: 'provenance-detail-label', textContent: 'Origin:' }),
@@ -8035,6 +8181,14 @@
         const g = proposal.gate || {};
         const sizeId = resolveIdeaSize(proposal);
         const sizeMeta = IDEA_SIZE_META[sizeId] || IDEA_SIZE_META.S;
+        const hasReviewTax =
+          d.reviewTax !== null &&
+          d.reviewTax !== undefined &&
+          d.reviewTax !== '' &&
+          Number.isFinite(Number(d.reviewTax));
+        const reviewTaxText = hasReviewTax
+          ? `${Number(d.reviewTax).toFixed(2)} / 3 · ${formatReviewTaxBucket(d.reviewTax).detail}`
+          : 'n/a';
         const kv = el('div', { className: 'kv-grid' }, [
           el('div', { className: 'kv-item' }, [
             el('span', { className: 'kv-label', textContent: 'Idea size' }),
@@ -8054,7 +8208,7 @@
             el('span', { className: 'kv-label', textContent: 'Review tax (0–3)' }),
             el('span', {
               className: 'kv-val',
-              textContent: `${Number(d.reviewTax).toFixed(2)} / 3 · ${formatReviewTaxBucket(d.reviewTax).detail}`,
+              textContent: reviewTaxText,
             }),
           ]),
           el('div', { className: 'kv-item' }, [
@@ -8105,8 +8259,10 @@
       if (proposal.build?.branch) {
         const lines = [
           `Branch: ${proposal.build.branch}${proposal.build.baseBranch ? ` (from ${proposal.build.baseBranch})` : ''}`,
-          `Worktree: ${proposal.build.worktreePath}`,
         ];
+        if (proposal.build.worktreePath) {
+          lines.push(`Worktree: ${proposal.build.worktreePath}`);
+        }
         if (typeof proposal.build.diffLines === 'number') {
           lines.push(`Diff size: ${proposal.build.diffLines} lines`);
         }
@@ -8875,6 +9031,7 @@
 
     function buildLiveBuildStrip(proposal, view = currentView) {
       const b = proposal.build || {};
+      const reviewingNow = isProposalReviewing(proposal.id, view) || b.crossReview?.status === 'running';
       const verifyingNow = isProposalVerifying(proposal.id, view);
       const interrupted = isBuildInterruptedOnRestart(proposal);
       const recovery = String(b.recoveryState || '');
@@ -8887,6 +9044,12 @@
           ? `Fleet · ${b.fleetWorker || 'remote'}`
           : 'Local';
 
+      if (reviewingNow) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'verifying' }, [
+          el('span', { className: 'live-dot is-accent is-running', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Running cross-model review…' }),
+        ]);
+      }
       if (verifyingNow) {
         return el('div', { className: 'build-live-strip', 'data-state': 'verifying' }, [
           el('span', { className: 'live-dot is-accent is-running', 'aria-hidden': 'true' }),
@@ -8912,9 +9075,14 @@
         ]);
       }
       if (needsAttention) {
+        const isCrHold = isCrossReviewNeedsAttention(proposal);
         return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
           el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
-          el('span', { textContent: 'Needs review · worktree preserved' }),
+          el('span', {
+            textContent: isCrHold
+              ? 'Needs cross-model review · worktree preserved'
+              : 'Needs review · worktree preserved',
+          }),
         ]);
       }
       if (emptyDiff) {
@@ -9064,13 +9232,30 @@
         }
         primaryButtons.push(btnUnqueue);
       } else if (proposal.status === 'building') {
+        const reviewingNow =
+          isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running';
+        const crossReviewHeld = isCrossReviewNeedsAttention(proposal);
+        const crossReviewRework = isCrossReviewReworkNeedsAttention(proposal);
         const riskCapHeld = isRiskCapNeedsAttention(proposal);
         const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
         const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
 
-        if (verifyingNow) {
+        if (reviewingNow) {
+          const btnReviewBusy = el(
+            'button',
+            {
+              className: 'primary is-busy',
+              type: 'button',
+              disabled: true,
+              'aria-busy': 'true',
+              title: 'Running opposite-family cross-model review',
+            },
+            [createInlineSpinner(), 'Reviewing...'],
+          );
+          primaryButtons.push(btnReviewBusy);
+        } else if (verifyingNow) {
           const btnVerify = el(
             'button',
             {
@@ -9083,6 +9268,55 @@
             [createInlineSpinner(), 'Checking...'],
           );
           primaryButtons.push(btnVerify);
+        } else if (crossReviewHeld) {
+          const btnReview = el('button', {
+            className: 'primary',
+            type: 'button',
+            'data-action': 'run-cross-review',
+            'aria-describedby': noticeId,
+            title: 'Run opposite-family cross-model review and verify branch',
+            textContent: 'Run review',
+          });
+          btnReview.addEventListener('click', () => runProposalAction(proposal.id, 'review', btnReview));
+          primaryButtons.push(btnReview);
+          if (crossReviewRework) {
+            const cr = proposal.build?.crossReview || {};
+            const reworkPrompt = [
+              `Fix all blocking findings from cross-model review ${cr.reviewId || ''}${cr.verifierModel ? ` (${cr.verifierModel})` : ''}:`,
+              cr.blockingFindings || (cr.reviewMd ? `See ${cr.reviewMd}` : 'Inspect the latest cross-review report and address every blocking finding.'),
+              'Re-run targeted tests, commit fixes, and re-run cross-model review until APPROVED.',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+            const isFixing = isActionBusy('revise');
+            const btnFix = el(
+              'button',
+              {
+                type: 'button',
+                className: isFixing ? 'is-busy' : '',
+                'data-action': 'fix-cross-review',
+                title: 'Dispatch builder to fix the cross-model review blocking findings',
+                ...(isFixing ? { disabled: true, 'aria-busy': 'true' } : { textContent: 'Fix findings' }),
+              },
+              isFixing ? [createInlineSpinner(), 'Starting...'] : [],
+            );
+            if (!isFixing) {
+              btnFix.addEventListener('click', () =>
+                runProposalAction(proposal.id, 'revise', btnFix, { instructions: reworkPrompt }),
+              );
+            }
+            primaryButtons.push(btnFix);
+          }
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
         } else if (interrupted) {
           const isResuming = isActionBusy('resume');
           const btnResume = el(
@@ -9191,13 +9425,38 @@
           mtItem?.status === 'checks_stale' ||
           Number(mtItem?.commitsBehind ?? proposal.build?.mergeRot?.commitsBehind ?? 0) > 0;
         const isMerging = isActionBusy('adopt');
+        const isReviewing = isProposalReviewing(proposal.id, view);
+        const unreviewedReady = needsCrossReviewBeforeMerge(proposal, view);
         const targetBranchName =
           mtItem?.baseBranch ||
           proposal.build?.mergeRot?.baseBranch ||
           proposal.build?.mergeReadiness?.baseBranch ||
           proposal.build?.baseBranch ||
           'base branch';
-        const mergeDisabled = isConflicted || isAuditBlocked;
+        const mergeDisabled = isConflicted || isAuditBlocked || unreviewedReady;
+        if (unreviewedReady) {
+          const btnReviewReady = el(
+            'button',
+            {
+              className: isReviewing ? 'primary is-busy' : 'primary',
+              type: 'button',
+              'data-action': 'run-cross-review',
+              ...(isReviewing
+                ? { disabled: true, 'aria-busy': 'true' }
+                : {
+                    textContent: 'Run review',
+                    title: 'Run mandatory opposite-family cross-model review before merging',
+                  }),
+            },
+            isReviewing ? [createInlineSpinner(), 'Reviewing...'] : [],
+          );
+          if (!isReviewing) {
+            btnReviewReady.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'review', btnReviewReady),
+            );
+          }
+          primaryButtons.push(btnReviewReady);
+        }
         const btnMerge = el(
           'button',
           {
@@ -9226,6 +9485,12 @@
                       textContent: 'Merge',
                       disabled: true,
                       title: mtItem?.auditGateReason || 'Complete cross-family audit before merging',
+                    }
+                : unreviewedReady
+                  ? {
+                      textContent: 'Merge',
+                      disabled: true,
+                      title: 'Complete an APPROVED opposite-family cross-model review before merging',
                     }
                   : {
                       textContent: 'Merge',
@@ -9357,7 +9622,20 @@
           }),
         );
       }
-      if (verifyingNow) {
+      const reviewingNow =
+        isProposalReviewing(proposal.id, view) || proposal.build?.crossReview?.status === 'running';
+      if (reviewingNow) {
+        nodes.push(
+          el('p', {
+            id: cardNoticeId,
+            className: 'queue-note info',
+            role: 'status',
+            'aria-live': 'polite',
+            'data-review-status': 'reviewing',
+            textContent: 'Running opposite-family cross-model review before marking branch ready...',
+          }),
+        );
+      } else if (verifyingNow) {
         nodes.push(
           el('p', {
             id: cardNoticeId,
@@ -9408,12 +9686,41 @@
         proposal.build?.autoVerifyStatus === 'needs_attention' &&
         !isBuildInterruptedOnRestart(proposal)
       ) {
+        const isCrHold = isCrossReviewNeedsAttention(proposal);
+        const cr = proposal.build?.crossReview || null;
+        const crShort = cr ? formatShortVerifierName(cr) : 'Opposite model';
+        const noticeText = isCrHold
+          ? cr?.status === 'rework_requested'
+            ? `${crShort} requested changes${cr.round > 1 ? ` (round ${cr.round})` : ''}. Fix the findings or re-run cross-model review.`
+            : cr?.status === 'stale'
+              ? 'Branch changed after cross-model review. Re-run review on the latest commit.'
+              : cr?.status === 'proof_missing'
+                ? `${crShort} approved without live product proof. Re-run cross-model review.`
+                : cr?.status === 'invalid_bundle'
+                  ? 'Cross-model review bundle could not be verified. Run a fresh cross-model review.'
+                  : cr?.status === 'same_family_violation'
+                    ? 'Review must come from an opposite-family frontier model. Run cross-model review.'
+                    : cr?.status === 'blocked'
+                      ? `Cross-model review could not complete (${crShort}). Worktree preserved — retry when ready.`
+                      : 'Cross-model review required before marking this branch ready to merge.'
+          : `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`;
         nodes.push(
           el('p', {
             id: cardNoticeId,
             className: 'queue-note error',
             role: 'status',
-            textContent: `Needs review: ${proposal.build.verifyReason || 'Worktree has files needing manual review.'}`,
+            textContent: noticeText,
+          }),
+        );
+      } else if (needsCrossReviewBeforeMerge(proposal, view)) {
+        nodes.push(
+          el('p', {
+            id: cardNoticeId,
+            className: 'queue-note error',
+            role: 'status',
+            'data-cross-review-notice': 'required',
+            textContent:
+              'Cross-model review required before merging. Run an opposite-family review to unlock Merge.',
           }),
         );
       } else if (proposal.status === 'building' && proposal.build?.autoVerifyStatus === 'empty_diff') {
@@ -10417,9 +10724,17 @@
           );
         } else if (mr?.clean) {
           const nCommits = Number(mr.commitsAhead ?? 1);
+          const cr = proposal.build?.crossReview || null;
+          const crLabel =
+            cr?.ok && String(cr.verdict || '').toUpperCase() === 'APPROVED'
+              ? `${formatShortVerifierName(cr)} approved${cr.round > 1 ? ` (r${cr.round})` : ''}`
+              : view?.crossReview?.required !== false
+                ? 'Cross-review required'
+                : '';
           const mergeSummary = [
             `Clean to merge into ${targetBranch}`,
             `${nCommits} commit${nCommits === 1 ? '' : 's'}`,
+            crLabel,
           ]
             .filter(Boolean)
             .join(' · ');
@@ -10476,6 +10791,7 @@
       const pools = [
         view.activeProposals,
         view.completedProposals,
+        view.failedProposals,
         view.staleProposals,
         view.resolvedProposals,
       ];
@@ -10510,14 +10826,23 @@
                   label: drawerMt?.audit?.verdict === 'REWORK_REQUESTED' ? 'Rework requested' : 'Needs audit',
                 }
               : badge;
+        const showSizePill = Boolean(
+          proposal.ideaSize ||
+            !proposal.historyRecovered ||
+            (proposal.decision && Number.isFinite(Number(proposal.decision.reviewTax))),
+        );
         const metaNodes = [
           el('span', { className: effectiveBadge.cls, textContent: effectiveBadge.label }),
-          el('span', {
-            className: sizeMeta.cls,
-            textContent: `${sizeMeta.id} · ${sizeMeta.label}`,
-            title: sizeMeta.scope,
-          }),
         ];
+        if (showSizePill) {
+          metaNodes.push(
+            el('span', {
+              className: sizeMeta.cls,
+              textContent: `${sizeMeta.id} · ${sizeMeta.label}`,
+              title: sizeMeta.scope,
+            }),
+          );
+        }
         if (repoName) {
           const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
           dot.style.setProperty('--repo-hue', String(getRepoColorHue(repoName)));
@@ -10536,6 +10861,54 @@
       if (drawerBody) {
         const bodyNodes = [];
         const discussionChatUrl = resolveDiscussionChatUrl(proposal);
+
+        if (
+          proposal.status === 'adopted' ||
+          proposal.status === 'flushed_red' ||
+          proposal.status === 'discarded'
+        ) {
+          const outcomeMeta = describeDoneProposalMeta(proposal);
+          const outcomeNodes = [];
+          if (outcomeMeta.summary) {
+            outcomeNodes.push(
+              el('div', {
+                className: proposal.status === 'flushed_red' ? 'queue-note error' : 'card-ready-meta',
+                textContent: outcomeMeta.summary,
+              }),
+            );
+          }
+          if (outcomeMeta.reason && outcomeMeta.reason !== outcomeMeta.summary) {
+            outcomeNodes.push(
+              el('p', {
+                className: 'meta-row',
+                textContent: outcomeMeta.reason,
+              }),
+            );
+          }
+          if (outcomeMeta.mergeCommit) {
+            const shaId = `drawer-merge-sha-${safeDomId(proposal.id)}`;
+            outcomeNodes.push(
+              el('div', { className: 'drawer-path-row' }, [
+                el('code', {
+                  id: shaId,
+                  className: 'drawer-path-code mono',
+                  textContent: outcomeMeta.mergeCommit,
+                  title: outcomeMeta.mergeCommit,
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'compact-btn',
+                  command: '--copy',
+                  commandfor: shaId,
+                  textContent: 'Copy SHA',
+                }),
+              ]),
+            );
+          }
+          if (outcomeNodes.length > 0) {
+            bodyNodes.push(el('div', { className: 'drawer-telemetry-box' }, outcomeNodes));
+          }
+        }
 
         if (
           proposal.status === 'building' ||
@@ -10611,6 +10984,57 @@
                 }),
               ]),
             );
+          }
+          if (proposal.build?.crossReview) {
+            const cr = proposal.build.crossReview;
+            const crVerdict = cr.status === 'running' ? 'Running…' : cr.verdict || cr.status || 'Unknown';
+            const crLineage =
+              cr.authorFamily && (cr.verifierModel || cr.verifierFamily)
+                ? `${cr.authorFamily} → ${cr.verifierModel || cr.verifierFamily}`
+                : cr.verifierModel || cr.verifierFamily || '';
+            const crSummary = [
+              crVerdict,
+              crLineage,
+              cr.round ? `r${cr.round}` : '',
+              cr.verdict ? (cr.productUsed ? 'live proof' : 'no live proof') : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            telNodes.push(
+              el('div', { className: 'drawer-path-row', 'data-cross-review-summary': 'true' }, [
+                el('span', { textContent: 'Cross-review' }),
+                el('span', { className: 'mono', textContent: crSummary }),
+              ]),
+            );
+            if (cr.reviewMd) {
+              const crMdId = `drawer-cr-md-${safeDomId(proposal.id)}`;
+              telNodes.push(
+                el('div', { className: 'drawer-path-row' }, [
+                  el('code', {
+                    id: crMdId,
+                    className: 'drawer-path-code mono',
+                    textContent: cr.reviewMd,
+                    title: cr.reviewMd,
+                  }),
+                  el('button', {
+                    type: 'button',
+                    className: 'compact-btn',
+                    command: '--copy',
+                    commandfor: crMdId,
+                    textContent: 'Copy review',
+                  }),
+                ]),
+              );
+            }
+            if (cr.blockingFindings) {
+              telNodes.push(
+                el('pre', {
+                  className: 'setup-cmd-box',
+                  'data-cross-review-findings': 'true',
+                  textContent: cr.blockingFindings,
+                }),
+              );
+            }
           }
           if (proposal.status === 'building' || proposal.status === 'ready_branch') {
             const takeOverRowChildren = [
@@ -10752,7 +11176,7 @@
           );
         }
 
-        const provRow = buildCardProvenanceRow(proposal);
+        const provRow = proposal.historyRecovered ? null : buildCardProvenanceRow(proposal);
         if (provRow) {
           bodyNodes.push(provRow);
         }
@@ -10876,47 +11300,219 @@
       });
     }
 
-    function renderCompletedCard(proposal) {
-      const metaItems = [];
-      if (proposal.repoName) metaItems.push(proposal.repoName);
-      const targetBranch =
-        proposal.build?.mergedIntoBranch ||
-        proposal.build?.mergeReadiness?.mergedIntoBranch ||
-        proposal.build?.mergeReadiness?.baseBranch ||
-        proposal.build?.baseBranch ||
-        '';
-      const mergeSha = String(
-        proposal.build?.mergeCommit ||
-          proposal.build?.mergeReadiness?.mergeCommit ||
-          proposal.build?.mergeReadiness?.headCommit ||
+    function describeDoneProposalMeta(proposal) {
+      const b = proposal?.build || {};
+      const isFailed = proposal?.status === 'flushed_red';
+      const isAutoMerged = Boolean(b.autoMerged);
+      const isMerged = Boolean(
+        isAutoMerged ||
+          b.merged ||
+          b.alreadyMergedExternally ||
+          b.mergeReadiness?.merged ||
+          b.mergeReadiness?.alreadyMerged,
+      );
+      const targetBranch = String(
+        b.mergedIntoBranch ||
+          b.autoMergedInto ||
+          b.mergeReadiness?.mergedIntoBranch ||
+          b.mergeReadiness?.baseBranch ||
+          b.baseBranch ||
           '',
       )
         .trim()
-        .slice(0, 7);
-      if (proposal.build?.merged || proposal.build?.mergeReadiness?.merged || proposal.build?.mergeReadiness?.alreadyMerged) {
-        metaItems.push(
-          `Merged into ${targetBranch || 'target branch'}${mergeSha ? ` · ${mergeSha}` : ''}`,
-        );
-      } else if (proposal.build?.branch) {
-        metaItems.push(proposal.build.branch);
-      }
-      const completedAt = proposal.resolvedAt || proposal.build?.mergedAt || proposal.updatedAt || '';
-      if (completedAt) {
-        metaItems.push(`completed ${formatRelativeTime(completedAt)}`);
+        .replace(/^refs\/heads\//, '');
+      const mergeCommit = String(
+        b.mergeCommit || b.autoMergedCommit || b.mergeReadiness?.mergeCommit || '',
+      ).trim();
+      const shortSha = mergeCommit.slice(0, 7);
+      const diffLines =
+        typeof b.diffLines === 'number' && Number.isFinite(b.diffLines) && b.diffLines > 0
+          ? b.diffLines
+          : null;
+      const doneAt =
+        proposal?.resolvedAt ||
+        b.mergedAt ||
+        b.autoMergedAt ||
+        b.flushedAt ||
+        proposal?.updatedAt ||
+        '';
+      const relTime = doneAt ? formatRelativeTime(doneAt) : '';
+      const reason = String(b.verifyReason || proposal?.resolutionReason || '').trim();
+
+      let badgeLabel = 'Complete';
+      let badgeCls = 'pill ready';
+      if (isFailed) {
+        badgeLabel = 'Failed checks';
+        badgeCls = 'pill stale';
+      } else if (isAutoMerged) {
+        badgeLabel = 'Auto-merged';
+      } else if (isMerged) {
+        badgeLabel = 'Merged';
       }
 
-      const children = [
-        el('div', { className: 'card-head' }, [
-          el('h3', { className: 'card-title', textContent: proposal.title }),
-          el('div', { className: 'card-badges' }, [
-            el('span', { className: 'pill ready', textContent: 'Complete' }),
-          ]),
-        ]),
-      ];
-      if (metaItems.length > 0) {
-        children.push(el('div', { className: 'meta-row', textContent: metaItems.join(' · ') }));
+      const summaryParts = [];
+      if (isFailed) {
+        if (diffLines !== null) summaryParts.push(`+${diffLines} lines`);
+        if (relTime) summaryParts.push(`failed ${relTime}`);
+      } else {
+        if (isMerged) {
+          const verb = isAutoMerged ? 'Auto-merged' : 'Merged';
+          const dest = targetBranch ? ` into ${targetBranch}` : '';
+          summaryParts.push(`${verb}${dest}${shortSha ? ` · ${shortSha}` : ''}`);
+        } else if (b.branch) {
+          summaryParts.push(b.branch);
+        }
+        if (diffLines !== null) summaryParts.push(`+${diffLines} lines`);
+        if (relTime) summaryParts.push(`completed ${relTime}`);
       }
-      return el('article', { className: 'completed-card', 'data-proposal-id': proposal.id }, children);
+
+      return {
+        isFailed,
+        isMerged,
+        isAutoMerged,
+        badgeLabel,
+        badgeCls,
+        targetBranch,
+        mergeCommit,
+        shortSha,
+        diffLines,
+        doneAt,
+        relTime,
+        reason,
+        summary: summaryParts.join(' · '),
+      };
+    }
+
+    function collectDoneItems(view = currentView, options = {}) {
+      const repoFilter = String(options.repoFilter || '').trim();
+      const sizeFilter = String(options.sizeFilter || 'ALL').trim().toUpperCase();
+      const maxFailed = Number.isFinite(Number(options.maxFailed)) ? Math.max(0, Number(options.maxFailed)) : 6;
+      const resolved = Array.isArray(view?.resolvedProposals) ? view.resolvedProposals : [];
+      const rawCompleted = Array.isArray(view?.completedProposals)
+        ? view.completedProposals
+        : resolved.filter((r) => r && r.status === 'adopted');
+      const rawFailed = Array.isArray(view?.failedProposals)
+        ? view.failedProposals
+        : resolved.filter((r) => r && r.status === 'flushed_red');
+
+      const matchesFilters = (p) => {
+        if (!p || !p.id) return false;
+        if (repoFilter && resolveProposalRepo(p) !== repoFilter) return false;
+        if (sizeFilter !== 'ALL' && resolveIdeaSize(p) !== sizeFilter) return false;
+        return true;
+      };
+
+      const seen = new Set();
+      const completed = [];
+      for (const p of rawCompleted) {
+        if (!matchesFilters(p) || seen.has(p.id)) continue;
+        seen.add(p.id);
+        completed.push(p);
+      }
+      const failed = [];
+      for (const p of rawFailed) {
+        if (failed.length >= maxFailed) break;
+        if (!matchesFilters(p) || seen.has(p.id)) continue;
+        seen.add(p.id);
+        failed.push(p);
+      }
+      const items = [...completed, ...failed];
+      return {
+        completed,
+        failed,
+        items,
+        totalCount: items.length,
+      };
+    }
+
+    function renderCompletedCard(proposal) {
+      const info = describeDoneProposalMeta(proposal);
+      const repoName = resolveProposalRepo(proposal);
+      const rawSize = String(proposal?.ideaSize || '').trim().toUpperCase();
+      const sizeMeta = IDEA_SIZE_META[rawSize] || null;
+
+      const eyebrowChildren = [];
+      if (repoName) {
+        const dot = el('span', { className: 'repo-dot', 'aria-hidden': 'true' });
+        dot.style.setProperty('--repo-hue', String(getRepoColorHue(repoName)));
+        eyebrowChildren.push(
+          dot,
+          el('span', { className: 'card-repo', textContent: repoName, title: repoName }),
+        );
+      }
+      if (sizeMeta) {
+        eyebrowChildren.push(
+          el('span', {
+            className: sizeMeta.cls,
+            textContent: sizeMeta.id,
+            title: `Idea size ${sizeMeta.id} · ${sizeMeta.label}`,
+          }),
+        );
+      }
+      eyebrowChildren.push(
+        el('span', { className: info.badgeCls, textContent: info.badgeLabel }),
+      );
+
+      const children = [
+        el('div', { className: 'card-eyebrow' }, eyebrowChildren),
+        el('h3', { className: 'card-title', textContent: proposal.title || proposal.id }),
+      ];
+
+      if (info.isFailed) {
+        if (info.reason) {
+          children.push(
+            el('p', {
+              className: 'done-card-reason',
+              textContent: info.reason,
+              title: info.reason,
+            }),
+          );
+        }
+        if (info.summary) {
+          children.push(el('div', { className: 'meta-row', textContent: info.summary }));
+        }
+      } else {
+        if (info.summary) {
+          children.push(el('div', { className: 'meta-row', textContent: info.summary }));
+        }
+        if (info.reason && !info.isMerged) {
+          children.push(
+            el('p', {
+              className: 'done-card-reason',
+              textContent: info.reason,
+              title: info.reason,
+            }),
+          );
+        }
+      }
+
+      const cardClasses = [
+        'completed-card',
+        info.isFailed ? 'card-done-failed' : 'card-done-merged',
+      ];
+      const card = el(
+        'article',
+        {
+          className: cardClasses.join(' '),
+          tabIndex: 0,
+          'data-proposal-id': proposal.id,
+          'data-done-outcome': info.isFailed ? 'flushed_red' : 'adopted',
+        },
+        children,
+      );
+      card.addEventListener('click', (ev) => {
+        if (ev.target?.closest?.('button, a, input, textarea, select, summary, details, label, form')) {
+          return;
+        }
+        openProposalDrawer(proposal.id);
+      });
+      card.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          openProposalDrawer(proposal.id);
+        }
+      });
+      return card;
     }
 
     function renderStaleCard(proposal) {
@@ -12343,6 +12939,9 @@
         if (gateMergeTests) {
           gateMergeTests.checked = ship.requireTestsPassed !== false;
         }
+        if (gateMergeCrossReview) {
+          gateMergeCrossReview.checked = ship.requireCrossReview !== false;
+        }
       }
       if (autoshipPanelSummary) {
         const mergeTag = effMerge === 'off' ? 'Auto-merge off' : `Auto-merge ${effMerge}`;
@@ -12357,10 +12956,10 @@
             'Paused in Propose-only mode. Slide Auto-build to XS or S to build verified spec/* branches automatically.';
         } else if (effMerge === 'off') {
           autoshipPolicySummary.textContent =
-            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees. Verified branches wait for 1-click Adopt.`;
+            `Auto-building up to ${effBuild} (P >= ${formatPct(view.policy?.minAutoConfidence ?? 0.78)}, tax <= ${view.policy?.maxAutoReviewTax ?? 1.25}) into isolated worktrees.${view.crossReview?.required !== false ? ' Opposite-family cross-model review required before Merge.' : ' Verified branches wait for 1-click Merge.'}`;
         } else {
           autoshipPolicySummary.textContent =
-            `Auto-building up to ${effBuild}; auto-merging green branches up to ${effMerge} (P >= ${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax <= ${ship.autoMergeMaxReviewTax ?? 0.85}, <= ${ship.autoMergeMaxDiffLines ?? 100}L${ship.requireCleanPrimaryTree !== false ? ', clean primary tree' : ''}${ship.requireTestsPassed !== false ? ', passing tests' : ''}).`;
+            `Auto-building up to ${effBuild}; auto-merging green branches up to ${effMerge} (P >= ${formatPct(ship.autoMergeMinConfidence ?? 0.85)}, tax <= ${ship.autoMergeMaxReviewTax ?? 0.85}, <= ${ship.autoMergeMaxDiffLines ?? 100}L${ship.requireCleanPrimaryTree !== false ? ', clean primary tree' : ''}${ship.requireTestsPassed !== false ? ', passing tests' : ''}${ship.requireCrossReview !== false ? ', cross-model review' : ''}).`;
         }
       }
 
@@ -12681,6 +13280,14 @@
       const totalTrackedProposals = active.length + staleTotal + resolved.length;
       const canClear = totalTrackedProposals > 0 || droppedRemembered > 0;
 
+      const unfilteredDone = collectDoneItems(view, { repoFilter: '', sizeFilter: 'ALL' });
+      const repoScopedDone = collectDoneItems(view, { repoFilter: activeRepoFilter, sizeFilter: 'ALL' });
+      const sizeScopedDone = collectDoneItems(view, { repoFilter: '', sizeFilter: activeSizeFilter });
+      const filteredDone = collectDoneItems(view, {
+        repoFilter: activeRepoFilter,
+        sizeFilter: activeSizeFilter,
+      });
+
       const repoScopedActive =
         !activeRepoFilter
           ? active
@@ -12690,8 +13297,15 @@
           ? active
           : active.filter((p) => resolveIdeaSize(p) === activeSizeFilter);
 
-      updateSizeFilterButtons(repoScopedActive);
-      const canGroupByRepo = updateRepoFilterButtons(active, sizeScopedActive);
+      if (activeFlowStage === 'done') {
+        updateSizeFilterButtons(repoScopedDone.items);
+      } else {
+        updateSizeFilterButtons(repoScopedActive);
+      }
+      const canGroupByRepo =
+        activeFlowStage === 'done'
+          ? updateRepoFilterButtons(unfilteredDone.items, sizeScopedDone.items)
+          : updateRepoFilterButtons(active, sizeScopedActive, sizeScopedDone.items);
       const filteredActive = repoScopedActive.filter((p) => {
         if (activeSizeFilter !== 'ALL' && resolveIdeaSize(p) !== activeSizeFilter) return false;
         return true;
@@ -12701,10 +13315,19 @@
       if (activeRepoFilter) filterTags.push(activeRepoFilter);
       if (activeSizeFilter !== 'ALL') filterTags.push(activeSizeFilter);
       if (proposalsHeading) {
-        proposalsHeading.textContent =
-          active.length === 0 || filterTags.length === 0
-            ? `Proposals (${active.length})`
-            : `Proposals (${filteredActive.length} of ${active.length} · ${filterTags.join(' · ')})`;
+        if (activeFlowStage === 'done') {
+          proposalsHeading.textContent =
+            unfilteredDone.totalCount === 0 || filterTags.length === 0
+              ? `Done (${filteredDone.totalCount})`
+              : `Done (${filteredDone.totalCount} of ${unfilteredDone.totalCount} · ${filterTags.join(' · ')})`;
+        } else {
+          proposalsHeading.textContent =
+            active.length === 0 || filterTags.length === 0
+              ? `Proposals (${active.length})`
+              : filteredActive.length === 0 && activeFlowStage === 'all' && filteredDone.totalCount > 0
+                ? `Proposals (0 active · ${filteredDone.totalCount} done · ${filterTags.join(' · ')})`
+                : `Proposals (${filteredActive.length} of ${active.length} · ${filterTags.join(' · ')})`;
+        }
       }
       if (btnCheckValidity) {
         const isCheckingValidity = Boolean(
@@ -12763,10 +13386,7 @@
         building: 0,
         queued: 0,
         proposed: 0,
-        done: Math.max(
-          Array.isArray(view.completedProposals) ? view.completedProposals.length : 0,
-          Number(view.counts?.completed ?? 0),
-        ),
+        done: filteredDone.totalCount,
       };
       let hasRunningBuild = false;
       let hasInterruptedOrAttentionBuild = false;
@@ -12857,47 +13477,44 @@
         }
       };
 
-      const completedForDone = Array.isArray(view.completedProposals)
-        ? view.completedProposals
-        : resolved.filter((r) => r && r.status === 'adopted');
+      const DONE_BOARD_PREVIEW_LIMIT = 8;
 
       if (activeFlowStage === 'done') {
         proposalsList.className = 'list';
         delete proposalsList.dataset.layout;
-        const doneItems = [...completedForDone];
-        const flushedRecent = resolved.filter((r) => r && r.status === 'flushed_red').slice(0, 6);
-        if (doneItems.length === 0 && flushedRecent.length === 0) {
-          proposalsList.append(
-            el('div', {
-              className: 'empty-state',
-              textContent: 'No completed or recent finished branches yet.',
-            }),
-          );
-        } else {
-          for (const item of doneItems) {
-            const cCard = renderCompletedCard(item);
-            cCard.style.cursor = 'pointer';
-            cCard.addEventListener('click', () => openProposalDrawer(item.id));
-            proposalsList.append(cCard);
-          }
-          for (const item of flushedRecent) {
+        if (filteredDone.items.length === 0) {
+          if (filterTags.length > 0 && unfilteredDone.totalCount > 0) {
+            const showAllBtn = el('button', {
+              type: 'button',
+              className: 'compact-btn',
+              textContent: 'Show all',
+              style: 'margin-left: 8px;',
+            });
+            showAllBtn.addEventListener('click', () => {
+              setActiveSizeFilter('ALL');
+              setActiveRepoFilter('');
+              if (currentView) renderView(currentView);
+            });
             proposalsList.append(
-              el('article', { className: 'completed-card', 'data-proposal-id': item.id }, [
-                el('div', { className: 'card-head' }, [
-                  el('h3', { className: 'card-title', textContent: item.title }),
-                  el('div', { className: 'card-badges' }, [
-                    el('span', { className: 'pill stale', textContent: 'Failed checks' }),
-                  ]),
-                ]),
-                el('div', {
-                  className: 'meta-row',
-                  textContent: [item.repoName, item.build?.verifyReason].filter(Boolean).join(' · '),
-                }),
+              el('div', { className: 'empty-state' }, [
+                `No finished builds match filter (${filterTags.join(' · ')}).`,
+                showAllBtn,
               ]),
             );
+          } else {
+            proposalsList.append(
+              el('div', {
+                className: 'empty-state',
+                textContent: 'No completed or recent finished branches yet.',
+              }),
+            );
+          }
+        } else {
+          for (const item of filteredDone.items) {
+            proposalsList.append(renderCompletedCard(item));
           }
         }
-      } else if (active.length === 0) {
+      } else if (active.length === 0 && unfilteredDone.totalCount === 0) {
         proposalsList.className = 'list';
         delete proposalsList.dataset.layout;
         proposalsList.append(
@@ -12909,7 +13526,11 @@
                 : 'No active proposals. Click Scan now to inspect recent sessions and active branches.',
           }),
         );
-      } else if (filteredActive.length === 0) {
+      } else if (
+        filterTags.length > 0 &&
+        filteredActive.length === 0 &&
+        (activeFlowStage !== 'all' || filteredDone.totalCount === 0)
+      ) {
         proposalsList.className = 'list';
         delete proposalsList.dataset.layout;
         const showAllBtn = el('button', {
@@ -12964,6 +13585,12 @@
               }),
             emptyText: 'No branches ready',
           },
+          {
+            key: 'done',
+            title: 'Done',
+            items: filteredDone.items,
+            emptyText: 'No finished builds yet',
+          },
         ];
 
         proposalsList.className = 'flow-board';
@@ -12974,6 +13601,23 @@
             itemsWrap.append(el('div', { className: 'flow-col-empty', textContent: col.emptyText }));
           } else if (col.key === 'proposed') {
             appendGroupedOrFlat(itemsWrap, col.items);
+          } else if (col.key === 'done') {
+            const visibleDone = col.items.slice(0, DONE_BOARD_PREVIEW_LIMIT);
+            for (const item of visibleDone) {
+              itemsWrap.append(renderCompletedCard(item));
+            }
+            if (col.items.length > DONE_BOARD_PREVIEW_LIMIT) {
+              const btnAllDone = el('button', {
+                type: 'button',
+                className: 'compact-btn done-col-more-btn',
+                textContent: `Show all ${col.items.length} in Done`,
+              });
+              btnAllDone.addEventListener('click', () => {
+                setActiveFlowStage('done');
+                if (currentView) renderView(currentView);
+              });
+              itemsWrap.append(btnAllDone);
+            }
           } else {
             for (const p of col.items) {
               itemsWrap.append(renderProposalCard(p, view));
@@ -13148,14 +13792,13 @@
       renderDiscardBlocks(view);
 
       if (completedList && completedSection && completedSummary) {
-        const completed = Array.isArray(view.completedProposals)
-          ? view.completedProposals
-          : resolved.filter((r) => r && r.status === 'adopted');
-        const completedTotal = Math.max(completed.length, Number(view.counts?.completed ?? 0));
+        const completed = filteredDone.completed;
+        const showCompletedDrawer =
+          activeFlowStage !== 'all' && activeFlowStage !== 'done' && completed.length > 0;
         completedList.replaceChildren();
-        if (completed.length > 0) {
+        if (showCompletedDrawer) {
           completedSection.hidden = false;
-          completedSummary.textContent = `Completed (${completedTotal})`;
+          completedSummary.textContent = `Completed (${completed.length})`;
           if (openDetailsKeys.has('completed-ideas')) completedSection.open = true;
           for (const item of completed) {
             completedList.append(renderCompletedCard(item));
@@ -14065,8 +14708,15 @@
         const res = await postJson(`/api/proposals/${encodeURIComponent(proposalId)}/${action}`, payload);
         removeInFlightProposalAction(proposalId, action);
         let verifyDetail = '';
-        if (action === 'verify' && !res.ok && (res.outcome === 'empty_diff' || res.outcome === 'needs_attention')) {
-          verifyDetail = res.verification?.reason || 'Branch needs review before verifying.';
+        if (
+          (action === 'verify' || action === 'review') &&
+          !res.ok &&
+          (res.outcome === 'empty_diff' || res.outcome === 'needs_attention')
+        ) {
+          verifyDetail =
+            res.crossReview?.reason ||
+            res.verification?.reason ||
+            'Branch needs review before verifying.';
           if (
             res.outcome === 'empty_diff' &&
             res.proposal?.build?.builderRunState === 'RUN_STATE_RUNNING' &&
@@ -14196,11 +14846,37 @@
             } else {
               clearFeedback();
             }
+          } else if (res.outcome === 'rework_dispatched') {
+            showFeedback(
+              `Cross-model review requested rework — dispatched builder fix round ${res.reworkRound ?? 1}`,
+            );
           } else {
             showFeedback(
               `Checks failed: ${res.verification?.reason || 'checks failed'}${drainSuffix}`,
               true,
             );
+          }
+        } else if (action === 'review') {
+          const cr = res.crossReview || res.verification?.crossReview || null;
+          const drainSuffix =
+            res.drainedCount > 0
+              ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
+              : '';
+          if (res.ok && cr?.ok) {
+            showFeedback(
+              `Cross-model review approved (${formatShortVerifierName(cr)})${drainSuffix}`,
+            );
+          } else if (res.outcome === 'needs_attention') {
+            const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
+              (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
+            );
+            if (!cardVisible) {
+              showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
+            } else {
+              clearFeedback();
+            }
+          } else {
+            showFeedback(cr?.reason || 'Cross-model review did not pass.', true);
           }
         } else if (action === 'adopt') {
           const drainSuffix =
@@ -14257,8 +14933,11 @@
         }
       } catch (err) {
         removeInFlightProposalAction(proposalId, action);
-        if (err?.code === 'VERIFY_IN_PROGRESS') {
-          const busyMsg = 'Checks are already running — waiting for tests to finish...';
+        if (err?.code === 'VERIFY_IN_PROGRESS' || err?.code === 'REVIEW_IN_PROGRESS') {
+          const busyMsg =
+            err.code === 'REVIEW_IN_PROGRESS'
+              ? 'Cross-model review is already running — waiting for verdict...'
+              : 'Checks are already running — waiting for tests to finish...';
           if (err.view) {
             renderView(err.view);
           } else {
@@ -14640,6 +15319,7 @@
             autoMergeMaxDiffLines: Number(gateMergeDiff?.value ?? 100),
             requireCleanPrimaryTree: Boolean(gateMergeCleanTree?.checked),
             requireTestsPassed: Boolean(gateMergeTests?.checked),
+            requireCrossReview: Boolean(gateMergeCrossReview?.checked),
           };
           if (settingsSlidersTouched) {
             const bIdx = Math.max(0, Math.min(AUTO_BUILD_STEPS.length - 1, Math.round(Number(settingsAutoBuildSlider?.value) || 0)));

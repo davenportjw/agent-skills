@@ -224,7 +224,8 @@ test('Responsive Flow Board CSS container queries, popovers, and native modal dr
   assert.match(html, /@container\s+flow\s+\(min-width:\s*1040px\)/);
   assert.match(html, /@container\s+flow\s+\(max-width:\s*719px\)/);
   assert.match(html, /@media\s+\(min-width:\s*1080px\)/);
-  assert.match(html, /grid-template-columns:\s*repeat\(4,\s*minmax\((?:230|235)px,\s*1fr\)\)/);
+  assert.match(html, /grid-template-columns:\s*repeat\(5,\s*minmax\((?:215|220|230|235)px,\s*1fr\)\)/);
+  assert.match(html, /\.flow-column\[data-column="done"\]/);
 
   // Two-bar top chrome & interactive controls
   assert.match(html, /id="btn-autoship-trigger"[^>]*popovertarget="autoship-popover"/);
@@ -401,10 +402,18 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'buildProposalGuidanceSection',
     'isRiskCapNeedsAttention',
     'isDiffCapNeedsAttention',
+    'isProposalReviewing',
+    'isCrossReviewNeedsAttention',
+    'isCrossReviewReworkNeedsAttention',
+    'needsCrossReviewBeforeMerge',
+    'formatShortVerifierName',
     'resolveIdeaSize',
     'resolveProposalRepo',
     'formatOriginLabel',
     'statusMeta',
+    'describeDoneProposalMeta',
+    'collectDoneItems',
+    'renderCompletedCard',
     'buildLiveBuildStrip',
     'buildProposalActions',
     'buildProposalStatusNotices',
@@ -475,6 +484,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     openProposalDrawer: (id) => { openedDrawerId = id; },
     closeProposalDrawer: () => {},
     openDiscardDialog: () => {},
+    formatRelativeTime: () => '5m ago',
     runProposalAction: (id, action, _btn, payload) => { actionCalls.push({ id, action, payload }); },
   };
 
@@ -565,7 +575,7 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   resumeBtn.listeners.get('click')[0]();
   assert.deepEqual(actionCalls.at(-1), { id: 'spec_b2', action: 'resume', payload: undefined });
 
-  // 5. Ready to Merge Hero Card
+  // 5. Ready to Merge Hero Card (with approved cross-model review)
   const readyCard = sandbox.renderProposalCard({
     id: 'spec_r1',
     status: 'ready_branch',
@@ -577,12 +587,88 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
       branch: 'spec/diff-cap-tests',
       baseBranch: 'main',
       mergeReadiness: { clean: true, baseBranch: 'main', commitsAhead: 1, headCommit: 'abc1234def' },
+      crossReview: {
+        ok: true,
+        status: 'approved',
+        verdict: 'APPROVED',
+        authorFamily: 'gemini',
+        verifierFamily: 'claude',
+        verifierModel: 'claude-opus-5-5-medium',
+        round: 1,
+        productUsed: true,
+      },
     },
   });
   assert.equal(readyCard.classList.contains('card-ready'), true);
-  assert.match(readyCard.textContent, /Clean to merge into main · 1 commit/);
+  assert.match(readyCard.textContent, /Clean to merge into main · 1 commit · Opus approved/);
   assert.match(readyCard.textContent, /\+42 lines/);
   assert.match(readyCard.textContent, /Merge/);
+
+  // 5b. Building card held for cross-review rework shows Run review + Fix findings CTAs
+  const reworkCard = sandbox.renderProposalCard({
+    id: 'spec_cr_hold',
+    status: 'building',
+    title: 'Fix auth token rotation race',
+    repoName: 'agent-skills',
+    ideaSize: 'S',
+    build: {
+      autoVerifyStatus: 'needs_attention',
+      holdKind: 'cross_review_rework',
+      verifyReason: 'Cross-model review (claude-opus-5-5-medium, r1) requested rework.',
+      crossReview: {
+        ok: false,
+        status: 'rework_requested',
+        verdict: 'REWORK_REQUESTED',
+        reviewId: '20261223T020000Z-r1-abc1234-99999999',
+        authorFamily: 'gemini',
+        verifierFamily: 'claude',
+        verifierModel: 'claude-opus-5-5-medium',
+        blockingFindings: '- Guard concurrent refresh mutex.',
+      },
+    },
+  });
+  const btnRunReview = reworkCard.querySelector('[data-action="run-cross-review"]');
+  const btnFixFindings = reworkCard.querySelector('[data-action="fix-cross-review"]');
+  assert.ok(btnRunReview, 'Cross-review rework card must render Run review button');
+  assert.ok(btnFixFindings, 'Cross-review rework card must render Fix findings button');
+  btnRunReview.listeners.get('click')[0]();
+  assert.deepEqual(actionCalls.at(-1), { id: 'spec_cr_hold', action: 'review', payload: undefined });
+  btnFixFindings.listeners.get('click')[0]();
+  assert.equal(actionCalls.at(-1).action, 'revise');
+  assert.match(actionCalls.at(-1).payload.instructions, /Guard concurrent refresh mutex/);
+  assert.match(reworkCard.textContent, /Needs cross-model review · worktree preserved/);
+  assert.match(reworkCard.textContent, /Opus requested changes/);
+  assert.equal(
+    sandbox.statusMeta({
+      id: 'spec_cr_hold',
+      status: 'building',
+      build: { autoVerifyStatus: 'needs_attention', holdKind: 'cross_review_rework' },
+    }).label,
+    'Cross-review needed',
+  );
+
+  // 5c. Legacy unreviewed ready_branch shows Review required pill, explicit notice, Run review CTA, and disabled Merge
+  const unreviewedReadyCard = sandbox.renderProposalCard({
+    id: 'spec_r_unrev',
+    status: 'ready_branch',
+    title: 'Legacy unreviewed ready branch',
+    repoName: 'agent-skills',
+    ideaSize: 'XS',
+    build: {
+      diffLines: 8,
+      branch: 'spec/legacy-unreviewed',
+      baseBranch: 'main',
+    },
+  });
+  assert.match(unreviewedReadyCard.textContent, /Cross-model review required before merging/);
+  assert.ok(
+    unreviewedReadyCard.querySelector('[data-action="run-cross-review"]'),
+    'Unreviewed ready_branch card must show primary Run review button',
+  );
+  assert.equal(
+    sandbox.statusMeta({ id: 'spec_r_unrev', status: 'ready_branch', build: {} }).label,
+    'Review required',
+  );
 
   // 6. Detail Drawer renders full untruncated Impact Summary, Challenge note, copy buttons, & tech breakdown
   sandbox.renderProposalDrawer({
@@ -641,4 +727,136 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
   const openDiscLink = drawerFooter.querySelector('[data-action="open-discussion"]');
   assert.ok(openDiscLink, 'Drawer footer must render Open discussion link when discussed');
   assert.equal(openDiscLink.href, 'conversation://conv-disc-1234567890');
+
+  // 8. Done tracking: collectDoneItems filters by repo & size consistently, and renderCompletedCard + drawer handle merged, auto-merged, and failed checks
+  const mockViewForDone = {
+    completedProposals: [
+      {
+        id: 'spec_done_merged',
+        status: 'adopted',
+        title: 'Inline Interactive Trace Blocks',
+        repoName: 'davenporter-site',
+        ideaSize: 'M',
+        resolvedAt: '2026-12-23T01:56:15.884Z',
+        build: {
+          merged: true,
+          mergedIntoBranch: 'main',
+          mergeCommit: '3a593df1234567890',
+          diffLines: 118,
+          branch: 'spec/inline-trace',
+        },
+      },
+      {
+        id: 'spec_done_auto',
+        status: 'adopted',
+        title: 'Add client HUD clock tests',
+        repoName: 'freightfloor',
+        ideaSize: 'XS',
+        resolvedAt: '2026-12-22T20:35:57.895Z',
+        build: {
+          autoMerged: true,
+          autoMergedInto: 'main',
+          autoMergedCommit: 'abcdef1234567890',
+          diffLines: 34,
+        },
+      },
+    ],
+    failedProposals: [
+      {
+        id: 'spec_done_fail',
+        status: 'flushed_red',
+        title: 'Adaptive Drill Director',
+        repoName: 'turflight',
+        ideaSize: 'XL',
+        resolvedAt: '2026-12-23T02:12:20.549Z',
+        resolutionReason: 'Verification failed closed on Godot test file.',
+        build: {
+          diffLines: 250,
+          verifyReason: 'Verification failed closed on Godot test file.',
+        },
+      },
+    ],
+    resolvedProposals: [],
+  };
+  const allDone = sandbox.collectDoneItems(mockViewForDone, { repoFilter: '', sizeFilter: 'ALL' });
+  assert.equal(allDone.totalCount, 3);
+  assert.equal(allDone.completed.length, 2);
+  assert.equal(allDone.failed.length, 1);
+
+  const repoDone = sandbox.collectDoneItems(mockViewForDone, { repoFilter: 'davenporter-site', sizeFilter: 'ALL' });
+  assert.equal(repoDone.totalCount, 1);
+  assert.equal(repoDone.items[0].id, 'spec_done_merged');
+
+  const sizeDone = sandbox.collectDoneItems(mockViewForDone, { repoFilter: '', sizeFilter: 'XL' });
+  assert.equal(sizeDone.totalCount, 1);
+  assert.equal(sizeDone.items[0].id, 'spec_done_fail');
+
+  const mergedCard = sandbox.renderCompletedCard(mockViewForDone.completedProposals[0]);
+  assert.equal(mergedCard.classList.contains('card-done-merged'), true);
+  assert.match(mergedCard.textContent, /davenporter-site/);
+  assert.match(mergedCard.textContent, /Merged/);
+  assert.match(mergedCard.textContent, /Merged into main · 3a593df/);
+  assert.match(mergedCard.textContent, /\+118 lines/);
+  mergedCard.listeners.get('click')[0]({ target: { closest: () => null } });
+  assert.equal(openedDrawerId, 'spec_done_merged');
+
+  const autoCard = sandbox.renderCompletedCard(mockViewForDone.completedProposals[1]);
+  assert.match(autoCard.textContent, /Auto-merged/);
+  assert.match(autoCard.textContent, /Auto-merged into main · abcdef1/);
+
+  const failCard = sandbox.renderCompletedCard(mockViewForDone.failedProposals[0]);
+  assert.equal(failCard.classList.contains('card-done-failed'), true);
+  assert.match(failCard.textContent, /Failed checks/);
+  assert.match(failCard.textContent, /Verification failed closed on Godot test file/);
+  failCard.listeners.get('click')[0]({ target: { closest: () => null } });
+  assert.equal(openedDrawerId, 'spec_done_fail');
+
+  // Terminal statusMeta and drawer telemetry render accurately (not "Unscored" or "Proposed")
+  assert.equal(sandbox.statusMeta(mockViewForDone.completedProposals[0]).label, 'Merged');
+  assert.equal(sandbox.statusMeta(mockViewForDone.completedProposals[1]).label, 'Auto-merged');
+  assert.equal(sandbox.statusMeta(mockViewForDone.failedProposals[0]).label, 'Failed checks');
+
+  sandbox.renderProposalDrawer(mockViewForDone.completedProposals[0]);
+  assert.match(drawerHeaderMeta.textContent, /Merged/);
+  assert.match(drawerBody.textContent, /Merged into main · 3a593df/);
+  assert.match(drawerBody.textContent, /3a593df1234567890/);
+
+  sandbox.renderProposalDrawer(mockViewForDone.failedProposals[0]);
+  assert.match(drawerHeaderMeta.textContent, /Failed checks/);
+  assert.match(drawerBody.textContent, /Verification failed closed on Godot test file/);
+
+  // 9. buildDecisionBreakdown must never render "NaN / 3" or "Worktree: undefined" on partial/history-recovered Done items
+  const bdStart = script.indexOf('function buildDecisionBreakdown(');
+  const bdEnd = script.indexOf('\n    }\n', bdStart);
+  assert.ok(bdStart >= 0 && bdEnd > bdStart, 'Expected buildDecisionBreakdown in ui/index.html');
+  const breakdownFn = script.slice(bdStart, bdEnd + 6);
+  const breakdownSandbox = {
+    document,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Boolean,
+    Object,
+    IDEA_SIZE_META: sandbox.IDEA_SIZE_META,
+    el: sandbox.el,
+    formatPct: sandbox.formatPct,
+    formatReviewTaxBucket: sandbox.formatReviewTaxBucket,
+    resolveIdeaSize: sandbox.resolveIdeaSize,
+    resolveUiProvenance: () => ({ kind: 'code', codeSource: 'Repository code', sessions: [] }),
+    buildTimeEl: () => null,
+    buildSessionTokenEl: () => new FakeNode('span'),
+  };
+  vm.runInNewContext(breakdownFn, breakdownSandbox);
+  const partialBreakdown = breakdownSandbox.buildDecisionBreakdown({
+    id: 'spec_hist_partial',
+    status: 'adopted',
+    historyRecovered: true,
+    decision: { pAdopt: 0.6 },
+    build: { branch: 'spec/merged-no-wt', baseBranch: 'main' },
+  });
+  assert.equal(partialBreakdown.textContent.includes('NaN'), false, 'Missing reviewTax must render n/a, never NaN');
+  assert.equal(partialBreakdown.textContent.includes('Worktree: undefined'), false, 'Missing worktreePath must be omitted');
+  assert.equal(partialBreakdown.textContent.includes('Code only'), false, 'History-recovered entries without sessions must not fabricate Code only origin');
 });
