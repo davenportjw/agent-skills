@@ -7066,6 +7066,7 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
         dispatch.dispatched && dispatch.conversationId
           ? dispatch.conversationId
           : curBuild.conversationId || '',
+      ...(dispatch.dispatched && dispatch.conversationId ? { conversationLocal: true } : {}),
       ...(prevConvIds.length > 0 ? { previousConversationIds: prevConvIds.slice(-10) } : {}),
       recoveryState: '',
       interruptedAt: null,

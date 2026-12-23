@@ -953,3 +953,108 @@ test('Mission Control: subagent worktree detection resolves real repo & wave tit
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Remote fleet build omits unopenable local chatUrl, allows takeover, and POST /api/monitor/takeover creates a local conversation', async () => {
+  const tmpDir = makeTempDir('spec-fleet-chat-');
+  let srv = null;
+  try {
+    const repoDir = path.join(tmpDir, 'demo-repo');
+    const wtDir = path.join(repoDir, '.worktrees', 'spec-fleet-item');
+    fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+    fs.mkdirSync(wtDir, { recursive: true });
+
+    const now = new Date();
+    const state = readState(path.join(tmpDir, 'empty.json'));
+    state.proposals = [
+      {
+        id: 'prop-fleet-remote',
+        title: 'Remote fleet build awaiting review',
+        repoPath: repoDir,
+        repoName: 'demo-repo',
+        status: 'building',
+        files: ['src/app.js'],
+        build: {
+          repoRoot: repoDir,
+          worktreePath: wtDir,
+          branch: 'spec/fleet-item',
+          baseBranch: 'main',
+          executor: 'fleet',
+          fleetJobId: 'job-20261223-remote',
+          fleetWorker: 'jason-mini-pc-debian',
+          conversationId: 'f8e008c1-8fa1-4892-9faa-b6b8a3215076',
+          autoVerifyStatus: 'needs_attention',
+          verifyReason: 'Diff cap exceeded',
+          startedAt: now.toISOString(),
+        },
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      },
+    ];
+
+    const snap = buildMonitorSnapshot({ state, config: {}, now, includeDirtyGit: false });
+    const fleetStream = snap.streams.find((s) => s.proposalId === 'prop-fleet-remote');
+    assert.ok(fleetStream, 'Expected fleet build stream');
+    assert.equal(fleetStream.isRemoteConversation, true);
+    assert.equal(fleetStream.chatUrl, '', 'Remote fleet conversationId must not emit a local chatUrl');
+    assert.equal(fleetStream.canTakeOver, true, 'Collected fleet worktree must allow local Take over');
+
+    const statePath = path.join(tmpDir, 'state.json');
+    const configPath = path.join(tmpDir, 'config.json');
+    writeState(state, statePath);
+    let createdCount = 0;
+    srv = createSpeculativeServer({
+      statePath,
+      userConfigPath: configPath,
+      ambient: false,
+      reconcileOnStartup: false,
+      env: {
+        ...process.env,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19999',
+        ANTIGRAVITY_CSRF_TOKEN: 'test-ls-csrf',
+      },
+      fetchImpl: async (url) => {
+        if (String(url).includes('CreateConversation')) {
+          createdCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ conversation: { id: 'conv-local-takeover-1234' } }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+    // Takeover on a remote fleet build must create a NEW local chat instead of returning the remote fleet conversationId
+    const res = await fetch(`${baseUrl}/api/monitor/takeover`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ proposalId: 'prop-fleet-remote' }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(createdCount, 1);
+    assert.equal(body.mode, 'created_chat');
+    assert.equal(body.conversationId, 'conv-local-takeover-1234');
+    assert.equal(body.chatUrl, 'conversation://conv-local-takeover-1234');
+
+    // After takeover, monitor exposes the new local conversationId as openable chatUrl
+    const afterStream = body.view.monitor.streams.find((s) => s.proposalId === 'prop-fleet-remote');
+    assert.ok(afterStream);
+    assert.equal(afterStream.isRemoteConversation, false);
+    assert.equal(afterStream.chatUrl, 'conversation://conv-local-takeover-1234');
+    assert.equal(afterStream.canTakeOver, false);
+
+    // /preload.js always exposes toggleConversation
+    const preloadText = await fetch(`${baseUrl}/preload.js`).then((r) => r.text());
+    assert.match(preloadText, /toggleConversation/);
+  } finally {
+    if (srv) await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

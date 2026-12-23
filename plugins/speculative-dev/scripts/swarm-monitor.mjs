@@ -864,7 +864,16 @@ export function buildMonitorSnapshot({
   // 1. Speculative builds (`building`, `ready_branch`, `queued`)
   for (const p of activeProposals) {
     const bConv = String(p.build?.conversationId || '').trim();
-    const linkedPulse = bConv ? pulseByConv.get(bConv) : null;
+    const isFleet = p.build?.executor === 'fleet' || Boolean(p.build?.fleetJobId);
+    const isRemoteFleetConv = Boolean(
+      bConv &&
+        p.build?.executor === 'fleet' &&
+        p.build?.conversationLocal !== true &&
+        p.handoffState?.conversationId !== bConv &&
+        !lsByConv.has(bConv),
+    );
+    const localConvId = isRemoteFleetConv ? '' : bConv;
+    const linkedPulse = localConvId ? pulseByConv.get(localConvId) : null;
     const repoPath = String(p.repoPath || '').trim();
     const repoKey = resolveRepoCanonicalKey(repoPath);
     const repoName = p.repoName || (repoKey ? path.basename(repoKey) : '');
@@ -913,7 +922,6 @@ export function buildMonitorSnapshot({
       }
     }
 
-    const isFleet = p.build?.executor === 'fleet' || Boolean(p.build?.fleetJobId);
     const isLiveStream = p.status !== 'queued';
     streams.push({
       id: `build:${p.id}`,
@@ -932,7 +940,8 @@ export function buildMonitorSnapshot({
       branch: String(p.build?.branch || p.branchContext || '').trim(),
       worktreePath,
       conversationId: bConv,
-      chatUrl: bConv ? `conversation://${bConv}` : '',
+      chatUrl: localConvId ? `conversation://${localConvId}` : '',
+      isRemoteConversation: isRemoteFleetConv,
       proposalId: p.id,
       workerName: String(p.build?.fleetWorker || '').trim(),
       steeringCount: Array.isArray(p.build?.steeringNotes) ? p.build.steeringNotes.length : 0,
@@ -942,7 +951,7 @@ export function buildMonitorSnapshot({
       activeFiles: Array.from(fileSet).slice(0, MAX_TOUCHED_FILES_PER_STREAM),
       updatedAt: linkedPulse?.updatedAt || p.updatedAt || p.build?.startedAt || nowDate.toISOString(),
       startedAt: p.build?.startedAt || p.createdAt || nowDate.toISOString(),
-      canTakeOver: Boolean(worktreePath && !bConv),
+      canTakeOver: Boolean(worktreePath && !localConvId),
       canSteer: p.status === 'building',
       canHandOff: false,
     });
