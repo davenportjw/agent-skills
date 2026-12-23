@@ -4585,6 +4585,11 @@
       color: var(--ui-fg);
     }
 
+    .drawer-feedback {
+      margin: 0 16px 8px;
+      flex-shrink: 0;
+    }
+
     .drawer-footer {
       display: flex;
       flex-wrap: wrap;
@@ -6586,6 +6591,7 @@
       <button id="btn-drawer-close" class="ghost-btn drawer-close-btn" type="button" aria-label="Close details" autofocus>✕</button>
     </div>
     <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-feedback" class="notice drawer-feedback" role="status" aria-live="polite" hidden></div>
     <div id="drawer-footer" class="drawer-footer"></div>
   </dialog>
 
@@ -6786,6 +6792,7 @@
     const drawerHeaderMeta = document.getElementById('drawer-header-meta');
     const drawerTitle = document.getElementById('drawer-title');
     const drawerBody = document.getElementById('drawer-body');
+    const drawerFeedback = document.getElementById('drawer-feedback');
     const drawerFooter = document.getElementById('drawer-footer');
     const btnDrawerClose = document.getElementById('btn-drawer-close');
 
@@ -7534,15 +7541,35 @@
       clearTimeout(feedbackTimer);
       feedbackBanner.textContent = '';
       feedbackBanner.hidden = true;
+      if (drawerFeedback) {
+        drawerFeedback.textContent = '';
+        drawerFeedback.hidden = true;
+      }
     }
 
     function showFeedback(text, isError = false) {
       clearTimeout(feedbackTimer);
-      feedbackBanner.textContent = text;
-      feedbackBanner.className = isError ? 'notice error' : 'notice info';
-      feedbackBanner.hidden = false;
+      const useDrawerBanner = Boolean(proposalDrawer && proposalDrawer.open && drawerFeedback);
+      if (useDrawerBanner) {
+        feedbackBanner.textContent = '';
+        feedbackBanner.hidden = true;
+        drawerFeedback.textContent = text;
+        drawerFeedback.className = isError ? 'notice error drawer-feedback' : 'notice info drawer-feedback';
+        drawerFeedback.setAttribute('role', isError ? 'alert' : 'status');
+        drawerFeedback.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+        drawerFeedback.hidden = false;
+      } else {
+        if (drawerFeedback) {
+          drawerFeedback.textContent = '';
+          drawerFeedback.hidden = true;
+        }
+        feedbackBanner.textContent = text;
+        feedbackBanner.className = isError ? 'notice error' : 'notice info';
+        feedbackBanner.hidden = false;
+      }
       feedbackTimer = setTimeout(() => {
         feedbackBanner.hidden = true;
+        if (drawerFeedback) drawerFeedback.hidden = true;
       }, isError ? 8500 : 6500);
     }
 
@@ -9520,7 +9547,7 @@
         const diffCapHeld = !riskCapHeld && isDiffCapNeedsAttention(proposal);
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
-        const noticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+        const noticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
 
         if (reviewingNow) {
           const btnReviewBusy = el(
@@ -9649,6 +9676,51 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
+        } else if (riskCapHeld || diffCapHeld) {
+          const btnVerifyAnyway = riskCapHeld
+            ? el('button', {
+                className: 'primary',
+                type: 'button',
+                'data-action': 'verify-ignore-ast-risk',
+                'aria-describedby': noticeId,
+                title: 'Accept diff size over the AST risk-weighted cap and verify branch',
+                textContent: 'Verify anyway',
+              })
+            : el('button', {
+                className: 'primary',
+                type: 'button',
+                'data-action': 'verify-ignore-diff-cap',
+                'aria-describedby': noticeId,
+                title: 'Accept diff size over the size-tier cap and verify branch',
+                textContent: 'Verify anyway',
+              });
+          btnVerifyAnyway.addEventListener('click', () =>
+            runProposalAction(
+              proposal.id,
+              'verify',
+              btnVerifyAnyway,
+              riskCapHeld ? { ignoreAstRisk: true } : { ignoreDiffCap: true },
+            ),
+          );
+          primaryButtons.push(btnVerifyAnyway);
+          const btnRecheck = el('button', {
+            type: 'button',
+            'data-action': 'recheck-cap',
+            title: 'Re-run standard checks (enforces diff cap; use after trimming the diff)',
+            textContent: 'Run checks',
+          });
+          btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
+          primaryButtons.push(btnRecheck);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
         } else {
           const btnVerify = el('button', {
             className: 'primary',
@@ -9658,31 +9730,6 @@
           });
           btnVerify.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnVerify));
           primaryButtons.push(btnVerify);
-          if (riskCapHeld) {
-            const btnVerifyAnyway = el('button', {
-              type: 'button',
-              'data-action': 'verify-ignore-ast-risk',
-              'aria-describedby': noticeId,
-              title: 'Accept diff size over the AST risk-weighted cap and run tests',
-              textContent: 'Verify anyway',
-            });
-            btnVerifyAnyway.addEventListener('click', () =>
-              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreAstRisk: true }),
-            );
-            primaryButtons.push(btnVerifyAnyway);
-          } else if (diffCapHeld) {
-            const btnVerifyAnyway = el('button', {
-              type: 'button',
-              'data-action': 'verify-ignore-diff-cap',
-              'aria-describedby': noticeId,
-              title: 'Accept diff size over the size-tier cap and verify branch',
-              textContent: 'Verify anyway',
-            });
-            btnVerifyAnyway.addEventListener('click', () =>
-              runProposalAction(proposal.id, 'verify', btnVerifyAnyway, { ignoreDiffCap: true }),
-            );
-            primaryButtons.push(btnVerifyAnyway);
-          }
           if (chatUrl) {
             secondaryButtons.push(
               el('a', {
@@ -9878,11 +9925,11 @@
       return { primaryButtons, secondaryButtons };
     }
 
-    function buildProposalStatusNotices(proposal, view = currentView) {
+    function buildProposalStatusNotices(proposal, view = currentView, { inDrawer = false } = {}) {
       const nodes = [];
       const verifyingNow = proposal.status === 'building' && isProposalVerifying(proposal.id, view);
       const mergingNow = proposal.status === 'ready_branch' && hasInFlightProposalAction(proposal.id, 'adopt');
-      const cardNoticeId = `proposal-notice-${safeDomId(proposal.id)}`;
+      const cardNoticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
 
       if (proposal.nonBuildable) {
         nodes.push(
@@ -11712,6 +11759,10 @@
           }
         }
 
+        for (const noticeNode of buildProposalStatusNotices(proposal, view, { inDrawer: true })) {
+          bodyNodes.push(noticeNode);
+        }
+
         if (proposal.status === 'proposed' || proposal.status === 'queued') {
           const curPref = String(proposal.executorPreference || 'auto').toLowerCase();
           const prefGroup = el('div', {
@@ -11848,10 +11899,6 @@
           bodyNodes.push(el('div', { className: 'drawer-collision-box' }, overlapNodes));
         }
 
-        for (const noticeNode of buildProposalStatusNotices(proposal, view)) {
-          bodyNodes.push(noticeNode);
-        }
-
         const ratingFeedback = buildRatingFeedbackSection(proposal);
         if (ratingFeedback) bodyNodes.push(ratingFeedback);
 
@@ -11898,6 +11945,10 @@
 
     function closeProposalDrawer() {
       openDrawerProposalId = '';
+      if (drawerFeedback) {
+        drawerFeedback.textContent = '';
+        drawerFeedback.hidden = true;
+      }
       if (proposalDrawer && proposalDrawer.open) {
         if (typeof proposalDrawer.close === 'function') {
           proposalDrawer.close();
@@ -11913,6 +11964,10 @@
     if (proposalDrawer) {
       proposalDrawer.addEventListener('close', () => {
         openDrawerProposalId = '';
+        if (drawerFeedback) {
+          drawerFeedback.textContent = '';
+          drawerFeedback.hidden = true;
+        }
         flushPendingUiReload();
       });
     }
@@ -15508,10 +15563,19 @@
             const nLines = Number(res.verification?.diffLines ?? 0);
             showFeedback(`Checks passed (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
+            const inOpenDrawer = Boolean(
+              proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+            );
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
-            if (!cardVisible) {
+            if (inOpenDrawer) {
+              if (drawerBody) drawerBody.scrollTop = 0;
+              showFeedback(
+                verifyDetail || res.verification?.reason || 'Branch needs review before running checks.',
+                true,
+              );
+            } else if (!cardVisible) {
               showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
             } else {
               clearFeedback();
@@ -15537,10 +15601,16 @@
               `Cross-model review approved (${formatShortVerifierName(cr)})${drainSuffix}`,
             );
           } else if (res.outcome === 'needs_attention') {
+            const inOpenDrawer = Boolean(
+              proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+            );
             const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
               (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
             );
-            if (!cardVisible) {
+            if (inOpenDrawer) {
+              if (drawerBody) drawerBody.scrollTop = 0;
+              showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
+            } else if (!cardVisible) {
               showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
             } else {
               clearFeedback();
@@ -15653,10 +15723,16 @@
           }
           if (err.view) renderView(err.view);
           else if (currentView) renderView(currentView);
+          const inOpenDrawer = Boolean(
+            proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
+          );
           const cardVisible = Array.from(proposalsList.querySelectorAll('[data-proposal-id]')).some(
             (elCard) => elCard.getAttribute('data-proposal-id') === proposalId,
           );
-          if (!nextStatus || !cardVisible) {
+          if (inOpenDrawer) {
+            if (drawerBody) drawerBody.scrollTop = 0;
+            showFeedback(errMsg, true);
+          } else if (!nextStatus || !cardVisible) {
             showFeedback(errMsg, true);
           } else {
             clearFeedback();
