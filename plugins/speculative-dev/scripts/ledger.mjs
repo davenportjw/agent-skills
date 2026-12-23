@@ -1329,6 +1329,51 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
   };
 }
 
+export function withStateFileLock(statePath = DEFAULT_STATE_PATH, fn) {
+  if (!statePath || typeof fn !== 'function') return fn?.();
+  const lockPath = `${statePath}.mutation.lock`;
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  } catch {
+    return fn();
+  }
+  let acquired = false;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, String(process.pid), 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code !== 'EEXIST') return fn();
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > INFLIGHT_LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepInflightSyncMs(5);
+    }
+  }
+  if (!acquired) return fn();
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore already-removed lock
+    }
+  }
+}
+
 export function writeState(state, statePath = DEFAULT_STATE_PATH) {
   const next = { ...state, updatedAt: new Date().toISOString() };
   try {

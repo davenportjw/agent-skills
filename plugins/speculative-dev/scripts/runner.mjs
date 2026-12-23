@@ -137,6 +137,7 @@ import {
   updateReadyBranchMergeRotInState,
   upsertProposals,
   validatePreferencesPatch,
+  withStateFileLock,
   writeState,
 } from './ledger.mjs';
 
@@ -1508,8 +1509,9 @@ export async function runProposalRotSweep(options = {}) {
   const nowIso = now.toISOString();
   const force = options.force !== false;
 
-  const res = await withStateMutationLock(statePath, () => {
-    const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+  const res = await withStateMutationLock(statePath, () =>
+    withStateFileLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
     if (!force) {
       const rotRaw = Number(latest.config.harvester?.rotSweepMinutes ?? 5);
       const rotIntervalMin = Number.isFinite(rotRaw) ? Math.max(0, Math.min(180, Math.round(rotRaw))) : 5;
@@ -1589,7 +1591,8 @@ export async function runProposalRotSweep(options = {}) {
       summary: sweptSummary,
       federatedClosedCount: federatedClosureRes?.closedCount || 0,
     };
-  });
+    }),
+  );
 
   return {
     ok: true,

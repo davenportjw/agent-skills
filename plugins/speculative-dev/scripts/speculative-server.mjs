@@ -52,6 +52,7 @@ import {
   resolveProposalExpiryAnchorMs,
   todayKey,
   tryClaimSpawnInflight,
+  withStateFileLock,
   writeState,
 } from './ledger.mjs';
 import {
@@ -2331,24 +2332,26 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
           return;
         }
-        const promoted = await withStateMutationLock(statePath, () => {
-          const config = loadConfig({ userConfigPath, defaultsPath });
-          const curState = readState(statePath);
-          const p = promoteWorkNodeToProposalInState({
-            state: curState,
-            config,
-            nodeId: body.nodeId.trim(),
-            queryInsightsImpl: options.queryInsightsImpl,
-            readTodosImpl: options.readTodosImpl,
-          });
-          if (p.ok && !p.deduplicated) {
-            writeState(p.state, statePath);
-            workGraphSeq += 1;
-            cachedWorkGraphKey = '';
-            cachedMonitorKey = '';
-          }
-          return p;
-        });
+        const promoted = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const config = loadConfig({ userConfigPath, defaultsPath });
+            const curState = readState(statePath);
+            const p = promoteWorkNodeToProposalInState({
+              state: curState,
+              config,
+              nodeId: body.nodeId.trim(),
+              queryInsightsImpl: options.queryInsightsImpl,
+              readTodosImpl: options.readTodosImpl,
+            });
+            if (p.ok && !p.deduplicated) {
+              writeState(p.state, statePath);
+              workGraphSeq += 1;
+              cachedWorkGraphKey = '';
+              cachedMonitorKey = '';
+            }
+            return p;
+          }),
+        );
         if (!promoted.ok) {
           sendJson(res, promoted.code === 'NOT_FOUND' ? 404 : 400, promoted);
           return;
@@ -2398,28 +2401,30 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_REASON', error: 'reason must be a string.' });
           return;
         }
-        const closedRes = await withStateMutationLock(statePath, () => {
-          const config = loadConfig({ userConfigPath, defaultsPath });
-          const curState = readState(statePath);
-          const c = closeWorkNodeInState({
-            state: curState,
-            config,
-            nodeId: body.nodeId.trim(),
-            reason: body.reason || '',
-            closedBy: 'manual',
-            writeBackMarkdown: body.writeBackMarkdown !== false,
-            allowDirtyMarkdown: false,
-            queryInsightsImpl: options.queryInsightsImpl,
-            readTodosImpl: options.readTodosImpl,
-          });
-          if (c.ok) {
-            writeState(c.state, statePath);
-            workGraphSeq += 1;
-            cachedWorkGraphKey = '';
-            cachedMonitorKey = '';
-          }
-          return c;
-        });
+        const closedRes = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const config = loadConfig({ userConfigPath, defaultsPath });
+            const curState = readState(statePath);
+            const c = closeWorkNodeInState({
+              state: curState,
+              config,
+              nodeId: body.nodeId.trim(),
+              reason: body.reason || '',
+              closedBy: 'manual',
+              writeBackMarkdown: body.writeBackMarkdown !== false,
+              allowDirtyMarkdown: false,
+              queryInsightsImpl: options.queryInsightsImpl,
+              readTodosImpl: options.readTodosImpl,
+            });
+            if (c.ok) {
+              writeState(c.state, statePath);
+              workGraphSeq += 1;
+              cachedWorkGraphKey = '';
+              cachedMonitorKey = '';
+            }
+            return c;
+          }),
+        );
         if (!closedRes.ok) {
           sendJson(res, closedRes.code === 'NOT_FOUND' ? 404 : 400, closedRes);
           return;
@@ -2443,22 +2448,24 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_NODE_ID', error: 'nodeId must be a non-empty string.' });
           return;
         }
-        const reopenedRes = await withStateMutationLock(statePath, () => {
-          const curState = readState(statePath);
-          const r = reopenWorkNodeInState({
-            state: curState,
-            nodeId: body.nodeId.trim(),
-            writeBackMarkdown: body.writeBackMarkdown !== false,
-            allowDirtyMarkdown: false,
-          });
-          if (r.ok) {
-            writeState(r.state, statePath);
-            workGraphSeq += 1;
-            cachedWorkGraphKey = '';
-            cachedMonitorKey = '';
-          }
-          return r;
-        });
+        const reopenedRes = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const curState = readState(statePath);
+            const r = reopenWorkNodeInState({
+              state: curState,
+              nodeId: body.nodeId.trim(),
+              writeBackMarkdown: body.writeBackMarkdown !== false,
+              allowDirtyMarkdown: false,
+            });
+            if (r.ok) {
+              writeState(r.state, statePath);
+              workGraphSeq += 1;
+              cachedWorkGraphKey = '';
+              cachedMonitorKey = '';
+            }
+            return r;
+          }),
+        );
         if (!reopenedRes.ok) {
           const status =
             reopenedRes.code === 'NOT_FOUND' ? 404 : reopenedRes.code === 'DIRTY_FILE' ? 409 : 400;
@@ -2482,49 +2489,51 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repoPath must be a string.' });
           return;
         }
-        const recResult = await withStateMutationLock(statePath, () => {
-          const config = loadConfig({ userConfigPath, defaultsPath });
-          const curState = readState(statePath);
-          const repoPaths = [];
-          if (typeof body.repoPath === 'string' && body.repoPath.trim()) {
-            const rawRepo = body.repoPath.trim();
-            if (!path.isAbsolute(rawRepo)) {
-              return {
-                ok: false,
-                status: 400,
-                code: 'INVALID_REPO',
-                error: 'repoPath must be an absolute path to a watched or active repository.',
-              };
+        const recResult = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const config = loadConfig({ userConfigPath, defaultsPath });
+            const curState = readState(statePath);
+            const repoPaths = [];
+            if (typeof body.repoPath === 'string' && body.repoPath.trim()) {
+              const rawRepo = body.repoPath.trim();
+              if (!path.isAbsolute(rawRepo)) {
+                return {
+                  ok: false,
+                  status: 400,
+                  code: 'INVALID_REPO',
+                  error: 'repoPath must be an absolute path to a watched or active repository.',
+                };
+              }
+              const safeWs = resolveSafeOptionalWorkspace(rawRepo);
+              const canonical = safeWs ? resolveRepoCanonicalKey(safeWs) : '';
+              const allowedRepos = collectFederatedRepoPaths({ state: curState, config });
+              if (!canonical || !allowedRepos.includes(canonical)) {
+                return {
+                  ok: false,
+                  status: 400,
+                  code: 'UNWATCHED_REPO',
+                  error: 'repoPath must point to a watched or active repository in Speculative Dev.',
+                };
+              }
+              repoPaths.push(canonical);
             }
-            const safeWs = resolveSafeOptionalWorkspace(rawRepo);
-            const canonical = safeWs ? resolveRepoCanonicalKey(safeWs) : '';
-            const allowedRepos = collectFederatedRepoPaths({ state: curState, config });
-            if (!canonical || !allowedRepos.includes(canonical)) {
-              return {
-                ok: false,
-                status: 400,
-                code: 'UNWATCHED_REPO',
-                error: 'repoPath must point to a watched or active repository in Speculative Dev.',
-              };
-            }
-            repoPaths.push(canonical);
-          }
-          const rec = reconcileFederatedClosure({
-            state: curState,
-            config,
-            repoPaths,
-            writeBackMarkdown: body.writeBackMarkdown,
-            allowDirtyMarkdown: false,
-            readCommitsImpl: options.readCommitsImpl,
-            queryInsightsImpl: options.queryInsightsImpl,
-            readTodosImpl: options.readTodosImpl,
-          });
-          writeState(rec.state, statePath);
-          workGraphSeq += 1;
-          cachedWorkGraphKey = '';
-          cachedMonitorKey = '';
-          return { ok: true, rec };
-        });
+            const rec = reconcileFederatedClosure({
+              state: curState,
+              config,
+              repoPaths,
+              writeBackMarkdown: body.writeBackMarkdown,
+              allowDirtyMarkdown: false,
+              readCommitsImpl: options.readCommitsImpl,
+              queryInsightsImpl: options.queryInsightsImpl,
+              readTodosImpl: options.readTodosImpl,
+            });
+            writeState(rec.state, statePath);
+            workGraphSeq += 1;
+            cachedWorkGraphKey = '';
+            cachedMonitorKey = '';
+            return { ok: true, rec };
+          }),
+        );
         if (!recResult.ok) {
           sendJson(res, recResult.status || 400, {
             ok: false,

@@ -1179,43 +1179,7 @@ function commitIntroducesNodeChecklist(repoPath, commit, node) {
   const docFiles = (node.sources || [])
     .filter((s) => s.kind === 'doc' && s.file && commit.files.includes(s.file))
     .map((s) => s.file);
-  const todoSources = (node.sources || []).filter((s) => s.kind === 'todo' && s.file);
   const nodeTokens = normalizeWorkTokens(node.title);
-
-  // If this node is ONLY backed by live code TODO/FIXME markers (still present at HEAD via git grep),
-  // NEVER auto-close it from a commit unless that commit actually removed the matching TODO line!
-  const isTodoOnly =
-    Array.isArray(node.sourceKinds) &&
-    node.sourceKinds.length > 0 &&
-    node.sourceKinds.every((k) => k === 'todo');
-  if (isTodoOnly) {
-    return true;
-  }
-
-  // For mixed nodes (e.g. ROADMAP + code TODO), skip commits that introduce the matching TODO line
-  if (todoSources.length > 0 && commit.sha) {
-    for (const ts of todoSources) {
-      if (!commit.files.includes(ts.file)) continue;
-      try {
-        const diff = execFileSync(
-          'git',
-          ['-C', repoPath, 'show', '--unified=0', '--format=', commit.sha, '--', ts.file],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500 },
-        );
-        for (const line of diff.split('\n')) {
-          if (!line.startsWith('+') || line.startsWith('+++')) continue;
-          const tm = line.slice(1).match(/\b(?:TODO|FIXME|XXX)(?:\([^)]*\))?:\s*(.+)$/);
-          if (!tm) continue;
-          const sim = computeTokenSimilarity(nodeTokens, normalizeWorkTokens(tm[1]));
-          if (sim.shared >= 2 && (sim.jaccard >= 0.45 || sim.overlap >= 0.65)) {
-            return true;
-          }
-        }
-      } catch {
-        // fail open on diff inspection error
-      }
-    }
-  }
 
   if (docFiles.length === 0 || !commit.sha) return false;
   for (const rel of docFiles) {
@@ -1537,6 +1501,7 @@ function matchNodeAgainstCommits(
   const ignoredShas = new Set(
     Array.isArray(reopenedInfo?.ignoreCommitShas) ? reopenedInfo.ignoreCommitShas : [],
   );
+  const hasLiveCodeTodo = Array.isArray(node.sourceKinds) && node.sourceKinds.includes('todo');
   const nodeTokens = normalizeWorkTokens(node.title);
   for (const commit of commits) {
     if (commit.sha && ignoredShas.has(commit.sha)) continue;
@@ -1544,7 +1509,7 @@ function matchNodeAgainstCommits(
     const commitText = `${commit.subject || ''} ${commit.body || ''}`;
     const lowerText = commitText.toLowerCase();
 
-    // 2a. Explicit node ID / backlog ID / key reference in commit message
+    // 2a. Explicit node ID / backlog ID / key reference in commit message (works even for TODO nodes)
     if (
       (node.id && lowerText.includes(node.id.toLowerCase())) ||
       node.backlogItemIds.some((id) => id && lowerText.includes(id.toLowerCase())) ||
@@ -1559,6 +1524,10 @@ function matchNodeAgainstCommits(
         reason: `Auto-closed by commit ${commit.sha.slice(0, 7)} ("${commit.subject.slice(0, 80)}").`,
       };
     }
+
+    // If a live code TODO/FIXME is STILL present at HEAD for this node (todo-only OR mixed ROADMAP+TODO),
+    // never fuzzy-close it on title or file similarity; wait until the TODO/FIXME is actually removed from code.
+    if (hasLiveCodeTodo) continue;
 
     const commitTokens = normalizeWorkTokens(commitText);
     const sim = computeTokenSimilarity(nodeTokens, commitTokens);

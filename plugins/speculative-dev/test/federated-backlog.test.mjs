@@ -729,3 +729,67 @@ test('8. Regression: code TODOs are never auto-closed by authoring or unrelated 
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('9. Regression: mixed ROADMAP+FIXME items do not close while FIXME stays in code, close cleanly once FIXME is removed, and explicit wn_ ref closes TODO', () => {
+  const { base, repoDir } = makeTempGitRepo('mixed-todo-guard');
+  try {
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'app.js'),
+      [
+        '// TODO: handle network timeout in fetchUser helper',
+        '// FIXME: rate limit the login endpoint',
+        'export function loginEndpoint() { return true; }',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'ROADMAP.md'),
+      '# Roadmap\n\n- [ ] Rate limit the login endpoint\n',
+    );
+    commitAll(repoDir, 'chore: seed mixed roadmap and fixme');
+
+    const config = {
+      backlog: { enabled: true, autoCloseMarkdown: true, registeredRepos: [{ path: repoDir, name: 'mixed-todo-guard' }] },
+      ambientContext: { smartDocs: true, reviewDebt: false, astGraph: false },
+    };
+
+    // Baseline reconcile sets watermark without closing anything
+    const rec0 = reconcileFederatedClosure({ state: emptyState(), config, repoPaths: [repoDir] });
+    assert.equal(rec0.closedCount, 0);
+
+    // Unrelated edit to src/app.js leaving FIXME intact MUST NOT close the mixed ROADMAP+FIXME node!
+    fs.appendFileSync(path.join(repoDir, 'src', 'app.js'), '// login endpoint wiring\n');
+    commitAll(repoDir, 'refactor: login endpoint wiring cleanup');
+    const rec1 = reconcileFederatedClosure({ state: rec0.state, config, repoPaths: [repoDir] });
+    assert.equal(rec1.closedCount, 0);
+    assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [ ] Rate limit the login endpoint'));
+
+    // Explicit wn_ reference in commit message CAN still close a TODO-only node
+    const wgMid = buildFederatedWorkGraph({ state: rec1.state, config });
+    const todoOnly = wgMid.nodes.find((n) => /network timeout/i.test(n.title));
+    assert.ok(todoOnly);
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'app.js'),
+      [
+        '// FIXME: rate limit the login endpoint',
+        'export function loginEndpoint() { return true; }',
+        '// handled timeout',
+        '',
+      ].join('\n'),
+    );
+    commitAll(repoDir, `fix: handle network timeout (${todoOnly.id})`);
+    // Remove FIXME and ship the rate limiter -> now mixed ROADMAP item closes cleanly and checks off ROADMAP.md!
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'app.js'),
+      'export function loginEndpoint(limit = 60) { return limit; }\n',
+    );
+    commitAll(repoDir, 'feat: rate limit the login endpoint');
+    const rec2 = reconcileFederatedClosure({ state: rec1.state, config, repoPaths: [repoDir] });
+    assert.equal(rec2.closedCount, 1);
+    assert.equal(rec2.markdownUpdatedCount, 1);
+    assert.ok(fs.readFileSync(path.join(repoDir, 'ROADMAP.md'), 'utf8').includes('- [x] Rate limit the login endpoint'));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
