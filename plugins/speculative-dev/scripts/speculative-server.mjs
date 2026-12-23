@@ -2800,15 +2800,19 @@ export function createSpeculativeServer(options = {}) {
                 briefUpdated = false;
               }
             }
-            const prevGuidance = String(target.userGuidance || '').trim();
-            const nextGuidance = prevGuidance ? `${prevGuidance}\n${noteText}` : noteText;
+            // Keep whole guidance lines (dropping oldest whole lines first) so line boundaries are never sliced mid-note.
+            const guidanceLines = nextNotes.map((n) => n.text).filter(Boolean);
+            while (guidanceLines.length > 1 && guidanceLines.join('\n').length > 1500) {
+              guidanceLines.shift();
+            }
+            const nextGuidance = guidanceLines.join('\n').slice(0, 1500);
             let updatedProposal = null;
             const nextProposals = (curState.proposals || []).map((p) => {
               if (!p || p.id !== proposalId) return p;
               // Preserve `p.updatedAt` so the active build's elapsed-time indicator does not reset.
               updatedProposal = {
                 ...p,
-                userGuidance: nextGuidance.slice(-1500),
+                userGuidance: nextGuidance,
                 build: {
                   ...(p.build || {}),
                   steeringNotes: nextNotes,

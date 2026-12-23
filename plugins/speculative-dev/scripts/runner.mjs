@@ -2860,7 +2860,17 @@ function collectProposalGuidanceNotes(proposal = {}) {
       addLine(typeof entry === 'string' ? entry : entry?.text || '');
     }
   }
-  addLine(proposal?.userGuidance || '');
+  const cleanGuidance = sanitizeUserInstructions(proposal?.userGuidance || '');
+  if (cleanGuidance) {
+    for (const part of cleanGuidance.split(/\r?\n/)) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      // Skip legacy truncated fragments that are substrings of an existing full steering note.
+      if (lines.some((existing) => existing.includes(trimmed))) continue;
+      seen.add(trimmed);
+      lines.push(trimmed);
+    }
+  }
   return lines;
 }
 

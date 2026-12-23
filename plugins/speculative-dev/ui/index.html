@@ -5210,6 +5210,8 @@
       font-size: 11px;
       color: var(--ui-warn);
       margin: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
 
     .monitor-stream-actions {
@@ -10966,6 +10968,13 @@
         });
         steerInput.addEventListener('input', () => {
           steerDrafts.set(stream.id, steerInput.value);
+        });
+        steerInput.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            openSteerStreamIds.delete(stream.id);
+            if (currentView) renderMonitorStrip(currentView.monitor || null, currentView);
+          }
         });
         const steerSend = el('button', {
           type: 'button',
