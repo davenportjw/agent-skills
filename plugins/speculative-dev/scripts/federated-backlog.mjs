@@ -21,11 +21,11 @@ import { normalizeRepoRelativeFile, resolveRepoCanonicalKey } from './swarm-moni
 export { normalizeFederatedClosureState };
 
 const MAX_FEDERATED_REPOS = 16;
-const MAX_CHECKLISTS_PER_FILE = 12;
-const MAX_CHECKLISTS_PER_REPO = 40;
+const MAX_CHECKLISTS_PER_FILE = 100;
+const MAX_CHECKLISTS_PER_REPO = 200;
 const MAX_TODOS_PER_REPO = 8;
 const MAX_CLOSED_LEDGER_ENTRIES = 200;
-const MAX_RETURNED_NODES = 80;
+const MAX_RETURNED_NODES = 500;
 const MAX_AST_FOOTPRINT_NODES = 24;
 
 const STOP_WORDS = new Set([
@@ -330,16 +330,22 @@ export function collectMarkdownChecklistsForRepo(repoPath, options = {}) {
     maxCharsPerFile: 5000,
   });
   const guard = makeRepoContainmentGuard(primary);
-  const maxPerFile = Math.max(1, Math.min(20, Number(options.maxPerFile ?? MAX_CHECKLISTS_PER_FILE)));
-  const maxPerRepo = Math.max(1, Math.min(60, Number(options.maxPerRepo ?? MAX_CHECKLISTS_PER_REPO)));
+  const maxPerFile = Math.max(1, Math.min(200, Number(options.maxPerFile ?? MAX_CHECKLISTS_PER_FILE)));
+  const maxPerRepo = Math.max(1, Math.min(400, Number(options.maxPerRepo ?? MAX_CHECKLISTS_PER_REPO)));
 
   const openItems = [];
   const seenLineKeys = new Set();
+  const candidateRelPaths = Array.from(
+    new Set([
+      ...(Array.isArray(roadmap.checklistFiles) ? roadmap.checklistFiles : []),
+      ...(Array.isArray(roadmap.files) ? roadmap.files.map((docFile) => docFile?.relPath) : []),
+    ].filter(Boolean)),
+  );
 
-  for (const docFile of roadmap.files || []) {
+  for (const rawRelPath of candidateRelPaths) {
     if (openItems.length >= maxPerRepo) break;
-    const relPath = String(docFile.relPath || '').replace(/\\/g, '/');
-    if (!relPath) continue;
+    const relPath = String(rawRelPath || '').replace(/\\/g, '/');
+    if (!relPath || /^artifacts\//i.test(relPath)) continue;
     const absPath = path.join(primary, relPath);
     if (!guard.isInside(absPath)) continue;
     let raw = '';
@@ -363,7 +369,7 @@ export function collectMarkdownChecklistsForRepo(repoPath, options = {}) {
       if (inFence) continue;
       const headingMatch = line.match(/^\s*#{1,4}\s+(.+)$/);
       if (headingMatch) {
-        currentHeading = headingMatch[1].trim().slice(0, 80);
+        currentHeading = cleanTitle(headingMatch[1], { maxLen: 80 });
         continue;
       }
       const m = line.match(/^(\s*[-*]\s*\[\s\]\s+)(.+)$/);
@@ -461,9 +467,19 @@ function estimateWorkNodeSize(files = [], sourceKinds = [], summary = '') {
 
 function shouldMergeRawIntoNode(node, entry) {
   if (node.repoPath !== entry.repoPath) return false;
-  // Exact normalized key or title match
+  // Exact normalized key or title match (also merges verbatim duplicate lines in the same doc)
   if (node.exactKey && entry.exactKey && node.exactKey === entry.exactKey) return true;
   if (node.backlogKey && entry.backlogKey && node.backlogKey === entry.backlogKey) return true;
+
+  // Distinct checkbox lines in the same markdown file are intentionally separate checklist items.
+  if (
+    entry.kind === 'doc' &&
+    entry.sourceDoc &&
+    node.sourceKinds.has('doc') &&
+    node.sourceDocs.has(entry.sourceDoc)
+  ) {
+    return false;
+  }
 
   const sim = computeTokenSimilarity(node.tokens, entry.tokens);
   if (sim.shared >= 3 && (sim.jaccard >= 0.62 || sim.overlap >= 0.8)) return true;
@@ -478,10 +494,11 @@ function shouldMergeRawIntoNode(node, entry) {
     if (sim.shared >= 2 && (sim.jaccard >= 0.42 || sim.overlap >= 0.65)) return true;
   }
 
-  // Backlog item explicitly pointing at the same markdown sourceDoc
+  // Cross-source merge: tracked backlog/manifest item pointing at the same markdown sourceDoc
   if (
     entry.sourceDoc &&
     node.sourceDocs.has(entry.sourceDoc) &&
+    !node.sourceKinds.has(entry.kind) &&
     sim.shared >= 2 &&
     sim.overlap >= 0.55
   ) {
@@ -633,7 +650,7 @@ function collectRawEntriesForRepo(repoPath, { state = {}, config = {}, includeTo
       title: chk.title,
       summary: chk.heading ? `From ${chk.relPath} (${chk.heading})` : `Open checklist item in ${chk.relPath}`,
       technicalNotes: `${chk.relPath}:${chk.line}: - [ ] ${chk.rawText}`,
-      priority: /roadmap|todo|status|handoff/i.test(chk.relPath) ? 2 : 3,
+      priority: /roadmap|backlog|todo|status|handoff|checklist|plan/i.test(chk.relPath) ? 2 : 3,
       files: inline.files,
       symbols: inline.symbols,
       sourceDoc: chk.relPath,
@@ -796,6 +813,41 @@ function collectRawEntriesForRepo(repoPath, { state = {}, config = {}, includeTo
   }
 
   return rawEntries;
+}
+
+function selectVisibleNodes(activeNodes, maxNodes) {
+  if (maxNodes === Infinity) return activeNodes;
+  const parsed = Number(maxNodes);
+  const cap = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : MAX_RETURNED_NODES;
+  if (activeNodes.length <= cap) return activeNodes;
+
+  // Fair per-repo round-robin selection when capped so one large repo cannot starve another.
+  const queuesByRepo = new Map();
+  for (const node of activeNodes) {
+    const key = node.repoPath || node.repoName || '';
+    let queue = queuesByRepo.get(key);
+    if (!queue) {
+      queue = [];
+      queuesByRepo.set(key, queue);
+    }
+    queue.push(node);
+  }
+  const selected = new Set();
+  const queues = Array.from(queuesByRepo.values());
+  let round = 0;
+  while (selected.size < cap) {
+    let progressed = false;
+    for (const queue of queues) {
+      if (round < queue.length) {
+        selected.add(queue[round]);
+        progressed = true;
+        if (selected.size >= cap) break;
+      }
+    }
+    if (!progressed) break;
+    round += 1;
+  }
+  return activeNodes.filter((n) => selected.has(n));
 }
 
 export function buildFederatedWorkGraph({
@@ -1074,7 +1126,7 @@ export function buildFederatedWorkGraph({
       a.title.localeCompare(b.title),
   );
 
-  const visibleNodes = activeNodes.slice(0, Math.max(1, Number(maxNodes || MAX_RETURNED_NODES)));
+  const visibleNodes = selectVisibleNodes(activeNodes, maxNodes);
 
   // Enrich top active nodes that have target files with lightweight read-only AST footprints
   if (includeAstFootprints) {
@@ -1137,6 +1189,8 @@ export function buildFederatedWorkGraph({
     repos: repoSummaries,
     counts: {
       total: activeNodes.length,
+      returned: visibleNodes.length,
+      truncated: Math.max(0, activeNodes.length - visibleNodes.length),
       open: activeNodes.filter((n) => n.status === 'open').length,
       inInbox: activeNodes.filter((n) => n.status === 'in_inbox').length,
       blocked: activeNodes.filter((n) => n.status === 'blocked').length,
@@ -1749,6 +1803,7 @@ export function reconcileFederatedClosure({
     ignoreAdoptedProposalId: mergedProposal?.id || '',
     queryInsightsImpl,
     readTodosImpl,
+    maxNodes: Infinity,
   });
 
   let nextState = {
@@ -1865,6 +1920,7 @@ export function closeWorkNodeInState({
     includeAstFootprints: false,
     queryInsightsImpl,
     readTodosImpl,
+    maxNodes: Infinity,
   });
   const node = graph.nodes.find((n) => n.id === cleanId);
   if (!node) {
@@ -2022,6 +2078,7 @@ export function promoteWorkNodeToProposalInState({
     includeAstFootprints: false,
     queryInsightsImpl,
     readTodosImpl,
+    maxNodes: Infinity,
   });
   const node = graph.nodes.find((n) => n.id === cleanId);
   if (!node) {

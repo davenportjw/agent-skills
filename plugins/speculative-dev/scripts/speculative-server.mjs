@@ -775,6 +775,34 @@ export function createSpeculativeServer(options = {}) {
     return snap;
   }
 
+  function slimWorkGraphForView(wg) {
+    if (!wg || typeof wg !== 'object') return wg;
+    return {
+      ...wg,
+      nodes: Array.isArray(wg.nodes)
+        ? wg.nodes.map((n) => ({
+            id: n.id,
+            key: n.key,
+            repoPath: n.repoPath,
+            repoName: n.repoName,
+            title: n.title,
+            summary: n.summary,
+            primarySource: n.primarySource,
+            sourceKinds: n.sourceKinds,
+            files: n.files,
+            intentFeature: n.intentFeature,
+            priority: n.priority,
+            ideaSize: n.ideaSize,
+            status: n.status,
+            blockedBy: n.blockedBy,
+            unblocksCount: n.unblocksCount,
+            astFootprint: n.astFootprint,
+            linkedProposal: n.linkedProposal,
+          }))
+        : [],
+    };
+  }
+
   function buildServerWorkGraphSnapshot(state, config, { force = false } = {}) {
     const nowMs = Date.now();
     const key = [
@@ -898,7 +926,7 @@ export function createSpeculativeServer(options = {}) {
     return {
       ...baseView,
       monitor,
-      workGraph,
+      workGraph: slimWorkGraphForView(workGraph),
       scheduler,
       mergeTrain,
     };
@@ -966,7 +994,7 @@ export function createSpeculativeServer(options = {}) {
       rotTracker,
       ambient: ambientSnap,
       monitor,
-      workGraph,
+      workGraph: slimWorkGraphForView(workGraph),
       scheduler,
       mergeTrain,
     };
@@ -1981,7 +2009,23 @@ export function createSpeculativeServer(options = {}) {
         }
         const repoFilter = String(url.searchParams.get('repo') || '').trim().toLowerCase();
         const sourceFilter = String(url.searchParams.get('source') || '').trim().toLowerCase();
-        let nodes = wg.nodes || [];
+        const needsFullScan =
+          (Boolean(repoFilter) || (Boolean(sourceFilter) && sourceFilter !== 'all')) &&
+          Number(wg.counts?.truncated || 0) > 0;
+        const sourceGraph = needsFullScan
+          ? buildFederatedWorkGraph({
+              state,
+              config,
+              now: new Date(),
+              includeTodos: options.includeWorkGraphTodos !== false,
+              includeAstFootprints: options.includeWorkGraphAstFootprints !== false,
+              queryInsightsImpl: options.queryInsightsImpl,
+              queryFootprintImpl: options.queryFootprintImpl,
+              readTodosImpl: options.readTodosImpl,
+              maxNodes: Infinity,
+            })
+          : wg;
+        let nodes = sourceGraph.nodes || [];
         if (repoFilter) {
           nodes = nodes.filter(
             (n) =>
@@ -1990,9 +2034,14 @@ export function createSpeculativeServer(options = {}) {
           );
         }
         if (sourceFilter && sourceFilter !== 'all') {
-          nodes = nodes.filter((n) => Array.isArray(n.sourceKinds) && n.sourceKinds.includes(sourceFilter));
+          nodes = nodes.filter((n) => {
+            const kinds = Array.isArray(n.sourceKinds) ? n.sourceKinds : [];
+            if (sourceFilter === 'ast_intent') return kinds.includes('ast') || kinds.includes('intent');
+            if (sourceFilter === 'backlog') return kinds.includes('backlog') || kinds.includes('manifest');
+            return kinds.includes(sourceFilter);
+          });
         }
-        const filtered = { ...wg, nodes };
+        const filtered = { ...sourceGraph, nodes };
         sendJson(res, 200, { ok: true, workGraph: filtered, ...filtered });
         return;
       }
