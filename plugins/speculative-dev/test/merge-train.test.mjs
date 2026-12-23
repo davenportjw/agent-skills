@@ -823,3 +823,130 @@ test('Regression: fresh REWORK_REQUESTED gates train even with policy off, lowes
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Regression: healing a REWORK_REQUESTED branch must NOT launder the verdict; Run train & HTTP /adopt stay blocked until APPROVED', async () => {
+  const tmpDir = makeTempDir();
+  let serverObj = null;
+  try {
+    const { repoDir, baseCommit } = createTestRepoWithWorktrees(tmpDir);
+    const statePath = path.join(tmpDir, 'state.json');
+    const configPath = path.join(tmpDir, 'config.json');
+
+    const wtBeta = addSpecWorktree(repoDir, 'beta-rework', 'main');
+    fs.writeFileSync(path.join(wtBeta.worktreePath, 'src', 'beta.mjs'), 'export const beta = 333;\n', 'utf8');
+    git(wtBeta.worktreePath, ['add', 'src/beta.mjs']);
+    git(wtBeta.worktreePath, ['commit', '-m', 'beta rework branch']);
+    const headBefore = git(wtBeta.worktreePath, ['rev-parse', 'HEAD']);
+
+    // Advance main with unrelated commit so wtBeta can be rebased cleanly
+    fs.writeFileSync(path.join(repoDir, 'src', 'alpha.mjs'), 'export const alpha = 5;\n', 'utf8');
+    git(repoDir, ['add', 'src/alpha.mjs']);
+    git(repoDir, ['commit', '-m', 'advance main']);
+
+    const state = readState(path.join(tmpDir, 'empty-state.json'));
+    state.proposals = [
+      makeReadyProposal({
+        id: 'prop-rework-launder',
+        title: 'Beta with rework verdict',
+        repoDir,
+        worktreePath: wtBeta.worktreePath,
+        branch: wtBeta.branch,
+        baseCommit,
+        headCommit: headBefore,
+        files: ['src/beta.mjs'],
+        ideaSize: 'S',
+        audit: {
+          reviewId: '20261223T010101Z-r1-rework',
+          verdict: 'REWORK_REQUESTED',
+          auditedCommit: headBefore,
+          auditedAt: '2026-12-23T01:01:01Z',
+          blockingCount: 1,
+        },
+      }),
+    ];
+    writeState(state, statePath);
+    // Policy gates explicitly OFF (default)
+    saveUserConfig({ mergeTrain: { requireAuditForSizes: [], requireAuditOnHighRisk: false } }, configPath);
+
+    // 1. Heal (mechanical rebase onto new main) -> succeeds and changes HEAD SHA
+    const healRes = await healReadyBranch('prop-rework-launder', {
+      statePath,
+      userConfigPath: configPath,
+      testCommand: 'node -e "process.exit(0)"',
+    });
+    assert.equal(healRes.ok, true, healRes.error);
+    assert.equal(healRes.rebased, true);
+    assert.notEqual(healRes.headCommit, headBefore);
+
+    // 2. Snapshot MUST STILL block it as `needs_audit` (verdict is NOT laundered by rebase!)
+    const snapAfterHeal = buildMergeTrainSnapshot({ state: healRes.state, config: {} });
+    assert.equal(snapAfterHeal.items[0].status, 'needs_audit');
+    assert.equal(snapAfterHeal.items[0].auditGateStatus, 'failed');
+    assert.equal(snapAfterHeal.runnableCount, 0);
+
+    // 3. Run merge train MUST NOT merge it
+    const trainRes = await runMergeTrain({
+      statePath,
+      userConfigPath: configPath,
+      testCommand: 'node -e "process.exit(0)"',
+    });
+    assert.equal(trainRes.mergedCount, 0);
+    assert.equal(trainRes.skippedCount, 1);
+    assert.equal(trainRes.skipped[0].status, 'needs_audit');
+    assert.equal(fs.existsSync(wtBeta.worktreePath), true);
+
+    // 4. Server POST /api/proposals/:id/adopt MUST return 409 AUDIT_REQUIRED
+    serverObj = createSpeculativeServer({
+      statePath,
+      userConfigPath: configPath,
+      ambient: false,
+      reconcileOnStartup: false,
+      auditExecImpl: async (ctx) => ({
+        ok: true,
+        audit: {
+          reviewId: '20261223T040000Z-r2-approved',
+          verdict: 'APPROVED',
+          verifierFamily: 'claude',
+          verifierModel: 'claude-opus-5-5-high',
+          auditedCommit: ctx.headCommit,
+        },
+      }),
+    });
+    await new Promise((resolve) => serverObj.server.listen(0, '127.0.0.1', resolve));
+    const port = serverObj.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const csrf = serverObj.csrfToken;
+
+    const adoptBlocked = await fetch(`${base}/api/proposals/prop-rework-launder/adopt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrf },
+      body: JSON.stringify({}),
+    });
+    assert.equal(adoptBlocked.status, 409);
+    const blockedJson = await adoptBlocked.json();
+    assert.equal(blockedJson.code, 'AUDIT_REQUIRED');
+
+    // 5. Once a fresh APPROVED audit lands on the new HEAD, it becomes clean and adopt succeeds!
+    const reAudit = await fetch(`${base}/api/proposals/prop-rework-launder/audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrf },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(reAudit.status, 200);
+    const reAuditJson = await reAudit.json();
+    assert.equal(reAuditJson.audit.verdict, 'APPROVED');
+    assert.equal(reAuditJson.view.mergeTrain.items[0].status, 'clean');
+
+    const adoptAllowed = await fetch(`${base}/api/proposals/prop-rework-launder/adopt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': csrf },
+      body: JSON.stringify({}),
+    });
+    assert.equal(adoptAllowed.status, 200);
+    const allowedJson = await adoptAllowed.json();
+    assert.equal(allowedJson.merged, true);
+  } finally {
+    if (serverObj) await serverObj.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

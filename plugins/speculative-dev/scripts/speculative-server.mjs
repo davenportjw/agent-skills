@@ -79,6 +79,7 @@ import {
 import {
   buildMergeTrainSnapshot,
   healReadyBranch,
+  inspectReadyBranchTrainState,
   runMergeTrain,
   runProposalCrossAudit,
 } from './merge-train.mjs';
@@ -4324,6 +4325,30 @@ export function createSpeculativeServer(options = {}) {
               view: getFreshView(),
             });
             return;
+          }
+          if (body.force !== true && body.merge !== false) {
+            const cfgCheck = loadConfig({ userConfigPath, defaultsPath });
+            const stCheck = readState(statePath);
+            const propCheck = (stCheck.proposals || []).find((p) => p && p.id === proposalId);
+            if (propCheck && propCheck.status === 'ready_branch') {
+              const mtState = inspectReadyBranchTrainState(propCheck, {
+                mergeTrainConfig: cfgCheck.mergeTrain,
+                readAuditImpl: options.readAuditImpl,
+              });
+              if (mtState.status === 'needs_audit') {
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'AUDIT_REQUIRED',
+                  error:
+                    mtState.auditGateReason ||
+                    mtState.statusReason ||
+                    'Cross-family audit must pass APPROVED before merging.',
+                  audit: mtState.audit || null,
+                  view: getFreshView(),
+                });
+                return;
+              }
+            }
           }
           const result = adoptProposal(proposalId, {
             ...runnerOpts,

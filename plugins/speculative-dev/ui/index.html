@@ -8111,7 +8111,16 @@
           lines.push(`Diff size: ${proposal.build.diffLines} lines`);
         }
         const mr = proposal.build.mergeReadiness;
-        if (mr) {
+        const liveMt =
+          proposal.status === 'ready_branch' && typeof getMergeTrainItem === 'function'
+            ? getMergeTrainItem(proposal.id, currentView)
+            : null;
+        if (liveMt) {
+          const shortSha = liveMt.headCommit ? String(liveMt.headCommit).slice(0, 7) : '';
+          lines.push(
+            `Merge readiness: ${liveMt.statusReason}${shortSha ? ` · ${shortSha}` : ''}`,
+          );
+        } else if (mr) {
           const targetBranch = mr.baseBranch || proposal.build.baseBranch || 'base';
           const shortSha = mr.headCommit ? String(mr.headCommit).slice(0, 7) : '';
           const nCommits = Number(mr.commitsAhead ?? 1);
@@ -9709,8 +9718,20 @@
         if (res.view) renderView(res.view);
         if (res.mergedCount > 0) {
           const healPart = res.healedCount > 0 ? ` (${res.healedCount} auto-healed)` : '';
-          const failPart = res.failedCount > 0 ? ` · ${res.failedCount} paused` : '';
-          showFeedback(`Merge train landed ${res.mergedCount} branch${res.mergedCount === 1 ? '' : 'es'}${healPart}${failPart}.`);
+          const conflictedSkipped = (Array.isArray(res.skipped) ? res.skipped : []).filter(
+            (s) => s && s.status === 'conflicted',
+          );
+          const pausedItems = [...(Array.isArray(res.failed) ? res.failed : []), ...conflictedSkipped];
+          const pausePart =
+            pausedItems.length > 0
+              ? ` · paused ${pausedItems.length} (${pausedItems
+                  .slice(0, 2)
+                  .map((p) => p.title || p.proposalId)
+                  .join(', ')})`
+              : '';
+          showFeedback(
+            `Merge train landed ${res.mergedCount} branch${res.mergedCount === 1 ? '' : 'es'}${healPart}${pausePart}.`,
+          );
         } else if (res.failedCount > 0) {
           showFeedback(res.failed?.[0]?.error || 'Merge train stopped on conflict or check failure.', true);
         } else {
@@ -10056,7 +10077,14 @@
       const items = [];
       const streamCap = monitorShowAllStreams ? streams.length : 12;
       for (const stream of streams.slice(0, streamCap)) {
-        const phaseInfo = formatMonitorPhase(stream);
+        const streamMt =
+          stream.proposalId && typeof getMergeTrainItem === 'function'
+            ? getMergeTrainItem(stream.proposalId, view)
+            : null;
+        const phaseInfo =
+          streamMt?.status === 'conflicted'
+            ? { label: 'Conflict', tone: 'warn' }
+            : formatMonitorPhase(stream);
         const streamCols = Array.isArray(stream.collisions) ? stream.collisions : [];
         const hasHighCol = streamCols.some((c) => c.severity === 'high');
         const badges = [
@@ -12900,7 +12928,13 @@
           {
             key: 'ready_branch',
             title: 'Ready to Merge',
-            items: filteredActive.filter((p) => p.status === 'ready_branch'),
+            items: filteredActive
+              .filter((p) => p.status === 'ready_branch')
+              .sort((a, b) => {
+                const oA = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(a.id, view)?.order ?? 999 : 999;
+                const oB = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(b.id, view)?.order ?? 999 : 999;
+                return oA - oB;
+              }),
             emptyText: 'No branches ready',
           },
         ];
@@ -12951,6 +12985,12 @@
         const stageItems = filteredActive.filter(matcher);
         if (activeFlowStage === 'queued') {
           stageItems.sort((a, b) => Number(a.queuePosition ?? 999) - Number(b.queuePosition ?? 999));
+        } else if (activeFlowStage === 'ready') {
+          stageItems.sort((a, b) => {
+            const oA = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(a.id, view)?.order ?? 999 : 999;
+            const oB = typeof getMergeTrainItem === 'function' ? getMergeTrainItem(b.id, view)?.order ?? 999 : 999;
+            return oA - oB;
+          });
         }
         proposalsList.className =
           activeFlowStage === 'queued' || (groupByRepo && canGroupByRepo && activeFlowStage === 'proposed')

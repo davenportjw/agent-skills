@@ -419,10 +419,14 @@ function evaluateAuditGate(proposal, audit, mtCfg) {
 
   let gateStatus = 'not_required';
   let gateReason = '';
-  const hasFreshRework = Boolean(audit.available && audit.fresh && audit.verdict === 'REWORK_REQUESTED');
-  if (hasFreshRework) {
+  // An unresolved REWORK_REQUESTED verdict MUST continue blocking even after a mechanical rebase
+  // changes the commit SHA (making the previous audit "stale"), until a newer APPROVED audit lands.
+  const hasUnresolvedRework = Boolean(audit.available && audit.verdict === 'REWORK_REQUESTED');
+  if (hasUnresolvedRework) {
     gateStatus = 'failed';
-    gateReason = `Cross-family audit requested rework${audit.blockingCount ? ` (${audit.blockingCount} blocking)` : ''} — address findings and re-audit before merging.`;
+    gateReason = audit.stale
+      ? `Cross-family audit (${audit.reviewId || 'previous'}) requested rework before newer commits — re-audit and pass APPROVED before merging.`
+      : `Cross-family audit requested rework${audit.blockingCount ? ` (${audit.blockingCount} blocking)` : ''} — address findings and re-audit before merging.`;
   } else if (required) {
     if (audit.available && audit.fresh && audit.verdict === 'APPROVED') {
       gateStatus = 'passed';
@@ -441,9 +445,9 @@ function evaluateAuditGate(proposal, audit, mtCfg) {
   }
 
   return {
-    required: required || hasFreshRework,
+    required: required || hasUnresolvedRework,
     policyRequired: required,
-    freshReworkBlocked: hasFreshRework,
+    freshReworkBlocked: hasUnresolvedRework,
     gateStatus,
     gateReason,
     ideaSize,
@@ -808,7 +812,7 @@ export function buildMergeTrainSnapshot({
     }
     if (conflictedCount > 0) {
       parts.push(
-        `${conflictedCount} branch${conflictedCount === 1 ? ' conflicts' : 'es conflict'} with its base branch`,
+        `${conflictedCount} branch${conflictedCount === 1 ? ' conflicts with its base branch' : 'es conflict with their base branch'}`,
       );
     }
     if (!mtCfg.autoHeal && needsHealCount + staleChecksCount > 0) {
@@ -1558,11 +1562,40 @@ export async function runMergeTrain(options = {}) {
       liveItem.status === 'dirty_worktree' ||
       liveItem.status === 'missing_worktree'
     ) {
+      if (liveItem.status === 'conflicted') {
+        const nowIso = new Date().toISOString();
+        await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const fresh = readState(statePath);
+            const nextProposals = (fresh.proposals || []).map((p) =>
+              p.id === liveItem.proposalId
+                ? {
+                    ...p,
+                    updatedAt: nowIso,
+                    build: {
+                      ...(p.build || {}),
+                      mergeRot: {
+                        ...(p.build?.mergeRot || {}),
+                        status: 'conflicted',
+                        baseBranch: liveItem.baseBranch,
+                        commitsBehind: liveItem.commitsBehind,
+                        conflictFiles: liveItem.conflictFiles,
+                        checkedAt: nowIso,
+                      },
+                    },
+                  }
+                : p,
+            );
+            return writeState({ ...fresh, proposals: nextProposals }, statePath);
+          }),
+        );
+      }
       skipped.push({
         proposalId: liveItem.proposalId,
         title: liveItem.title,
         repoName: liveItem.repoName,
         status: liveItem.status,
+        conflictFiles: liveItem.conflictFiles || [],
         reason: liveItem.statusReason,
       });
       continue;
