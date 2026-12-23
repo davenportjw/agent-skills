@@ -419,15 +419,16 @@ function evaluateAuditGate(proposal, audit, mtCfg) {
 
   let gateStatus = 'not_required';
   let gateReason = '';
-  if (required) {
+  const hasFreshRework = Boolean(audit.available && audit.fresh && audit.verdict === 'REWORK_REQUESTED');
+  if (hasFreshRework) {
+    gateStatus = 'failed';
+    gateReason = `Cross-family audit requested rework${audit.blockingCount ? ` (${audit.blockingCount} blocking)` : ''} — address findings and re-audit before merging.`;
+  } else if (required) {
     if (audit.available && audit.fresh && audit.verdict === 'APPROVED') {
       gateStatus = 'passed';
     } else if (audit.available && audit.stale) {
       gateStatus = 'stale';
       gateReason = `Audit (${audit.reviewId || 'previous'}) is stale after newer commits — re-audit before merging.`;
-    } else if (audit.available && audit.fresh && audit.verdict === 'REWORK_REQUESTED') {
-      gateStatus = 'failed';
-      gateReason = `Cross-family audit requested rework${audit.blockingCount ? ` (${audit.blockingCount} blocking)` : ''}.`;
     } else if (audit.available && audit.fresh && audit.verdict === 'VERIFICATION_BLOCKED') {
       gateStatus = 'failed';
       gateReason = 'Cross-family audit was blocked — re-run audit before merging.';
@@ -440,7 +441,9 @@ function evaluateAuditGate(proposal, audit, mtCfg) {
   }
 
   return {
-    required,
+    required: required || hasFreshRework,
+    policyRequired: required,
+    freshReworkBlocked: hasFreshRework,
     gateStatus,
     gateReason,
     ideaSize,
@@ -629,12 +632,16 @@ export function inspectReadyBranchTrainState(proposal, options = {}) {
       workingTreeClean &&
       !inProgressGitOp &&
       !alreadyMerged &&
-      (status === 'needs_heal' || status === 'checks_stale' || status === 'conflicted'),
+      (status === 'needs_heal' ||
+        status === 'checks_stale' ||
+        status === 'conflicted' ||
+        (status === 'needs_audit' && commitsBehind > 0)),
     canMergeNow: status === 'clean' || status === 'already_merged',
     astFootprint: null,
     overlapCount: 0,
     overlappingIds: [],
     willRebaseAfterEarlierMerge: false,
+    rebaseAfterOrder: null,
     overlapsWithEarlierIds: [],
     order: 0,
   };
@@ -719,19 +726,19 @@ export function buildMergeTrainSnapshot({
 
   // Deterministic optimal merge order:
   // 1) Status priority (already_merged -> clean -> needs_heal -> checks_stale -> needs_audit -> dirty/conflicted)
-  // 2) Fewer pairwise overlaps (independent branches land first)
-  // 3) Lower AST structural risk (low < medium < high)
-  // 4) Smaller diff lines (minimal churn for subsequent rebases)
+  // 2) Lower AST structural risk (low < medium < high)
+  // 3) Smaller diff lines (lowest blast radius lands first, minimizing rebase churn)
+  // 4) Fewer pairwise overlaps (independent branches land first at equal blast radius)
   // 5) Higher confidence, then older createdAt
   items.sort((a, b) => {
     const pA = STATUS_PRIORITY[a.status] ?? 9;
     const pB = STATUS_PRIORITY[b.status] ?? 9;
     if (pA !== pB) return pA - pB;
-    if (a.overlapCount !== b.overlapCount) return a.overlapCount - b.overlapCount;
     const rA = RISK_RANK[a.riskLevel] ?? 1;
     const rB = RISK_RANK[b.riskLevel] ?? 1;
     if (rA !== rB) return rA - rB;
     if (a.diffLines !== b.diffLines) return a.diffLines - b.diffLines;
+    if (a.overlapCount !== b.overlapCount) return a.overlapCount - b.overlapCount;
     if (a.confidence !== b.confidence) return b.confidence - a.confidence;
     return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
   });
@@ -742,19 +749,22 @@ export function buildMergeTrainSnapshot({
     (mtCfg.autoHeal && (it.status === 'needs_heal' || it.status === 'checks_stale'));
 
   // Assign 1-based train order and preview rebase chain effects per (repoKey, baseBranch)
+  // Only mark `willRebaseAfterEarlierMerge` on runnable items (never on conflicted/blocked rows).
   const earlierRunnableByTarget = new Map();
   for (let idx = 0; idx < items.length; idx += 1) {
     const it = items[idx];
     it.order = idx + 1;
     const targetKey = `${it.repoKey}::${it.baseBranch}`;
     const earlier = earlierRunnableByTarget.get(targetKey) || [];
-    if (earlier.length > 0 && it.status !== 'already_merged') {
+    const runnable = isItemRunnable(it);
+    if (runnable && earlier.length > 0 && it.status !== 'already_merged') {
       it.willRebaseAfterEarlierMerge = true;
+      it.rebaseAfterOrder = earlier[earlier.length - 1].order;
       it.overlapsWithEarlierIds = earlier
         .filter((e) => it.overlappingIds.includes(e.proposalId))
         .map((e) => e.proposalId);
     }
-    if (isItemRunnable(it) && it.status !== 'already_merged') {
+    if (runnable && it.status !== 'already_merged') {
       earlier.push(it);
       earlierRunnableByTarget.set(targetKey, earlier);
     }
@@ -1013,6 +1023,14 @@ export async function healReadyBranch(proposalId, options = {}) {
                   updatedAt: nowIso,
                   build: {
                     ...(p.build || {}),
+                    mergeRot: {
+                      ...(p.build?.mergeRot || {}),
+                      status: 'conflicted',
+                      baseBranch: baseBranch || p.build?.baseBranch || 'main',
+                      commitsBehind,
+                      conflictFiles,
+                      checkedAt: nowIso,
+                    },
                     healState: {
                       status: 'conflict',
                       attemptedAt: nowIso,
@@ -1146,6 +1164,14 @@ export async function healReadyBranch(proposalId, options = {}) {
                 ...(p.build || {}),
                 baseCommit: baseTip,
                 headCommit: verifiedHead || newHead,
+                mergeRot: {
+                  ...(p.build?.mergeRot || {}),
+                  status: 'clean',
+                  baseBranch: baseBranch || p.build?.baseBranch || 'main',
+                  commitsBehind: 0,
+                  conflictFiles: [],
+                  checkedAt: finishedIso,
+                },
                 healState: {
                   status: 'healed',
                   attemptedAt: nowIso,

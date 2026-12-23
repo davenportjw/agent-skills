@@ -704,3 +704,122 @@ test('HTTP server (/api/merge-train, /heal, /audit, ETag 304, CSRF 403), CLI & U
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Regression: fresh REWORK_REQUESTED gates train even with policy off, lowest blast radius sorts first, and conflicted rows never show willRebaseAfterEarlierMerge', () => {
+  const tmpDir = makeTempDir();
+  try {
+    const { repoDir, baseCommit } = createTestRepoWithWorktrees(tmpDir);
+
+    const wtBeta = addSpecWorktree(repoDir, 'beta-high', 'main');
+    fs.writeFileSync(path.join(wtBeta.worktreePath, 'src', 'beta.mjs'), 'export const beta = 120;\n', 'utf8');
+    git(wtBeta.worktreePath, ['add', 'src/beta.mjs']);
+    git(wtBeta.worktreePath, ['commit', '-m', 'beta high risk']);
+    const headBeta = git(wtBeta.worktreePath, ['rev-parse', 'HEAD']);
+
+    const wtAlpha1 = addSpecWorktree(repoDir, 'alpha-1', 'main');
+    fs.writeFileSync(path.join(wtAlpha1.worktreePath, 'src', 'alpha.mjs'), 'export const alpha = 10;\n', 'utf8');
+    git(wtAlpha1.worktreePath, ['add', 'src/alpha.mjs']);
+    git(wtAlpha1.worktreePath, ['commit', '-m', 'alpha 1']);
+    const headAlpha1 = git(wtAlpha1.worktreePath, ['rev-parse', 'HEAD']);
+
+    const wtAlpha2 = addSpecWorktree(repoDir, 'alpha-2', 'main');
+    fs.writeFileSync(path.join(wtAlpha2.worktreePath, 'src', 'alpha.mjs'), 'export const alpha = 20;\n', 'utf8');
+    git(wtAlpha2.worktreePath, ['add', 'src/alpha.mjs']);
+    git(wtAlpha2.worktreePath, ['commit', '-m', 'alpha 2']);
+    const headAlpha2 = git(wtAlpha2.worktreePath, ['rev-parse', 'HEAD']);
+
+    const wtConf = addSpecWorktree(repoDir, 'shared-conf', 'main');
+    fs.writeFileSync(path.join(wtConf.worktreePath, 'src', 'shared.mjs'), 'export const shared = "branch";\n', 'utf8');
+    git(wtConf.worktreePath, ['add', 'src/shared.mjs']);
+    git(wtConf.worktreePath, ['commit', '-m', 'shared branch']);
+    const headConf = git(wtConf.worktreePath, ['rev-parse', 'HEAD']);
+
+    // Advance main with conflicting shared.mjs edit
+    fs.writeFileSync(path.join(repoDir, 'src', 'shared.mjs'), 'export const shared = "main";\n', 'utf8');
+    git(repoDir, ['add', 'src/shared.mjs']);
+    git(repoDir, ['commit', '-m', 'main shared edit']);
+
+    const state = readState(path.join(tmpDir, 'empty-state.json'));
+    state.proposals = [
+      makeReadyProposal({
+        id: 'prop-beta',
+        title: 'High risk beta with rework',
+        repoDir,
+        worktreePath: wtBeta.worktreePath,
+        branch: wtBeta.branch,
+        baseCommit,
+        headCommit: headBeta,
+        files: ['src/beta.mjs'],
+        diffLines: 120,
+        ideaSize: 'M',
+        riskLevel: 'high',
+        audit: {
+          reviewId: '20261223T010000Z-r1-rework',
+          verdict: 'REWORK_REQUESTED',
+          auditedCommit: headBeta,
+          auditedAt: '2026-12-23T01:00:00Z',
+          blockingCount: 2,
+        },
+      }),
+      makeReadyProposal({
+        id: 'prop-a1',
+        title: 'Low risk small alpha',
+        repoDir,
+        worktreePath: wtAlpha1.worktreePath,
+        branch: wtAlpha1.branch,
+        baseCommit,
+        headCommit: headAlpha1,
+        files: ['src/alpha.mjs'],
+        diffLines: 15,
+        ideaSize: 'S',
+        riskLevel: 'low',
+      }),
+      makeReadyProposal({
+        id: 'prop-a2',
+        title: 'Low risk overlapping alpha',
+        repoDir,
+        worktreePath: wtAlpha2.worktreePath,
+        branch: wtAlpha2.branch,
+        baseCommit,
+        headCommit: headAlpha2,
+        files: ['src/alpha.mjs'],
+        diffLines: 25,
+        ideaSize: 'S',
+        riskLevel: 'low',
+      }),
+      makeReadyProposal({
+        id: 'prop-conf',
+        title: 'Conflicted shared branch',
+        repoDir,
+        worktreePath: wtConf.worktreePath,
+        branch: wtConf.branch,
+        baseCommit,
+        headCommit: headConf,
+        files: ['src/shared.mjs'],
+        diffLines: 10,
+        ideaSize: 'XS',
+        riskLevel: 'low',
+      }),
+    ];
+
+    // Default config: requireAuditForSizes is empty []
+    const snap = buildMergeTrainSnapshot({ state, config: {} });
+    assert.equal(snap.totalReady, 4);
+    // Low-risk alpha branches sort first (#1, #2); fresh REWORK_REQUESTED beta is gated (#3); conflicted is #4
+    assert.equal(snap.items[0].proposalId, 'prop-a1');
+    assert.equal(snap.items[0].willRebaseAfterEarlierMerge, false);
+    assert.equal(snap.items[1].proposalId, 'prop-a2');
+    assert.equal(snap.items[1].willRebaseAfterEarlierMerge, true);
+    assert.equal(snap.items[1].rebaseAfterOrder, 1);
+    assert.equal(snap.items[2].proposalId, 'prop-beta');
+    assert.equal(snap.items[2].status, 'needs_audit');
+    assert.equal(snap.items[2].willRebaseAfterEarlierMerge, false);
+    assert.equal(snap.items[3].proposalId, 'prop-conf');
+    assert.equal(snap.items[3].status, 'conflicted');
+    assert.equal(snap.items[3].willRebaseAfterEarlierMerge, false);
+    // Only the 2 healthy alpha branches are runnable (NOT rework-blocked beta, NOT conflicted shared!)
+    assert.equal(snap.runnableCount, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
