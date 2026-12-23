@@ -1101,6 +1101,11 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       id: 'spec_trans008',
       files: ['src/tested_hub.ts'],
     });
+    // Also seed a stale awaiting_ls recoveryState to confirm verification clears it on needs_attention
+    const st8 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const p8 = st8.proposals.find((p) => p.id === 'spec_trans008');
+    if (p8?.build) p8.build.recoveryState = 'awaiting_ls';
+    writeState(st8, statePath);
     fs.writeFileSync(
       path.join(wt8.worktreePath, 'src', 'tested_hub.ts'),
       'export function testedFn() { return 1; }\n' + body160,
@@ -1113,6 +1118,7 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
     });
     assert.equal(rRiskHold8.outcome, 'needs_attention');
     assert.equal(rRiskHold8.proposal.build.holdKind, 'ast_risk_cap');
+    assert.equal(rRiskHold8.proposal.build.recoveryState, '', 'stale awaiting_ls recoveryState must clear after verification holds as ast_risk_cap');
 
     const rRiskCrBlocked = await flushWorktreeForProposalAsync('spec_trans008', {
       statePath,

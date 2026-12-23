@@ -8846,6 +8846,9 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
         ...build,
         autoVerifyStatus: 'needs_attention',
         autoVerifyDeferredReason: '',
+        ...(resolvedHoldKind !== 'restart_interrupted'
+          ? { recoveryState: '', reconcileSawRestart: false, interruptedAt: null }
+          : {}),
         holdKind: resolvedHoldKind,
         acceptedMaxDiffLines: null,
         acceptedCapOverride: nextCapOverride,

@@ -15571,10 +15571,14 @@
             );
             if (inOpenDrawer) {
               if (drawerBody) drawerBody.scrollTop = 0;
-              showFeedback(
-                verifyDetail || res.verification?.reason || 'Branch needs review before running checks.',
-                true,
-              );
+              const holdKind = res.proposal?.build?.holdKind || '';
+              const drawerMsg =
+                res.outcome === 'empty_diff'
+                  ? 'No code changes in this branch yet — see the notice above.'
+                  : holdKind === 'ast_risk_cap' || holdKind === 'diff_cap'
+                    ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
+                    : 'Checks finished — branch still needs review (see notice above).';
+              showFeedback(drawerMsg, true);
             } else if (!cardVisible) {
               showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
             } else {
@@ -15609,7 +15613,10 @@
             );
             if (inOpenDrawer) {
               if (drawerBody) drawerBody.scrollTop = 0;
-              showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
+              showFeedback(
+                'Cross-model review did not approve this branch — see the notice above.',
+                true,
+              );
             } else if (!cardVisible) {
               showFeedback(cr?.reason || 'Cross-model review did not approve this branch.', true);
             } else {
