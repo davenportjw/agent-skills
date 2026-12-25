@@ -5167,6 +5167,9 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ? 'missing_adc'
       : 'expired_session'
     : '';
+  const unscoredProposalsCount = activeProposals.filter(
+    (p) => p.status === 'proposed' && !p.decision,
+  ).length;
   const buildingActiveProposals = activeProposals.filter((p) => p.status === 'building');
   const needsAttentionCount = buildingActiveProposals.filter(
     (p) =>
@@ -5194,6 +5197,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     decisionsAuthSource: auth.source,
     decisionsKeychainService: auth.keychainService,
     decisionsNeedsReauth,
+    unscoredProposalsCount,
     ...(decisionsReauthKind ? { decisionsReauthKind } : {}),
     ...(decisionsReauthError ? { decisionsReauthError } : {}),
     ...(auth.vertexProject

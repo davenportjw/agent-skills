@@ -885,3 +885,49 @@ test('inline script tab clicks, keyboard navigation, and client-side repo filter
   assert.equal(elementsById.get('count-inbox').textContent, '21');
   assert.equal(inboxSec.querySelector('[data-more-footer]').textContent, '+17 more in Inbox');
 });
+
+test('chat card renders prominent cross-tab auth-expired banner, error dot, and rescore action when ADC expires', () => {
+  const state = {
+    mode: 'auto-budget',
+    decisionsNeedsReauth: true,
+    lastScanError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.',
+    proposals: [
+      {
+        id: 'spec_unscored_a',
+        title: 'First unscored idea',
+        repoName: 'turflight',
+        status: 'proposed',
+        ideaSize: 'M',
+        decisionStatus: 'auth_error',
+        decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt).',
+      },
+      {
+        id: 'spec_unscored_b',
+        title: 'Second unscored idea',
+        repoName: 'turflight',
+        status: 'proposed',
+        ideaSize: 'S',
+        decisionStatus: 'unscored',
+      },
+    ],
+  };
+
+  const summary = buildMissionControlChatSummary({ view: 'overview', state, config: {} });
+  assert.equal(summary.authAlert.needsReauth, true);
+  assert.equal(summary.authAlert.kind, 'expired_session');
+  assert.equal(summary.authAlert.unscoredCount, 2);
+  assert.ok(summary.needsYou[0].includes('Vertex AI auth expired (2 unscored)'));
+  assert.equal(summary.suggestedActions[0].id, 'rescore_after_reauth');
+  assert.equal(summary.suggestedActions[0].command, 'scan');
+
+  const html = renderChatCardHtml(summary);
+  assert.ok(html.includes('id="card-auth-alert"'));
+  assert.ok(html.includes('Scoring paused · Vertex AI auth expired'));
+  assert.ok(html.includes('2 unscored'));
+  assert.ok(html.includes('gcloud auth application-default login'));
+  assert.ok(html.includes('bg-[var(--error)]'));
+  assert.ok(
+    html.indexOf('id="card-auth-alert"') < html.indexOf('role="tablist"'),
+    'Auth alert banner must appear above the tab bar so it stays visible across all 6 screens',
+  );
+});
