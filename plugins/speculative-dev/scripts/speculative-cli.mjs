@@ -122,6 +122,7 @@ import {
   restoreProposal,
   saveProposalSpecToRepo,
   resumeSpeculativeBuild,
+  runBacklogIdeationSweep,
   runCrossReviewForProposal,
   runProposalRotSweep,
   runSpeculativeScan,
@@ -397,6 +398,17 @@ function printStatus(view, { groupByBranch = false } = {}) {
   if (view.lastScanAt) {
     lines.push(`Last scan: ${view.lastScanAt} (${view.lastScanStatus})`);
   }
+  if (view.backlogIdeation && view.backlogIdeation.watchedRepoCount > 0) {
+    const bi = view.backlogIdeation;
+    const cadenceLabel =
+      bi.configEnabled && bi.intervalMinutes > 0
+        ? `every ${bi.intervalMinutes}m (${bi.reposPerSweep} repos/sweep, <=${bi.maxIdeasPerRepo} ideas/repo)`
+        : 'manual only';
+    const lastPart = bi.lastRunAt
+      ? ` | last sweep: ${bi.lastRunAt} (${bi.lastSummary || bi.lastStatus || 'ok'})`
+      : '';
+    lines.push(`Backlog sweep: ${cadenceLabel}${lastPart}`);
+  }
   if (view.rotTracker) {
     const rt = view.rotTracker;
     const cadenceLabel = rt.intervalMinutes > 0 ? `sweep every ${rt.intervalMinutes}m` : 'manual only';
@@ -649,6 +661,8 @@ function usageText() {
     '  auth vertex [--project P] [--location L] [--verify] [--clear]',
     '                                                 Configure Google Cloud Vertex AI Decisions API (ADC)',
     '  scan [--workspace <dir>] [--rescore] [--quiet] Harvest candidates and score via gemini-decision-2',
+    '  backlog-ideate [--repo <r>] [--all] [--force] [--quiet]',
+    '                                                 Run scheduled Backlog & Gap sweep across watched repos (promotes unblocked backlog items & ideates missing gaps into Inbox)',
     '  validity-check [--force] [--quiet]             Audit active proposals & backlog items for validity',
     '  rot-sweep [--quiet]                            Run zero-LLM proposal rot & staleness cleanup sweep',
     '  feedback [list [--all]|submit <blockId> [--item <id>|--all] --reason <r> [--note "..."]|restore <blockId> <itemId>|dismiss <blockId>]',
@@ -662,6 +676,7 @@ function usageText() {
     '                                                 Show or configure local vs agy-fleet build executor',
     '  budget [--tokens N] [--decision-tokens N] [--overflow drop|queue_next_day] [--concurrent N]',
     '         [--executor local|hybrid|fleet] [--decisions N] [--ideator N] [--interval M] [--validity-interval M]',
+    '         [--backlog-ideation-interval M] [--backlog-ideation-repos N] [--backlog-ideation-max N]',
     '         [--ttl H] [--stale-ttl H] [--discard-ttl H] [--rot-interval M] [--thread-quiet M] [--no-drain]',
     '                                                 Show or update AGY & Decisions token limits, overflow policy, concurrency, TTLs & timers',
     '  build <id> [--instructions "..."] [--force] [--no-queue] [--no-dispatch]',
@@ -1368,6 +1383,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     // Legacy `--max-diff` on `budget` is ignored (diff caps are derived per ideaSize tier).
     if (flags.interval !== undefined) patch.scanCooldownMinutes = flags.interval;
     if (flags['validity-interval'] !== undefined) patch.validityCheckMinutes = flags['validity-interval'];
+    if (flags['backlog-ideation-interval'] !== undefined) {
+      patch.backlogIdeationMinutes = flags['backlog-ideation-interval'];
+    }
+    if (flags['backlog-ideation-repos'] !== undefined) {
+      patch.backlogIdeationReposPerSweep = flags['backlog-ideation-repos'];
+    }
+    if (flags['backlog-ideation-max'] !== undefined) {
+      patch.backlogIdeationMaxIdeasPerRepo = flags['backlog-ideation-max'];
+    }
     if (flags.ttl !== undefined) patch.proposalTtlHours = flags.ttl;
     if (flags['stale-ttl'] !== undefined) patch.staleTtlHours = flags['stale-ttl'];
     if (flags['discard-ttl'] !== undefined) patch.discardBlockTtlHours = flags['discard-ttl'];
@@ -1382,7 +1406,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify(b, null, 2)
-            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | AGY tokens: ${formatTokensApprox(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.agyTokensCap ?? b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Decisions API: ${formatTokensApprox(b.decisionTokensApproxTotal ?? b.decisionTokensUsed)}/${formatTokensApprox(b.decisionTokensCap ?? 200000)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Diff caps: XS≤150/S≤300/M≤700/L≤2500`,
+            : `Running: ${b.runningBuilds ?? 0}/${b.maxConcurrentBuilds ?? 2} (${b.queuedBuilds ?? 0} queued) | Builds today: ${b.buildsUsed ?? 0} | Ideation: ${b.ideatorCallsUsed ?? 0}/${b.ideatorCallsCap ?? 24} | AGY tokens: ${formatTokensApprox(b.agyTokensApproxTotal ?? b.tokensApproxTotal ?? b.tokensUsed)}/${formatTokensApprox(b.agyTokensCap ?? b.tokensCap)}${b.tokenLimitReached ? ' [limit reached]' : ''} (ideation ${formatTokensApprox(b.ideatorTokensUsed)}, builds ${formatTokensApprox(b.buildTokensUsed)}) | Decisions API: ${formatTokensApprox(b.decisionTokensApproxTotal ?? b.decisionTokensUsed)}/${formatTokensApprox(b.decisionTokensCap ?? 200000)}${b.decisionTokenLimitReached ? ' [token limit reached]' : ''} (${b.decisionCallsUsed}/${b.decisionCallsCap} calls) | Overflow: ${b.tokenLimitOverflow || 'drop'} | Interval: ${b.scanCooldownMinutes ?? 15}m | Validity: ${b.validityCheckMinutes ?? 10}m | Backlog sweep: ${b.backlogIdeationMinutes ?? 240}m | TTL: ${b.proposalTtlHours ?? 48}h (stale ${b.staleTtlHours ?? 24}h, feedback ${b.discardBlockTtlHours ?? 72}h, rot sweep ${b.rotSweepMinutes ?? 5}m) | Diff caps: XS≤150/S≤300/M≤700/L≤2500`,
         );
       }
       return 0;
@@ -1412,7 +1436,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         out(
           flags.json
             ? JSON.stringify({ ok: true, budget: latestBudget, drainedCount, droppedCount }, null, 2)
-            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, agyTokens=${latestBudget.tokensCap}, decisionTokens=${latestBudget.decisionTokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m${extraNote}`,
+            : `Updated budget: concurrent=${latestBudget.maxConcurrentBuilds}, agyTokens=${latestBudget.tokensCap}, decisionTokens=${latestBudget.decisionTokensCap}, overflow=${latestBudget.tokenLimitOverflow || 'drop'}, decisions=${latestBudget.decisionCallsCap}, ideation=${latestBudget.ideatorCallsCap}, interval=${latestBudget.scanCooldownMinutes}m, validity=${latestBudget.validityCheckMinutes}m, backlogSweep=${latestBudget.backlogIdeationMinutes ?? 240}m, ttl=${latestBudget.proposalTtlHours ?? 48}h, staleTtl=${latestBudget.staleTtlHours ?? 24}h, discardTtl=${latestBudget.discardBlockTtlHours ?? 72}h, rotSweep=${latestBudget.rotSweepMinutes ?? 5}m${extraNote}`,
         );
       }
       return 0;
@@ -1420,6 +1444,52 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       errOut(err?.message || String(err));
       return 1;
     }
+  }
+
+  if (command === 'backlog-ideate' || (command === 'backlog' && args[0] === 'ideate')) {
+    const repoArg = flags.repo || (command === 'backlog' ? args[1] : args[0]) || '';
+    const res = await runBacklogIdeationSweep({
+      ...runnerOpts,
+      ...(repoArg ? { repo: repoArg } : {}),
+      allRepos: Boolean(flags.all),
+      force: Boolean(flags.force || repoArg || flags.all),
+    });
+    if (res.config?.port && io.notify !== false) await notifyDaemonBestEffort(res.config.port);
+    if (!flags.quiet) {
+      out(
+        flags.json
+          ? JSON.stringify(
+              {
+                ok: res.ok,
+                skipped: Boolean(res.skipped),
+                skippedReason: res.skippedReason || '',
+                sweptRepos: res.sweptRepos || [],
+                addedCount: res.addedCount || 0,
+                promotedCount: res.promotedCount || 0,
+                gapCount: res.gapCount || 0,
+                scoredCount: res.scoredCount || 0,
+                status: res.status || 'ok',
+                summary: res.summary || '',
+                error: res.error || '',
+                usage: res.usage || {},
+                view: res.view,
+              },
+              null,
+              2,
+            )
+          : [
+              res.summary || `Backlog sweep (${res.status}): +${res.addedCount || 0} proposals`,
+              ...(Array.isArray(res.proposals)
+                ? res.proposals.map(
+                    (p) =>
+                      `  - [${p.angle === 'backlog_gap' ? 'gap' : 'backlog'}] [${p.repoName}] ${p.title}`,
+                  )
+                : []),
+              ...(res.error ? [`Notice: ${res.error}`] : []),
+            ].join('\n'),
+      );
+    }
+    return res.ok ? 0 : 1;
   }
 
   if (command === 'validity-check') {

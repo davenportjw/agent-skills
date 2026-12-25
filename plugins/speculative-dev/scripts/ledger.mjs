@@ -369,6 +369,19 @@ export function normalizeBacklogConfig(raw = {}) {
     if (registeredRepos.length >= 20) break;
   }
 
+  const ideationIntervalRaw = Number(src.ideationIntervalMinutes ?? 240);
+  const ideationIntervalMinutes = Number.isFinite(ideationIntervalRaw)
+    ? Math.max(0, Math.min(1440, Math.round(ideationIntervalRaw)))
+    : 240;
+  const ideationReposRaw = Number(src.ideationReposPerSweep ?? 2);
+  const ideationReposPerSweep = Number.isFinite(ideationReposRaw)
+    ? Math.max(1, Math.min(6, Math.round(ideationReposRaw)))
+    : 2;
+  const ideationMaxRaw = Number(src.ideationMaxIdeasPerRepo ?? 2);
+  const ideationMaxIdeasPerRepo = Number.isFinite(ideationMaxRaw)
+    ? Math.max(1, Math.min(4, Math.round(ideationMaxRaw)))
+    : 2;
+
   return {
     enabled: src.enabled !== false,
     scanRoots,
@@ -381,6 +394,10 @@ export function normalizeBacklogConfig(raw = {}) {
       Math.min(1440, Math.round(Number(src.docRefreshCooldownMinutes ?? 60))),
     ),
     autoCloseMarkdown: src.autoCloseMarkdown !== false,
+    ideationEnabled: src.ideationEnabled !== false,
+    ideationIntervalMinutes,
+    ideationReposPerSweep,
+    ideationMaxIdeasPerRepo,
   };
 }
 
@@ -1205,6 +1222,11 @@ export function emptyState(now = new Date()) {
     lastValidityCheckStatus: 'idle',
     lastValidityCheckError: '',
     lastValiditySummary: '',
+    lastBacklogIdeationAt: null,
+    lastBacklogIdeationStatus: 'idle',
+    lastBacklogIdeationError: '',
+    lastBacklogIdeationSummary: '',
+    backlogIdeationCursorByRepo: {},
     lastRotSweepAt: null,
     lastRotSweepSummary: '',
     lastScanSessionsCount: 0,
@@ -1392,6 +1414,21 @@ export function readState(statePath = DEFAULT_STATE_PATH, now = new Date()) {
     lastValidityCheckError: typeof parsed.lastValidityCheckError === 'string' ? parsed.lastValidityCheckError : '',
     lastValiditySummary:
       typeof parsed.lastValiditySummary === 'string' ? parsed.lastValiditySummary.trim().slice(0, 260) : '',
+    lastBacklogIdeationAt:
+      typeof parsed.lastBacklogIdeationAt === 'string' && parsed.lastBacklogIdeationAt.trim()
+        ? parsed.lastBacklogIdeationAt.trim()
+        : null,
+    lastBacklogIdeationStatus:
+      typeof parsed.lastBacklogIdeationStatus === 'string' && parsed.lastBacklogIdeationStatus.trim()
+        ? parsed.lastBacklogIdeationStatus.trim()
+        : 'idle',
+    lastBacklogIdeationError:
+      typeof parsed.lastBacklogIdeationError === 'string' ? parsed.lastBacklogIdeationError : '',
+    lastBacklogIdeationSummary:
+      typeof parsed.lastBacklogIdeationSummary === 'string'
+        ? parsed.lastBacklogIdeationSummary.trim().slice(0, 260)
+        : '',
+    backlogIdeationCursorByRepo: pruneLastScanByWorkspace(parsed.backlogIdeationCursorByRepo),
     lastRotSweepAt:
       typeof parsed.lastRotSweepAt === 'string' && parsed.lastRotSweepAt.trim()
         ? parsed.lastRotSweepAt.trim()
@@ -1502,6 +1539,11 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     ? Math.max(0, Math.min(180, Math.round(validityCheckRaw)))
     : 10;
   const validityCheckEnabled = config.harvester?.validityCheckEnabled !== false;
+  const backlogCfgForBudget = normalizeBacklogConfig(config.backlog || {});
+  const backlogIdeationEnabled = backlogCfgForBudget.enabled && backlogCfgForBudget.ideationEnabled;
+  const backlogIdeationMinutes = backlogCfgForBudget.ideationIntervalMinutes;
+  const backlogIdeationReposPerSweep = backlogCfgForBudget.ideationReposPerSweep;
+  const backlogIdeationMaxIdeasPerRepo = backlogCfgForBudget.ideationMaxIdeasPerRepo;
   const proposalTtlRaw = Number(config.harvester?.proposalTtlHours ?? 48);
   const proposalTtlHours = Number.isFinite(proposalTtlRaw)
     ? Math.max(0, Math.min(720, Math.round(proposalTtlRaw)))
@@ -1613,6 +1655,10 @@ export function getBudgetSnapshot(state, config, liveOverride = {}) {
     threadQuietMinutes,
     validityCheckMinutes,
     validityCheckEnabled,
+    backlogIdeationEnabled,
+    backlogIdeationMinutes,
+    backlogIdeationReposPerSweep,
+    backlogIdeationMaxIdeasPerRepo,
     proposalTtlHours,
     staleTtlHours,
     discardBlockTtlHours,
@@ -1866,7 +1912,10 @@ export function resolveProposalCodeSource(proposal = {}) {
   if (sourceKind === 'human_handoff') return 'Handed off from chat';
   if (sourceKind === 'federated_backlog') return 'Federated backlog';
   if (sourceKind === 'repo_todo') return 'TODO/FIXME in code';
-  if (sourceKind === 'backlog' || angle === 'roadmap_unblocked') {
+  if (sourceKind === 'backlog_gap' || angle === 'backlog_gap') {
+    return proposal?.sourceDoc ? `Backlog gap (${proposal.sourceDoc})` : 'Backlog gap analysis';
+  }
+  if (sourceKind === 'backlog' || angle === 'roadmap_unblocked' || angle === 'backlog_promotion') {
     return proposal?.sourceDoc ? `Roadmap (${proposal.sourceDoc})` : 'Project backlog';
   }
   if (angle === 'structural_health') return 'AST structural analysis';
@@ -5005,6 +5054,10 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     threadQuietMinutes: Math.max(0, Number(config.harvester?.threadQuietMinutes ?? 5)),
     validityCheckEnabled: budget.validityCheckEnabled,
     validityCheckMinutes: budget.validityCheckMinutes,
+    backlogIdeationEnabled: budget.backlogIdeationEnabled,
+    backlogIdeationMinutes: budget.backlogIdeationMinutes,
+    backlogIdeationReposPerSweep: budget.backlogIdeationReposPerSweep,
+    backlogIdeationMaxIdeasPerRepo: budget.backlogIdeationMaxIdeasPerRepo,
     proposalTtlHours: budget.proposalTtlHours,
     staleTtlHours: budget.staleTtlHours,
     discardBlockTtlHours: budget.discardBlockTtlHours,
@@ -5191,6 +5244,7 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     lastScanError: state.lastScanError,
     lastScanSummary: state.lastScanSummary || '',
     lastValiditySummary: state.lastValiditySummary || '',
+    lastBacklogIdeationSummary: state.lastBacklogIdeationSummary || '',
     daemon: normalizeDaemonState(state.daemon),
     decisionsModel: auth.model || config.decisions?.model || DEFAULT_DECISIONS_MODEL,
     decisionsConfigured: Boolean(auth.configured),
@@ -5240,6 +5294,10 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       idleBackfillThreshold: backlogCfg.idleBackfillThreshold,
       maxUnblockedPerRepo: backlogCfg.maxUnblockedPerRepo,
       maxItemsPerRepo: backlogCfg.maxItemsPerRepo,
+      ideationEnabled: backlogCfg.ideationEnabled,
+      ideationIntervalMinutes: backlogCfg.ideationIntervalMinutes,
+      ideationReposPerSweep: backlogCfg.ideationReposPerSweep,
+      ideationMaxIdeasPerRepo: backlogCfg.ideationMaxIdeasPerRepo,
       watchedCount: registeredBacklogRepos.length,
       readyTotal: backlogReadyTotal,
       blockedTotal: backlogBlockedTotal,
@@ -5317,6 +5375,41 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       pendingBlocks: pendingFeedbackBlocks,
       pendingItems: pendingFeedbackItems,
     },
+    backlogIdeation: (() => {
+      const activeWatched = registeredBacklogRepos.filter((r) => !r.ignored);
+      const cursors = state.backlogIdeationCursorByRepo || {};
+      const focusLower = new Set((preferences.focusRepos || []).map((r) => r.toLowerCase()));
+      const nextOrdered = [...activeWatched].sort((a, b) => {
+        const aMs = cursors[a.repoPath] ? Date.parse(cursors[a.repoPath]) : 0;
+        const bMs = cursors[b.repoPath] ? Date.parse(cursors[b.repoPath]) : 0;
+        const aVal = Number.isFinite(aMs) && aMs > 0 ? aMs : 0;
+        const bVal = Number.isFinite(bMs) && bMs > 0 ? bMs : 0;
+        if (aVal !== bVal) return aVal - bVal;
+        const aFocus = focusLower.has(String(a.repoName || '').toLowerCase()) ? 1 : 0;
+        const bFocus = focusLower.has(String(b.repoName || '').toLowerCase()) ? 1 : 0;
+        if (aFocus !== bFocus) return bFocus - aFocus;
+        return String(a.repoName || '').localeCompare(String(b.repoName || ''));
+      });
+      return {
+        enabled:
+          budget.backlogIdeationEnabled &&
+          budget.backlogIdeationMinutes > 0 &&
+          activeWatched.length > 0,
+        configEnabled: budget.backlogIdeationEnabled,
+        intervalMinutes: budget.backlogIdeationMinutes,
+        reposPerSweep: budget.backlogIdeationReposPerSweep,
+        maxIdeasPerRepo: budget.backlogIdeationMaxIdeasPerRepo,
+        running: Boolean(options.ambient?.backlogIdeating),
+        lastRunAt: state.lastBacklogIdeationAt || null,
+        lastStatus: state.lastBacklogIdeationStatus || 'idle',
+        lastError: state.lastBacklogIdeationError || '',
+        lastSummary: state.lastBacklogIdeationSummary || options.ambient?.lastBacklogIdeationSummary || '',
+        nextRunAt: options.ambient?.nextBacklogIdeationAt || null,
+        nextRepoName: nextOrdered[0]?.repoName || '',
+        watchedRepoCount: activeWatched.length,
+        repoLastSweepAt: cursors,
+      };
+    })(),
     rotTracker: {
       enabled: budget.rotSweepMinutes > 0,
       intervalMinutes: budget.rotSweepMinutes,

@@ -133,6 +133,7 @@ import {
   estimateTokensFromText,
   evaluateBacklogValidity,
   extractRepoBacklog,
+  generateBacklogIdeationCandidates,
   generateCreativeCandidates,
   refineProposalWithIdeator,
   scrubSecrets,
@@ -195,6 +196,7 @@ const TERMINAL_STATUSES = new Set(['adopted', 'steered', 'discarded', 'flushed_r
 const STATE_MUTATION_LOCKS = new Map();
 const QUEUE_DRAIN_LOCKS = new Map();
 const ACTIVE_VALIDITY_CHECKS = new Map();
+const ACTIVE_BACKLOG_IDEATION = new Map();
 const ACTIVE_RESUME_PROPOSALS = new Set();
 
 async function withKeyedMutex(lockMap, key, fn) {
@@ -3899,6 +3901,43 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     harvesterPatch.rotSweepMinutes = Math.round(mins);
   }
 
+  const backlogPatch = {};
+  if (patch.backlogIdeationMinutes !== undefined) {
+    const mins = parseStrictNumeric(patch.backlogIdeationMinutes);
+    if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
+      throw new Error(
+        `Invalid backlog sweep interval for backlogIdeationMinutes: ${patch.backlogIdeationMinutes} (expected 0..1440 minutes)`,
+      );
+    }
+    backlogPatch.ideationIntervalMinutes = Math.round(mins);
+  }
+  if (patch.backlogIdeationEnabled !== undefined) {
+    if (typeof patch.backlogIdeationEnabled !== 'boolean') {
+      throw new Error(
+        `Invalid backlogIdeationEnabled value: ${patch.backlogIdeationEnabled} (expected boolean)`,
+      );
+    }
+    backlogPatch.ideationEnabled = patch.backlogIdeationEnabled;
+  }
+  if (patch.backlogIdeationReposPerSweep !== undefined) {
+    const count = parseStrictNumeric(patch.backlogIdeationReposPerSweep);
+    if (!Number.isFinite(count) || count < 1 || count > 6) {
+      throw new Error(
+        `Invalid backlogIdeationReposPerSweep: ${patch.backlogIdeationReposPerSweep} (expected 1..6)`,
+      );
+    }
+    backlogPatch.ideationReposPerSweep = Math.round(count);
+  }
+  if (patch.backlogIdeationMaxIdeasPerRepo !== undefined) {
+    const count = parseStrictNumeric(patch.backlogIdeationMaxIdeasPerRepo);
+    if (!Number.isFinite(count) || count < 1 || count > 4) {
+      throw new Error(
+        `Invalid backlogIdeationMaxIdeasPerRepo: ${patch.backlogIdeationMaxIdeasPerRepo} (expected 1..4)`,
+      );
+    }
+    backlogPatch.ideationMaxIdeasPerRepo = Math.round(count);
+  }
+
   const crossReviewPatch = {};
   if (patch.crossReview && typeof patch.crossReview === 'object' && !Array.isArray(patch.crossReview)) {
     const cr = patch.crossReview;
@@ -3958,6 +3997,7 @@ export function updateSpeculativeBudget(patch = {}, options = {}) {
     {
       budget: sanitized,
       ...(Object.keys(harvesterPatch).length > 0 ? { harvester: harvesterPatch } : {}),
+      ...(Object.keys(backlogPatch).length > 0 ? { backlog: backlogPatch } : {}),
       ...(Object.keys(executorPatch).length > 0 ? { executor: executorPatch } : {}),
       ...(Object.keys(crossReviewPatch).length > 0 ? { crossReview: crossReviewPatch } : {}),
     },
@@ -14748,4 +14788,832 @@ export async function dismissDiscardBlock(blockId, options = {}) {
       view: buildViewPayload(saved, config, options.env, authOpts(options)),
     };
   });
+}
+
+/**
+ * Deterministically selects which watched repositories to include in the next
+ * Backlog & Gap Ideation sweep using least-recently-swept rotation (with `focusRepos`
+ * tie-breaking for never-swept repos).
+ */
+export function selectBacklogIdeationRepos(config = {}, state = {}, options = {}) {
+  const backlogCfg = normalizeBacklogConfig(config.backlog || {});
+  const prefs = normalizePreferences(config.preferences || {});
+  const focusSet = new Set(prefs.focusRepos.map((r) => r.toLowerCase()));
+  const cursors =
+    state?.backlogIdeationCursorByRepo && typeof state.backlogIdeationCursorByRepo === 'object'
+      ? state.backlogIdeationCursorByRepo
+      : {};
+
+  const eligible = backlogCfg.registeredRepos.filter((reg) => {
+    if (!reg?.path) return false;
+    if (isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos)) return false;
+    if (options.skipDiskCheck !== true) {
+      if (!fs.existsSync(reg.path) || !fs.existsSync(path.join(reg.path, '.git'))) return false;
+    }
+    return true;
+  });
+
+  if (options.repo) {
+    const rawTarget = String(options.repo).trim();
+    const lower = rawTarget.toLowerCase();
+    const resolvedTarget = path.resolve(expandTildePath(rawTarget));
+    const matched = eligible.find(
+      (r) =>
+        r.name.toLowerCase() === lower ||
+        path.resolve(r.path) === resolvedTarget,
+    );
+    return matched ? [matched] : [];
+  }
+
+  const sorted = [...eligible].sort((a, b) => {
+    const aIso = cursors[a.path] || cursors[path.resolve(a.path)] || '';
+    const bIso = cursors[b.path] || cursors[path.resolve(b.path)] || '';
+    const aMs = aIso ? Date.parse(aIso) : 0;
+    const bMs = bIso ? Date.parse(bIso) : 0;
+    const aValid = Number.isFinite(aMs) && aMs > 0 ? aMs : 0;
+    const bValid = Number.isFinite(bMs) && bMs > 0 ? bMs : 0;
+    if (aValid !== bValid) return aValid - bValid;
+    const aFocus = focusSet.has(a.name.toLowerCase()) ? 1 : 0;
+    const bFocus = focusSet.has(b.name.toLowerCase()) ? 1 : 0;
+    if (aFocus !== bFocus) return bFocus - aFocus;
+    return a.name.localeCompare(b.name);
+  });
+
+  if (options.allRepos === true) return sorted;
+  const limit = Math.max(
+    1,
+    Math.min(6, Math.round(Number(options.reposPerSweep ?? backlogCfg.ideationReposPerSweep ?? 2))),
+  );
+  return sorted.slice(0, limit);
+}
+
+function collectRecentSessionThemesForRepo(state = {}, repoPath = '', now = new Date(), lookbackHours = 72) {
+  if (!repoPath || !Array.isArray(state.sessions)) return [];
+  const resolvedRepo = path.resolve(repoPath);
+  const cutoffMs = now.getTime() - Math.max(1, Number(lookbackHours || 72)) * 3600_000;
+  const themes = [];
+  const seen = new Set();
+  for (const s of [...state.sessions].reverse()) {
+    if (!s?.workspaceRoot) continue;
+    let wsResolved = '';
+    try {
+      wsResolved = resolvePrimaryRepoRoot(findGitRootFast(s.workspaceRoot) || s.workspaceRoot);
+    } catch {
+      wsResolved = path.resolve(s.workspaceRoot);
+    }
+    if (path.resolve(wsResolved) !== resolvedRepo) continue;
+    const ts = Date.parse(s.lastActivityAt || s.observedAt || s.startedAt || '');
+    if (Number.isFinite(ts) && ts < cutoffMs) continue;
+    const label = String(s.label || s.lastUserInput || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    const branch = String(s.branch || '').trim();
+    if (!label && !branch) continue;
+    const line = [branch ? `[branch ${branch}]` : '', label].filter(Boolean).join(' ');
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    themes.push(line);
+    if (themes.length >= 5) break;
+  }
+  return themes;
+}
+
+/**
+ * Runs a scheduled (or on-demand) Backlog & Gap Ideation sweep across watched
+ * repositories, rotating across repos so high-value backlog items outside today's
+ * active session focus AND net-new missing gaps surface into the Inbox on a
+ * predictable cadence. Lands proposals in the Inbox only (never mutates repo backlogs).
+ */
+export async function runBacklogIdeationSweep(options = {}) {
+  const { statePath } = resolvePaths(options);
+  const key = path.resolve(String(statePath || DEFAULT_STATE_PATH));
+  const existing = ACTIVE_BACKLOG_IDEATION.get(key);
+  if (existing) {
+    const shared = await existing;
+    return {
+      ...shared,
+      coalesced: true,
+    };
+  }
+  const promise = runBacklogIdeationSweepInner(options);
+  ACTIVE_BACKLOG_IDEATION.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (ACTIVE_BACKLOG_IDEATION.get(key) === promise) {
+      ACTIVE_BACKLOG_IDEATION.delete(key);
+    }
+  }
+}
+
+async function runBacklogIdeationSweepInner(options = {}) {
+  const { state: initialState, config, statePath, userConfigPath } = loadSyncedStateAndConfig(options);
+  const now = options.now instanceof Date ? options.now : new Date();
+  const nowIso = now.toISOString();
+  const mode =
+    options.mode === 'auto-budget' || options.mode === 'propose'
+      ? options.mode
+      : initialState.mode || config.mode || 'propose';
+
+  const backlogCfg = normalizeBacklogConfig(config.backlog || {});
+  const prefs = normalizePreferences(config.preferences || {});
+  const reportProgress = (evt) => {
+    if (typeof options.onProgress === 'function') {
+      try {
+        options.onProgress(evt);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  if (!options.force && (!backlogCfg.enabled || !backlogCfg.ideationEnabled)) {
+    return {
+      ok: true,
+      skipped: true,
+      skippedReason: 'disabled',
+      sweptRepos: [],
+      addedCount: 0,
+      promotedCount: 0,
+      gapCount: 0,
+      scoredCount: 0,
+      status: 'idle',
+      error: '',
+      state: initialState,
+      config,
+      view: buildViewPayload(initialState, config, options.env, { ...authOpts(options), now }),
+    };
+  }
+
+  const selectedRepos = selectBacklogIdeationRepos(config, initialState, {
+    repo: options.repo || '',
+    allRepos: options.allRepos === true,
+    reposPerSweep: options.reposPerSweep ?? backlogCfg.ideationReposPerSweep,
+  });
+
+  if (selectedRepos.length === 0) {
+    const summary = options.repo
+      ? `Watched repo "${options.repo}" not found or ignored.`
+      : 'No watched repositories configured for backlog sweep.';
+    if (options.repo) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: summary,
+        sweptRepos: [],
+        addedCount: 0,
+        promotedCount: 0,
+        gapCount: 0,
+        scoredCount: 0,
+        status: 'error',
+        state: initialState,
+        config,
+        view: buildViewPayload(initialState, config, options.env, { ...authOpts(options), now }),
+      };
+    }
+    const saved = await withStateMutationLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ ...options, now });
+      return writeState(
+        {
+          ...latest.state,
+          lastBacklogIdeationAt: nowIso,
+          lastBacklogIdeationStatus: 'idle',
+          lastBacklogIdeationError: '',
+          lastBacklogIdeationSummary: summary,
+        },
+        statePath,
+      );
+    });
+    return {
+      ok: true,
+      skipped: true,
+      skippedReason: 'no_repos',
+      sweptRepos: [],
+      addedCount: 0,
+      promotedCount: 0,
+      gapCount: 0,
+      scoredCount: 0,
+      status: 'idle',
+      summary,
+      error: '',
+      state: saved,
+      config,
+      view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
+    };
+  }
+
+  const initialBudget = getBudgetSnapshot(initialState, config, { now });
+  let decisionCallsRemaining = initialBudget.decisionCallsRemaining;
+  let decisionTokensRemaining = initialBudget.decisionTokensRemaining;
+  let ideatorCallsRemaining = initialBudget.ideatorCallsRemaining;
+  let tokensRemaining = initialBudget.agyTokensRemaining;
+  const tokenLimitOverflow = initialBudget.tokenLimitOverflow;
+
+  const existingByFingerprint = new Map(initialState.proposals.map((p) => [p.fingerprint, p]));
+  const excludeFingerprints = new Set();
+  for (const p of initialState.proposals) {
+    if (p?.fingerprint) excludeFingerprints.add(p.fingerprint);
+  }
+  if (options.includeDropped !== true) {
+    for (const fp of Object.keys(initialState.droppedFingerprints || {})) {
+      if (!existingByFingerprint.has(fp)) excludeFingerprints.add(fp);
+    }
+  }
+
+  const historySummary = buildFeedbackSummary(initialState, config);
+  const existingTitles = initialState.proposals
+    .filter((p) => p && (p.status === 'proposed' || p.status === 'building' || p.status === 'queued' || p.status === 'ready_branch'))
+    .slice(0, 30)
+    .map((p) => p.title);
+  const droppedTitles = Object.values(initialState.droppedFingerprints || {})
+    .slice(0, 15)
+    .map((d) => d.title)
+    .filter(Boolean);
+
+  const ideatorAllowedByCaller =
+    options.ideator === true ||
+    typeof options.agyExecImpl === 'function' ||
+    (options.ideator !== false && typeof options.fetchImpl !== 'function');
+  const ideatorEnabled = config.ideator?.enabled !== false && ideatorAllowedByCaller;
+  const ideatorSkippedReason =
+    typeof options.ideatorSkippedReason === 'string' ? options.ideatorSkippedReason.trim() : '';
+
+  const backlogState = normalizeBacklogState(initialState.backlog);
+  const maxIdeasPerRepo = Math.max(
+    1,
+    Math.min(4, Math.round(Number(options.maxIdeasPerRepo ?? backlogCfg.ideationMaxIdeasPerRepo ?? 2))),
+  );
+  // Protect active session proposals from eviction on automatic (non-forced) cadence sweeps
+  // when the Inbox is already near the 40-proposal cap.
+  const currentProposedCount = initialState.proposals.filter(
+    (p) => p && p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+  ).length;
+  const cadenceHeadroom = options.force ? Infinity : Math.max(0, 38 - currentProposedCount);
+  if (!options.force && cadenceHeadroom === 0) {
+    const summary = `Skipped scheduled backlog sweep: Inbox already has ${currentProposedCount} proposed items (leaving session ideas intact).`;
+    const saved = await withStateMutationLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ ...options, now });
+      return writeState(
+        {
+          ...latest.state,
+          lastBacklogIdeationAt: nowIso,
+          lastBacklogIdeationStatus: 'ok',
+          lastBacklogIdeationError: '',
+          lastBacklogIdeationSummary: summary,
+        },
+        statePath,
+      );
+    });
+    return {
+      ok: true,
+      skipped: true,
+      skippedReason: 'inbox_full',
+      sweptRepos: [],
+      addedCount: 0,
+      promotedCount: 0,
+      gapCount: 0,
+      scoredCount: 0,
+      status: 'ok',
+      summary,
+      error: '',
+      proposals: [],
+      usage: { ideatorCalls: 0, decisionCalls: 0, agyTokens: 0, decisionTokens: 0 },
+      state: saved,
+      config,
+      view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
+    };
+  }
+  const allWatchedPaths = backlogCfg.registeredRepos
+    .filter((r) => !isRepoIgnored({ repoPath: r.path, repoName: r.name }, prefs.ignoreRepos))
+    .map((r) => r.path);
+  const crossRepoContext =
+    config.ambientContext?.crossRepo !== false
+      ? buildCrossRepoContext(allWatchedPaths, { backlogRepos: initialState.backlog?.repos })
+      : null;
+
+  let deltaIdeatorCalls = 0;
+  let deltaIdeatorTokens = 0;
+  let deltaAgyTokens = 0;
+  let deltaDecisionCalls = 0;
+  let deltaDecisionTokens = 0;
+
+  const rawCandidates = [];
+  const seenCandidateFingerprints = new Set();
+  const sweptRepos = [];
+  const succeededRepoPaths = [];
+  let ideatorErrors = [];
+  if (ideatorSkippedReason) {
+    ideatorErrors.push(ideatorSkippedReason);
+  }
+
+  const IN_PROGRESS_CHECKLIST_RE =
+    /(?:\bin\s+progress\b|\bactive\s+worktree\b|\.worktrees\/|\bwip\b|\bcurrently\s+building\b)/i;
+  const MANUAL_OPS_CHECKLIST_RE =
+    /(?:\bapp\s+store\s+connect\b|\btestflight\b|\bsubmit\s+for\s+review\b|\bcompliance\s*&\s*legal\b)/i;
+
+  for (const reg of selectedRepos) {
+    const remainingHeadroom = Number.isFinite(cadenceHeadroom)
+      ? Math.max(0, cadenceHeadroom - rawCandidates.length)
+      : maxIdeasPerRepo;
+    const repoCap = Math.min(maxIdeasPerRepo, remainingHeadroom);
+    if (repoCap <= 0) break;
+
+    const bundle = collectRepoAmbientBundle(reg.path, config, initialState, crossRepoContext, { now });
+    const { repoCtx, roadmapDocs, projectLaws, reviewDebt, astInsights } = bundle;
+    const storedEntry = backlogState.repos[reg.path];
+    const trackedBacklogItems = Array.isArray(storedEntry?.items) ? storedEntry.items : [];
+    const recentSessionThemes = collectRecentSessionThemesForRepo(
+      initialState,
+      reg.path,
+      now,
+      config.harvester?.lookbackHours ?? 72,
+    );
+
+    sweptRepos.push({ repoPath: reg.path, repoName: reg.name });
+
+    let runDeterministicFallback = false;
+    if (ideatorEnabled && ideatorCallsRemaining > 0 && tokensRemaining > 0) {
+      const ideaRes = await generateBacklogIdeationCandidates(
+        {
+          repoContext: repoCtx,
+          roadmapDocs,
+          trackedBacklogItems,
+          recentSessionThemes,
+          projectLaws,
+          reviewDebt,
+          astInsights,
+          crossRepoContext: bundle.crossRepoContext,
+          existingTitles,
+          droppedTitles,
+          historySummary,
+        },
+        {
+          ideatorConfig: config.ideator,
+          env: options.env,
+          agyExecImpl: options.agyExecImpl,
+          existsSyncImpl: options.existsSyncImpl,
+          maxIdeas: repoCap,
+          excludeFingerprints: new Set([...excludeFingerprints, ...seenCandidateFingerprints]),
+          onProgress: (evt) =>
+            reportProgress({
+              ...evt,
+              approxAgyTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
+              approxDecisionTokens: deltaDecisionTokens,
+              approxTokens: deltaAgyTokens + Number(evt?.approxTokens || 0),
+            }),
+        },
+      );
+      if (
+        ideaRes.status !== 'unconfigured' &&
+        ideaRes.status !== 'disabled' &&
+        ideaRes.status !== 'empty_context'
+      ) {
+        deltaIdeatorCalls += 1;
+        ideatorCallsRemaining = Math.max(0, ideatorCallsRemaining - 1);
+        const ideaTokens =
+          Number(ideaRes.usage?.inputTokens || 0) + Number(ideaRes.usage?.outputTokens || 0);
+        deltaIdeatorTokens += ideaTokens;
+        deltaAgyTokens += ideaTokens;
+        tokensRemaining = Math.max(0, tokensRemaining - ideaTokens);
+        reportProgress({
+          phase: 'backlog_ideated',
+          approxAgyTokens: deltaAgyTokens,
+          approxDecisionTokens: deltaDecisionTokens,
+          approxTokens: deltaAgyTokens,
+        });
+      }
+      if (ideaRes.ok) {
+        succeededRepoPaths.push(reg.path);
+        for (const cand of ideaRes.ideas || []) {
+          if (!cand || seenCandidateFingerprints.has(cand.fingerprint)) continue;
+          seenCandidateFingerprints.add(cand.fingerprint);
+          rawCandidates.push(cand);
+          existingTitles.push(cand.title);
+        }
+      } else {
+        if (ideaRes.error) ideatorErrors.push(`${reg.name}: ${ideaRes.error}`);
+        // Advance cursor & fall back to deterministic promotion so a failing repo never hogs a slot
+        runDeterministicFallback = true;
+      }
+    } else {
+      runDeterministicFallback = true;
+      if (ideatorEnabled) {
+        const capReason =
+          ideatorCallsRemaining <= 0
+            ? 'Daily ideation call cap reached (gap ideation skipped; promoted existing backlog items).'
+            : 'Daily AGY token limit reached (gap ideation skipped; promoted existing backlog items).';
+        if (!ideatorErrors.includes(capReason)) ideatorErrors.push(capReason);
+      }
+    }
+
+    if (runDeterministicFallback) {
+      const titleTokensOf = (t) =>
+        new Set(
+          String(t || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+            .split(/\s+/)
+            .filter((w) => w.length >= 3),
+        );
+      const existingRepoTitleSets = initialState.proposals
+        .filter(
+          (p) =>
+            p &&
+            p.repoPath &&
+            path.resolve(p.repoPath) === path.resolve(reg.path) &&
+            ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+        )
+        .map((p) => titleTokensOf(p.title));
+      const isNearDuplicateTitle = (title) => {
+        const toks = titleTokensOf(title);
+        if (toks.size < 3) return false;
+        for (const other of existingRepoTitleSets) {
+          if (other.size < 3) continue;
+          let inter = 0;
+          for (const w of toks) if (other.has(w)) inter += 1;
+          const union = toks.size + other.size - inter;
+          if (union > 0 && inter / union >= 0.72) return true;
+        }
+        return false;
+      };
+      const graph = evaluateBacklogGraph(trackedBacklogItems);
+      let picked = 0;
+      for (const item of graph.readyItems) {
+        if (picked >= repoCap) break;
+        if (IN_PROGRESS_CHECKLIST_RE.test(`${item.title} ${item.summary || ''}`)) continue;
+        if (MANUAL_OPS_CHECKLIST_RE.test(item.title)) continue;
+        const cand = makeCandidate({
+          title: item.title,
+          category: 'roadmap',
+          sourceKind: 'backlog',
+          angle: 'backlog_promotion',
+          ...(item.ideaSize ? { ideaSize: item.ideaSize } : {}),
+          repoPath: reg.path,
+          repoName: reg.name,
+          files: item.files,
+          evidence: item.sourceDoc
+            ? `Backlog sweep: promoted from ${item.sourceDoc} (${item.key})`
+            : `Backlog sweep: unblocked backlog item in ${reg.name} (${item.key})`,
+          impactSummary:
+            item.summary ||
+            `Next unblocked backlog deliverable in ${reg.name}${item.unblocksCount > 0 ? `, unblocking ${item.unblocksCount} downstream item${item.unblocksCount === 1 ? '' : 's'}` : ''}.`,
+          technicalNotes:
+            item.technicalNotes ||
+            [
+              `What's new: implement unblocked backlog item "${item.title}" (${item.key})${item.summary ? ` - ${item.summary}` : ''}.`,
+              item.sourceDoc ? `Source: ${item.sourceDoc}.` : '',
+              Array.isArray(item.files) && item.files.length > 0
+                ? `Target files: ${item.files.slice(0, 4).join(', ')}.`
+                : '',
+              repoCtx.testHint ? `Verify with ${repoCtx.testHint}.` : '',
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .slice(0, 420),
+          testHint: repoCtx.testHint || '',
+          recentCommits: repoCtx.recentCommits || [],
+          branchContext: repoCtx.currentBranch || repoCtx.defaultBranch || 'main',
+          backlogItemId: item.id,
+          backlogKey: item.key,
+          sourceDoc: item.sourceDoc || '',
+          ...(item.taskSpec ? { taskSpec: item.taskSpec } : {}),
+          ...(normalizeSpecRelPath(item.specPath) ? { specPath: normalizeSpecRelPath(item.specPath) } : {}),
+          unblocksCount: item.unblocksCount || 0,
+        });
+        if (
+          seenCandidateFingerprints.has(cand.fingerprint) ||
+          excludeFingerprints.has(cand.fingerprint) ||
+          isNearDuplicateTitle(cand.title)
+        ) {
+          continue;
+        }
+        seenCandidateFingerprints.add(cand.fingerprint);
+        existingRepoTitleSets.push(titleTokensOf(cand.title));
+        rawCandidates.push(cand);
+        existingTitles.push(cand.title);
+        picked += 1;
+      }
+      // Also promote open markdown checklist items from docs/BACKLOG.md if tracked backlog had room left
+      if (picked < repoCap && Array.isArray(roadmapDocs.openChecklists)) {
+        for (const chk of roadmapDocs.openChecklists) {
+          if (picked >= repoCap) break;
+          if (!chk?.text || chk.text.length < 16) continue;
+          if (IN_PROGRESS_CHECKLIST_RE.test(chk.text) || MANUAL_OPS_CHECKLIST_RE.test(chk.text)) continue;
+          const stripped = chk.text.replace(/\*\*/g, '').replace(/`+/g, '').trim();
+          // Skip bare section/category headings with no colon/detail or verb phrase (<= 4 words without detail)
+          const colonIdx = stripped.indexOf(':');
+          const cleanTitle = (colonIdx > 0 ? stripped.slice(0, colonIdx) : stripped).trim().slice(0, 110);
+          if (cleanTitle.length < 12) continue;
+          if (colonIdx === -1 && cleanTitle.split(/\s+/).length <= 4 && !/^(?:add|build|fix|implement|wire|create|support|replace|refactor|upgrade|migrate)\b/i.test(cleanTitle)) {
+            continue;
+          }
+          if (isNonBuildableUiShortcut(cleanTitle)) continue;
+          const cand = makeCandidate({
+            title: cleanTitle,
+            category: 'roadmap',
+            sourceKind: 'backlog',
+            angle: 'backlog_promotion',
+            repoPath: reg.path,
+            repoName: reg.name,
+            files: [],
+            evidence: `Backlog sweep: open checklist item from ${chk.relPath}#L${chk.line}${chk.section ? ` (${chk.section})` : ''}`,
+            impactSummary: `${chk.text.slice(0, 260)} (from ${chk.relPath}${chk.section ? ` · ${chk.section}` : ''}).`,
+            technicalNotes: `What's new: implement open backlog checklist item "${chk.text.slice(0, 260)}" tracked at ${chk.relPath}#L${chk.line}.${repoCtx.testHint ? ` Verify with ${repoCtx.testHint}.` : ''}`,
+            testHint: repoCtx.testHint || '',
+            recentCommits: repoCtx.recentCommits || [],
+            branchContext: repoCtx.currentBranch || repoCtx.defaultBranch || 'main',
+            sourceDoc: chk.relPath,
+          });
+          if (
+            seenCandidateFingerprints.has(cand.fingerprint) ||
+            excludeFingerprints.has(cand.fingerprint) ||
+            isNearDuplicateTitle(cand.title)
+          ) {
+            continue;
+          }
+          seenCandidateFingerprints.add(cand.fingerprint);
+          existingRepoTitleSets.push(titleTokensOf(cand.title));
+          rawCandidates.push(cand);
+          existingTitles.push(cand.title);
+          picked += 1;
+        }
+      }
+      // Always advance the repo cursor after evaluating it so empty/exhausted/failing repos
+      // rotate cleanly to the back instead of hogging a slot on every sweep.
+      succeededRepoPaths.push(reg.path);
+    }
+  }
+
+  // Enrich + score candidates through Decisions API (gemini-decision-2)
+  const astEnabled = config.ambientContext?.astGraph !== false;
+  const lawsEnabled = config.ambientContext?.projectLaws !== false;
+  const lawsCacheByRepo = new Map();
+  const scanThreads = collectActiveThreads(initialState, config, {
+    now,
+    brainDir: options.brainDir,
+    brainDirs: options.brainDirs,
+    scanBrain: false,
+  });
+
+  const scoredCandidates = [];
+  let scoredCount = 0;
+  let errorCount = 0;
+  let unconfiguredCount = 0;
+  let firstError = ideatorErrors[0] || '';
+  let authAbortStatus = '';
+  let authAbortError = '';
+  let detectedNeedsReauth = false;
+
+  if (rawCandidates.length > 0 && (decisionCallsRemaining <= 0 || decisionTokensRemaining <= 0)) {
+    const preAuth = resolveDecisionsAuth(
+      config.decisions,
+      options.env || process.env,
+      authOpts(options),
+    );
+    if (preAuth.configured && preAuth.authType === 'vertex') {
+      const resolveAdc =
+        typeof options.resolveAdcTokenImpl === 'function'
+          ? options.resolveAdcTokenImpl
+          : resolveVertexAdcToken;
+      const adcRes = await resolveAdc({
+        env: options.env || process.env,
+        fetchImpl: options.fetchImpl,
+        execFileSyncImpl: options.execFileSyncImpl,
+        platform: options.platform,
+        nowMs: now.getTime(),
+      });
+      if (!adcRes?.ok || !adcRes.accessToken) {
+        authAbortStatus = 'auth_error';
+        authAbortError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
+        detectedNeedsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authAbortError));
+        if (!firstError) firstError = authAbortError;
+      }
+    }
+  }
+
+  for (const rawCandidate of rawCandidates) {
+    let candidate = rawCandidate;
+    if (candidate.repoPath && fs.existsSync(candidate.repoPath)) {
+      const enrich = {};
+      if (astEnabled && Array.isArray(candidate.files) && candidate.files.length > 0 && !candidate.astBlastRadius) {
+        const mentionedTests = extractMentionedTestFiles(
+          `${candidate.title || ''}\n${candidate.technicalNotes || ''}`,
+          candidate.repoPath,
+          candidate.files,
+        );
+        const filesForAst = Array.from(new Set([...candidate.files, ...mentionedTests]));
+        const astInfo = queryAstBlastAndTests(candidate.repoPath, filesForAst);
+        if (astInfo) {
+          if (astInfo.blastRadius) enrich.astBlastRadius = astInfo.blastRadius;
+          if (
+            astInfo.targetedTestCommand &&
+            verifyTargetedTestCommandForRepo(candidate.repoPath, astInfo.targetedTestCommand, filesForAst)
+          ) {
+            enrich.targetedTestCommand = astInfo.targetedTestCommand;
+          }
+          if (astInfo.symbols?.length) enrich.astSymbols = astInfo.symbols;
+        }
+      }
+      if (lawsEnabled && !candidate.projectLawsDigest) {
+        if (!lawsCacheByRepo.has(candidate.repoPath)) {
+          lawsCacheByRepo.set(candidate.repoPath, collectRepoProjectLaws(candidate.repoPath));
+        }
+        const laws = lawsCacheByRepo.get(candidate.repoPath);
+        if (laws?.digest) enrich.projectLawsDigest = laws.digest.slice(0, 400);
+      }
+      if (Object.keys(enrich).length > 0) {
+        candidate = { ...candidate, ...enrich };
+      }
+    }
+
+    let decision = null;
+    let decisionStatus = 'unscored';
+    let decisionError = '';
+
+    if (authAbortStatus) {
+      decisionStatus = authAbortStatus;
+      decisionError = authAbortError;
+      if (authAbortStatus === 'unconfigured') unconfiguredCount += 1;
+      else errorCount += 1;
+    } else if (decisionTokensRemaining <= 0) {
+      decisionStatus = 'budget_exhausted';
+      decisionError = `Daily Decisions API token cap reached (${initialBudget.decisionTokensUsed + deltaDecisionTokens}/${initialBudget.decisionTokensCap}); candidate held as unscored proposal.`;
+      if (!firstError) firstError = decisionError;
+    } else if (decisionCallsRemaining <= 0) {
+      decisionStatus = 'budget_exhausted';
+      decisionError = `Daily Gemini Decisions API call cap reached (${initialBudget.decisionCallsUsed}/${initialBudget.decisionCallsCap}); candidate held as unscored proposal.`;
+      if (!firstError) firstError = decisionError;
+    } else {
+      const estDecisionTokens =
+        estimateTokensFromText(`${candidate.title}\n${candidate.impactSummary || ''}\n${candidate.evidence || ''}`) + 220;
+      reportProgress({
+        phase: 'scoring',
+        approxAgyTokens: deltaAgyTokens,
+        approxDecisionTokens: deltaDecisionTokens + estDecisionTokens,
+        approxTokens: deltaAgyTokens,
+      });
+      const res = await scoreCandidateWithDecisions(candidate, {
+        config: config.decisions,
+        historySummary,
+        fetchImpl: options.fetchImpl,
+        env: options.env,
+        readKeychainImpl: options.readKeychainImpl,
+        resolveAdcTokenImpl: options.resolveAdcTokenImpl,
+      });
+      if (res.ok && res.decision) {
+        decision = res.decision;
+        decisionStatus = 'scored';
+        scoredCount += 1;
+        decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
+        deltaDecisionCalls += 1;
+        const reportedTokens =
+          Number(decision.usage?.inputTokens || 0) + Number(decision.usage?.outputTokens || 0);
+        const callTokens = reportedTokens > 0 ? reportedTokens : estDecisionTokens;
+        deltaDecisionTokens += callTokens;
+        decisionTokensRemaining = Math.max(0, decisionTokensRemaining - callTokens);
+        reportProgress({
+          phase: 'scored',
+          approxAgyTokens: deltaAgyTokens,
+          approxDecisionTokens: deltaDecisionTokens,
+          approxTokens: deltaAgyTokens,
+        });
+      } else {
+        decision = null;
+        decisionStatus = res.status || 'error';
+        decisionError = res.error || 'Gemini Decisions API scoring failed.';
+        if (!firstError) firstError = decisionError;
+        if (decisionStatus === 'unconfigured') {
+          unconfiguredCount += 1;
+          authAbortStatus = 'unconfigured';
+          authAbortError = decisionError;
+        } else if (decisionStatus === 'auth_error') {
+          errorCount += 1;
+          authAbortStatus = 'auth_error';
+          authAbortError = decisionError;
+          if (res.needsReauth || isAdcReauthError(decisionError)) detectedNeedsReauth = true;
+        } else {
+          errorCount += 1;
+          if (res.apiCallAttempted !== false) {
+            decisionCallsRemaining = Math.max(0, decisionCallsRemaining - 1);
+            deltaDecisionCalls += 1;
+          }
+        }
+      }
+    }
+
+    const threadMatch = matchProposalToActiveThread(candidate, scanThreads, { config, now });
+    const gate = evaluateBranchPrediction(decision, {
+      mode,
+      decisionsConfig: config.decisions,
+      autoshipConfig: config.autoship,
+      calibrationConfig: config.calibration,
+      stats: initialState.stats,
+      userRating: null,
+      ideaSize: normalizeIdeaSize(candidate.ideaSize) || '',
+      budgetRemaining: { tokens: tokensRemaining },
+      tokenLimitOverflow,
+      activeThreadHold: threadMatch,
+    });
+
+    scoredCandidates.push({
+      ...candidate,
+      decision,
+      decisionStatus,
+      decisionError,
+      gate,
+    });
+  }
+
+  const promotedCount = scoredCandidates.filter((c) => c.angle === 'backlog_promotion').length;
+  const gapCount = scoredCandidates.filter((c) => c.angle === 'backlog_gap').length;
+  const finalStatus =
+    ideatorErrors.length > 0 && succeededRepoPaths.length === 0
+      ? 'error'
+      : unconfiguredCount > 0 && scoredCount === 0
+        ? 'unconfigured'
+        : errorCount > 0 || ideatorErrors.length > 0
+          ? 'partial'
+          : 'ok';
+  const repoListLabel = sweptRepos.map((r) => r.repoName).join(', ');
+  const gapCapNote = ideatorErrors.some((e) => /cap reached|limit reached/i.test(e))
+    ? ' · gap skipped: daily cap'
+    : '';
+  const summary =
+    scoredCandidates.length > 0
+      ? `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): +${scoredCandidates.length} Inbox proposal${scoredCandidates.length === 1 ? '' : 's'} (${promotedCount} backlog, ${gapCount} gap${gapCapNote})`
+      : finalStatus === 'error' && firstError
+        ? `Backlog sweep blocked (${repoListLabel}): ${firstError}`
+        : `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): no net-new proposals${gapCapNote ? ` (${gapCapNote.slice(3)})` : ''}`;
+
+  const commitRes = await withStateMutationLock(statePath, () => {
+    const latest = loadSyncedStateAndConfig({ ...options, now });
+    const nextCursors = { ...(latest.state.backlogIdeationCursorByRepo || {}) };
+    // Stagger timestamps by 1ms per position in sweep order so round-robin ties never
+    // bias back to whichever repo sorts first alphabetically.
+    const baseMs = now.getTime();
+    for (let i = 0; i < succeededRepoPaths.length; i += 1) {
+      nextCursors[succeededRepoPaths[i]] = new Date(baseMs + i).toISOString();
+    }
+    let nextState = {
+      ...latest.state,
+      lastBacklogIdeationAt: nowIso,
+      lastBacklogIdeationStatus: finalStatus,
+      lastBacklogIdeationError: firstError,
+      lastBacklogIdeationSummary: summary,
+      backlogIdeationCursorByRepo: nextCursors,
+      dailyUsage: {
+        ...latest.state.dailyUsage,
+        decisionCalls: Number(latest.state.dailyUsage.decisionCalls || 0) + deltaDecisionCalls,
+        ideatorCalls: Number(latest.state.dailyUsage.ideatorCalls || 0) + deltaIdeatorCalls,
+        ideatorTokensUsed: Number(latest.state.dailyUsage.ideatorTokensUsed || 0) + deltaIdeatorTokens,
+        decisionTokensUsed: Number(latest.state.dailyUsage.decisionTokensUsed || 0) + deltaDecisionTokens,
+        tokensUsed: Number(latest.state.dailyUsage.tokensUsed || 0) + deltaAgyTokens,
+      },
+      stats: {
+        ...latest.state.stats,
+        decisionCallsTotal: Number(latest.state.stats.decisionCallsTotal || 0) + deltaDecisionCalls,
+        ideatorCallsTotal: Number(latest.state.stats.ideatorCallsTotal || 0) + deltaIdeatorCalls,
+        lifetimeAgyTokensUsed: Number(latest.state.stats.lifetimeAgyTokensUsed || 0) + deltaAgyTokens,
+        lifetimeDecisionTokensUsed:
+          Number(latest.state.stats.lifetimeDecisionTokensUsed || 0) + deltaDecisionTokens,
+        lifetimeTokensUsed:
+          Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaAgyTokens + deltaDecisionTokens,
+      },
+      ...(detectedNeedsReauth ? { decisionsNeedsReauth: true } : {}),
+    };
+    const clearedMidSweep = Boolean(
+      latest.state.proposalsClearedAt &&
+        latest.state.proposalsClearedAt !== initialState.proposalsClearedAt,
+    );
+    if (!clearedMidSweep && scoredCandidates.length > 0) {
+      nextState = upsertProposals(nextState, scoredCandidates, { now });
+    }
+    const saved = writeState(nextState, statePath);
+    return { saved, latestConfig: latest.config };
+  });
+
+  return {
+    ok: finalStatus === 'ok' || finalStatus === 'partial',
+    sweptRepos,
+    addedCount: scoredCandidates.length,
+    promotedCount,
+    gapCount,
+    scoredCount,
+    status: finalStatus,
+    summary,
+    error: firstError,
+    proposals: scoredCandidates,
+    usage: {
+      ideatorCalls: deltaIdeatorCalls,
+      decisionCalls: deltaDecisionCalls,
+      agyTokens: deltaAgyTokens,
+      decisionTokens: deltaDecisionTokens,
+    },
+    state: commitRes.saved,
+    config: commitRes.latestConfig,
+    view: buildViewPayload(commitRes.saved, commitRes.latestConfig, options.env, {
+      ...authOpts(options),
+      now,
+    }),
+  };
 }

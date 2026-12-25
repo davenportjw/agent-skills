@@ -3310,3 +3310,584 @@ export async function refineProposalWithIdeator(proposal, instructions, options 
     };
   }
 }
+
+export const BACKLOG_IDEATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    ideas: {
+      type: 'array',
+      maxItems: 4,
+      items: {
+        type: 'object',
+        properties: {
+          originKind: {
+            type: 'string',
+            enum: ['backlog_promotion', 'backlog_gap'],
+            description:
+              'backlog_promotion = promotes an existing high-value unblocked item from the repo backlog/checklists/roadmap; backlog_gap = proposes a net-new high-value capability or missing track NOT yet captured in the backlog or shipped features.',
+          },
+          backlogKey: {
+            type: 'string',
+            description:
+              'For backlog_promotion: matching key from Tracked Backlog Items if applicable; empty string otherwise.',
+          },
+          sourceDoc: {
+            type: 'string',
+            description:
+              'Relative doc path grounding this idea (e.g. docs/BACKLOG.md, docs/FEATURES.md, .speculative/backlog.json).',
+          },
+          title: {
+            type: 'string',
+            description: 'Concrete, crisp deliverable title (<= 110 chars).',
+          },
+          ideaSize: {
+            type: 'string',
+            enum: ['XS', 'S', 'M', 'L', 'XL'],
+            description: 'Rough scope rating from XS (<50 lines) to XL (multi-branch epic).',
+          },
+          impactSummary: {
+            type: 'string',
+            description:
+              'Plain-English 45-65 word value statement (2-3 sentences) explaining what opportunity or gap this closes, why it matters now, and how it upgrades the product.',
+          },
+          why: {
+            type: 'string',
+            description: 'Concrete 2-3 sentence explanation of the user or engineering gap and why solving it matters.',
+          },
+          whatItDoes: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 5,
+            description: '2-5 crisp user-facing behaviors, capabilities, or contracts added.',
+          },
+          checklist: {
+            type: 'array',
+            maxItems: 6,
+            items: {
+              type: 'object',
+              properties: {
+                phase: { type: 'string' },
+                title: { type: 'string' },
+                detail: { type: 'string' },
+              },
+              required: ['title'],
+            },
+            description: '2-6 concrete actionable implementation steps or phases.',
+          },
+          nonGoals: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 3,
+            description: 'Optional 1-3 clear out-of-scope boundaries.',
+          },
+          verification: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 3,
+            description: '1-3 automated test or live verification checks proving completion.',
+          },
+          challengeNote: {
+            type: 'string',
+            description:
+              'One sharp sentence (<= 200 chars) highlighting why this track is easy to overlook during day-to-day session focus or what blind spot it exposes.',
+          },
+          technicalNotes: {
+            type: 'string',
+            description:
+              "Lead with What's new: concrete net-new code/behavior delta vs existing repo state, target files/modules, tradeoffs, and first verification milestone.",
+          },
+          files: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 6,
+          },
+          branchContext: {
+            type: 'string',
+            description:
+              'Optional exact live branch name from the repo context if continuing an active branch; leave empty to target the default branch.',
+          },
+        },
+        required: [
+          'originKind',
+          'title',
+          'ideaSize',
+          'impactSummary',
+          'why',
+          'whatItDoes',
+          'checklist',
+          'technicalNotes',
+        ],
+      },
+    },
+  },
+  required: ['ideas'],
+};
+
+const BACKLOG_IDEATION_SYSTEM_INSTRUCTION = `You are a Principal Product Strategist & Staff Engineer running a scheduled Backlog & Gap Sweep for a single repository.
+
+Your mission is to break session tunnel vision: during daily coding sessions a developer often focuses intensely on one track (for example hardware bringup or one bug), causing high-value non-session backlog items and unrecorded strategic gaps to sit untouched.
+
+Generate a small, high-signal set of Inbox proposals combining TWO modes:
+1. \`backlog_promotion\` (Promote existing high-value backlog work):
+   - Select the highest-leverage, unblocked item from the repo's open backlog (\`docs/BACKLOG.md\`, \`.speculative/backlog.json\`, open markdown checklists, Tracked Backlog Items, or roadmap docs) that is NOT already in the Inbox and NOT already shipped.
+   - Actively prefer high-value tracks ORTHOGONAL to today's recent session focus so neglected product tracks keep moving alongside active work.
+   - Preserve the item's concrete scope and upgrade it into a crisp, builder-ready spec (\`why\`, \`whatItDoes\`, \`checklist\`, \`verification\`, \`technicalNotes\`).
+2. \`backlog_gap\` (Ideate what's MISSING from the backlog):
+   - Audit the repo's domain, shipped features (\`docs/FEATURES.md\` / \`docs/STATUS.md\`), open backlog, recent commits, Project Laws, review debt, and AST signals to spot a genuinely high-value feature, user workflow, reliability safeguard, or architectural capability that is COMPLETELY MISSING from the backlog and Inbox.
+   - Do NOT repeat items already in the backlog, Inbox, or recent commits. Push past incremental test-padding chores to identify real missing product or system value.
+
+Strict rules:
+- Never propose already-shipped/completed \`[x]\` items, git/ops commands (push/commit/PR/deploy), UI navigation links, or manual human-only operations (like submitting to App Store Connect or ordering physical hardware).
+- Never duplicate anything listed under Avoid Repeating or Already Active in Inbox.
+- Respect Developer Preferences, Learned Taste Memory rules, and recent thumbs-up/down feedback.
+- Every idea must include concrete net-new code/product work in \`technicalNotes\` (leading with "What's new:") and realistic relative \`files\`.
+- Return strictly valid JSON matching the schema. If there are no strong grounded candidates, return fewer ideas (or \`{"ideas":[]}\`).`;
+
+export function buildBacklogIdeationRequest(context = {}, options = {}) {
+  const model = options.model || DEFAULT_IDEATOR_MODEL;
+  const thinkingLevel = options.thinkingLevel ?? 'medium';
+  const maxIdeas = Math.max(1, Math.min(4, Number(options.maxIdeas ?? 2)));
+  const repo = context.repoContext || {};
+  const docs = context.roadmapDocs || {};
+  const sections = [];
+
+  sections.push(
+    [
+      `## Target Repository: ${repo.repoName || docs.repoName || 'unknown'}`,
+      `- Current branch: ${repo.currentBranch || 'unknown'} (default: ${repo.defaultBranch || 'main'}, tests: ${repo.testHint || 'none detected'})`,
+      Array.isArray(repo.recentCommits) && repo.recentCommits.length > 0
+        ? `- Recent commits:\n${repo.recentCommits.slice(0, 10).map((c) => `  - ${scrubSecrets(c)}`).join('\n')}`
+        : '',
+      Array.isArray(repo.activeBranches) && repo.activeBranches.length > 0
+        ? `- Live branches: ${repo.activeBranches.slice(0, 6).map((b) => `${b.name} (${scrubSecrets(b.subject || '')})`).join('; ')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  );
+
+  if (Array.isArray(context.recentSessionThemes) && context.recentSessionThemes.length > 0) {
+    sections.push(
+      `## Today's Recent Session Focus in This Repo (look BEYOND these topics to surface neglected high-value tracks)\n${context.recentSessionThemes
+        .slice(0, 5)
+        .map((s) => `- ${scrubSecrets(s)}`)
+        .join('\n')}`,
+    );
+  }
+
+  const trackedOpen = Array.isArray(context.trackedBacklogItems)
+    ? context.trackedBacklogItems.filter((it) => it && (it.status === 'todo' || it.status === 'in_progress'))
+    : [];
+  if (trackedOpen.length > 0) {
+    const lines = trackedOpen.slice(0, 18).map((it) => {
+      const deps = Array.isArray(it.dependsOn) && it.dependsOn.length > 0 ? ` deps=[${it.dependsOn.join(',')}]` : ' unblocked';
+      const src = it.sourceDoc ? ` (${it.sourceDoc})` : '';
+      const sum = it.summary ? ` — ${scrubSecrets(it.summary).slice(0, 160)}` : '';
+      return `- [${it.status}, P${it.priority || 2}${deps}] key=${it.key}: ${scrubSecrets(it.title)}${src}${sum}`;
+    });
+    sections.push(`## Tracked Backlog Items (state.backlog)\n${lines.join('\n')}`);
+  }
+
+  if (Array.isArray(docs.manifestItems) && docs.manifestItems.length > 0) {
+    const openManifest = docs.manifestItems.filter((m) => m && m.status !== 'done' && m.status !== 'dismissed');
+    if (openManifest.length > 0) {
+      sections.push(
+        `## Repo Backlog Manifest (.speculative/backlog.json)\n${openManifest
+          .slice(0, 18)
+          .map(
+            (m) =>
+              `- [${m.status}, P${m.priority || 2}] key=${m.key || m.title}: ${scrubSecrets(m.title)}${m.summary ? ` — ${scrubSecrets(m.summary).slice(0, 160)}` : ''}`,
+          )
+          .join('\n')}`,
+      );
+    }
+  }
+
+  if (Array.isArray(docs.openChecklists) && docs.openChecklists.length > 0) {
+    sections.push(
+      `## Open Markdown Checklist Items (unchecked - [ ] across repo docs)\n${docs.openChecklists
+        .slice(0, 32)
+        .map((c) => `- [ ] (${c.relPath}#L${c.line}${c.section ? ` · ${scrubSecrets(c.section)}` : ''}) ${scrubSecrets(c.text)}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (Array.isArray(docs.files) && docs.files.length > 0) {
+    const docBlocks = docs.files
+      .slice(0, 8)
+      .map((f) => `### File: ${f.relPath}\n${scrubSecrets(f.excerpt)}`);
+    sections.push(`## Canonical Backlog, Feature & Roadmap Docs\n${docBlocks.join('\n\n')}`);
+  }
+
+  if (context.projectLaws?.digest) {
+    sections.push(
+      `## Project Laws & Constraints (${(context.projectLaws.files || []).join(', ')})\n${scrubSecrets(context.projectLaws.digest).slice(0, 1400)}`,
+    );
+  }
+
+  if (Array.isArray(context.reviewDebt?.items) && context.reviewDebt.items.length > 0) {
+    sections.push(
+      `## Unresolved Cross-Review Debt\n${context.reviewDebt.items
+        .slice(0, 6)
+        .map((d) => `- [${d.section}] ${scrubSecrets(d.text)}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (context.astInsights?.available) {
+    const astLines = [];
+    for (const h of (context.astInsights.untestedHighFanInHubs || []).slice(0, 4)) {
+      astLines.push(`- Untested high fan-in hub: ${h.name} (${h.filePath}#L${h.startLine}, risk=${h.riskScore})`);
+    }
+    for (const d of (context.astInsights.driftFindings || []).slice(0, 4)) {
+      astLines.push(`- Intent drift [${d.kind}]: ${d.feature}: ${scrubSecrets(d.behavior)}`);
+    }
+    if (astLines.length > 0) {
+      sections.push(`## AST & Intent Signals (use only when revealing a real structural gap)\n${astLines.join('\n')}`);
+    }
+  }
+
+  const prefs = context.historySummary?.preferences || {};
+  const tasteRules = Array.isArray(context.historySummary?.tasteRules)
+    ? context.historySummary.tasteRules.slice(0, 8)
+    : [];
+  const prefLines = [];
+  if (Array.isArray(prefs.impactFocus) && prefs.impactFocus.length > 0) {
+    prefLines.push(
+      `Impact focus: ${prefs.impactFocus.map((id) => IMPACT_LABEL_BY_ID.get(id) || id).join(', ')}`,
+    );
+  }
+  if (Array.isArray(prefs.avoidWork) && prefs.avoidWork.length > 0) {
+    prefLines.push(
+      `Avoid work: ${prefs.avoidWork.map((id) => AVOID_LABEL_BY_ID.get(id) || id).join(', ')}`,
+    );
+  }
+  if (typeof prefs.customGuidance === 'string' && prefs.customGuidance.trim()) {
+    prefLines.push(`Guidance: ${scrubSecrets(prefs.customGuidance.trim())}`);
+  }
+  for (const r of tasteRules) {
+    prefLines.push(`- (${r.kind === 'avoid' ? 'avoid' : 'prefer'}${r.repo ? ` [${r.repo}]` : ''}) ${scrubSecrets(r.text)}`);
+  }
+  if (prefLines.length > 0) {
+    sections.push(`## Developer Preferences & Learned Taste Memory\n${prefLines.join('\n')}`);
+  }
+
+  const avoidLines = [];
+  if (Array.isArray(context.existingTitles) && context.existingTitles.length > 0) {
+    avoidLines.push(`Already active in Inbox / recent history: ${context.existingTitles.slice(0, 25).join('; ')}`);
+  }
+  if (Array.isArray(context.droppedTitles) && context.droppedTitles.length > 0) {
+    avoidLines.push(`Previously discarded / filtered out: ${context.droppedTitles.slice(0, 15).join('; ')}`);
+  }
+  if (Array.isArray(context.historySummary?.recentDiscardReasons) && context.historySummary.recentDiscardReasons.length > 0) {
+    avoidLines.push(
+      `Recent discard patterns: ${context.historySummary.recentDiscardReasons
+        .slice(0, 6)
+        .map((d) => `${d.title}${d.reason ? ` (${d.reason})` : ''}`)
+        .join('; ')}`,
+    );
+  }
+  if (avoidLines.length > 0) {
+    sections.push(`## Avoid Repeating\n${avoidLines.join('\n')}`);
+  }
+
+  const mixInstruction =
+    maxIdeas >= 2
+      ? `Return up to ${maxIdeas} proposals with a deliberate balance: include at least 1 \`backlog_promotion\` (if an unblocked high-value backlog item exists that is not already in the Inbox) AND at least 1 \`backlog_gap\` (a compelling, net-new missing capability or track that does NOT appear in the backlog yet).`
+      : `Return 1 highest-leverage proposal (either \`backlog_promotion\` for an unblocked backlog item outside today's session focus, or \`backlog_gap\` for a high-value capability missing from the backlog).`;
+
+  sections.push(
+    [
+      '## Task (Scheduled Backlog & Gap Sweep)',
+      mixInstruction,
+      'Ensure each proposal has a concrete `why`, `whatItDoes` bullets, ordered `checklist`, `verification` commands, and `technicalNotes` starting with "What\'s new:".',
+    ].join('\n'),
+  );
+
+  return {
+    runtime: DEFAULT_IDEATOR_RUNTIME,
+    model,
+    modelSlug: resolveAgyModelSlug(model, thinkingLevel),
+    system_instruction: BACKLOG_IDEATION_SYSTEM_INSTRUCTION,
+    input: sections.join('\n\n'),
+    generation_config: {
+      thinking_level: thinkingLevel,
+    },
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: BACKLOG_IDEATION_SCHEMA,
+    },
+  };
+}
+
+export function parseBacklogIdeationResponse(body, options = {}) {
+  const { parsed, rawText } = extractStructuredPayload(body, 'Backlog ideation');
+  const rawIdeas = Array.isArray(parsed?.ideas) ? parsed.ideas : [];
+  const usage = normalizeTokenUsage(body?.usage);
+  return {
+    ideas: rawIdeas,
+    rawText,
+    model: body?.model || options.defaultModel || DEFAULT_IDEATOR_MODEL,
+    usage,
+  };
+}
+
+export function groundBacklogIdeationCandidates(rawIdeas, context = {}, options = {}) {
+  if (!Array.isArray(rawIdeas) || rawIdeas.length === 0) return [];
+  const repoCtx = context.repoContext || {};
+  if (!repoCtx.repoPath || !repoCtx.repoName) return [];
+
+  const maxIdeas = Math.max(1, Math.min(4, Number(options.maxIdeas ?? 2)));
+  const excludeFingerprints = new Set(
+    options.excludeFingerprints instanceof Set
+      ? options.excludeFingerprints
+      : Array.isArray(options.excludeFingerprints)
+        ? options.excludeFingerprints
+        : [],
+  );
+
+  const trackedByKey = new Map();
+  for (const it of Array.isArray(context.trackedBacklogItems) ? context.trackedBacklogItems : []) {
+    if (it && it.key) trackedByKey.set(String(it.key).trim().toLowerCase(), it);
+  }
+
+  const validBranches = new Set();
+  if (repoCtx.currentBranch && repoCtx.currentBranch !== 'HEAD') validBranches.add(repoCtx.currentBranch);
+  for (const b of repoCtx.activeBranches || []) {
+    if (b?.name) validBranches.add(b.name);
+  }
+  for (const w of repoCtx.worktrees || []) {
+    if (w?.branch && w.branch !== '(detached)') validBranches.add(w.branch);
+  }
+
+  const grounded = [];
+  const seenFingerprints = new Set();
+
+  for (const raw of rawIdeas) {
+    if (!raw || typeof raw !== 'object') continue;
+    if (isNonBuildableRawItem(raw.title)) continue;
+    const title = cleanIdeaTitle(raw.title);
+    if (title.length < 12 || isNonBuildableGitAction(title)) continue;
+
+    const originKind = raw.originKind === 'backlog_promotion' ? 'backlog_promotion' : 'backlog_gap';
+    const impactSummary = truncateAtWord(
+      String(raw.impactSummary || raw.why || '').replace(/\s*[—–]\s*/g, ', '),
+      520,
+    );
+    const technicalNotes = truncateAtWord(
+      String(raw.technicalNotes || '').replace(/\s*[—–]\s*/g, ', '),
+      900,
+    );
+    if (!impactSummary || !hasSubstantiveTechnicalNotes(technicalNotes)) continue;
+
+    const challengeNote = truncateAtWord(
+      scrubSecrets(String(raw.challengeNote || '').replace(/\s*[—–]\s*/g, ', ')),
+      240,
+    );
+    const rawBranch = String(raw.branchContext || '').trim().replace(/^refs\/heads\//, '').slice(0, 80);
+    const branchContext = rawBranch && validBranches.has(rawBranch) ? rawBranch : '';
+    const files = Array.isArray(raw.files)
+      ? raw.files
+          .map((f) => String(f || '').trim())
+          .filter((f) => f && !f.startsWith('/') && !f.includes('..') && !isEphemeralRepoFile(f) && f.length <= 160)
+          .slice(0, 6)
+      : [];
+
+    const matchedKey = String(raw.backlogKey || '').trim().toLowerCase();
+    const matchedBacklogItem = originKind === 'backlog_promotion' && matchedKey ? trackedByKey.get(matchedKey) : null;
+    const sourceDoc = String(raw.sourceDoc || matchedBacklogItem?.sourceDoc || '').trim().slice(0, 120);
+    const angle = originKind === 'backlog_promotion' ? 'backlog_promotion' : 'backlog_gap';
+    const sourceKind = originKind === 'backlog_promotion' ? 'backlog' : 'backlog_gap';
+    const category = originKind === 'backlog_promotion' ? 'roadmap' : 'bold_feature';
+    const ideaSize =
+      normalizeIdeaSize(raw.ideaSize || raw.size) ||
+      normalizeIdeaSize(matchedBacklogItem?.ideaSize) ||
+      inferIdeaSize({ angle, files });
+
+    const taskSpec = normalizeTaskSpec(
+      {
+        why: raw.why || impactSummary,
+        whatItDoes: raw.whatItDoes,
+        checklist: raw.checklist,
+        nonGoals: raw.nonGoals,
+        verification: raw.verification,
+      },
+      {
+        title,
+        angle,
+        impactSummary,
+        technicalNotes,
+        files,
+        testHint: repoCtx.testHint || '',
+      },
+      { synthesize: true },
+    );
+
+    const evidenceParts = [
+      originKind === 'backlog_promotion'
+        ? `Backlog sweep: promoted from ${sourceDoc || `${repoCtx.repoName} backlog`}${matchedBacklogItem?.key ? ` (${matchedBacklogItem.key})` : ''}`
+        : `Backlog gap sweep: missing capability identified in ${repoCtx.repoName}${sourceDoc ? ` (audited against ${sourceDoc})` : ''}`,
+      `Impact: ${impactSummary}`,
+      `Size: ${ideaSize}`,
+    ];
+    if (challengeNote) evidenceParts.push(`Challenge: ${challengeNote}`);
+    if (taskSpec?.whatItDoes?.length) {
+      evidenceParts.push(`What it does:\n${taskSpec.whatItDoes.map((b) => `- ${b}`).join('\n')}`);
+    }
+    evidenceParts.push(`Technical notes: ${technicalNotes}`);
+
+    const candidate = makeCandidate({
+      title,
+      category,
+      sourceKind,
+      conversationId: '',
+      repoPath: repoCtx.repoPath,
+      repoName: repoCtx.repoName,
+      files,
+      evidence: evidenceParts.join('\n'),
+      testHint: repoCtx.testHint || '',
+      recentCommits: repoCtx.recentCommits || [],
+      angle,
+      ideaSize,
+      ...(challengeNote ? { challengeNote } : {}),
+      impactSummary,
+      technicalNotes,
+      rationale: impactSummary,
+      implementationSketch: technicalNotes,
+      ...(taskSpec ? { taskSpec } : {}),
+      linkedSessionIds: [],
+      linkedConversationIds: [],
+      linkedSessions: [],
+      branchContext,
+      activeBranches: (repoCtx.activeBranches || []).map((b) => b.name),
+      ...(matchedBacklogItem?.id ? { backlogItemId: matchedBacklogItem.id } : {}),
+      ...(matchedBacklogItem?.key ? { backlogKey: matchedBacklogItem.key } : matchedKey ? { backlogKey: matchedKey } : {}),
+      ...(sourceDoc ? { sourceDoc } : {}),
+    });
+
+    if (seenFingerprints.has(candidate.fingerprint) || excludeFingerprints.has(candidate.fingerprint)) {
+      continue;
+    }
+    seenFingerprints.add(candidate.fingerprint);
+    grounded.push(candidate);
+    if (grounded.length >= maxIdeas) break;
+  }
+
+  return grounded;
+}
+
+/**
+ * Generates Inbox proposals from a watched repository's backlog (promoting neglected
+ * high-value items outside today's session focus AND ideating net-new missing gaps)
+ * via headless `agy --print`.
+ */
+export async function generateBacklogIdeationCandidates(context = {}, options = {}) {
+  const ideatorConfig = options.ideatorConfig || {};
+  const env = options.env || process.env;
+  const docs = context.roadmapDocs || {};
+  const trackedOpen = Array.isArray(context.trackedBacklogItems)
+    ? context.trackedBacklogItems.filter((it) => it && (it.status === 'todo' || it.status === 'in_progress'))
+    : [];
+  const hasSignals =
+    (Array.isArray(docs.files) && docs.files.length > 0) ||
+    (Array.isArray(docs.manifestItems) && docs.manifestItems.length > 0) ||
+    (Array.isArray(docs.openChecklists) && docs.openChecklists.length > 0) ||
+    trackedOpen.length > 0 ||
+    Boolean(context.repoContext?.recentCommits?.length);
+
+  if (!hasSignals) {
+    return {
+      ok: true,
+      status: 'empty_context',
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  if (ideatorConfig.enabled === false) {
+    return {
+      ok: false,
+      status: 'disabled',
+      error: 'Ideation engine is disabled in config.',
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  const model = String(env.SPECULATIVE_DEV_IDEATOR_MODEL || ideatorConfig.model || DEFAULT_IDEATOR_MODEL).trim();
+  const timeoutMs = Number(options.timeoutMs ?? ideatorConfig.timeoutMs) || DEFAULT_IDEATOR_TIMEOUT_MS;
+  const thinkingLevel = options.thinkingLevel ?? ideatorConfig.thinkingLevel ?? 'medium';
+  const maxIdeas = Math.max(1, Math.min(4, Number(options.maxIdeas ?? 2)));
+  const payload = buildBacklogIdeationRequest(context, {
+    model,
+    thinkingLevel,
+    maxIdeas,
+  });
+  const estimatedInputTokens = estimateTokensFromText(
+    buildAgyPromptText(payload.system_instruction, payload.input),
+  );
+  if (typeof options.onProgress === 'function') {
+    try {
+      options.onProgress({ phase: 'backlog_ideating', approxTokens: estimatedInputTokens });
+    } catch {
+      // ignore
+    }
+  }
+
+  const runRes = await runAgyStructuredPrompt({
+    label: 'Backlog ideation',
+    model,
+    thinkingLevel,
+    systemInstruction: payload.system_instruction,
+    input: payload.input,
+    schema: BACKLOG_IDEATION_SCHEMA,
+    timeoutMs,
+    ideatorConfig,
+    env,
+    options,
+  });
+  if (!runRes.ok) {
+    return {
+      ok: false,
+      status: runRes.status,
+      error: runRes.error,
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
+  try {
+    const decoded = parseBacklogIdeationResponse(runRes.envelope, {
+      defaultModel: runRes.modelSlug,
+    });
+    const ideas = groundBacklogIdeationCandidates(decoded.ideas, context, {
+      maxIdeas,
+      excludeFingerprints: options.excludeFingerprints,
+    });
+    const usage =
+      decoded.usage.inputTokens > 0 || decoded.usage.outputTokens > 0
+        ? decoded.usage
+        : {
+            inputTokens: runRes.estimatedInputTokens || estimatedInputTokens,
+            outputTokens: estimateTokensFromText(decoded.rawText),
+            estimated: true,
+          };
+    return {
+      ok: true,
+      status: 'ok',
+      model: decoded.model,
+      latencyMs: runRes.latencyMs,
+      ideas,
+      usage,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'cli_error',
+      error: `Backlog ideation parse failed: ${scrubSecrets(err?.message || String(err)).slice(0, 240)}`,
+      ideas: [],
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+}

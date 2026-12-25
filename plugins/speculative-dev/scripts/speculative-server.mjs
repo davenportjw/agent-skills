@@ -116,6 +116,7 @@ import {
   restoreDiscardBlockItem,
   restoreProposal,
   resumeSpeculativeBuild,
+  runBacklogIdeationSweep,
   runCrossReviewForProposal,
   runProposalRotSweep,
   runSpeculativeScan,
@@ -483,6 +484,7 @@ export function createSpeculativeServer(options = {}) {
     listening: Boolean(ambientEnabled),
     scanning: false,
     validityChecking: false,
+    backlogIdeating: false,
     inFlightTokensApprox: 0,
     inFlightAgyTokensApprox: 0,
     inFlightDecisionTokensApprox: 0,
@@ -490,9 +492,11 @@ export function createSpeculativeServer(options = {}) {
     lastCheckAt: null,
     lastAmbientScanAt: initialDiskState.lastScanAt || null,
     lastValidityCheckAt: initialDiskState.lastValidityCheckAt || null,
+    lastBacklogIdeationAt: initialDiskState.lastBacklogIdeationAt || null,
     lastTriggerReason: '',
     lastScanSummary: initialDiskState.lastScanSummary || '',
     lastValiditySummary: initialDiskState.lastValiditySummary || '',
+    lastBacklogIdeationSummary: initialDiskState.lastBacklogIdeationSummary || '',
     lastRotSweepAt: initialDiskState.lastRotSweepAt || null,
     lastRotSweepSummary: initialDiskState.lastRotSweepSummary || '',
   };
@@ -501,6 +505,8 @@ export function createSpeculativeServer(options = {}) {
   let ambientInFlight = false;
   let validityInFlight = false;
   let activeValidityPromise = null;
+  let backlogIdeationInFlight = false;
+  let activeBacklogIdeationPromise = null;
   let rotSweepInFlight = false;
   let buildPollInFlight = false;
   let reauthInProgress = false;
@@ -509,10 +515,14 @@ export function createSpeculativeServer(options = {}) {
   let reauthTimeoutTimer = null;
   let pendingAmbientTrigger = null;
   let pendingValidityTrigger = null;
+  let pendingBacklogIdeationTrigger = null;
   let brainBaselineInitialized = false;
   let lastGlobalAmbientMs = 0;
   let lastReadyBranchAuditMs = 0;
   let lastValidityMs = 0;
+  let lastBacklogIdeationMs = 0;
+  let lastBacklogIdeationFailedAtMs = 0;
+  let lastBacklogIdeationFailedStateMtimeMs = 0;
   let lastRotSweepMs = 0;
   let lastValidityFailedAtMs = 0;
   let lastValidityFailedStateMtimeMs = 0;
@@ -569,6 +579,25 @@ export function createSpeculativeServer(options = {}) {
     return 0;
   }
 
+  function resolveEffectiveBacklogIdeationMs(state) {
+    const diskIso = state?.lastBacklogIdeationAt || state?.backlogIdeation?.lastRunAt || null;
+    const diskMs = diskIso ? Date.parse(diskIso) : 0;
+    const validDiskMs = Number.isFinite(diskMs) && diskMs > 0 ? diskMs : 0;
+    if (backlogIdeationInFlight || activeBacklogIdeationPromise) {
+      return Math.max(lastBacklogIdeationMs || 0, validDiskMs);
+    }
+    if (validDiskMs > 0) {
+      return validDiskMs;
+    }
+    if (
+      lastBacklogIdeationFailedAtMs > 0 &&
+      statMtimeMs(statePath) === lastBacklogIdeationFailedStateMtimeMs
+    ) {
+      return lastBacklogIdeationFailedAtMs;
+    }
+    return 0;
+  }
+
   function resolveEffectiveRotSweepMs(state) {
     const diskRotIso = state?.lastRotSweepAt || state?.rotTracker?.lastSweepAt || null;
     const diskRotMs = diskRotIso ? Date.parse(diskRotIso) : 0;
@@ -597,6 +626,17 @@ export function createSpeculativeServer(options = {}) {
       ambientState.listening && validityEnabled && validityIntervalMin > 0 && effectiveValidityMs > 0
         ? new Date(effectiveValidityMs + validityIntervalMin * 60_000).toISOString()
         : null;
+    const backlogCfg = normalizeBacklogConfig(config?.backlog || {});
+    const backlogIdeationEnabled = backlogCfg.enabled && backlogCfg.ideationEnabled;
+    const backlogIdeationIntervalMin = backlogCfg.ideationIntervalMinutes;
+    const effectiveBacklogMs = resolveEffectiveBacklogIdeationMs(state);
+    const nextBacklogIdeationAt =
+      ambientState.listening &&
+      backlogIdeationEnabled &&
+      backlogIdeationIntervalMin > 0 &&
+      effectiveBacklogMs > 0
+        ? new Date(effectiveBacklogMs + backlogIdeationIntervalMin * 60_000).toISOString()
+        : null;
     const rotSweepRaw = Number(config?.harvester?.rotSweepMinutes ?? 5);
     const rotSweepMinutes = Number.isFinite(rotSweepRaw)
       ? Math.max(0, Math.min(180, Math.round(rotSweepRaw)))
@@ -610,12 +650,16 @@ export function createSpeculativeServer(options = {}) {
       ...ambientState,
       lastScanSummary: ambientState.lastScanSummary || state?.lastScanSummary || '',
       lastValiditySummary: ambientState.lastValiditySummary || state?.lastValiditySummary || '',
+      lastBacklogIdeationSummary:
+        ambientState.lastBacklogIdeationSummary || state?.lastBacklogIdeationSummary || '',
       verifyingProposalIds: Array.from(activeVerifications),
       reviewingProposalIds: Array.from(activeReviews),
       scanCooldownMinutes: cooldownMin,
       nextScanEligibleAt,
       validityCheckMinutes: validityIntervalMin,
       nextValidityCheckAt,
+      backlogIdeationMinutes: backlogIdeationIntervalMin,
+      nextBacklogIdeationAt,
       rotSweepMinutes,
       nextRotSweepAt,
       uiHash: getUiHash(),
@@ -1016,6 +1060,13 @@ export function createSpeculativeServer(options = {}) {
           nextCheckAt: ambientSnap.nextValidityCheckAt,
         }
       : view.validityCheck;
+    const backlogIdeation = view.backlogIdeation
+      ? {
+          ...view.backlogIdeation,
+          running: Boolean(ambientState.backlogIdeating),
+          nextRunAt: ambientSnap.nextBacklogIdeationAt,
+        }
+      : view.backlogIdeation;
     const rotTracker = view.rotTracker
       ? {
           ...view.rotTracker,
@@ -1032,6 +1083,7 @@ export function createSpeculativeServer(options = {}) {
       ...(lastReauthError ? { decisionsReauthActionError: lastReauthError } : {}),
       budget,
       validityCheck,
+      backlogIdeation,
       rotTracker,
       ambient: ambientSnap,
       monitor,
@@ -1258,6 +1310,12 @@ export function createSpeculativeServer(options = {}) {
         setImmediate(() => {
           triggerValidityCheck(next);
         });
+      } else if (pendingBacklogIdeationTrigger && !closed) {
+        const next = pendingBacklogIdeationTrigger;
+        pendingBacklogIdeationTrigger = null;
+        setImmediate(() => {
+          triggerBacklogIdeation(next);
+        });
       }
     }
   }
@@ -1344,6 +1402,12 @@ export function createSpeculativeServer(options = {}) {
           setImmediate(() => {
             triggerAmbientScan(next);
           });
+        } else if (pendingBacklogIdeationTrigger && !closed) {
+          const next = pendingBacklogIdeationTrigger;
+          pendingBacklogIdeationTrigger = null;
+          setImmediate(() => {
+            triggerBacklogIdeation(next);
+          });
         }
       }
       const view = closed ? getFreshView() : broadcast(getFreshView());
@@ -1410,6 +1474,191 @@ export function createSpeculativeServer(options = {}) {
       if (!closed) void executeValidityCheck({ reason, workspaceRoot, force });
     }, 60);
     validityLaunchTimer.unref?.();
+    return true;
+  }
+
+  function hasEligibleBacklogIdeationRepos(config) {
+    const backlogCfg = normalizeBacklogConfig(config?.backlog || {});
+    if (!backlogCfg.enabled || backlogCfg.registeredRepos.length === 0) return false;
+    const prefs = normalizePreferences(config?.preferences || {});
+    return backlogCfg.registeredRepos.some(
+      (reg) =>
+        reg?.path &&
+        !isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos) &&
+        fs.existsSync(reg.path) &&
+        fs.existsSync(path.join(reg.path, '.git')),
+    );
+  }
+
+  function runServerBacklogIdeation({
+    reason = 'cadence',
+    repo = '',
+    allRepos = false,
+    reposPerSweep,
+    maxIdeasPerRepo,
+    ideator,
+    ideatorSkippedReason = '',
+    force = false,
+  } = {}) {
+    if (activeBacklogIdeationPromise) {
+      return activeBacklogIdeationPromise.then((res) =>
+        res ? { ...res, coalesced: true, view: getFreshView() } : res,
+      );
+    }
+    backlogIdeationInFlight = true;
+    ambientState.backlogIdeating = true;
+    const scanKey = `backlog-ideate-${reason}-${++nextScanSeq}`;
+    lastBacklogIdeationMs = Date.now();
+    if (sseClients.size > 0) broadcast(getFreshView());
+
+    const promise = (async () => {
+      let result = null;
+      try {
+        result = await runBacklogIdeationSweep({
+          ...runnerOpts,
+          ...(repo ? { repo } : {}),
+          allRepos: Boolean(allRepos),
+          ...(reposPerSweep !== undefined ? { reposPerSweep } : {}),
+          ...(maxIdeasPerRepo !== undefined ? { maxIdeasPerRepo } : {}),
+          ...(ideator !== undefined ? { ideator } : {}),
+          ...(ideatorSkippedReason ? { ideatorSkippedReason } : {}),
+          force,
+          onProgress: (evt = {}) => {
+            setScanInFlightTokens(scanKey, evt);
+            if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+          },
+        });
+        lastBacklogIdeationFailedAtMs = 0;
+        lastBacklogIdeationFailedStateMtimeMs = 0;
+        const recordedAt = result?.state?.lastBacklogIdeationAt || new Date().toISOString();
+        const parsedRecorded = Date.parse(recordedAt);
+        lastBacklogIdeationMs = Number.isFinite(parsedRecorded) ? parsedRecorded : Date.now();
+        ambientState.lastBacklogIdeationAt = recordedAt;
+        ambientState.lastBacklogIdeationSummary = result?.summary || '';
+        log(`[speculative-dev] backlog sweep (${reason}): ${ambientState.lastBacklogIdeationSummary || result?.status}`);
+      } catch (err) {
+        lastBacklogIdeationFailedAtMs = Date.now();
+        lastBacklogIdeationFailedStateMtimeMs = statMtimeMs(statePath);
+        ambientState.lastBacklogIdeationSummary = `error: ${err?.message || 'backlog sweep failed'}`;
+        log(`[speculative-dev] backlog sweep (${reason}) failed: ${err?.message || err}`);
+        throw err;
+      } finally {
+        activeOpKeys.delete(scanKey);
+        setScanInFlightTokens(scanKey, 0);
+        backlogIdeationInFlight = false;
+        activeBacklogIdeationPromise = null;
+        ambientState.backlogIdeating = false;
+        if (!result && sseClients.size > 0 && !closed) {
+          broadcast(getFreshView());
+        }
+        if (pendingAmbientTrigger && !closed) {
+          const next = pendingAmbientTrigger;
+          pendingAmbientTrigger = null;
+          setImmediate(() => {
+            triggerAmbientScan(next);
+          });
+        } else if (pendingValidityTrigger && !closed) {
+          const next = pendingValidityTrigger;
+          pendingValidityTrigger = null;
+          setImmediate(() => {
+            triggerValidityCheck(next);
+          });
+        }
+      }
+      const view = closed ? getFreshView() : broadcast(getFreshView());
+      return { ...result, view };
+    })();
+
+    activeBacklogIdeationPromise = promise;
+    return promise;
+  }
+
+  async function executeBacklogIdeation(opts = {}) {
+    if (closed || backlogIdeationInFlight || activeBacklogIdeationPromise) return null;
+    if (ambientInFlight || validityInFlight) {
+      pendingBacklogIdeationTrigger = pendingBacklogIdeationTrigger || opts;
+      return null;
+    }
+    try {
+      return await runServerBacklogIdeation(opts);
+    } catch {
+      return null;
+    }
+  }
+
+  function triggerBacklogIdeation({
+    reason = 'cadence',
+    repo = '',
+    allRepos = false,
+    force = false,
+  } = {}) {
+    if (closed) return false;
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    const backlogCfg = normalizeBacklogConfig(config.backlog || {});
+    const intervalMin = backlogCfg.ideationIntervalMinutes;
+    if (!force) {
+      if (!backlogCfg.enabled || !backlogCfg.ideationEnabled || intervalMin <= 0) return false;
+    }
+    if (!repo && !hasEligibleBacklogIdeationRepos(config)) return false;
+
+    const auth = resolveDecisionsAuth(
+      config.decisions || {},
+      env,
+      hasAuthOpts ? authOpts : undefined,
+    );
+    if (!force && !auth.configured) return false;
+
+    const state = readState(statePath);
+    let promotionOnly = false;
+    let ideatorSkippedReason = '';
+    if (!force) {
+      const budget = getBudgetSnapshot(state, config);
+      if (budget.decisionBudgetExhausted) {
+        return false;
+      }
+      // Allow the 4-hour cadence to proceed in zero-ideation promotion-only mode even
+      // when daily ideation calls/AGY tokens are exhausted or quota governor is constrained,
+      // so high-value backlog items still surface during heavy session-ideation days.
+      if (budget.ideatorCallsRemaining <= 0) {
+        promotionOnly = true;
+        ideatorSkippedReason = 'Daily ideation call cap reached (gap ideation skipped; promoted existing backlog items).';
+      } else if (budget.agyTokensRemaining <= 0) {
+        promotionOnly = true;
+        ideatorSkippedReason = 'Daily AGY token limit reached (gap ideation skipped; promoted existing backlog items).';
+      } else if (
+        config.harvester?.respectQuotaGovernor !== false &&
+        isQuotaGovernorConstrained(
+          resolveAgyModelSlug(config.ideator?.model, config.ideator?.thinkingLevel || 'medium'),
+          { env },
+        )
+      ) {
+        promotionOnly = true;
+        ideatorSkippedReason = 'Daily quota governor constrained (gap ideation skipped; promoted existing backlog items).';
+      }
+      const lastMs = resolveEffectiveBacklogIdeationMs(state);
+      if (lastMs > 0 && Date.now() - lastMs < intervalMin * 60_000) return false;
+    }
+
+    const triggerOpts = {
+      reason,
+      repo,
+      allRepos,
+      ...(promotionOnly ? { ideator: false, ideatorSkippedReason } : {}),
+      force,
+    };
+
+    if (backlogIdeationInFlight || activeBacklogIdeationPromise) return false;
+    if (ambientInFlight || ambientLaunchTimer || validityInFlight || validityLaunchTimer) {
+      pendingBacklogIdeationTrigger = triggerOpts;
+      return true;
+    }
+
+    clearTimeout(backlogIdeationLaunchTimer);
+    backlogIdeationLaunchTimer = setTimeout(() => {
+      backlogIdeationLaunchTimer = null;
+      if (!closed) void executeBacklogIdeation(triggerOpts);
+    }, 60);
+    backlogIdeationLaunchTimer.unref?.();
     return true;
   }
 
@@ -1618,6 +1867,7 @@ export function createSpeculativeServer(options = {}) {
         }
       }
       triggerValidityCheck({ reason: 'cadence' });
+      triggerBacklogIdeation({ reason: 'cadence' });
       void pollBuildsOnce();
       return;
     }
@@ -1647,6 +1897,7 @@ export function createSpeculativeServer(options = {}) {
       }
     }
     triggerValidityCheck({ reason: 'cadence' });
+    triggerBacklogIdeation({ reason: 'cadence' });
     void pollBuildsOnce();
   }
 
@@ -1824,6 +2075,7 @@ export function createSpeculativeServer(options = {}) {
   let ambientPollTimer = null;
   let ambientLaunchTimer = null;
   let validityLaunchTimer = null;
+  let backlogIdeationLaunchTimer = null;
   let rotSweepLaunchTimer = null;
   let buildPollTimer = null;
   if (ambientEnabled) {
@@ -2337,6 +2589,7 @@ export function createSpeculativeServer(options = {}) {
           }
           let scanScheduled = false;
           let validityScheduled = false;
+          let backlogIdeationScheduled = false;
           if (body && body.triggerScan === true && ambientEnabled) {
             const notifyReason =
               body.event === 'stop'
@@ -2356,6 +2609,11 @@ export function createSpeculativeServer(options = {}) {
               workspaceRoot: typeof body.workspaceRoot === 'string' ? body.workspaceRoot : '',
             });
           }
+          if (body && (body.triggerBacklogIdeation === true || body.triggerScan === true) && ambientEnabled) {
+            backlogIdeationScheduled = triggerBacklogIdeation({
+              reason: typeof body.event === 'string' && body.event ? body.event : 'notify',
+            });
+          }
           if (body && body.compact === true) {
             if (sseClients.size > 0) {
               setImmediate(() => {
@@ -2370,6 +2628,7 @@ export function createSpeculativeServer(options = {}) {
               ok: true,
               scanScheduled,
               validityScheduled,
+              backlogIdeationScheduled,
               ambientListening: ambientState.listening,
             });
             return;
@@ -2379,6 +2638,7 @@ export function createSpeculativeServer(options = {}) {
             ok: true,
             scanScheduled,
             validityScheduled,
+            backlogIdeationScheduled,
             ambientListening: ambientState.listening,
             view,
           });
@@ -4079,6 +4339,46 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/backlog/ideate') {
+        const body = await readJsonBody(req);
+        if (body.repo !== undefined && typeof body.repo !== 'string') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REPO', error: 'repo must be a string.' });
+          return;
+        }
+        if (body.allRepos !== undefined && typeof body.allRepos !== 'boolean') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_ALL_REPOS', error: 'allRepos must be a boolean.' });
+          return;
+        }
+        clearTimeout(backlogIdeationLaunchTimer);
+        backlogIdeationLaunchTimer = null;
+        const result = await runServerBacklogIdeation({
+          reason: 'manual',
+          repo: typeof body.repo === 'string' ? body.repo.trim() : '',
+          allRepos: body.allRepos === true,
+          force: body.force !== false,
+        });
+        if (!result.ok && result.code === 'NOT_FOUND') {
+          sendJson(res, 404, { ...result, view: result.view || getFreshView() });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: result.ok,
+          coalesced: Boolean(result.coalesced),
+          skipped: Boolean(result.skipped),
+          skippedReason: result.skippedReason || '',
+          sweptRepos: result.sweptRepos || [],
+          addedCount: result.addedCount || 0,
+          promotedCount: result.promotedCount || 0,
+          gapCount: result.gapCount || 0,
+          scoredCount: result.scoredCount || 0,
+          status: result.status || 'ok',
+          summary: result.summary || '',
+          error: result.error || '',
+          view: result.view,
+        });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/validity-check') {
         const body = await readJsonBody(req);
         clearTimeout(validityLaunchTimer);
@@ -5374,6 +5674,7 @@ export function createSpeculativeServer(options = {}) {
     clearTimeout(ambientStartupTimer);
     clearTimeout(ambientLaunchTimer);
     clearTimeout(validityLaunchTimer);
+    clearTimeout(backlogIdeationLaunchTimer);
     clearTimeout(rotSweepLaunchTimer);
     clearTimeout(reauthTimeoutTimer);
     reauthTimeoutTimer = null;
@@ -5421,6 +5722,7 @@ export function createSpeculativeServer(options = {}) {
     ambientState,
     triggerAmbientScan,
     triggerValidityCheck,
+    triggerBacklogIdeation,
     triggerRotSweep,
     pollBrainActivity,
     pollBuildsOnce,

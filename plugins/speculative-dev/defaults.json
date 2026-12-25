@@ -100,7 +100,11 @@
     "maxUnblockedPerRepo": 2,
     "maxItemsPerRepo": 18,
     "docRefreshCooldownMinutes": 60,
-    "autoCloseMarkdown": true
+    "autoCloseMarkdown": true,
+    "ideationEnabled": true,
+    "ideationIntervalMinutes": 240,
+    "ideationReposPerSweep": 2,
+    "ideationMaxIdeasPerRepo": 2
   },
   "ambientContext": {
     "smartDocs": true,

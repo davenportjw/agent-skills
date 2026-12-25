@@ -278,6 +278,7 @@ async function notifySidecarBestEffort(port, timeoutMs = 250, payload = {}) {
               notified: res.statusCode === 200,
               scanScheduled: Boolean(parsed?.scanScheduled),
               validityScheduled: Boolean(parsed?.validityScheduled),
+              backlogIdeationScheduled: Boolean(parsed?.backlogIdeationScheduled),
               ambientListening: parsed?.ambientListening !== false,
             });
           });
@@ -415,6 +416,45 @@ function shouldSpawnBackgroundValidityCheck(state, config, _env, nowMs, options 
   if (!ledger.tryClaimSpawnInflight(options.statePath, 'validity', nowMs, options.inflightDebounceMs)) {
     return false;
   }
+  return true;
+}
+
+function hasWatchedReposForBacklogIdeation(config, ledger) {
+  const backlogCfg = ledger.normalizeBacklogConfig(config?.backlog || {});
+  if (!backlogCfg.enabled || !backlogCfg.ideationEnabled || backlogCfg.ideationIntervalMinutes <= 0) {
+    return false;
+  }
+  const prefs = ledger.normalizePreferences(config?.preferences || {});
+  return backlogCfg.registeredRepos.some(
+    (reg) =>
+      reg?.path &&
+      !ledger.isRepoIgnored({ repoPath: reg.path, repoName: reg.name }, prefs.ignoreRepos) &&
+      fs.existsSync(reg.path),
+  );
+}
+
+async function shouldSpawnBackgroundBacklogIdeation(state, config, env, nowMs, options = {}, ledger) {
+  const backlogCfg = ledger.normalizeBacklogConfig(config?.backlog || {});
+  if (!backlogCfg.enabled || !backlogCfg.ideationEnabled) return false;
+  const intervalMin = backlogCfg.ideationIntervalMinutes;
+  if (intervalMin <= 0) return false;
+  if (!hasWatchedReposForBacklogIdeation(config, ledger)) return false;
+  const budget = ledger.getBudgetSnapshot(state, config, { now: new Date(nowMs) });
+  // Allow the 4-hour cadence to fire even when daily ideation calls/AGY tokens are exhausted:
+  // `runBacklogIdeationSweep` deterministically promotes existing unblocked backlog items with 0 ideation calls.
+  if (budget.decisionBudgetExhausted) {
+    return false;
+  }
+  const lastMs = state.lastBacklogIdeationAt ? Date.parse(state.lastBacklogIdeationAt) : 0;
+  if (Number.isFinite(lastMs) && lastMs > 0 && nowMs - lastMs < intervalMin * 60_000) {
+    return false;
+  }
+  if (!ledger.tryClaimSpawnInflight(options.statePath, 'backlog_ideation', nowMs, options.inflightDebounceMs)) {
+    return false;
+  }
+  const { resolveDecisionsAuth } = await loadDecisionsClient();
+  const auth = resolveDecisionsAuth(config.decisions, env, options);
+  if (!auth.configured) return false;
   return true;
 }
 
@@ -740,11 +780,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       notified: false,
       scanScheduled: false,
       validityScheduled: false,
+      backlogIdeationScheduled: false,
       ambientListening: false,
     };
     const validityEnabledForHook =
       config.harvester?.validityCheckEnabled !== false &&
       Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
+    const backlogIdeationEnabledForHook = hasWatchedReposForBacklogIdeation(config, ledger);
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
       const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
@@ -760,6 +802,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         active: true,
         triggerScan: config.harvester?.autoScanWhileActive !== false,
         triggerValidityCheck: validityEnabledForHook,
+        triggerBacklogIdeation: backlogIdeationEnabledForHook,
       });
     }
 
@@ -769,6 +812,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const nowMs = options.now ? now.getTime() : Date.now();
     let spawnedScan = false;
     let spawnedValidityCheck = false;
+    let spawnedBacklogIdeation = false;
     if (
       !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
@@ -842,13 +886,50 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         ledger.releaseSpawnInflight(statePath, 'validity', nowMs, inflightDebounceMs);
       }
     }
+    if (
+      !daemonOwnsAmbient &&
+      !notifyRes.backlogIdeationScheduled &&
+      options.allowSpawn !== false &&
+      (await shouldSpawnBackgroundBacklogIdeation(
+        nextState,
+        config,
+        env,
+        nowMs,
+        {
+          readKeychainImpl: options.readKeychainImpl,
+          statePath,
+          inflightDebounceMs,
+        },
+        ledger,
+      ))
+    ) {
+      const spawnFn = options.spawnFn || spawn;
+      const args = [CLI_SCRIPT, 'backlog-ideate', '--quiet'];
+      if (options.statePath) args.push('--state', options.statePath);
+      if (options.userConfigPath) args.push('--config', options.userConfigPath);
+      try {
+        const child = spawnFn(process.execPath, args, {
+          detached: true,
+          stdio: 'ignore',
+          env,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+        spawnedBacklogIdeation = true;
+      } catch {
+        spawnedBacklogIdeation = false;
+        ledger.releaseSpawnInflight(statePath, 'backlog_ideation', nowMs, inflightDebounceMs);
+      }
+    }
 
     return {
       stdout: {},
       spawnedScan,
       spawnedValidityCheck,
+      spawnedBacklogIdeation,
       daemonScanScheduled: notifyRes.scanScheduled,
       daemonValidityScheduled: Boolean(notifyRes.validityScheduled),
+      daemonBacklogIdeationScheduled: Boolean(notifyRes.backlogIdeationScheduled),
       heldQueuedIds,
     };
   }
@@ -890,11 +971,13 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       notified: false,
       scanScheduled: false,
       validityScheduled: false,
+      backlogIdeationScheduled: false,
       ambientListening: false,
     };
     const validityEnabledForHook =
       config.harvester?.validityCheckEnabled !== false &&
       Number(config.harvester?.validityCheckMinutes ?? 10) > 0;
+    const backlogIdeationEnabledForHook = hasWatchedReposForBacklogIdeation(config, ledger);
     if (options.notify !== false) {
       const port = Number(options.port || env.SPECULATIVE_DEV_PORT || config.port || 4778);
       const branch = info.workspaceRoot ? readNonDefaultGitBranchFast(info.workspaceRoot) : '';
@@ -912,6 +995,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         active: stillActive,
         triggerScan: Boolean(config.harvester?.autoScanOnStop),
         triggerValidityCheck: validityEnabledForHook,
+        triggerBacklogIdeation: backlogIdeationEnabledForHook,
       });
     }
 
@@ -924,6 +1008,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const nowMs = options.now ? now.getTime() : Date.now();
     let spawnedScan = false;
     let spawnedValidityCheck = false;
+    let spawnedBacklogIdeation = false;
     if (
       !daemonOwnsAmbient &&
       !notifyRes.scanScheduled &&
@@ -996,13 +1081,50 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
         ledger.releaseSpawnInflight(statePath, 'validity', nowMs, inflightDebounceMs);
       }
     }
+    if (
+      !daemonOwnsAmbient &&
+      !notifyRes.backlogIdeationScheduled &&
+      options.allowSpawn !== false &&
+      (await shouldSpawnBackgroundBacklogIdeation(
+        nextState,
+        config,
+        env,
+        nowMs,
+        {
+          readKeychainImpl: options.readKeychainImpl,
+          statePath,
+          inflightDebounceMs,
+        },
+        ledger,
+      ))
+    ) {
+      const spawnFn = options.spawnFn || spawn;
+      const args = [CLI_SCRIPT, 'backlog-ideate', '--quiet'];
+      if (options.statePath) args.push('--state', options.statePath);
+      if (options.userConfigPath) args.push('--config', options.userConfigPath);
+      try {
+        const child = spawnFn(process.execPath, args, {
+          detached: true,
+          stdio: 'ignore',
+          env,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+        spawnedBacklogIdeation = true;
+      } catch {
+        spawnedBacklogIdeation = false;
+        ledger.releaseSpawnInflight(statePath, 'backlog_ideation', nowMs, inflightDebounceMs);
+      }
+    }
 
     return {
       stdout: { decision: 'allow' },
       spawnedScan,
       spawnedValidityCheck,
+      spawnedBacklogIdeation,
       daemonScanScheduled: notifyRes.scanScheduled,
       daemonValidityScheduled: Boolean(notifyRes.validityScheduled),
+      daemonBacklogIdeationScheduled: Boolean(notifyRes.backlogIdeationScheduled),
     };
   }
 
