@@ -15135,9 +15135,16 @@ async function runBacklogIdeationSweepInner(options = {}) {
       } else if (ideaRes.error) {
         ideatorErrors.push(`${reg.name}: ${ideaRes.error}`);
       }
-    } else if (!ideatorEnabled) {
-      // Deterministic fallback when ideator is disabled: promote unblocked tracked backlog items
-      succeededRepoPaths.push(reg.path);
+    } else {
+      // Deterministic promotion fallback when ideator is disabled or daily ideation cap/AGY tokens
+      // are exhausted: promoting existing unblocked backlog items requires zero ideation calls.
+      if (ideatorEnabled) {
+        const capReason =
+          ideatorCallsRemaining <= 0
+            ? 'Daily ideation call cap reached (gap ideation skipped; promoted existing backlog items).'
+            : 'Daily AGY token limit reached (gap ideation skipped; promoted existing backlog items).';
+        if (!ideatorErrors.includes(capReason)) ideatorErrors.push(capReason);
+      }
       const graph = evaluateBacklogGraph(trackedBacklogItems);
       let picked = 0;
       for (const item of graph.readyItems) {
@@ -15185,15 +15192,44 @@ async function runBacklogIdeationSweepInner(options = {}) {
         }
         seenCandidateFingerprints.add(cand.fingerprint);
         rawCandidates.push(cand);
+        existingTitles.push(cand.title);
         picked += 1;
       }
-    } else {
-      ideatorErrors.push(
-        ideatorCallsRemaining <= 0
-          ? 'Daily ideation call cap reached.'
-          : 'Daily AGY token limit reached.',
-      );
-      break;
+      // Also promote open markdown checklist items from docs/BACKLOG.md if tracked backlog had room left
+      if (picked < maxIdeasPerRepo && Array.isArray(roadmapDocs.openChecklists)) {
+        for (const chk of roadmapDocs.openChecklists) {
+          if (picked >= maxIdeasPerRepo) break;
+          if (!chk?.text || chk.text.length < 12) continue;
+          const cleanTitle = chk.text.replace(/\*\*/g, '').replace(/`+/g, '').split(':')[0].trim().slice(0, 110);
+          if (cleanTitle.length < 10) continue;
+          const cand = makeCandidate({
+            title: cleanTitle,
+            category: 'roadmap',
+            sourceKind: 'backlog',
+            angle: 'backlog_promotion',
+            repoPath: reg.path,
+            repoName: reg.name,
+            files: [],
+            evidence: `Backlog sweep: open checklist item from ${chk.relPath}#L${chk.line}${chk.section ? ` (${chk.section})` : ''}`,
+            impactSummary: `${chk.text.slice(0, 260)} (from ${chk.relPath}${chk.section ? ` · ${chk.section}` : ''}).`,
+            technicalNotes: `What's new: implement open backlog checklist item "${chk.text.slice(0, 260)}" tracked at ${chk.relPath}#L${chk.line}.${repoCtx.testHint ? ` Verify with ${repoCtx.testHint}.` : ''}`,
+            testHint: repoCtx.testHint || '',
+            recentCommits: repoCtx.recentCommits || [],
+            branchContext: repoCtx.currentBranch || repoCtx.defaultBranch || 'main',
+            sourceDoc: chk.relPath,
+          });
+          if (seenCandidateFingerprints.has(cand.fingerprint) || excludeFingerprints.has(cand.fingerprint)) {
+            continue;
+          }
+          seenCandidateFingerprints.add(cand.fingerprint);
+          rawCandidates.push(cand);
+          existingTitles.push(cand.title);
+          picked += 1;
+        }
+      }
+      if (!ideatorEnabled || picked > 0) {
+        succeededRepoPaths.push(reg.path);
+      }
     }
   }
 
@@ -15391,7 +15427,9 @@ async function runBacklogIdeationSweepInner(options = {}) {
   const summary =
     scoredCandidates.length > 0
       ? `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): +${scoredCandidates.length} Inbox proposal${scoredCandidates.length === 1 ? '' : 's'} (${promotedCount} backlog, ${gapCount} gap)`
-      : `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): no net-new proposals`;
+      : finalStatus === 'error' && firstError
+        ? `Backlog sweep blocked (${repoListLabel}): ${firstError}`
+        : `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): no net-new proposals`;
 
   const commitRes = await withStateMutationLock(statePath, () => {
     const latest = loadSyncedStateAndConfig({ ...options, now });

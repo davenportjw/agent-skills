@@ -6164,6 +6164,7 @@
     <div id="more-actions-popover" popover="auto" class="anchored-popover more-actions-popover">
       <div class="popover-actions-list">
         <button id="btn-check-validity" class="popover-action-btn" type="button" title="Run a quick validity scan across all active proposals and watched backlog items">Check validity</button>
+        <button id="btn-backlog-ideate-menu" class="popover-action-btn" type="button" title="Promote high-value backlog items and spot missing gaps for the Inbox">Find backlog ideas</button>
         <button id="btn-reconcile-backlog-menu" class="popover-action-btn" type="button" title="Scan recent commits across repos and auto-close matching backlog and markdown checklist items">Reconcile backlog</button>
         <button id="btn-popout-board" class="popover-action-btn" type="button" title="Open Flow Board in a full browser tab">Pop out board</button>
         <button id="btn-toggle-score-guide" class="popover-action-btn" type="button" title="Open the score, size, and review tax guide">Score &amp; size guide</button>
@@ -6401,7 +6402,7 @@
         <div class="wg-header-actions">
           <button id="btn-wg-toggle-add" class="compact-btn primary" type="button" aria-expanded="false" aria-controls="wg-add-panel">Add item</button>
           <button id="btn-wg-launch-wave" class="compact-btn" type="button" title="Launch Wave 1 conflict-free items in parallel up to available build slots" hidden>Run wave</button>
-          <button id="btn-wg-ideate" class="compact-btn" type="button" title="Promote high-value backlog items and ideate missing gaps into the Inbox">Sweep backlog</button>
+          <button id="btn-wg-ideate" class="compact-btn" type="button" title="Promote high-value backlog items and spot missing gaps for the Inbox">Find ideas</button>
           <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
         </div>
       </div>
@@ -7115,6 +7116,7 @@
     const btnWgCancelAdd = document.getElementById('btn-wg-cancel-add');
     const btnWgLaunchWave = document.getElementById('btn-wg-launch-wave');
     const btnWgIdeate = document.getElementById('btn-wg-ideate');
+    const btnBacklogIdeateMenu = document.getElementById('btn-backlog-ideate-menu');
     const btnWgReconcile = document.getElementById('btn-wg-reconcile');
     const dagWavesSection = document.getElementById('dag-waves-section');
     const dagWavesSummary = document.getElementById('dag-waves-summary');
@@ -16428,42 +16430,65 @@
     if (btnWgLaunchWave) {
       btnWgLaunchWave.addEventListener('click', () => runLaunchExecutionWave(btnWgLaunchWave));
     }
-    if (btnWgIdeate) {
-      btnWgIdeate.addEventListener('click', async () => {
-        backlogIdeationInFlight = true;
+    async function runBacklogIdeationFromUi(options = {}) {
+      backlogIdeationInFlight = true;
+      if (btnWgIdeate) {
         btnWgIdeate.disabled = true;
-        btnWgIdeate.textContent = 'Sweeping...';
-        updateSyncStatus(true, currentView);
-        scheduleNextPoll(750);
-        try {
-          const activeRepo =
-            typeof activeWgRepoFilter === 'string' && activeWgRepoFilter && activeWgRepoFilter !== 'all'
-              ? activeWgRepoFilter
-              : '';
-          const res = await postJson('/api/backlog/ideate', {
-            force: true,
-            ...(activeRepo ? { repo: activeRepo } : {}),
-          });
-          backlogIdeationInFlight = false;
-          if (res.view) renderView(res.view);
-          if (res.ok === false) {
-            showFeedback(res.error || 'Backlog sweep could not run', true);
-          } else {
-            showFeedback(res.summary || `Backlog sweep added ${res.addedCount ?? 0} proposals`);
-          }
-        } catch (err) {
-          backlogIdeationInFlight = false;
-          updateSyncStatus(true, currentView);
-          showFeedback(err.message || 'Backlog sweep failed', true);
-        } finally {
-          backlogIdeationInFlight = false;
-          const stillRunning = Boolean(
-            currentView?.backlogIdeation?.running || currentView?.ambient?.backlogIdeating,
-          );
-          btnWgIdeate.disabled = stillRunning;
-          btnWgIdeate.textContent = stillRunning ? 'Sweeping...' : 'Sweep backlog';
-          updateSyncStatus(true, currentView);
+        btnWgIdeate.textContent = 'Finding ideas...';
+      }
+      if (btnBacklogIdeateMenu) {
+        btnBacklogIdeateMenu.disabled = true;
+        btnBacklogIdeateMenu.textContent = 'Finding ideas...';
+      }
+      updateSyncStatus(true, currentView);
+      scheduleNextPoll(750);
+      try {
+        const activeRepo =
+          options.useFilter !== false &&
+          typeof activeWgRepoFilter === 'string' &&
+          activeWgRepoFilter &&
+          activeWgRepoFilter !== 'all'
+            ? activeWgRepoFilter
+            : '';
+        const res = await postJson('/api/backlog/ideate', {
+          force: true,
+          ...(activeRepo ? { repo: activeRepo } : {}),
+        });
+        backlogIdeationInFlight = false;
+        if (res.view) renderView(res.view);
+        if (res.ok === false) {
+          showFeedback(res.summary || res.error || 'Backlog idea sweep could not run', true);
+        } else {
+          const baseMsg = res.summary || `Backlog sweep added ${res.addedCount ?? 0} proposals`;
+          showFeedback(res.error ? `${baseMsg} · ${res.error}` : baseMsg);
         }
+      } catch (err) {
+        backlogIdeationInFlight = false;
+        updateSyncStatus(true, currentView);
+        showFeedback(err.message || 'Backlog idea sweep failed', true);
+      } finally {
+        backlogIdeationInFlight = false;
+        const stillRunning = Boolean(
+          currentView?.backlogIdeation?.running || currentView?.ambient?.backlogIdeating,
+        );
+        if (btnWgIdeate) {
+          btnWgIdeate.disabled = stillRunning;
+          btnWgIdeate.textContent = stillRunning ? 'Finding ideas...' : 'Find ideas';
+        }
+        if (btnBacklogIdeateMenu) {
+          btnBacklogIdeateMenu.disabled = stillRunning;
+          btnBacklogIdeateMenu.textContent = stillRunning ? 'Finding ideas...' : 'Find backlog ideas';
+        }
+        updateSyncStatus(true, currentView);
+      }
+    }
+    if (btnWgIdeate) {
+      btnWgIdeate.addEventListener('click', () => runBacklogIdeationFromUi({ useFilter: true }));
+    }
+    if (btnBacklogIdeateMenu) {
+      btnBacklogIdeateMenu.addEventListener('click', () => {
+        hidePopoverSafe(moreActionsPopover);
+        runBacklogIdeationFromUi({ useFilter: false });
       });
     }
     if (btnWgReconcile) {
@@ -16565,6 +16590,24 @@
         }
         if (wg?.lastReconcileSummary) {
           summaryParts.push(wg.lastReconcileSummary);
+        }
+        const bi = view?.backlogIdeation;
+        if (bi && bi.watchedRepoCount > 0) {
+          const cadenceLabel =
+            bi.configEnabled && bi.intervalMinutes > 0
+              ? bi.intervalMinutes % 60 === 0
+                ? `Ideas every ${bi.intervalMinutes / 60}h`
+                : `Ideas every ${bi.intervalMinutes}m`
+              : 'Ideas manual';
+          if (bi.running) {
+            summaryParts.push('Finding backlog ideas...');
+          } else if (bi.lastRunAt && bi.lastSummary) {
+            summaryParts.push(`${cadenceLabel} · ${formatRelativeTime(bi.lastRunAt)}: ${bi.lastSummary}`);
+          } else if (bi.nextRepoName) {
+            summaryParts.push(`${cadenceLabel} · next: ${bi.nextRepoName}`);
+          } else {
+            summaryParts.push(cadenceLabel);
+          }
         }
         wgHeaderSub.textContent = summaryParts.join(' · ');
       }
@@ -18567,7 +18610,11 @@
       const isVerifying = hasAnyVerifyingProposal(view);
       if (btnWgIdeate && !backlogIdeationInFlight) {
         btnWgIdeate.disabled = isBacklogIdeating;
-        btnWgIdeate.textContent = isBacklogIdeating ? 'Sweeping...' : 'Sweep backlog';
+        btnWgIdeate.textContent = isBacklogIdeating ? 'Finding ideas...' : 'Find ideas';
+      }
+      if (btnBacklogIdeateMenu && !backlogIdeationInFlight) {
+        btnBacklogIdeateMenu.disabled = isBacklogIdeating;
+        btnBacklogIdeateMenu.textContent = isBacklogIdeating ? 'Finding ideas...' : 'Find backlog ideas';
       }
       if (ambient.scanning || btnScan.disabled) {
         syncDot.dataset.state = 'scanning';

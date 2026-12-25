@@ -575,6 +575,8 @@ test('HTTP server /api/backlog/ideate, 4h cadence triggerBacklogIdeation, /api/b
   // 4. UI markup & inline script sanity check
   const uiHtml = fs.readFileSync(UI_INDEX_PATH, 'utf8');
   assert.match(uiHtml, /id="btn-wg-ideate"/);
+  assert.match(uiHtml, /id="btn-backlog-ideate-menu"/);
+  assert.match(uiHtml, /Find ideas/);
   assert.match(uiHtml, /id="cap-backlog-ideation-interval"/);
   assert.match(uiHtml, /\/api\/backlog\/ideate/);
   assert.match(uiHtml, /backlog_gap/);
@@ -585,4 +587,46 @@ test('HTTP server /api/backlog/ideate, 4h cadence triggerBacklogIdeation, /api/b
       assert.doesNotThrow(() => new Function(m[1]), 'inline UI script must parse without syntax errors');
     }
   }
+});
+
+test('runBacklogIdeationSweep deterministically promotes existing unblocked backlog items even when daily ideation call cap is exhausted', async () => {
+  const tmp = makeTempDir();
+  const repoDir = path.join(tmp, 'turflight');
+  initGitRepo(repoDir, {
+    'docs/BACKLOG.md': [
+      '# Turflight Backlog',
+      '## Cloud & Venues',
+      '- [ ] **Venue Pro Bay Reservation Scheduler:** Automatically switch bays between booked sessions and attract mode.',
+    ].join('\n'),
+  });
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  registerBacklogRepo(repoDir, { statePath, userConfigPath });
+  saveUserConfig({ budget: { dailyIdeatorCalls: 1 } }, userConfigPath);
+
+  const now = new Date('2026-12-24T18:00:00.000Z');
+  const st = readState(statePath, now);
+  st.dailyUsage.ideatorCalls = 1; // daily ideation cap already reached!
+  writeState(st, statePath);
+
+  const agyExecImpl = makeMockAgyExec({ ideas: [] });
+  const fetchImpl = makeMockDecisionsFetch(0.75, 1.2);
+  const res = await runBacklogIdeationSweep({
+    statePath,
+    userConfigPath,
+    env: { GEMINI_API_KEY: 'test-key-12345' },
+    agyExecImpl,
+    existsSyncImpl: () => true,
+    fetchImpl,
+    now,
+  });
+
+  assert.equal(agyExecImpl.calls.length, 0, 'should not invoke LLM ideation when daily cap is exhausted');
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'partial');
+  assert.equal(res.addedCount, 1, 'should still deterministically promote open backlog item');
+  assert.equal(res.promotedCount, 1);
+  assert.equal(res.gapCount, 0);
+  assert.match(res.error, /Daily ideation call cap reached/);
+  assert.equal(res.view.backlogIdeation.nextRepoName, 'turflight');
 });

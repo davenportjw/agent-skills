@@ -5371,24 +5371,41 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       pendingBlocks: pendingFeedbackBlocks,
       pendingItems: pendingFeedbackItems,
     },
-    backlogIdeation: {
-      enabled:
-        budget.backlogIdeationEnabled &&
-        budget.backlogIdeationMinutes > 0 &&
-        registeredBacklogRepos.some((r) => !r.ignored),
-      configEnabled: budget.backlogIdeationEnabled,
-      intervalMinutes: budget.backlogIdeationMinutes,
-      reposPerSweep: budget.backlogIdeationReposPerSweep,
-      maxIdeasPerRepo: budget.backlogIdeationMaxIdeasPerRepo,
-      running: Boolean(options.ambient?.backlogIdeating),
-      lastRunAt: state.lastBacklogIdeationAt || null,
-      lastStatus: state.lastBacklogIdeationStatus || 'idle',
-      lastError: state.lastBacklogIdeationError || '',
-      lastSummary: state.lastBacklogIdeationSummary || options.ambient?.lastBacklogIdeationSummary || '',
-      nextRunAt: options.ambient?.nextBacklogIdeationAt || null,
-      watchedRepoCount: registeredBacklogRepos.filter((r) => !r.ignored).length,
-      repoLastSweepAt: state.backlogIdeationCursorByRepo || {},
-    },
+    backlogIdeation: (() => {
+      const activeWatched = registeredBacklogRepos.filter((r) => !r.ignored);
+      const cursors = state.backlogIdeationCursorByRepo || {};
+      const focusLower = new Set((preferences.focusRepos || []).map((r) => r.toLowerCase()));
+      const nextOrdered = [...activeWatched].sort((a, b) => {
+        const aMs = cursors[a.repoPath] ? Date.parse(cursors[a.repoPath]) : 0;
+        const bMs = cursors[b.repoPath] ? Date.parse(cursors[b.repoPath]) : 0;
+        const aVal = Number.isFinite(aMs) && aMs > 0 ? aMs : 0;
+        const bVal = Number.isFinite(bMs) && bMs > 0 ? bMs : 0;
+        if (aVal !== bVal) return aVal - bVal;
+        const aFocus = focusLower.has(String(a.repoName || '').toLowerCase()) ? 1 : 0;
+        const bFocus = focusLower.has(String(b.repoName || '').toLowerCase()) ? 1 : 0;
+        if (aFocus !== bFocus) return bFocus - aFocus;
+        return String(a.repoName || '').localeCompare(String(b.repoName || ''));
+      });
+      return {
+        enabled:
+          budget.backlogIdeationEnabled &&
+          budget.backlogIdeationMinutes > 0 &&
+          activeWatched.length > 0,
+        configEnabled: budget.backlogIdeationEnabled,
+        intervalMinutes: budget.backlogIdeationMinutes,
+        reposPerSweep: budget.backlogIdeationReposPerSweep,
+        maxIdeasPerRepo: budget.backlogIdeationMaxIdeasPerRepo,
+        running: Boolean(options.ambient?.backlogIdeating),
+        lastRunAt: state.lastBacklogIdeationAt || null,
+        lastStatus: state.lastBacklogIdeationStatus || 'idle',
+        lastError: state.lastBacklogIdeationError || '',
+        lastSummary: state.lastBacklogIdeationSummary || options.ambient?.lastBacklogIdeationSummary || '',
+        nextRunAt: options.ambient?.nextBacklogIdeationAt || null,
+        nextRepoName: nextOrdered[0]?.repoName || '',
+        watchedRepoCount: activeWatched.length,
+        repoLastSweepAt: cursors,
+      };
+    })(),
     rotTracker: {
       enabled: budget.rotSweepMinutes > 0,
       intervalMinutes: budget.rotSweepMinutes,
