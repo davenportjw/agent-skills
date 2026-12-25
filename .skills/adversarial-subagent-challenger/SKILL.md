@@ -9,7 +9,24 @@ description: >-
 
 # Product-First + Adversarial Cross-Family Challenger
 
-Deploy an isolated **opposite-family frontier challenger** (Claude Opus challenges Gemini; Gemini 4 challenges Claude) whose job is to **(1) actually use the running product like a skeptical first-time user** and **(2) try to break the implementation adversarially**. Never use `invoke_subagent` (stays in the same family) and never use `flash` to critique a frontier model.
+Deploy an isolated **opposite-family frontier challenger** (Claude Opus challenges Gemini; Gemini 4 challenges Claude) whose job is to **(1) actually use the running product like a skeptical first-time user** and **(2) try to break the implementation adversarially**. Never use `invoke_subagent` for final opposite-family verification (stays in the same family) and never use lightweight models (`helium`, `hydrogen`, `flash`, `haiku`, `sonnet`) to critique a frontier model.
+
+## 0. Pre-Opus Brutal Critic (Run First — Same-Family Frontier)
+
+Before spending opposite-family Claude Opus quota on a substantive UI, game, or feature milestone, run **1–2 fast Pre-Opus Brutal Critic rounds** on your own family's frontier model (`gemini-4-neon`/`carbon` for Gemini authors; `claude-opus` for Claude authors) with fresh eyes and **minimal instructions (zero rubric bloat)**:
+
+- **Inline fresh-eyes subagent (fastest):** `invoke_subagent(TypeName="critic", Model="inherit")` (read-only `agent-guardrails` agent; inspects live frames/video via `read_file` + `VideoOptions` AND the touched code/diff with zero developer charity).
+- **Durable CLI runner (persisted in `.cross-reviews/`):**
+  ```bash
+  node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs critic \
+    --repo /abs/path/to/repo \
+    --author-family gemini \
+    --images "/tmp/frame_01.png,/tmp/playthrough.mp4" \
+    --launch "<cmd or URL>" \
+    --test-cmd "<cmd>"
+  ```
+- **Iterative visual polish loops (zero Opus burn):** pass `--same-family` to `cross-review.mjs blind` (`cross-review.mjs blind --same-family --author-family gemini --premise "..." --images "..."`) during multi-wave lookdev polish, reserving default opposite-family `blind` / `run` for final sign-off once `VERDICT: READY_FOR_OPUS`.
+- **Hard separation:** Pre-Opus `critic` and `blind --same-family` emit `READY_FOR_OPUS` / `FIX_FIRST` (never `APPROVED`) and are strictly a pre-gate—never a substitute for final opposite-family verification via `cross-review.mjs run`.
 
 ## 1. Canonical Invocation (`cross-review.mjs`)
 
@@ -34,7 +51,7 @@ node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-revie
     - Larger diffs → full surface tier (`ui`, `api`, `cli`, or `lib`).
     - `--parent` on non-tiny or UI/security diffs → `recheck`.
   - `quick` (`150s`, `low` effort): Fast targeted diff + test/command check on frontier opposite-family model (`opus-5.5-low` / `gemini-4-neon-*-low`); no multi-script baseline benchmarking unless reproducing a concrete bug.
-  - `blind` (`360s`, `high`, via `cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence premise>" --images "<p1,p2>"`): **Substantially Ignorant First-Look Critic** — runs inside an isolated temp `--sandbox` outside the repo with opaque neutral filenames (`frame_01.png`, `clip_01.mp4`), **ZERO** repo path, **ZERO** `git diff`, **ZERO** `AGENTS.md`/`RATERS.md`/`RATER_BRIEF.md`, and **ZERO** author excuses. Forces a *Literal What-I-See Inventory* + *Immediate WTF & Immersion Breakers* critique before any developer rationalization can contaminate judgment. Use this on visual/game/UI milestones before or alongside `--tier ui`!
+  - `blind` (`360s`, `high`, via `cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence premise>" --images "<p1,p2>"`): **Substantially Ignorant First-Look Critic** — runs inside an isolated temp `--sandbox` outside the repo with opaque neutral filenames (`frame_01.png`, `clip_01.mp4`), **ZERO** repo path, **ZERO** `git diff`, **ZERO** `AGENTS.md`/`RATERS.md`/`RATER_BRIEF.md`, and **ZERO** author excuses. Forces a *Literal What-I-See Inventory* + *Immediate WTF & Immersion Breakers* critique before any developer rationalization can contaminate judgment. Pass `--same-family` during iterative visual waves so you only spend opposite-family Opus quota on the final gate!
   - `ui` (`480s`, `high`): Web UIs, games, design/IA changes — **Pass 1 live browser/app screenshots mandatory BEFORE opening source code or diffs**.
   - `api` (`480s`, `high`): Backend services, auth, infra — **Pass 1 live server + HTTP/auth probes mandatory**.
   - `cli` (`480s`, `high`): CLIs, plugins, skills, quickstarts — **Pass 1 verbatim command execution mandatory**.
@@ -44,7 +61,6 @@ node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-revie
   - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs history --repo /abs/path/to/repo`
   - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs show <review_id> --repo /abs/path/to/repo`
 - *(Inside an active `/swarm` session, you may instead spawn an opposite-family swarm worker with the exact same two-pass brief and dedicated `<repo>/.cross-reviews/runs/<review_id>/evidence/` folder. Outside `/swarm`, never call `swarm{action:"models"}`—`cross-review.mjs` uses `agy models`.)*
-- *(`windlass rate` is a fast diff-only pre-check, not a substitute for a live Product-First + Adversarial review.)*
 
 ## 2. Artifact Storage & Review Lineage
 

@@ -1856,3 +1856,101 @@ test("handlePreSwarm lists all alternate buckets on RED for invoke_subagent and 
   assert.match(nlRes.reason, /Quota bucket "Gemini Models" is RED at 8%/);
   assert.match(nlRes.reason, /- Third-Party Models: 90% GREEN \(resets 16h\) \[GPT-6\.2 Sol\]/);
 });
+
+test("pre-swarm keeps critic subagent strictly on frontier models and refuses non-frontier parent inheritance", () => {
+  const appTx = "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl";
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  const snap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-4-neon-high", display: "Gemini 4 Neon (High)" },
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini 4 Neon (High)", "Gemini Helium (Medium)"],
+        buckets: [
+          { id: "g-20h", key: "Gemini Models::g-20h", window: "20h", windowSec: 72000, remainingFraction: 0.9, resetTime: "2026-12-26T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+
+  // Omitted model with frontier parent -> allowed without downgrading to Helium
+  const omittedFrontier = handlePreSwarm(
+    {
+      conversationId: "conv-critic-1",
+      transcriptPath: appTx,
+      modelName: "gemini-4-neon-high",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "critic", Role: "Pre-Opus Brutal Critic", Prompt: "Critique live video and diff." },
+      },
+    },
+    { quotaSnapshot: snap, nowMs: now }
+  );
+  assert.equal(omittedFrontier.decision, "allow");
+  assert.equal(omittedFrontier.overwrite, undefined);
+
+  // Explicit frontier model -> preserved
+  const explicitFrontier = handlePreSwarm(
+    {
+      conversationId: "conv-critic-1",
+      transcriptPath: appTx,
+      modelName: "gemini-4-neon-high",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "critic", Model: "Gemini 4 Carbon (High)", Role: "Pre-Opus Brutal Critic", Prompt: "Critique." },
+      },
+    },
+    { quotaSnapshot: snap, nowMs: now }
+  );
+  assert.equal(explicitFrontier.decision, "allow");
+  assert.equal(explicitFrontier.overwrite, undefined);
+
+  // Lightweight, legacy Gemini <4, and orchestrator models -> rewritten to inherit
+  for (const badModel of [
+    "Gemini Helium (Low)",
+    "Gemini 4 Hydrogen (Medium)",
+    "flash",
+    "Claude Sonnet 5.5 (High)",
+    "gemini-2.5-pro",
+    "Gemini 3 Pro",
+    "gemini-pro-orchestrator",
+  ]) {
+    const rewritten = handlePreSwarm(
+      {
+        conversationId: "conv-critic-1",
+        transcriptPath: appTx,
+        modelName: "gemini-4-neon-high",
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "critic", Model: badModel, Role: "Pre-Opus Brutal Critic", Prompt: "Critique." },
+        },
+      },
+      { quotaSnapshot: snap, nowMs: now }
+    );
+    assert.equal(rewritten.decision, "allow", `expected allow after rewrite for ${badModel}`);
+    assert.deepEqual(rewritten.overwrite, { Model: "inherit" });
+  }
+
+  // Non-frontier parent models (including legacy Gemini <4 and orchestrator) -> denied when inheriting
+  for (const badParent of ["gemini-helium-medium", "gemini-2.5-pro", "Gemini 3 Pro", "gemini-pro-orchestrator"]) {
+    const denied = handlePreSwarm(
+      {
+        conversationId: "conv-critic-1",
+        transcriptPath: appTx,
+        modelName: badParent,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "critic", Role: "Pre-Opus Brutal Critic", Prompt: "Critique." },
+        },
+      },
+      { quotaSnapshot: snap, nowMs: now }
+    );
+    assert.equal(denied.decision, "deny", `expected deny for non-frontier parent ${badParent}`);
+    assert.match(denied.reason, /frontier model/i);
+  }
+});

@@ -31,6 +31,8 @@ export const TIER_DEFAULTS = {
   blind: { effort: 'high', timeout: '360s', requireProductUse: true },
 };
 
+export const CRITIC_DEFAULTS = { effort: 'high', timeout: '300s' };
+
 export const QUICK_TIER_MAX_FILES = 3;
 export const QUICK_TIER_MAX_LINES = 80;
 export const MEDIUM_TIER_MAX_FILES = 10;
@@ -203,9 +205,10 @@ export function normalizeFamily(raw = '') {
 }
 
 export function inferFamilyFromModel(modelSlug = '') {
-  const s = String(modelSlug).trim().toLowerCase();
-  if (/^(?:claude-|opus-|sonnet-|haiku-)/.test(s)) return 'claude';
-  if (/^(?:gemini-|hydrogen-)/.test(s)) return 'gemini';
+  const s = String(modelSlug).trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (/^(?:claude|opus|sonnet|haiku)(?:-|$)/.test(s)) return 'claude';
+  if (/^(?:gemini|hydrogen)(?:-|$)/.test(s)) return 'gemini';
+  if (/^(?:gpt|openai|o[134])(?:-|\d|$)/.test(s)) return 'openai';
   return '';
 }
 
@@ -246,11 +249,55 @@ function compareVersionDesc(a, b) {
 }
 
 /**
- * Selects the best live opposite-family frontier model slug from `agy models`.
- * Never selects flash, lite, sonnet, haiku, or legacy (<4) Gemini models.
+ * True for lightweight/non-frontier models that must never critique a frontier author
+ * (helium, hydrogen, flash, lite, sonnet, haiku, mini, nano, orchestrator, or legacy <4 Gemini).
  */
-export function selectOppositeModel(availableSlugs = [], authorFamily = '', effort = 'high') {
-  const target = oppositeFamily(authorFamily);
+export function isLightweightModel(modelSlug = '') {
+  const s = String(modelSlug).trim().toLowerCase();
+  if (!s) return false;
+  if (
+    /(?:^|[-_./\s])(?:helium|hydrogen|flash|lite|sonnet|haiku|mini|nano|orchestrator|coordinator)(?:$|[-_./\s0-9])/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (/(?:^|[-_.\s])gemini[-_.\s]?(?:1|2|3)(?:[-_.\s]|$)/i.test(s)) return true;
+  return false;
+}
+
+/**
+ * Validates an explicit `--model` override against expected family and frontier-only rules.
+ * Returns an error message string if invalid, or null when valid.
+ */
+export function validateExplicitModel(modelSlug = '', { authorFamily, targetFamily, sameFamily = false, label = 'review' }) {
+  if (/[\s()]/.test(String(modelSlug || ''))) {
+    return `Error: --model expects a model slug from \`agy models\` (e.g. "gemini-4-neon-high" or "claude-opus-5-5-high"), not display label "${modelSlug}".`;
+  }
+  const explicitFam = inferFamilyFromModel(modelSlug);
+  if (!explicitFam || explicitFam !== targetFamily) {
+    if (sameFamily) {
+      return `Error: Same-family mismatch! Author is "${authorFamily}" (${label}), expected a "${targetFamily}" frontier model, got "${modelSlug}" ("${explicitFam || 'unknown'}").`;
+    }
+    return `Error: Cross-family violation! Author is "${authorFamily}" but requested verifier "${modelSlug}" ("${explicitFam || 'unknown'}") is not "${targetFamily}".`;
+  }
+  if (isLightweightModel(modelSlug)) {
+    return `Error: Lightweight/non-frontier model "${modelSlug}" cannot run ${label} (frontier ${targetFamily} model required).`;
+  }
+  return null;
+}
+
+/**
+ * Selects the best live frontier model slug for a target family (`claude` or `gemini`).
+ * Never selects flash, lite, helium, sonnet, haiku, or legacy (<4) Gemini models.
+ */
+export function selectFrontierModelForFamily(
+  availableSlugs = [],
+  targetFamily = '',
+  effort = 'high',
+  { allowHydrogen = false } = {},
+) {
+  const target = normalizeFamily(targetFamily);
   if (!target) return null;
 
   if (target === 'claude') {
@@ -270,10 +317,10 @@ export function selectOppositeModel(availableSlugs = [], authorFamily = '', effo
   }
 
   if (target === 'gemini') {
-    // Frontier Gemini 4 models only (prefer neon/carbon over argon/hydrogen, and newer numeric revisions)
-    const g4 = availableSlugs.filter((s) => /^gemini-4-(neon|carbon|argon|hydrogen)/i.test(s));
+    const tierOrder = allowHydrogen ? ['neon', 'carbon', 'argon', 'hydrogen'] : ['neon', 'carbon', 'argon'];
+    const tierRe = new RegExp(`^gemini-4-(${tierOrder.join('|')})`, 'i');
+    const g4 = availableSlugs.filter((s) => tierRe.test(s));
     if (g4.length === 0) return null;
-    const tierOrder = ['neon', 'carbon', 'argon', 'hydrogen'];
     const effortOrder =
       effort === 'low'
         ? ['low', 'medium', 'high']
@@ -297,6 +344,22 @@ export function selectOppositeModel(availableSlugs = [], authorFamily = '', effo
   }
 
   return null;
+}
+
+/**
+ * Selects the best live opposite-family frontier model slug from `agy models`.
+ * Never selects flash, lite, helium, hydrogen, sonnet, haiku, or legacy (<4) Gemini models.
+ */
+export function selectOppositeModel(availableSlugs = [], authorFamily = '', effort = 'high') {
+  return selectFrontierModelForFamily(availableSlugs, oppositeFamily(authorFamily), effort, { allowHydrogen: false });
+}
+
+/**
+ * Selects the best live same-family frontier model slug for Pre-Opus Brutal Critic checks.
+ * Strictly frontier (`gemini-4-neon|carbon|argon` or `claude-opus-*`); never helium/hydrogen/flash/sonnet/haiku.
+ */
+export function selectSameFamilyModel(availableSlugs = [], authorFamily = '', effort = 'high') {
+  return selectFrontierModelForFamily(availableSlugs, normalizeFamily(authorFamily), effort, { allowHydrogen: false });
 }
 
 const UI_FILE_RE =
@@ -793,14 +856,28 @@ export function buildBlindIgnorantPrompt({
   verifierModel,
   premise,
   stagedFiles = [],
+  sameFamily = false,
 }) {
   const fileList = stagedFiles
     .map((f) => `- \`${f.sandboxPath}\` (\`${f.neutralName}\`)`)
     .join('\n');
 
+  const roleHeading = sameFamily
+    ? `# ROLE BANNER (PRE-OPUS BLIND CRITIC — SAME-FAMILY PRE-GATE)`
+    : `# ROLE BANNER (SUBSTANTIALLY IGNORANT FIRST-TIME USER & COMMERCIAL CRITIC)`;
+  const roleLead = sameFamily
+    ? `You are a fresh-eyes **Pre-Opus blind critic** (\`${verifierFamily}\` / \`${verifierModel}\`) acting as a **completely naive first-time user and blunt commercial product critic** before final cross-family Opus review.`
+    : `You are an independent opposite-family critic (\`${verifierFamily}\` / \`${verifierModel}\`) acting as a **completely naive first-time user and blunt commercial product critic**.`;
+  const verdictLines = sameFamily
+    ? `- \`VERDICT: READY_FOR_OPUS\`\n- \`VERDICT: FIX_FIRST\``
+    : `- \`VERDICT: APPROVED\`\n- \`VERDICT: REWORK_REQUESTED\``;
+  const footerLine = sameFamily
+    ? `Pre-Opus Blind Critic: ${verifierFamily} (${verifierModel}) [same-family pre-gate]`
+    : `Blind Ignorant Critic: ${verifierFamily} (${verifierModel})`;
+
   return [
-    `# ROLE BANNER (SUBSTANTIALLY IGNORANT FIRST-TIME USER & COMMERCIAL CRITIC)
-You are an independent opposite-family critic (\`${verifierFamily}\` / \`${verifierModel}\`) acting as a **completely naive first-time user and blunt commercial product critic**.
+    `${roleHeading}
+${roleLead}
 - You are **intentionally given ZERO source code, ZERO engineering notes, ZERO design briefs, and ZERO developer explanations**.
 - Do **NOT** search outside your current working directory or grade on a "prototype milestone" curve.
 - Judge **strictly** what your own eyes see in the rendered frames below, held to the bar of real shipped commercial products in this genre.`,
@@ -818,8 +895,7 @@ Inspect EVERY artifact above with \`read_file\` before writing a single word of 
 3. **Commercial Bar Verdict:** Ask bluntly: *"If a paying customer or kid walked up to this expecting a real shipped commercial title, what would instantly feel wrong, confusing, cheap, or broken?"* Never approve with a "good for a prototype" pass.`,
     `# REQUIRED OUTPUT FORMAT (STRICT)
 Your final response MUST start with one of these exact lines:
-- \`VERDICT: APPROVED\`
-- \`VERDICT: REWORK_REQUESTED\`
+${verdictLines}
 
 Followed by these exact markdown sections:
 ## Live Product Verification
@@ -838,8 +914,99 @@ Followed by these exact markdown sections:
 ## Commercial Bar Comparison
 - 2-3 sentences comparing directly against real commercial benchmarks in this genre.
 
-End with: \`Blind Ignorant Critic: ${verifierFamily} (${verifierModel})\``,
+End with: \`${footerLine}\``,
   ].join('\n\n---\n\n') + '\n';
+}
+
+/**
+ * Builds an intentionally lean, fresh-eyes Pre-Opus Brutal Critic prompt.
+ * Zero rubric bloat: inspect the real product/media + touched code with zero developer charity.
+ */
+export function buildBrutalCriticPrompt({
+  repoRoot,
+  criticFamily,
+  criticModel,
+  userPrompt = '',
+  launchInfo = '',
+  testCmd = '',
+  evidenceDir,
+  diffStat = '',
+  diffPatch = '',
+  diffPath = '',
+  excludedGeneratedFiles = 0,
+  statusPorcelain = '',
+  astGraphCli = '',
+  images = [],
+  parentReview = null,
+}) {
+  const sections = [];
+
+  sections.push(`# PRE-OPUS BRUTAL CRITIC (${criticFamily} / ${criticModel})
+You are a ruthless, fresh-eyes **Pre-Opus Brutal Critic** catching everything broken, ugly, physically impossible, unfun, or confusing *before* this goes to opposite-family Opus verification.
+- **Read-only on \`${repoRoot}\`:** never edit, create, or delete repo files. Write any temp logs or probe screenshots only inside \`${evidenceDir}\`, and stop any server you launch before exiting.`);
+
+  if (userPrompt && userPrompt.trim()) {
+    sections.push(`# GOAL\n${userPrompt.trim()}`);
+  }
+
+  if (parentReview) {
+    sections.push(`# PRIOR CRITIC ROUND (Round ${parentReview.round + 1}, parent: ${parentReview.review_id})
+Re-check every prior P0 below and look closely for anything newly broken:
+
+\`\`\`markdown
+${parentReview.reviewText.slice(0, 5000)}
+\`\`\``);
+  }
+
+  const intake = [`- **Repo:** \`${repoRoot}\``, `- **Evidence dir (only writable path):** \`${evidenceDir}\``];
+  if (images.length > 0) {
+    intake.push(`- **Frames / Videos to inspect via \`read_file\` (use \`VideoOptions\` on videos):**\n${images.map((p) => `  - \`${p}\``).join('\n')}`);
+  }
+  if (launchInfo) intake.push(`- **How to run / inspect live:** ${launchInfo}`);
+  if (testCmd) intake.push(`- **Tests:** \`${testCmd}\``);
+  if (astGraphCli) {
+    intake.push(`- **Code nav:** \`node ${astGraphCli} outline|symbol|refs|search|blast|tests <targets...> --workspace ${repoRoot}\``);
+  }
+  sections.push(`# INPUTS\n${intake.join('\n')}`);
+
+  if (diffStat || diffPatch || statusPorcelain) {
+    const scope = ['# CHANGED SCOPE'];
+    if (diffStat) scope.push(`\`\`\`\n${diffStat.trim()}\n\`\`\``);
+    if (excludedGeneratedFiles > 0) {
+      scope.push(`_${excludedGeneratedFiles} generated/lockfile path(s) excluded._`);
+    }
+    if (diffPatch && diffPatch.length <= INLINE_DIFF_MAX_CHARS) {
+      scope.push(`\`\`\`diff\n${diffPatch.trim()}\n\`\`\``);
+    } else if (diffPatch && diffPath) {
+      scope.push(`Full filtered diff: \`${diffPath}\` (${Math.ceil(diffPatch.length / 1024)} KB)`);
+    }
+    if (statusPorcelain) scope.push(`\`git status --short\`:\n\`\`\`\n${statusPorcelain.trim().slice(0, 2000)}\n\`\`\``);
+    sections.push(scope.join('\n\n'));
+  }
+
+  const productStep =
+    images.length > 0
+      ? `1. **Look at the real product first:** Open every frame/video above with \`read_file\`${launchInfo || testCmd ? ', and run the launch/test command as needed' : ''}.`
+      : launchInfo || testCmd
+        ? `1. **Use the real product first:** Run the launch/test command above yourself to observe live behavior before judging from code alone.`
+        : `1. **Verify real behavior first:** Inspect the live product or run targeted verification commands if applicable before relying on code reading alone.`;
+
+  sections.push(`# BRUTAL CRITIC MANDATE (KEEP IT REAL)
+${productStep}
+2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (missing collision/LOS checks, hardcoded paths, clipping, mocks, regressions).
+3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a "good for a prototype" curve. Skip praise, \`/10\` scorecards, and rubric padding.
+
+Start your reply with \`VERDICT: FIX_FIRST\` or \`VERDICT: READY_FOR_OPUS\`, then:
+## Checked
+- Exact frames, videos, commands, and files you actually inspected.
+## P0 (Fix Before Opus)
+- Blunt, concrete defects with exact frame/timestamp or \`file:///abs/path#Lstart-Lend\` citations. Write \`None.\` only if genuinely clean.
+## P1 (Worth Fixing)
+- Highest-leverage polish items.
+
+End with: \`Pre-Opus Brutal Critic: ${criticFamily} (${criticModel}) [same-family pre-gate]\``);
+
+  return sections.join('\n\n---\n\n') + '\n';
 }
 
 /**
@@ -1023,15 +1190,52 @@ End with: \`Author -> Verifier: ${authorFamily} -> ${verifierFamily} (${verifier
   return sections.join('\n\n---\n\n') + '\n';
 }
 
-export function parseVerdictFromMarkdown(text = '') {
+export function parseVerdictFromMarkdown(text = '', { preOpus = false } = {}) {
   const s = String(text || '');
-  // Fail-closed for APPROVED: only an explicit VERDICT: line can grant APPROVED.
-  const m = s.match(/^\s*(?:\*\*|#*\s*)?VERDICT:\s*(APPROVED|REWORK_REQUESTED|VERIFICATION_BLOCKED)\b/im);
-  if (m) return m[1].toUpperCase();
-  if (/\bREWORK_REQUESTED\b/i.test(s)) return 'REWORK_REQUESTED';
+  if (preOpus) {
+    const m = s.match(
+      /^\s*(?:\*\*|#*\s*)?VERDICT:\s*(READY_FOR_OPUS|FIX_FIRST|APPROVED|REWORK_REQUESTED|VERIFICATION_BLOCKED)\b/im,
+    );
+    if (m) {
+      const v = m[1].toUpperCase();
+      if (v === 'APPROVED') return 'READY_FOR_OPUS';
+      if (v === 'REWORK_REQUESTED') return 'FIX_FIRST';
+      return v;
+    }
+    if (/\bFIX_FIRST\b|\bREWORK_REQUESTED\b/i.test(s)) return 'FIX_FIRST';
+    if (/\bVERIFICATION_BLOCKED\b/i.test(s)) return 'VERIFICATION_BLOCKED';
+    if (/\bnot\s+(?:yet\s+)?(?:APPROVED|READY_FOR_OPUS)\b|\bcannot\b.*\b(?:APPROVED|READY_FOR_OPUS)\b|\bREWORK\b/i.test(s)) {
+      return 'FIX_FIRST';
+    }
+    return 'UNKNOWN';
+  }
+  // Opposite-family fail-closed parser: READY_FOR_OPUS must NEVER pass as APPROVED or exit 0.
+  const m = s.match(/^\s*(?:\*\*|#*\s*)?VERDICT:\s*(APPROVED|REWORK_REQUESTED|VERIFICATION_BLOCKED|FIX_FIRST)\b/im);
+  if (m) {
+    const v = m[1].toUpperCase();
+    return v === 'FIX_FIRST' ? 'REWORK_REQUESTED' : v;
+  }
+  if (/\bREWORK_REQUESTED\b|\bFIX_FIRST\b/i.test(s)) return 'REWORK_REQUESTED';
   if (/\bVERIFICATION_BLOCKED\b/i.test(s)) return 'VERIFICATION_BLOCKED';
   if (/\bnot\s+(?:yet\s+)?APPROVED\b|\bcannot\b.*\bAPPROVED\b|\bREWORK\b/i.test(s)) return 'REWORK_REQUESTED';
   return 'UNKNOWN';
+}
+
+export function checkCriticProof({ reviewText = '', resolvedImages = [], evidenceFiles = [] } = {}) {
+  if (resolvedImages.length > 0 || evidenceFiles.length > 0) return true;
+  const hasChecked = /##\s+Checked\b/i.test(reviewText || '');
+  if (!hasChecked) return false;
+  const body = (reviewText.split(/##\s+Checked\b/i)[1] || '').split(/\n##\s+/)[0].trim();
+  const negationRx = /\b(did not|didn't|could not|couldn't|unable to|skipped|not run|not executed|never\b)\b/i;
+  return body
+    .split(/\r?\n/)
+    .some(
+      (line) =>
+        !negationRx.test(line) &&
+        /\b(node\s|--test|--help|pytest|vitest|cargo|go test|passed|exit\s*0|probe|screenshot|\.png|\.mp4|http:\/\/127\.0\.0\.1|https:\/\/|ran\b|executed|live\s+(?:cli|probe|run|capture))\b/i.test(
+          line,
+        ),
+    );
 }
 
 export function checkProductProof({ tier, verdict, reviewText, evidenceFiles }) {
@@ -1098,6 +1302,7 @@ export function parseCliArgs(argv) {
     images: [],
     artifactDir: process.env.AGY_ARTIFACT_DIR || '',
     globalLedger: DEFAULT_GLOBAL_LEDGER,
+    sameFamily: false,
     dryRun: false,
     limit: 20,
     positional: [],
@@ -1127,6 +1332,7 @@ export function parseCliArgs(argv) {
     else if (a === '--artifact-dir') opts.artifactDir = path.resolve(next());
     else if (a === '--global-ledger') opts.globalLedger = path.resolve(next());
     else if (a === '--limit') opts.limit = Number(next()) || 20;
+    else if (a === '--same-family') opts.sameFamily = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else opts.positional.push(a);
@@ -1156,23 +1362,25 @@ function appendJsonl(filePath, record) {
 
 function printUsage() {
   console.log(`Usage:
+  node cross-review.mjs critic --repo <dir> --author-family <gemini|claude> [--images "<p1,p2>"] [--launch "<cmd|url>"] [options]
   node cross-review.mjs run --repo <dir> --author-family <gemini|claude> --prompt "<verbatim user request>" [options]
-  node cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence plain-English genre premise>" --images "<p1,p2>" [options]
+  node cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence plain-English genre premise>" --images "<p1,p2>" [--same-family] [options]
   node cross-review.mjs history [--repo <dir>] [--limit 20]
   node cross-review.mjs show <review_id> [--repo <dir>]
 
-Options (run / blind):
+Options (critic / run / blind):
   --tier <auto|quick|ui|api|cli|lib|recheck|blind>
-                                         Review tier (default: auto, selects quick/lib/surface by non-generated diff size; blind subcommand forces blind)
+                                         Review tier for \`run\` (default: auto, selects quick/lib/surface by non-generated diff size)
+  --same-family                          (\`blind\` only) Run Pre-Opus blind critic on same-family frontier instead of burning opposite-family Opus quota during iterative polish
   --premise "<1-sentence premise>"       Plain-English user premise for structurally ignorant blind review (zero code/jargon)
-  --launch "<cmd or URL>"                How the verifier boots or opens the product
+  --launch "<cmd or URL>"                How the verifier/critic boots or opens the product
   --test-cmd "<cmd>"                     Exact native test command
   --author-model "<slug>"                Author model name for lineage metadata
   --author-conversation "<cid>"          Author conversation ID for conversation:// lineage
   --parent "<review_id>"                 Parent review_id for Round 2+ rework re-verification
   --diff-base "<git-ref>"                Git base for diff snapshot (default: HEAD)
-  --model "<opposite-slug>"              Explicit opposite-family model override
-  --timeout "<duration>"                 Override timeout (e.g. 480s)
+  --model "<slug>"                       Explicit frontier model override (opposite-family on \`run\`/\`blind\`; same-family on \`critic\`/\`blind --same-family\`)
+  --timeout "<duration>"                 Override timeout (e.g. 300s / 480s)
   --images "<p1,p2>"                     Comma-separated rendered screenshot/video paths
   --artifact-dir "<dir>"                 Optional conversation artifact dir to mirror review.md
   --dry-run                              Prepare run directory, brief, and manifest without calling agy`);
@@ -1189,10 +1397,11 @@ function runHistory(opts) {
   console.log(`Cross-Review Lineage (${source}, showing ${rows.length}):`);
   for (const r of rows) {
     const parentTag = r.parent_review_id ? ` <- ${r.parent_review_id}` : '';
+    const preTag = r.same_family || r.pre_opus_critic || r.tier === 'critic' ? ' [PRE-OPUS]' : '';
     const proof = r.product_used ? `prod=YES(${r.evidence_count || 0})` : `prod=NO`;
     const warn = r.product_proof_warning ? ' [MISSING_PRODUCT_PROOF]' : '';
     console.log(
-      `${r.review_id}${parentTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict} | ${proof}${warn} | ${r.review_md}`,
+      `${r.review_id}${parentTag}${preTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict} | ${proof}${warn} | ${r.review_md}`,
     );
   }
   return 0;
@@ -1242,27 +1451,41 @@ async function executeBlindReview(opts) {
     console.error('Error: --images "<img1,img2,...>" is required for blind mode.');
     return 2;
   }
+  for (const rawImg of opts.images) {
+    const abs = path.resolve(rawImg);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      console.error(`Error: Blind media file not found: ${rawImg}`);
+      return 2;
+    }
+  }
 
-  const targetFamily = oppositeFamily(authorFamily);
+  const sameFamily = Boolean(opts.sameFamily);
+  const targetFamily = sameFamily ? authorFamily : oppositeFamily(authorFamily);
   const tierCfg = TIER_DEFAULTS.blind;
   const timeout = opts.timeout || tierCfg.timeout;
 
   let verifierModel = opts.model.trim();
   if (verifierModel) {
-    const explicitFam = inferFamilyFromModel(verifierModel);
-    if (explicitFam && explicitFam !== targetFamily) {
-      console.error(
-        `Error: Cross-family violation! Author is "${authorFamily}" but requested verifier "${verifierModel}" is also "${explicitFam}".`,
-      );
+    const modelErr = validateExplicitModel(verifierModel, {
+      authorFamily,
+      targetFamily,
+      sameFamily,
+      label: sameFamily ? 'Pre-Opus blind critic' : 'blind review',
+    });
+    if (modelErr) {
+      console.error(modelErr);
       return 2;
     }
   } else {
     const modelsRes = spawnSync('agy', ['models'], { encoding: 'utf8', timeout: 30000 });
     const available = parseAgyModelsOutput((modelsRes.stdout || '') + '\n' + (modelsRes.stderr || ''));
-    verifierModel = selectOppositeModel(available, authorFamily, tierCfg.effort) || '';
+    verifierModel =
+      (sameFamily
+        ? selectSameFamilyModel(available, authorFamily, tierCfg.effort)
+        : selectOppositeModel(available, authorFamily, tierCfg.effort)) || '';
     if (!verifierModel) {
       console.error(
-        `VERIFICATION_BLOCKED: No live opposite-family (${targetFamily}) frontier model found via \`agy models\`.`,
+        `VERIFICATION_BLOCKED: No live ${sameFamily ? 'same-family' : 'opposite-family'} (${targetFamily}) frontier model found via \`agy models\`.`,
       );
       return 1;
     }
@@ -1294,6 +1517,7 @@ async function executeBlindReview(opts) {
       verifierModel,
       premise,
       stagedFiles,
+      sameFamily,
     });
 
     const briefPath = path.join(runDir, 'brief.md');
@@ -1320,6 +1544,8 @@ async function executeBlindReview(opts) {
         round: 1,
         dry_run: true,
         blind_isolated: true,
+        same_family: sameFamily,
+        pre_opus_critic: sameFamily,
         created_at: new Date().toISOString(),
         repo: repoRoot ? path.basename(repoRoot) : 'blind',
         repo_root: repoRoot,
@@ -1340,70 +1566,16 @@ async function executeBlindReview(opts) {
       return 0;
     }
 
-    const startedAt = Date.now();
-    const childEnv = {
-      ...process.env,
-      THINKING_ARCADE_HEADLESS: '1',
-      THINKING_ARCADE_DISABLE: '1',
-      THINKING_ARCADE_DISPLAY_MODE: 'off',
-      THINKING_ARCADE_FLAGS: 'display_mode=off',
-      AST_GRAPH_DISABLE_HOOKS: '1',
-      SPECULATIVE_DEV_DISABLE: '1',
-      AGY_HEADLESS: '1',
-    };
-
-    const res = await runCommandInOwnProcessGroup('agy', agyArgs, {
+    const { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
       cwd: blindSandboxDir,
-      env: childEnv,
       timeoutMs: parseDurationMs(timeout, 360_000) + 30_000,
-      maxBuffer: 25 * 1024 * 1024,
+      rawPath,
+      reviewPath,
+      fallbackMessage: 'VERDICT: VERIFICATION_BLOCKED\n\nNo output returned by blind critic.',
     });
 
-    const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(2));
-    const rawStdout = res.stdout || '';
-    const rawStderr = res.stderr || '';
-    let envelope = null;
-    const jsonCandidates = [rawStdout.trim()];
-    const lines = rawStdout.split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
-    if (lines.length > 0) jsonCandidates.push(lines[lines.length - 1]);
-    for (const cand of jsonCandidates) {
-      if (!cand) continue;
-      try {
-        const parsed = JSON.parse(cand);
-        if (parsed && typeof parsed === 'object') {
-          envelope = parsed;
-          break;
-        }
-      } catch {
-        // try next
-      }
-    }
-
-    fs.writeFileSync(
-      rawPath,
-      JSON.stringify(
-        {
-          exit_code: res.status,
-          signal: res.signal,
-          envelope,
-          stdout_tail: envelope ? undefined : rawStdout.slice(-4000),
-          stderr_tail: rawStderr.slice(-4000),
-        },
-        null,
-        2,
-      ) + '\n',
-      'utf8',
-    );
-
-    const reviewText =
-      (envelope && typeof envelope.response === 'string' && envelope.response) ||
-      rawStdout ||
-      rawStderr ||
-      'VERDICT: VERIFICATION_BLOCKED\n\nNo output returned by blind critic.';
-    fs.writeFileSync(reviewPath, reviewText + (reviewText.endsWith('\n') ? '' : '\n'), 'utf8');
-
-    let verdict = parseVerdictFromMarkdown(reviewText);
-    if (res.status !== 0 && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
+    let verdict = parseVerdictFromMarkdown(reviewText, { preOpus: sameFamily });
+    if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
 
     const manifest = {
       review_id: reviewId,
@@ -1411,6 +1583,8 @@ async function executeBlindReview(opts) {
       parent_review_id: opts.parent || null,
       round: 1,
       blind_isolated: true,
+      same_family: sameFamily,
+      pre_opus_critic: sameFamily,
       created_at: new Date().toISOString(),
       repo: repoRoot ? path.basename(repoRoot) : 'blind',
       repo_root: repoRoot,
@@ -1437,9 +1611,17 @@ async function executeBlindReview(opts) {
     }
     appendJsonl(opts.globalLedger, manifest);
 
-    console.log(`=== BLIND IGNORANT REVIEW COMPLETE ===`);
+    console.log(
+      sameFamily
+        ? `=== BLIND IGNORANT REVIEW COMPLETE (PRE-OPUS SAME-FAMILY) ===`
+        : `=== BLIND IGNORANT REVIEW COMPLETE ===`,
+    );
     console.log(`Review ID:   ${manifest.review_id}`);
-    console.log(`Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [BLIND SANDBOX]`);
+    console.log(
+      `Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [${
+        sameFamily ? 'PRE-OPUS BLIND SANDBOX' : 'BLIND SANDBOX'
+      }]`,
+    );
     console.log(`Verdict:     ${manifest.verdict}`);
     console.log(`Artifacts:   ${manifest.review_md}`);
     console.log(`\n--- BLIND CRITIC REPORT ---\n`);
@@ -1629,7 +1811,340 @@ export function runCommandInOwnProcessGroup(
   });
 }
 
+async function invokeAgyJsonEnvelope(agyArgs, { cwd, timeoutMs, rawPath, reviewPath, fallbackMessage }) {
+  const startedAt = Date.now();
+  const childEnv = {
+    ...process.env,
+    THINKING_ARCADE_HEADLESS: '1',
+    THINKING_ARCADE_DISABLE: '1',
+    THINKING_ARCADE_DISPLAY_MODE: 'off',
+    THINKING_ARCADE_FLAGS: 'display_mode=off',
+    AST_GRAPH_DISABLE_HOOKS: '1',
+    SPECULATIVE_DEV_DISABLE: '1',
+    AGY_HEADLESS: '1',
+  };
+
+  const res = await runCommandInOwnProcessGroup('agy', agyArgs, {
+    cwd,
+    env: childEnv,
+    timeoutMs,
+    maxBuffer: 25 * 1024 * 1024,
+  });
+
+  const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(2));
+  const rawStdout = res.stdout || '';
+  const rawStderr = res.stderr || '';
+
+  let envelope = null;
+  const jsonCandidates = [rawStdout.trim()];
+  const lines = rawStdout.split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
+  if (lines.length > 0) jsonCandidates.push(lines[lines.length - 1]);
+  for (const cand of jsonCandidates) {
+    if (!cand) continue;
+    try {
+      const parsed = JSON.parse(cand);
+      if (parsed && typeof parsed === 'object') {
+        envelope = parsed;
+        break;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  fs.writeFileSync(
+    rawPath,
+    JSON.stringify(
+      {
+        exit_code: res.status,
+        signal: res.signal,
+        timed_out: Boolean(res.timedOut),
+        envelope,
+        stdout_tail: envelope ? undefined : rawStdout.slice(-4000),
+        stderr_tail: rawStderr.slice(-4000),
+      },
+      null,
+      2,
+    ) + '\n',
+    'utf8',
+  );
+
+  const reviewText =
+    (envelope && typeof envelope.response === 'string' && envelope.response) ||
+    rawStdout ||
+    rawStderr ||
+    fallbackMessage;
+  fs.writeFileSync(reviewPath, reviewText + (reviewText.endsWith('\n') ? '' : '\n'), 'utf8');
+
+  return { res, envelope, reviewText, elapsedSec };
+}
+
+async function executeBrutalCritic(opts) {
+  const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
+  if (!authorFamily) {
+    console.error('Error: --author-family <gemini|claude> is required.');
+    return 2;
+  }
+
+  const repoRoot = path.resolve(opts.repo);
+  if (!fs.existsSync(repoRoot)) {
+    console.error(`Error: repo path does not exist: ${repoRoot}`);
+    return 2;
+  }
+
+  const resolvedImages = [];
+  for (const rawImg of opts.images || []) {
+    const abs = path.resolve(rawImg);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      console.error(`Error: media file not found: ${rawImg}`);
+      return 2;
+    }
+    resolvedImages.push(abs);
+  }
+
+  const targetFamily = authorFamily;
+  const timeout = opts.timeout || CRITIC_DEFAULTS.timeout;
+
+  let criticModel = opts.model.trim();
+  if (criticModel) {
+    const modelErr = validateExplicitModel(criticModel, {
+      authorFamily,
+      targetFamily,
+      sameFamily: true,
+      label: 'Pre-Opus Brutal Critic',
+    });
+    if (modelErr) {
+      console.error(modelErr);
+      return 2;
+    }
+  } else {
+    const modelsRes = spawnSync('agy', ['models'], { encoding: 'utf8', timeout: 30000 });
+    const available = parseAgyModelsOutput((modelsRes.stdout || '') + '\n' + (modelsRes.stderr || ''));
+    criticModel = selectSameFamilyModel(available, authorFamily, CRITIC_DEFAULTS.effort) || '';
+    if (!criticModel) {
+      console.error(
+        `VERIFICATION_BLOCKED: No live same-family (${targetFamily}) frontier model found via \`agy models\`.`,
+      );
+      return 1;
+    }
+  }
+
+  ensureGitExclude(repoRoot);
+  const gitBefore = getGitContext(repoRoot, opts.diffBase);
+  const repoReviewsDir = path.join(repoRoot, '.cross-reviews');
+  const repoIndexPath = path.join(repoReviewsDir, 'index.jsonl');
+
+  let round = 1;
+  let rootReviewId = null;
+  let parentReview = null;
+  if (opts.parent) {
+    const existingRows = readJsonl(repoIndexPath);
+    const parentRow = existingRows.find((r) => r.review_id === opts.parent);
+    if (parentRow) {
+      round = (Number(parentRow.round) || 1) + 1;
+      rootReviewId = parentRow.root_review_id || parentRow.review_id;
+      const prevMd =
+        parentRow.review_md && fs.existsSync(parentRow.review_md)
+          ? fs.readFileSync(parentRow.review_md, 'utf8')
+          : '';
+      parentReview = { review_id: parentRow.review_id, round: Number(parentRow.round) || 1, reviewText: prevMd };
+    } else {
+      round = 2;
+      rootReviewId = opts.parent;
+    }
+  }
+
+  const reviewId = buildReviewId(round, gitBefore.head || 'critic');
+  const runDir = path.join(repoReviewsDir, 'runs', reviewId);
+  const evidenceDir = path.join(runDir, 'evidence');
+  fs.mkdirSync(evidenceDir, { recursive: true });
+
+  const userPrompt = opts.promptFile ? fs.readFileSync(opts.promptFile, 'utf8') : opts.prompt;
+  const astGraphCli = resolveAstGraphCli();
+  const briefPath = path.join(runDir, 'brief.md');
+  const diffPath = path.join(runDir, 'diff.patch');
+  const rawPath = path.join(runDir, 'raw.json');
+  const reviewPath = path.join(runDir, 'review.md');
+  const manifestPath = path.join(runDir, 'manifest.json');
+
+  const brief = buildBrutalCriticPrompt({
+    repoRoot,
+    criticFamily: targetFamily,
+    criticModel,
+    userPrompt,
+    launchInfo: opts.launch,
+    testCmd: opts.testCmd,
+    evidenceDir,
+    diffStat: gitBefore.diffStat,
+    diffPatch: gitBefore.diffPatch,
+    diffPath,
+    excludedGeneratedFiles: gitBefore.diffMetrics?.excluded_generated_files || 0,
+    statusPorcelain: gitBefore.statusPorcelain,
+    astGraphCli,
+    images: resolvedImages,
+    parentReview,
+  });
+
+  fs.writeFileSync(briefPath, brief, 'utf8');
+  if (gitBefore.diffPatch) fs.writeFileSync(diffPath, gitBefore.diffPatch, 'utf8');
+
+  const agyArgs = [
+    '--model', criticModel,
+    '--dangerously-skip-permissions',
+    '--disable-slash-commands',
+    '--output-format', 'json',
+    '--print-timeout', timeout,
+    '--print', brief,
+  ];
+
+  if (opts.dryRun) {
+    const manifest = {
+      review_id: reviewId,
+      root_review_id: rootReviewId || reviewId,
+      parent_review_id: opts.parent || null,
+      round,
+      dry_run: true,
+      same_family: true,
+      pre_opus_critic: true,
+      created_at: new Date().toISOString(),
+      repo: path.basename(repoRoot),
+      repo_root: repoRoot,
+      git_branch: gitBefore.branch,
+      git_head: gitBefore.head,
+      tier: 'critic',
+      diff_metrics: gitBefore.diffMetrics,
+      author_family: authorFamily,
+      author_model: opts.authorModel || null,
+      author_conversation_id: opts.authorConversation || null,
+      verifier_family: targetFamily,
+      verifier_model: criticModel,
+      timeout,
+      images: resolvedImages,
+      run_dir: runDir,
+      brief_md: briefPath,
+      evidence_dir: evidenceDir,
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+    console.log(JSON.stringify({ status: 'DRY_RUN', manifest, agy_args_preview: agyArgs.slice(0, -1) }, null, 2));
+    return 0;
+  }
+
+  const { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
+    cwd: repoRoot,
+    timeoutMs: parseDurationMs(timeout, 300_000) + 30_000,
+    rawPath,
+    reviewPath,
+    fallbackMessage: 'VERDICT: VERIFICATION_BLOCKED\n\nNo output returned by Pre-Opus Brutal Critic.',
+  });
+
+  const evidenceFiles = fs
+    .readdirSync(evidenceDir)
+    .filter((f) => !f.startsWith('.'))
+    .map((f) => path.join(evidenceDir, f));
+
+  const gitAfter = getGitContext(repoRoot, opts.diffBase);
+  const mutatedEntries = detectRepoMutations(gitBefore, gitAfter);
+
+  let verdict = parseVerdictFromMarkdown(reviewText, { preOpus: true });
+  if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
+  const productUsed = checkCriticProof({ reviewText, resolvedImages, evidenceFiles });
+
+  const manifest = {
+    review_id: reviewId,
+    root_review_id: rootReviewId || reviewId,
+    parent_review_id: opts.parent || null,
+    round,
+    same_family: true,
+    pre_opus_critic: true,
+    created_at: new Date().toISOString(),
+    repo: path.basename(repoRoot),
+    repo_root: repoRoot,
+    git_branch: gitBefore.branch,
+    git_head: gitBefore.head,
+    tier: 'critic',
+    diff_metrics: gitBefore.diffMetrics,
+    author_family: authorFamily,
+    author_model: opts.authorModel || null,
+    author_conversation_id: opts.authorConversation || null,
+    verifier_family: targetFamily,
+    verifier_model: criticModel,
+    verifier_conversation_id: envelope?.conversation_id || null,
+    verdict,
+    exit_code: res.status,
+    duration_seconds: envelope?.duration_seconds ?? elapsedSec,
+    num_turns: envelope?.num_turns ?? null,
+    usage: envelope?.usage ?? null,
+    evidence_count: evidenceFiles.length + resolvedImages.length,
+    evidence_files: evidenceFiles,
+    repo_mutated_by_verifier: mutatedEntries.length > 0,
+    mutated_entries: mutatedEntries,
+    run_dir: runDir,
+    brief_md: briefPath,
+    review_md: reviewPath,
+    diff_patch: gitBefore.diffPatch ? diffPath : null,
+  };
+
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+  const ledgerRow = {
+    review_id: manifest.review_id,
+    root_review_id: manifest.root_review_id,
+    parent_review_id: manifest.parent_review_id,
+    round: manifest.round,
+    same_family: true,
+    pre_opus_critic: true,
+    created_at: manifest.created_at,
+    repo: manifest.repo,
+    repo_root: manifest.repo_root,
+    git_head: manifest.git_head,
+    tier: manifest.tier,
+    author_family: manifest.author_family,
+    author_model: manifest.author_model,
+    author_conversation_id: manifest.author_conversation_id,
+    verifier_family: manifest.verifier_family,
+    verifier_model: manifest.verifier_model,
+    verifier_conversation_id: manifest.verifier_conversation_id,
+    verdict: manifest.verdict,
+    product_used: productUsed,
+    product_proof_warning: false,
+    evidence_count: manifest.evidence_count,
+    duration_seconds: manifest.duration_seconds,
+    run_dir: manifest.run_dir,
+    review_md: manifest.review_md,
+  };
+
+  appendJsonl(repoIndexPath, ledgerRow);
+  appendJsonl(opts.globalLedger, ledgerRow);
+
+  if (opts.artifactDir) {
+    const mirrorDir = path.join(opts.artifactDir, 'cross-reviews', reviewId);
+    fs.mkdirSync(mirrorDir, { recursive: true });
+    fs.writeFileSync(path.join(mirrorDir, 'review.md'), reviewText, 'utf8');
+    fs.writeFileSync(path.join(mirrorDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  }
+
+  console.log(`=== PRE-OPUS BRUTAL CRITIC COMPLETE (SAME-FAMILY PRE-GATE) ===`);
+  console.log(`Review ID:   ${manifest.review_id}${manifest.parent_review_id ? ` (parent: ${manifest.parent_review_id}, round ${manifest.round})` : ''}`);
+  console.log(`Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [PRE-OPUS]`);
+  console.log(`Verdict:     ${manifest.verdict} (fix P0s, then run \`cross-review.mjs run\` for final opposite-family sign-off)`);
+  if (manifest.repo_mutated_by_verifier) {
+    console.log(`WARNING:     VERIFIER_MUTATED_REPO — Unexpected git status changes: ${mutatedEntries.join(', ')}`);
+  }
+  console.log(`Artifacts:   ${manifest.review_md}`);
+  console.log(`\n--- BRUTAL CRITIC REPORT ---\n`);
+  console.log(reviewText);
+
+  if (verdict === 'VERIFICATION_BLOCKED' || verdict === 'UNKNOWN') return 1;
+  return 0;
+}
+
 async function executeReview(opts) {
+  if (opts.sameFamily) {
+    console.error(
+      'Error: --same-family is not allowed on "run" (cross-family verification requires the opposite family). Use "critic" or "blind --same-family" for pre-Opus checks.',
+    );
+    return 2;
+  }
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
   if (!authorFamily) {
     console.error('Error: --author-family <gemini|claude> is required.');
@@ -1677,11 +2192,14 @@ async function executeReview(opts) {
   // Discover live opposite-family model via `agy models` unless overridden
   let verifierModel = opts.model.trim();
   if (verifierModel) {
-    const explicitFam = inferFamilyFromModel(verifierModel);
-    if (explicitFam && explicitFam !== targetFamily) {
-      console.error(
-        `Error: Cross-family violation! Author is "${authorFamily}" but requested verifier "${verifierModel}" is also "${explicitFam}".`,
-      );
+    const modelErr = validateExplicitModel(verifierModel, {
+      authorFamily,
+      targetFamily,
+      sameFamily: false,
+      label: 'cross-family review',
+    });
+    if (modelErr) {
+      console.error(modelErr);
       return 2;
     }
   } else {
@@ -1797,71 +2315,13 @@ async function executeReview(opts) {
     return 0;
   }
 
-  const startedAt = Date.now();
-  const childEnv = {
-    ...process.env,
-    THINKING_ARCADE_HEADLESS: '1',
-    THINKING_ARCADE_DISABLE: '1',
-    THINKING_ARCADE_DISPLAY_MODE: 'off',
-    THINKING_ARCADE_FLAGS: 'display_mode=off',
-    AST_GRAPH_DISABLE_HOOKS: '1',
-    SPECULATIVE_DEV_DISABLE: '1',
-    AGY_HEADLESS: '1',
-  };
-
-  const hardTimeoutMs = parseDurationMs(timeout, 480_000) + 30_000;
-  const res = await runCommandInOwnProcessGroup('agy', agyArgs, {
+  const { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
     cwd: repoRoot,
-    env: childEnv,
-    timeoutMs: hardTimeoutMs,
-    maxBuffer: 25 * 1024 * 1024,
-  });
-
-  const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(2));
-  const rawStdout = res.stdout || '';
-  const rawStderr = res.stderr || '';
-
-  let envelope = null;
-  // agy --output-format json may print progress/warnings before the JSON line; parse last JSON object
-  const jsonCandidates = [rawStdout.trim()];
-  const lines = rawStdout.split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
-  if (lines.length > 0) jsonCandidates.push(lines[lines.length - 1]);
-  for (const cand of jsonCandidates) {
-    if (!cand) continue;
-    try {
-      const parsed = JSON.parse(cand);
-      if (parsed && typeof parsed === 'object') {
-        envelope = parsed;
-        break;
-      }
-    } catch {
-      // try next candidate
-    }
-  }
-
-  fs.writeFileSync(
+    timeoutMs: parseDurationMs(timeout, 480_000) + 30_000,
     rawPath,
-    JSON.stringify(
-      {
-        exit_code: res.status,
-        signal: res.signal,
-        timed_out: Boolean(res.timedOut),
-        envelope,
-        stdout_tail: envelope ? undefined : rawStdout.slice(-4000),
-        stderr_tail: rawStderr.slice(-4000),
-      },
-      null,
-      2,
-    ) + '\n',
-    'utf8',
-  );
-
-  const reviewText =
-    (envelope && typeof envelope.response === 'string' && envelope.response) ||
-    rawStdout ||
-    rawStderr ||
-    'VERDICT: VERIFICATION_BLOCKED\n\nNo output returned by verifier.';
-  fs.writeFileSync(reviewPath, reviewText + (reviewText.endsWith('\n') ? '' : '\n'), 'utf8');
+    reviewPath,
+    fallbackMessage: 'VERDICT: VERIFICATION_BLOCKED\n\nNo output returned by verifier.',
+  });
 
   // Inspect evidence directory & git cleanliness
   const evidenceFiles = fs
@@ -1872,7 +2332,7 @@ async function executeReview(opts) {
   const gitAfter = getGitContext(repoRoot, opts.diffBase);
   const mutatedEntries = detectRepoMutations(gitBefore, gitAfter);
 
-  let verdict = parseVerdictFromMarkdown(reviewText);
+  let verdict = parseVerdictFromMarkdown(reviewText, { preOpus: false });
   if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
   const proof = checkProductProof({ tier: effectiveTier, verdict, reviewText, evidenceFiles });
 
@@ -1992,6 +2452,7 @@ if (isMain) {
     }
     if (subcommand === 'history') process.exit(runHistory(opts));
     if (subcommand === 'show') process.exit(runShow(opts));
+    if (subcommand === 'critic') process.exit(await executeBrutalCritic(opts));
     if (subcommand === 'blind') process.exit(await executeBlindReview(opts));
     if (subcommand === 'run') process.exit(await executeReview(opts));
     console.error(`Unknown subcommand: ${subcommand}`);

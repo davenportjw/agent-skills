@@ -736,10 +736,19 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
     }
   }
 
+  const isPreOpusCritic = (entry) =>
+    Boolean(
+      entry &&
+        (entry.same_family === true ||
+          entry.pre_opus_critic === true ||
+          String(entry.tier || '').trim().toLowerCase() === 'critic'),
+    );
+
   const allHydrated = [];
   for (const { row, fromLocal } of byId.values()) {
+    if (isPreOpusCritic(row)) continue;
     const rec = hydrateReviewRecord(row, wt);
-    if (!rec || rec.dry_run === true) continue;
+    if (!rec || rec.dry_run === true || isPreOpusCritic(rec)) continue;
     const createdMs = rec.created_at ? Date.parse(rec.created_at) : NaN;
     if (Number.isFinite(minCreatedMs) && Number.isFinite(createdMs) && createdMs < minCreatedMs) {
       continue;

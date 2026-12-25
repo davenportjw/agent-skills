@@ -40,8 +40,17 @@ function formatVerifierLabel(family, model) {
   return m || f || '';
 }
 
+export function isPreOpusCriticRecord(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  return (
+    raw.same_family === true ||
+    raw.pre_opus_critic === true ||
+    String(raw.tier || '').trim().toLowerCase() === 'critic'
+  );
+}
+
 export function normalizeAuditRecord(raw, expectedCommit = '', source = 'worktree_manifest') {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || isPreOpusCriticRecord(raw)) return null;
   const verdict = String(raw.verdict || '').trim().toUpperCase();
   const reviewId = String(raw.reviewId || raw.review_id || '').trim();
   const auditedCommit = String(raw.auditedCommit || raw.git_head || '').trim();
@@ -117,7 +126,7 @@ export function readWorktreeAuditStatus(worktreePath, options = {}) {
           if (!fs.existsSync(manifestPath)) continue;
           try {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-            if (!manifest || manifest.dry_run === true) continue;
+            if (!manifest || manifest.dry_run === true || isPreOpusCriticRecord(manifest)) continue;
             const norm = normalizeAuditRecord(manifest, expectedCommit, 'worktree_manifest');
             if (norm && norm.available) candidates.push(norm);
           } catch {

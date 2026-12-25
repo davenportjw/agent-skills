@@ -1024,3 +1024,120 @@ test('runCrossReviewForProposal preserves Verify anyway cap override across cros
   assert.equal(approvedRetry.proposal.build.crossReview.verdict, 'APPROVED');
   assert.ok(approvedRetry.proposal.build.acceptedMaxDiffLines >= 180);
 });
+
+test('Regression: Pre-Opus same-family critic and blind --same-family runs are ignored by cross-review gate and audit-state', async () => {
+  const { readWorktreeAuditStatus, evaluateAuditGate } = await import('../scripts/audit-state.mjs');
+  const tmpDir = makeTempDir();
+  const wt = path.join(tmpDir, 'wt-preopus');
+  const ledger = path.join(tmpDir, 'global-ledger.jsonl');
+  fs.mkdirSync(wt, { recursive: true });
+  execFileSync('git', ['init', '-q', wt]);
+  fs.writeFileSync(path.join(wt, 'a.mjs'), 'export const a = 1;\n');
+  execFileSync('git', ['-C', wt, 'add', '.']);
+  execFileSync('git', ['-C', wt, '-c', 'user.email=t@x', '-c', 'user.name=t', 'commit', '-qm', 'init']);
+  const head = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+  const writeManifest = (row) => {
+    const runDir = path.join(wt, '.cross-reviews', 'runs', row.review_id);
+    fs.mkdirSync(runDir, { recursive: true });
+    const full = {
+      repo_root: wt,
+      git_head: head,
+      run_dir: runDir,
+      review_md: path.join(runDir, 'review.md'),
+      ...row,
+    };
+    fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify(full, null, 2));
+    fs.writeFileSync(full.review_md, `VERDICT: ${full.verdict}\n\n## Live Product Verification\n- checked\n`);
+    fs.appendFileSync(path.join(wt, '.cross-reviews', 'index.jsonl'), JSON.stringify(full) + '\n');
+    fs.appendFileSync(ledger, JSON.stringify(full) + '\n');
+  };
+
+  // 1. Worktree with ONLY a same-family Pre-Opus critic run -> missing (cross_review_required), NOT approved and NOT same_family_violation
+  writeManifest({
+    review_id: '20261225T100000Z-r1-critic-11111111',
+    created_at: '2026-12-25T10:00:00Z',
+    tier: 'critic',
+    same_family: true,
+    pre_opus_critic: true,
+    author_family: 'gemini',
+    verifier_family: 'gemini',
+    verifier_model: 'gemini-4-neon-high',
+    verdict: 'READY_FOR_OPUS',
+    product_used: true,
+  });
+  const onlyCritic = inspectWorktreeCrossReview(wt, {
+    expectedAuthorFamily: 'gemini',
+    headCommit: head,
+    globalLedgerPath: ledger,
+  });
+  assert.equal(onlyCritic.ok, false);
+  assert.equal(onlyCritic.status, 'missing');
+  assert.equal(onlyCritic.holdKind, 'cross_review_required');
+  assert.equal(readWorktreeAuditStatus(wt, { expectedCommit: head }).available, false);
+
+  // 2. Opposite-family REWORK_REQUESTED followed by a newer Pre-Opus critic READY_FOR_OPUS MUST NOT clear the rework block!
+  writeManifest({
+    review_id: '20261225T100500Z-r1-opus-22222222',
+    created_at: '2026-12-25T10:05:00Z',
+    tier: 'cli',
+    author_family: 'gemini',
+    verifier_family: 'claude',
+    verifier_model: 'claude-opus-5-5-high',
+    verdict: 'REWORK_REQUESTED',
+    product_used: true,
+  });
+  writeManifest({
+    review_id: '20261225T101000Z-r2-critic-33333333',
+    created_at: '2026-12-25T10:10:00Z',
+    tier: 'critic',
+    same_family: true,
+    pre_opus_critic: true,
+    author_family: 'gemini',
+    verifier_family: 'gemini',
+    verifier_model: 'gemini-4-neon-high',
+    verdict: 'READY_FOR_OPUS',
+    product_used: true,
+  });
+  const auditAfterRework = readWorktreeAuditStatus(wt, { expectedCommit: head });
+  assert.equal(auditAfterRework.status, 'rework_requested');
+  assert.equal(auditAfterRework.verdict, 'REWORK_REQUESTED');
+  const gateAfterRework = evaluateAuditGate({ ideaSize: 'S' }, auditAfterRework, {});
+  assert.equal(gateAfterRework.gateStatus, 'failed');
+
+  // 3. Opposite-family APPROVED followed by a newer blind --same-family run MUST NOT mask APPROVED or raise same_family_violation!
+  writeCrossReviewBundle(wt, {
+    review_id: '20261225T101500Z-r2-opus-44444444',
+    created_at: '2026-12-25T10:15:00Z',
+    git_head: head,
+    tier: 'recheck',
+    author_family: 'gemini',
+    verifier_family: 'claude',
+    verifier_model: 'claude-opus-5-5-medium',
+    verdict: 'APPROVED',
+    globalLedgerPath: ledger,
+  });
+  writeManifest({
+    review_id: '20261225T102000Z-r1-blind-55555555',
+    created_at: '2026-12-25T10:20:00Z',
+    tier: 'blind',
+    same_family: true,
+    pre_opus_critic: true,
+    author_family: 'gemini',
+    verifier_family: 'gemini',
+    verifier_model: 'gemini-4-neon-high',
+    verdict: 'READY_FOR_OPUS',
+    product_used: true,
+  });
+  const crAfterApproved = inspectWorktreeCrossReview(wt, {
+    expectedAuthorFamily: 'gemini',
+    headCommit: head,
+    globalLedgerPath: ledger,
+  });
+  assert.equal(crAfterApproved.ok, true, crAfterApproved.reason);
+  assert.equal(crAfterApproved.verdict, 'APPROVED');
+  const auditAfterApproved = readWorktreeAuditStatus(wt, { expectedCommit: head });
+  assert.equal(auditAfterApproved.status, 'approved');
+  assert.equal(auditAfterApproved.verdict, 'APPROVED');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
