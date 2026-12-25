@@ -1261,7 +1261,21 @@ function buildSelfSubagentHygieneBlock(rawPrompt) {
 
 const FRONTIER_SWARM_MODEL_RE = /(?:^|[-_\s])(?:neon|opus|sonnet|carbon|argon|pro|astra|sol|gpt)(?:$|[-_\s0-9])/i;
 const EXECUTOR_MODEL_RE = /(?:^|[-_\s./:])(?:helium|hydrogen|flash|haiku|mini|nano)(?:$|[-_\s./:\d])/i;
+const NON_FRONTIER_CRITIC_MODEL_RE = /(?:^|[-_\s./:])(?:helium|hydrogen|flash|haiku|sonnet|mini|nano|lite)(?:$|[-_\s./:\d])/i;
+const LEGACY_GEMINI_CRITIC_RE = /(?:^|[-_\s./:])gemini[-_.\s]?(?:1|2|3)(?:[-_.\s]|$)/i;
 const ORCHESTRATOR_MODEL_RE = /(?:^|[-_\s./:])(?:orchestrator|coordinator)(?:$|[-_\s./:\d])/i;
+
+function isNonFrontierCriticModel(model) {
+  const s = String(model || "").trim();
+  if (!s) return false;
+  return (
+    isDisallowedAlias(s) ||
+    isBelowFloorModel(s) ||
+    NON_FRONTIER_CRITIC_MODEL_RE.test(s) ||
+    ORCHESTRATOR_MODEL_RE.test(s) ||
+    LEGACY_GEMINI_CRITIC_RE.test(s)
+  );
+}
 const BUILDER_VERIFY_FIELD_RE =
   /(?:^|[\r\n]|[.!?;][ \t]+)[ \t]*(?:[-*>]|\d+[.)])?[ \t]*(?:\*{1,2}|_{1,2}|`)?verify(?:[ \t]+(?:command|cmd|step|check))?(?:\*{1,2}|_{1,2}|`)?[ \t]*:[ \t]*([^\r\n]+)/i;
 const PLACEHOLDER_VERIFY_RE =
@@ -1665,6 +1679,13 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
           reasons.push(`Pinned ${typeName} subagent model to "${resolved}" (${probe.label}).`);
         }
       }
+    } else if (typeName === "critic") {
+      if (rawModel && rawLower !== "inherit" && isNonFrontierCriticModel(rawModel)) {
+        overwrite.Model = "inherit";
+        reasons.push(
+          `Rewrote critic subagent model "${rawModel}" to "inherit" (critic requires a frontier model, never lightweight, legacy Gemini <4, or orchestrator models).`
+        );
+      }
     } else if (rawLower === "pro") {
       overwrite.Model = "inherit";
       reasons.push("Rewrote Model: 'pro' to 'inherit' per delegation policy.");
@@ -1688,11 +1709,18 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
     const inheritsParent = !effectiveModel || effectiveModel.toLowerCase() === "inherit";
     const resolvedFinalModel = inheritsParent ? parentModel : effectiveModel;
 
-    // Final-decision floor guard: refuse if inherited or explicit final model is below floor.
+    // Final-decision floor guard: refuse if inherited or explicit final model is below floor
+    // (or non-frontier for `critic`, which must never critique a frontier author on a lightweight model).
     if (inheritsParent && parentModel && isBelowFloorModel(parentModel)) {
       return {
         decision: "deny",
         reason: `Parent model "${parentModel}" is below the gemini-helium floor; cannot inherit for subagent. Switch the session model or pass an explicit Gemini Helium+ model.`,
+      };
+    }
+    if (typeName === "critic" && inheritsParent && parentModel && isNonFrontierCriticModel(parentModel)) {
+      return {
+        decision: "deny",
+        reason: `Parent model "${parentModel}" is not a frontier model; critic requires a frontier model (switch the session model or pass an explicit frontier model).`,
       };
     }
     if (!inheritsParent && isFinalModelUnsafe(effectiveModel)) {

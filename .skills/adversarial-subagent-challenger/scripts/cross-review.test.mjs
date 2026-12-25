@@ -10,6 +10,8 @@ import {
   UNTRACKED_LINE_COUNT_MAX_BYTES,
   parseAgyModelsOutput,
   selectOppositeModel,
+  selectSameFamilyModel,
+  isLightweightModel,
   inferFamilyFromModel,
   isGeneratedDiffPath,
   isSecretUntrackedPath,
@@ -22,10 +24,12 @@ import {
   detectRepoMutations,
   buildReviewId,
   buildVerifierPrompt,
+  buildBrutalCriticPrompt,
   stageBlindMedia,
   buildBlindIgnorantPrompt,
   parseVerdictFromMarkdown,
   checkProductProof,
+  checkCriticProof,
 } from './cross-review.mjs';
 
 const SAMPLE_AGY_MODELS = `
@@ -780,6 +784,252 @@ test('blind ignorant mode stages opaque neutral filenames, leaks zero repo/diff/
     const briefContent = fs.readFileSync(parsed.manifest.brief_md, 'utf8');
     assert.ok(!briefContent.includes(repoTmp));
     assert.ok(!briefContent.includes('phase2a_brass_wind_rail_prototype'));
+
+    // blind --same-family uses same-family frontier model, marks pre_opus_critic, and rejects lightweight/opposite models
+    const sfOut = execFileSync(
+      'node',
+      [
+        script,
+        'blind',
+        '--same-family',
+        '--repo', repoTmp,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--premise', 'A cel-shaded sky-island arcade shooter.',
+        '--images', `${fakeShot},${fakeClip}`,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    const sfParsed = JSON.parse(sfOut);
+    assert.equal(sfParsed.status, 'DRY_RUN');
+    assert.equal(sfParsed.manifest.same_family, true);
+    assert.equal(sfParsed.manifest.pre_opus_critic, true);
+    assert.equal(sfParsed.manifest.verifier_family, 'gemini');
+    assert.equal(sfParsed.manifest.verifier_model, 'gemini-4-neon-high');
+    const sfBrief = fs.readFileSync(sfParsed.manifest.brief_md, 'utf8');
+    assert.match(sfBrief, /PRE-OPUS BLIND CRITIC/);
+    assert.match(sfBrief, /READY_FOR_OPUS/);
+    assert.match(sfBrief, /FIX_FIRST/);
+    assert.ok(!sfBrief.includes('VERDICT: APPROVED'));
+
+    // blind --same-family rejects lightweight models (helium/flash/hydrogen) and opposite-family models
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'blind',
+            '--same-family',
+            '--repo', repoTmp,
+            '--author-family', 'gemini',
+            '--model', 'gemini-helium-high',
+            '--premise', 'Shooter.',
+            '--images', fakeShot,
+            '--dry-run',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /Lightweight\/non-frontier model/.test(String(err.stderr)),
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'blind',
+            '--same-family',
+            '--repo', repoTmp,
+            '--author-family', 'gemini',
+            '--model', 'claude-opus-5-5-high',
+            '--premise', 'Shooter.',
+            '--images', fakeShot,
+            '--dry-run',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /Same-family mismatch/.test(String(err.stderr)),
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce frontier same-family pre-Opus hygiene', () => {
+  const slugs = [
+    'gemini-4-neon-high',
+    'gemini-4-carbon-high',
+    'gemini-4-hydrogen-high',
+    'gemini-helium-high',
+    'gemini-3.8-flash-high',
+    'claude-opus-5-5-high',
+    'claude-sonnet-5-5-high',
+  ];
+  assert.equal(selectSameFamilyModel(slugs, 'gemini', 'high'), 'gemini-4-neon-high');
+  assert.equal(selectSameFamilyModel(['gemini-4-hydrogen-high', 'gemini-helium-high'], 'gemini', 'high'), null);
+  assert.equal(selectOppositeModel(['gemini-4-hydrogen-high', 'gemini-helium-high'], 'claude', 'high'), null);
+  assert.equal(selectSameFamilyModel(slugs, 'claude', 'high'), 'claude-opus-5-5-high');
+  assert.equal(selectSameFamilyModel(['claude-sonnet-5-5-high'], 'claude', 'high'), null);
+  assert.equal(isLightweightModel('gemini-helium-medium'), true);
+  assert.equal(isLightweightModel('gemini-4-hydrogen-low'), true);
+  assert.equal(isLightweightModel('claude-sonnet-5-5-high'), true);
+  assert.equal(isLightweightModel('gemini-pro-orchestrator'), true);
+  assert.equal(isLightweightModel('Gemini 3 Pro'), true);
+  assert.equal(isLightweightModel('gemini-4-neon-high'), false);
+  assert.equal(isLightweightModel('claude-opus-5-5-high'), false);
+  assert.equal(inferFamilyFromModel('Claude Opus 5.5 (High)'), 'claude');
+  assert.equal(inferFamilyFromModel('gpt-6.3-astra-high'), 'openai');
+
+  // Verdict parser strictly separates opposite-family verdicts from pre-Opus verdicts
+  assert.equal(parseVerdictFromMarkdown('VERDICT: READY_FOR_OPUS\n\n## Checked\n- ok', { preOpus: true }), 'READY_FOR_OPUS');
+  assert.equal(parseVerdictFromMarkdown('VERDICT: APPROVED\n\n## Checked\n- ok', { preOpus: true }), 'READY_FOR_OPUS');
+  assert.equal(parseVerdictFromMarkdown('VERDICT: FIX_FIRST\n\n## P0\n- bug', { preOpus: true }), 'FIX_FIRST');
+  assert.equal(parseVerdictFromMarkdown('Not yet READY_FOR_OPUS', { preOpus: true }), 'FIX_FIRST');
+  assert.equal(parseVerdictFromMarkdown('VERDICT: READY_FOR_OPUS\n\n## Checked\n- ok', { preOpus: false }), 'UNKNOWN');
+  assert.equal(parseVerdictFromMarkdown('VERDICT: FIX_FIRST\n\n## P0\n- bug', { preOpus: false }), 'REWORK_REQUESTED');
+
+  // Critic proof detects CLI/test execution in ## Checked even without evidence files
+  assert.equal(
+    checkCriticProof({
+      reviewText: 'VERDICT: READY_FOR_OPUS\n\n## Checked\n- Ran `node --test cross-review.test.mjs` (51/51 passed)',
+      resolvedImages: [],
+      evidenceFiles: [],
+    }),
+    true,
+  );
+  assert.equal(
+    checkCriticProof({
+      reviewText: 'VERDICT: READY_FOR_OPUS\n\n## Checked\n- Did not run tests.',
+      resolvedImages: [],
+      evidenceFiles: [],
+    }),
+    false,
+  );
+
+  // Lean brutal critic prompt stays concise and includes media + diff + P0/P1 structure
+  const criticBrief = buildBrutalCriticPrompt({
+    repoRoot: '/tmp/r',
+    criticFamily: 'gemini',
+    criticModel: 'gemini-4-neon-high',
+    evidenceDir: '/tmp/r/.cross-reviews/runs/x/evidence',
+    images: ['/tmp/frame_01.png', '/tmp/play.mp4'],
+    diffStat: ' stage.gd | 20 +++',
+  });
+  assert.match(criticBrief, /PRE-OPUS BRUTAL CRITIC/);
+  assert.match(criticBrief, /READY_FOR_OPUS/);
+  assert.match(criticBrief, /FIX_FIRST/);
+  assert.match(criticBrief, /\/tmp\/play\.mp4/);
+  assert.ok(criticBrief.length < 2500, `expected lean critic prompt (<2500 chars), got ${criticBrief.length}`);
+
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-critic-'));
+  try {
+    execFileSync('git', ['init', '-q', tmp]);
+    const shot = path.join(tmp, 'capture.png');
+    fs.writeFileSync(shot, 'PNG');
+
+    // `run --same-family` must fail closed with exit 2
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'run',
+            '--same-family',
+            '--repo', tmp,
+            '--author-family', 'gemini',
+            '--prompt', 'test',
+            '--dry-run',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /--same-family is not allowed on "run"/.test(String(err.stderr)),
+    );
+
+    // `critic` rejects opposite-family override, display-name/third-party bypasses, orchestrator, and lightweight models
+    for (const [badModel, errRe] of [
+      ['claude-opus-5-5-high', /Same-family mismatch/],
+      ['Claude Opus 5.5 (High)', /expects a model slug/],
+      ['Gemini 4 Neon (High)', /expects a model slug/],
+      ['gpt-6.3-astra-high', /Same-family mismatch/],
+      ['unknown-mystery-model', /Same-family mismatch/],
+      ['gemini-helium-medium', /Lightweight\/non-frontier model/],
+      ['gemini-pro-orchestrator', /Lightweight\/non-frontier model/],
+    ]) {
+      assert.throws(
+        () =>
+          execFileSync(
+            'node',
+            [script, 'critic', '--repo', tmp, '--author-family', 'gemini', '--model', badModel, '--dry-run'],
+            { encoding: 'utf8', stdio: 'pipe' },
+          ),
+        (err) => err.status === 2 && errRe.test(String(err.stderr)),
+        `expected critic to reject ${badModel}`,
+      );
+    }
+    // Opposite-family `run` and `blind` also reject lightweight overrides (e.g. claude-sonnet)
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'run',
+            '--repo', tmp,
+            '--author-family', 'gemini',
+            '--model', 'claude-sonnet-5-5-high',
+            '--prompt', 'test',
+            '--dry-run',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /Lightweight\/non-frontier model/.test(String(err.stderr)),
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'blind',
+            '--repo', tmp,
+            '--author-family', 'gemini',
+            '--model', 'claude-sonnet-5-5-high',
+            '--premise', 'Shooter.',
+            '--images', shot,
+            '--dry-run',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /Lightweight\/non-frontier model/.test(String(err.stderr)),
+    );
+
+    // `critic` dry-run works without requiring --prompt, omits --sandbox, and marks same_family/pre_opus_critic
+    const out = execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', tmp,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--images', shot,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.status, 'DRY_RUN');
+    assert.equal(parsed.manifest.tier, 'critic');
+    assert.equal(parsed.manifest.same_family, true);
+    assert.equal(parsed.manifest.pre_opus_critic, true);
+    assert.equal(parsed.manifest.verifier_family, 'gemini');
+    assert.equal(parsed.manifest.verifier_model, 'gemini-4-neon-high');
+    assert.equal(parsed.agy_args_preview.includes('--sandbox'), false);
+    assert.ok(fs.existsSync(parsed.manifest.brief_md));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

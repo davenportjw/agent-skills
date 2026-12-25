@@ -36,8 +36,8 @@
     {
       "name": "agent-guardrails",
       "source": "./plugins/agent-guardrails",
-      "description": "Runtime hygiene hooks for Antigravity: block missing rg, sed -n on code, and structural regex grep; auto-quarantine noisy non-rtk commands; stop read_file micro-slicing loops; inject non-blocking 380K/420K context boundary advisories and swarm-polling alerts.",
-      "version": "1.0.0"
+      "description": "Runtime hygiene hooks and lean custom agents (builder, scout, critic, lead) for Antigravity: block missing rg, sed -n on code, and structural regex grep; auto-quarantine noisy non-rtk commands; stop read_file micro-slicing loops; govern swarm/subagent tiering (keeping critic frontier-only); and inject non-blocking 380K/420K context boundary advisories and swarm-polling alerts.",
+      "version": "1.1.0"
     },
     {
       "name": "weekly-agent-telemetry",

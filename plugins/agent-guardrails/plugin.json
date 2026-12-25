@@ -2,7 +2,7 @@
   "name": "agent-guardrails",
   "displayName": "Agent Guardrails — Runtime Hygiene & Quota Hooks",
   "version": "1.1.0",
-  "description": "Lightweight lifecycle hooks and lean custom agents (builder, scout, lead) for Google Antigravity that enforce command hygiene, auto-expand read_file micro-slicing loops, govern swarm/subagent process creation with dynamic SRE-style quota pacing and a Gemini Helium floor, apply a root-edit delegation latch, auto-quarantine noisy test/build logs, and inject transition-only quota and 380K/420K context advisories.",
+  "description": "Lightweight lifecycle hooks and lean custom agents (builder, scout, critic, lead) for Google Antigravity that enforce command hygiene, auto-expand read_file micro-slicing loops, govern swarm/subagent process creation with dynamic SRE-style quota pacing and a Gemini Helium floor, apply a root-edit delegation latch, auto-quarantine noisy test/build logs, and inject transition-only quota and 380K/420K context advisories.",
   "author": {
     "name": "Jason Davenport",
     "url": "https://github.com/davenportjw"
