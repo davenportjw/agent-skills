@@ -1488,6 +1488,7 @@ export function createSpeculativeServer(options = {}) {
     reposPerSweep,
     maxIdeasPerRepo,
     ideator,
+    ideatorSkippedReason = '',
     force = false,
   } = {}) {
     if (activeBacklogIdeationPromise) {
@@ -1511,6 +1512,7 @@ export function createSpeculativeServer(options = {}) {
           ...(reposPerSweep !== undefined ? { reposPerSweep } : {}),
           ...(maxIdeasPerRepo !== undefined ? { maxIdeasPerRepo } : {}),
           ...(ideator !== undefined ? { ideator } : {}),
+          ...(ideatorSkippedReason ? { ideatorSkippedReason } : {}),
           force,
           onProgress: (evt = {}) => {
             setScanInFlightTokens(scanKey, evt);
@@ -1599,6 +1601,7 @@ export function createSpeculativeServer(options = {}) {
 
     const state = readState(statePath);
     let promotionOnly = false;
+    let ideatorSkippedReason = '';
     if (!force) {
       const budget = getBudgetSnapshot(state, config);
       if (budget.decisionBudgetExhausted) {
@@ -1607,16 +1610,21 @@ export function createSpeculativeServer(options = {}) {
       // Allow the 4-hour cadence to proceed in zero-ideation promotion-only mode even
       // when daily ideation calls/AGY tokens are exhausted or quota governor is constrained,
       // so high-value backlog items still surface during heavy session-ideation days.
-      if (
-        budget.ideatorCallsRemaining <= 0 ||
-        budget.agyTokensRemaining <= 0 ||
-        (config.harvester?.respectQuotaGovernor !== false &&
-          isQuotaGovernorConstrained(
-            resolveAgyModelSlug(config.ideator?.model, config.ideator?.thinkingLevel || 'medium'),
-            { env },
-          ))
+      if (budget.ideatorCallsRemaining <= 0) {
+        promotionOnly = true;
+        ideatorSkippedReason = 'Daily ideation call cap reached (gap ideation skipped; promoted existing backlog items).';
+      } else if (budget.agyTokensRemaining <= 0) {
+        promotionOnly = true;
+        ideatorSkippedReason = 'Daily AGY token limit reached (gap ideation skipped; promoted existing backlog items).';
+      } else if (
+        config.harvester?.respectQuotaGovernor !== false &&
+        isQuotaGovernorConstrained(
+          resolveAgyModelSlug(config.ideator?.model, config.ideator?.thinkingLevel || 'medium'),
+          { env },
+        )
       ) {
         promotionOnly = true;
+        ideatorSkippedReason = 'Daily quota governor constrained (gap ideation skipped; promoted existing backlog items).';
       }
       const lastMs = resolveEffectiveBacklogIdeationMs(state);
       if (lastMs > 0 && Date.now() - lastMs < intervalMin * 60_000) return false;
@@ -1626,7 +1634,7 @@ export function createSpeculativeServer(options = {}) {
       reason,
       repo,
       allRepos,
-      ...(promotionOnly ? { ideator: false } : {}),
+      ...(promotionOnly ? { ideator: false, ideatorSkippedReason } : {}),
       force,
     };
 

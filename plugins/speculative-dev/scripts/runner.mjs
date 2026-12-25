@@ -15034,12 +15034,54 @@ async function runBacklogIdeationSweepInner(options = {}) {
     typeof options.agyExecImpl === 'function' ||
     (options.ideator !== false && typeof options.fetchImpl !== 'function');
   const ideatorEnabled = config.ideator?.enabled !== false && ideatorAllowedByCaller;
+  const ideatorSkippedReason =
+    typeof options.ideatorSkippedReason === 'string' ? options.ideatorSkippedReason.trim() : '';
 
   const backlogState = normalizeBacklogState(initialState.backlog);
   const maxIdeasPerRepo = Math.max(
     1,
     Math.min(4, Math.round(Number(options.maxIdeasPerRepo ?? backlogCfg.ideationMaxIdeasPerRepo ?? 2))),
   );
+  // Protect active session proposals from eviction on automatic (non-forced) cadence sweeps
+  // when the Inbox is already near the 40-proposal cap.
+  const currentProposedCount = initialState.proposals.filter(
+    (p) => p && p.status === 'proposed' && !isRepoIgnored(p, prefs.ignoreRepos),
+  ).length;
+  const cadenceHeadroom = options.force ? Infinity : Math.max(0, 38 - currentProposedCount);
+  if (!options.force && cadenceHeadroom === 0) {
+    const summary = `Skipped scheduled backlog sweep: Inbox already has ${currentProposedCount} proposed items (leaving session ideas intact).`;
+    const saved = await withStateMutationLock(statePath, () => {
+      const latest = loadSyncedStateAndConfig({ ...options, now });
+      return writeState(
+        {
+          ...latest.state,
+          lastBacklogIdeationAt: nowIso,
+          lastBacklogIdeationStatus: 'ok',
+          lastBacklogIdeationError: '',
+          lastBacklogIdeationSummary: summary,
+        },
+        statePath,
+      );
+    });
+    return {
+      ok: true,
+      skipped: true,
+      skippedReason: 'inbox_full',
+      sweptRepos: [],
+      addedCount: 0,
+      promotedCount: 0,
+      gapCount: 0,
+      scoredCount: 0,
+      status: 'ok',
+      summary,
+      error: '',
+      proposals: [],
+      usage: { ideatorCalls: 0, decisionCalls: 0, agyTokens: 0, decisionTokens: 0 },
+      state: saved,
+      config,
+      view: buildViewPayload(saved, config, options.env, { ...authOpts(options), now }),
+    };
+  }
   const allWatchedPaths = backlogCfg.registeredRepos
     .filter((r) => !isRepoIgnored({ repoPath: r.path, repoName: r.name }, prefs.ignoreRepos))
     .map((r) => r.path);
@@ -15059,8 +15101,22 @@ async function runBacklogIdeationSweepInner(options = {}) {
   const sweptRepos = [];
   const succeededRepoPaths = [];
   let ideatorErrors = [];
+  if (ideatorSkippedReason) {
+    ideatorErrors.push(ideatorSkippedReason);
+  }
+
+  const IN_PROGRESS_CHECKLIST_RE =
+    /(?:\bin\s+progress\b|\bactive\s+worktree\b|\.worktrees\/|\bwip\b|\bcurrently\s+building\b)/i;
+  const MANUAL_OPS_CHECKLIST_RE =
+    /(?:\bapp\s+store\s+connect\b|\btestflight\b|\bsubmit\s+for\s+review\b|\bcompliance\s*&\s*legal\b)/i;
 
   for (const reg of selectedRepos) {
+    const remainingHeadroom = Number.isFinite(cadenceHeadroom)
+      ? Math.max(0, cadenceHeadroom - rawCandidates.length)
+      : maxIdeasPerRepo;
+    const repoCap = Math.min(maxIdeasPerRepo, remainingHeadroom);
+    if (repoCap <= 0) break;
+
     const bundle = collectRepoAmbientBundle(reg.path, config, initialState, crossRepoContext, { now });
     const { repoCtx, roadmapDocs, projectLaws, reviewDebt, astInsights } = bundle;
     const storedEntry = backlogState.repos[reg.path];
@@ -15074,6 +15130,7 @@ async function runBacklogIdeationSweepInner(options = {}) {
 
     sweptRepos.push({ repoPath: reg.path, repoName: reg.name });
 
+    let runDeterministicFallback = false;
     if (ideatorEnabled && ideatorCallsRemaining > 0 && tokensRemaining > 0) {
       const ideaRes = await generateBacklogIdeationCandidates(
         {
@@ -15094,7 +15151,7 @@ async function runBacklogIdeationSweepInner(options = {}) {
           env: options.env,
           agyExecImpl: options.agyExecImpl,
           existsSyncImpl: options.existsSyncImpl,
-          maxIdeas: maxIdeasPerRepo,
+          maxIdeas: repoCap,
           excludeFingerprints: new Set([...excludeFingerprints, ...seenCandidateFingerprints]),
           onProgress: (evt) =>
             reportProgress({
@@ -15132,12 +15189,13 @@ async function runBacklogIdeationSweepInner(options = {}) {
           rawCandidates.push(cand);
           existingTitles.push(cand.title);
         }
-      } else if (ideaRes.error) {
-        ideatorErrors.push(`${reg.name}: ${ideaRes.error}`);
+      } else {
+        if (ideaRes.error) ideatorErrors.push(`${reg.name}: ${ideaRes.error}`);
+        // Advance cursor & fall back to deterministic promotion so a failing repo never hogs a slot
+        runDeterministicFallback = true;
       }
     } else {
-      // Deterministic promotion fallback when ideator is disabled or daily ideation cap/AGY tokens
-      // are exhausted: promoting existing unblocked backlog items requires zero ideation calls.
+      runDeterministicFallback = true;
       if (ideatorEnabled) {
         const capReason =
           ideatorCallsRemaining <= 0
@@ -15145,6 +15203,9 @@ async function runBacklogIdeationSweepInner(options = {}) {
             : 'Daily AGY token limit reached (gap ideation skipped; promoted existing backlog items).';
         if (!ideatorErrors.includes(capReason)) ideatorErrors.push(capReason);
       }
+    }
+
+    if (runDeterministicFallback) {
       const titleTokensOf = (t) =>
         new Set(
           String(t || '')
@@ -15178,7 +15239,9 @@ async function runBacklogIdeationSweepInner(options = {}) {
       const graph = evaluateBacklogGraph(trackedBacklogItems);
       let picked = 0;
       for (const item of graph.readyItems) {
-        if (picked >= maxIdeasPerRepo) break;
+        if (picked >= repoCap) break;
+        if (IN_PROGRESS_CHECKLIST_RE.test(`${item.title} ${item.summary || ''}`)) continue;
+        if (MANUAL_OPS_CHECKLIST_RE.test(item.title)) continue;
         const cand = makeCandidate({
           title: item.title,
           category: 'roadmap',
@@ -15231,12 +15294,20 @@ async function runBacklogIdeationSweepInner(options = {}) {
         picked += 1;
       }
       // Also promote open markdown checklist items from docs/BACKLOG.md if tracked backlog had room left
-      if (picked < maxIdeasPerRepo && Array.isArray(roadmapDocs.openChecklists)) {
+      if (picked < repoCap && Array.isArray(roadmapDocs.openChecklists)) {
         for (const chk of roadmapDocs.openChecklists) {
-          if (picked >= maxIdeasPerRepo) break;
-          if (!chk?.text || chk.text.length < 12) continue;
-          const cleanTitle = chk.text.replace(/\*\*/g, '').replace(/`+/g, '').split(':')[0].trim().slice(0, 110);
-          if (cleanTitle.length < 10) continue;
+          if (picked >= repoCap) break;
+          if (!chk?.text || chk.text.length < 16) continue;
+          if (IN_PROGRESS_CHECKLIST_RE.test(chk.text) || MANUAL_OPS_CHECKLIST_RE.test(chk.text)) continue;
+          const stripped = chk.text.replace(/\*\*/g, '').replace(/`+/g, '').trim();
+          // Skip bare section/category headings with no colon/detail or verb phrase (<= 4 words without detail)
+          const colonIdx = stripped.indexOf(':');
+          const cleanTitle = (colonIdx > 0 ? stripped.slice(0, colonIdx) : stripped).trim().slice(0, 110);
+          if (cleanTitle.length < 12) continue;
+          if (colonIdx === -1 && cleanTitle.split(/\s+/).length <= 4 && !/^(?:add|build|fix|implement|wire|create|support|replace|refactor|upgrade|migrate)\b/i.test(cleanTitle)) {
+            continue;
+          }
+          if (isNonBuildableUiShortcut(cleanTitle)) continue;
           const cand = makeCandidate({
             title: cleanTitle,
             category: 'roadmap',
@@ -15267,7 +15338,7 @@ async function runBacklogIdeationSweepInner(options = {}) {
           picked += 1;
         }
       }
-      // Always advance the repo cursor after evaluating it so empty/exhausted repos
+      // Always advance the repo cursor after evaluating it so empty/exhausted/failing repos
       // rotate cleanly to the back instead of hogging a slot on every sweep.
       succeededRepoPaths.push(reg.path);
     }

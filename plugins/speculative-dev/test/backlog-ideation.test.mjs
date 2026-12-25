@@ -714,3 +714,66 @@ test('12-sweep round-robin rotation is mathematically fair (8/8/8 across 3 repos
   assert.equal(hookRes.spawnedBacklogIdeation, true, 'hook fallback 4h cadence must still fire when ideation cap is exhausted');
   assert.ok(spawned.some((a) => a.includes('backlog-ideate')));
 });
+
+test('non-blocking polish: filters In Progress / bare heading checklists, advances cursor on LLM error, and skips auto-cadence when Inbox is near 40-item cap', async () => {
+  const tmp = makeTempDir();
+  const repoDir = path.join(tmp, 'turflight');
+  initGitRepo(repoDir, {
+    'docs/BACKLOG.md': [
+      '# Turflight Backlog',
+      '- [ ] **Land Skill Drills Polish** *(In Progress in .worktrees/skill-drills)*: active branch.',
+      '- [ ] App Store Connect & compliance',
+      '- [ ] **Venue Pro Automated Attract Mode:** Switch idle kiosks cleanly into attract mode between bookings.',
+    ].join('\n'),
+  });
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  registerBacklogRepo(repoDir, { statePath, userConfigPath });
+
+  // 1. Failing LLM still advances cursor and falls back to clean backlog promotion (skipping In Progress & App Store Connect)
+  const failingAgy = async () => ({ exitCode: 1, stdout: '', stderr: 'transient agy error' });
+  const fetchImpl = makeMockDecisionsFetch(0.74, 1.3);
+  const now = new Date('2026-12-25T10:00:00.000Z');
+  const res = await runBacklogIdeationSweep({
+    statePath,
+    userConfigPath,
+    env: { GEMINI_API_KEY: 'test-key-12345' },
+    agyExecImpl: failingAgy,
+    existsSyncImpl: () => true,
+    fetchImpl,
+    now,
+  });
+  assert.equal(res.addedCount, 1);
+  assert.equal(res.proposals[0].title, 'Venue Pro Automated Attract Mode');
+  assert.ok(
+    Object.keys(readState(statePath, now).backlogIdeationCursorByRepo).length === 1,
+    'cursor must advance even when LLM ideation fails',
+  );
+
+  // 2. Non-forced cadence sweep skips when Inbox already has >= 38 proposed items so session ideas are not evicted
+  const stFull = readState(statePath, now);
+  for (let i = 0; i < 38; i += 1) {
+    stFull.proposals.push({
+      id: `spec_sess_${i}`,
+      fingerprint: `fp_sess_${i}`,
+      title: `Session idea ${i}`,
+      repoPath: repoDir,
+      repoName: 'turflight',
+      status: 'proposed',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    });
+  }
+  writeState(stFull, statePath);
+  const resFull = await runBacklogIdeationSweep({
+    statePath,
+    userConfigPath,
+    env: { GEMINI_API_KEY: 'test-key-12345' },
+    agyExecImpl: makeMockAgyExec({ ideas: [] }),
+    existsSyncImpl: () => true,
+    fetchImpl,
+    now,
+  });
+  assert.equal(resFull.skipped, true);
+  assert.equal(resFull.skippedReason, 'inbox_full');
+});
