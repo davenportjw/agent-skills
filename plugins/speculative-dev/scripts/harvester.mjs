@@ -2004,6 +2004,7 @@ function extractOpenChecklistsFromText(text, relPath, maxPerFile = 6) {
   const out = [];
   const lines = String(text || '').split('\n');
   let inFence = false;
+  let currentSection = '';
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (/^\s*```/.test(line)) {
@@ -2011,14 +2012,138 @@ function extractOpenChecklistsFromText(text, relPath, maxPerFile = 6) {
       continue;
     }
     if (inFence) continue;
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      currentSection = cleanSnippet(headingMatch[2]).slice(0, 90);
+      continue;
+    }
     const m = line.match(/^\s*[-*]\s*\[\s\]\s+(.+)$/);
     if (!m) continue;
-    const itemText = cleanSnippet(m[1]).slice(0, 160);
+    const itemText = cleanSnippet(m[1]).slice(0, 180);
     if (itemText.length < 5) continue;
-    out.push({ relPath, line: i + 1, text: itemText });
+    out.push({
+      relPath,
+      line: i + 1,
+      text: itemText,
+      ...(currentSection ? { section: currentSection } : {}),
+    });
     if (out.length >= maxPerFile) break;
   }
   return out;
+}
+
+/**
+ * Extracts an open-work-first excerpt from a large markdown planning/backlog doc
+ * so completed `[x]` sections at the top of long files (e.g. 39 KB `docs/BACKLOG.md`)
+ * never crowd out open `- [ ]` items in the middle of the file.
+ */
+export function extractOpenBacklogExcerpt(raw, limit = 4000) {
+  const text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text || text.length <= limit) return text;
+
+  const lines = text.split('\n');
+  let inFence = false;
+  let hasOpenCheckbox = false;
+  let hasClosedCheckbox = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^\s*[-*]\s*\[\s\]\s+/.test(line)) hasOpenCheckbox = true;
+    else if (/^\s*[-*]\s*\[[xX]\]\s+/.test(line)) hasClosedCheckbox = true;
+    if (hasOpenCheckbox && hasClosedCheckbox) break;
+  }
+
+  if (!hasOpenCheckbox) {
+    const headLen = Math.floor(limit * 0.72);
+    const tailLen = Math.max(200, limit - headLen - 28);
+    return `${text.slice(0, headLen).trimEnd()}\n\n... [middle omitted] ...\n\n${text.slice(-tailLen).trimStart()}`;
+  }
+
+  // Keep a concise header/intro before the first checkbox or heading section
+  const introBudget = Math.min(480, Math.floor(limit * 0.16));
+  const introLines = [];
+  let introChars = 0;
+  for (const line of lines) {
+    if (/^\s*[-*]\s*\[[ xX]\]\s+/.test(line)) break;
+    if (introChars + line.length + 1 > introBudget && introLines.length > 0) break;
+    introLines.push(line);
+    introChars += line.length + 1;
+  }
+
+  // Walk the document collecting all open `- [ ]` items grouped under their parent headings,
+  // skipping completed `- [x]` items so every open track stays visible.
+  const openParts = [];
+  const headingStack = new Map(); // level -> heading line
+  let emittedHeadingSig = '';
+  let activeOpenIndent = -1;
+  let subLinesForOpen = 0;
+  inFence = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      headingStack.set(level, line.trim());
+      for (const k of Array.from(headingStack.keys())) {
+        if (k > level) headingStack.delete(k);
+      }
+      activeOpenIndent = -1;
+      subLinesForOpen = 0;
+      continue;
+    }
+    const openMatch = line.match(/^(\s*)[-*]\s*\[\s\]\s+(.+)$/);
+    if (openMatch) {
+      const headings = Array.from(headingStack.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, h]) => h);
+      const sig = headings.join('\n');
+      if (sig && sig !== emittedHeadingSig) {
+        openParts.push('', ...headings);
+        emittedHeadingSig = sig;
+      }
+      openParts.push(line.trimEnd().slice(0, 320));
+      activeOpenIndent = openMatch[1].length;
+      subLinesForOpen = 0;
+      continue;
+    }
+    if (/^\s*[-*]\s*\[[xX]\]\s+/.test(line)) {
+      activeOpenIndent = -1;
+      subLinesForOpen = 0;
+      continue;
+    }
+    if (activeOpenIndent >= 0 && subLinesForOpen < 2) {
+      const indentMatch = line.match(/^(\s+)(\S.*)$/);
+      if (indentMatch && indentMatch[1].length > activeOpenIndent) {
+        openParts.push(line.trimEnd().slice(0, 240));
+        subLinesForOpen += 1;
+      } else if (line.trim()) {
+        activeOpenIndent = -1;
+        subLinesForOpen = 0;
+      }
+    }
+  }
+
+  const introBlock = introLines.join('\n').trim();
+  const openBlock = openParts.join('\n').trim();
+  if (!openBlock) {
+    const headLen = Math.floor(limit * 0.72);
+    const tailLen = Math.max(200, limit - headLen - 28);
+    return `${text.slice(0, headLen).trimEnd()}\n\n... [middle omitted] ...\n\n${text.slice(-tailLen).trimStart()}`;
+  }
+  const combined = introBlock
+    ? `${introBlock}\n\n[Open backlog items extracted; completed [x] items omitted]\n${openBlock}`
+    : `[Open backlog items extracted; completed [x] items omitted]\n${openBlock}`;
+  if (combined.length <= limit) return combined;
+  return `${combined.slice(0, Math.max(200, limit - 24)).trimEnd()}\n... [open items capped]`;
 }
 
 /**
@@ -2031,8 +2156,9 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
   const primary = repoPath ? resolvePrimaryRepoRoot(findGitRootFast(repoPath) || repoPath) : '';
   const repoName = primary ? path.basename(primary) : '';
   const maxFiles = Math.max(1, Math.min(12, Number(options.maxFiles ?? 10)));
-  const maxTotalChars = Math.max(2000, Math.min(30000, Number(options.maxTotalChars ?? 16000)));
-  const maxCharsPerFile = Math.max(1000, Math.min(8000, Number(options.maxCharsPerFile ?? 4000)));
+  const maxTotalChars = Math.max(2000, Math.min(36000, Number(options.maxTotalChars ?? 16000)));
+  const maxCharsPerFile = Math.max(1000, Math.min(10000, Number(options.maxCharsPerFile ?? 4000)));
+  const maxOpenChecklists = Math.max(8, Math.min(80, Number(options.maxOpenChecklists ?? 40)));
   const smartDocs = options.smartDocs !== false;
 
   if (!primary || !fs.existsSync(primary)) {
@@ -2112,17 +2238,20 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
       return;
     }
     if (!raw) return;
-    const checklists = extractOpenChecklistsFromText(raw, normRel, 6);
+    const isBacklogOrRoadmap = isPriorityExact || /(?:backlog|roadmap|features?)/i.test(normRel);
+    const checklists = extractOpenChecklistsFromText(raw, normRel, isBacklogOrRoadmap ? 24 : 8);
     const hasContentSignal = DOC_CONTENT_SIGNAL_RE.test(raw);
     if (!isPriorityExact && !isLegacyPlanningDir && !matchesKeyword && checklists.length === 0 && !hasContentSignal) {
       return;
     }
     let score = 0;
     if (isPriorityExact) score += 100;
+    if (normRel.toLowerCase().includes('backlog')) score += 55;
+    if (normRel.toLowerCase().includes('features')) score += 45;
     if (normRel.toLowerCase().includes('status') || normRel.toLowerCase().includes('roadmap')) score += 45;
     if (normRel.toLowerCase().includes('handoff') || normRel.toLowerCase().includes('gap') || normRel.toLowerCase().includes('parity')) score += 40;
     if (matchesKeyword) score += 25;
-    if (checklists.length > 0) score += 20 + Math.min(15, checklists.length * 3);
+    if (checklists.length > 0) score += 20 + Math.min(20, checklists.length * 3);
     if (hasContentSignal) score += 12;
     if (isReadme) score -= 35;
     if (nowMs - st.mtimeMs <= fourteenDaysMs) score += 15;
@@ -2185,20 +2314,23 @@ export function collectRepoRoadmapDocs(repoPath, options = {}) {
 
   for (const entry of discovered) {
     for (const chk of entry.checklists) {
-      if (openChecklists.length < 18) openChecklists.push(chk);
+      if (openChecklists.length < maxOpenChecklists) openChecklists.push(chk);
     }
   }
 
   for (const entry of discovered.slice(0, maxFiles)) {
     if (totalChars >= maxTotalChars) break;
     const budgetLeft = maxTotalChars - totalChars;
-    const limit = Math.min(maxCharsPerFile, budgetLeft);
-    let excerpt = entry.raw;
-    if (excerpt.length > limit) {
-      const headLen = Math.floor(limit * 0.72);
-      const tailLen = Math.max(200, limit - headLen - 28);
-      excerpt = `${entry.raw.slice(0, headLen).trimEnd()}\n\n... [middle omitted] ...\n\n${entry.raw.slice(-tailLen).trimStart()}`;
-    }
+    const isPrimaryBacklog =
+      entry.relPath.toLowerCase().includes('backlog') || entry.relPath.toLowerCase().includes('features');
+    const perFileCap = isPrimaryBacklog
+      ? Math.min(Math.max(maxCharsPerFile, 6000), maxTotalChars)
+      : maxCharsPerFile;
+    const limit = Math.min(perFileCap, budgetLeft);
+    const excerpt =
+      entry.raw.length > limit
+        ? extractOpenBacklogExcerpt(entry.raw, limit)
+        : entry.raw;
     totalChars += excerpt.length;
     const contentDigest = crypto.createHash('sha1').update(entry.raw).digest('hex').slice(0, 12);
     hashParts.push(`${entry.relPath}:${contentDigest}`);

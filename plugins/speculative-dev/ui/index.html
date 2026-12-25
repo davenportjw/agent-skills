@@ -6401,6 +6401,7 @@
         <div class="wg-header-actions">
           <button id="btn-wg-toggle-add" class="compact-btn primary" type="button" aria-expanded="false" aria-controls="wg-add-panel">Add item</button>
           <button id="btn-wg-launch-wave" class="compact-btn" type="button" title="Launch Wave 1 conflict-free items in parallel up to available build slots" hidden>Run wave</button>
+          <button id="btn-wg-ideate" class="compact-btn" type="button" title="Promote high-value backlog items and ideate missing gaps into the Inbox">Sweep backlog</button>
           <button id="btn-wg-reconcile" class="compact-btn" type="button" title="Match recent commits to open items and auto-close clean markdown checklists">Sync &amp; reconcile</button>
         </div>
       </div>
@@ -6792,6 +6793,10 @@
               Validity check (min)
               <input id="cap-validity-interval" name="validityCheckMinutes" type="number" min="0" max="180" required title="Quick backlog validity scan cadence in minutes during active dev (0 = manual only)">
             </label>
+            <label class="field" for="cap-backlog-ideation-interval">
+              Backlog sweep (min)
+              <input id="cap-backlog-ideation-interval" name="backlogIdeationMinutes" type="number" min="0" max="1440" required title="Scheduled Backlog &amp; Gap ideation cadence in minutes across watched repos (default 240 = 4h; 0 = manual only)">
+            </label>
             <label class="field" for="cap-proposal-ttl">
               Proposal TTL (h)
               <input id="cap-proposal-ttl" name="proposalTtlHours" type="number" min="0" max="720" required title="Auto-expire unpinned proposals after this many hours (0 = disable)">
@@ -7109,6 +7114,7 @@
     const btnWgSaveItem = document.getElementById('btn-wg-save-item');
     const btnWgCancelAdd = document.getElementById('btn-wg-cancel-add');
     const btnWgLaunchWave = document.getElementById('btn-wg-launch-wave');
+    const btnWgIdeate = document.getElementById('btn-wg-ideate');
     const btnWgReconcile = document.getElementById('btn-wg-reconcile');
     const dagWavesSection = document.getElementById('dag-waves-section');
     const dagWavesSummary = document.getElementById('dag-waves-summary');
@@ -7375,6 +7381,7 @@
     let memoryAddOpen = false;
     let memoryDistilling = false;
     let validityCheckInFlight = false;
+    let backlogIdeationInFlight = false;
     let lastDiscardBlocksSignature = '';
     const discardFeedbackDrafts = new Map();
     const ratingFeedbackState = new Map();
@@ -8916,6 +8923,12 @@
       }
       if (proposal.angle === 'adversarial_challenge' || proposal.sourceKind === 'adversarial_challenge') {
         return 'challenge';
+      }
+      if (proposal.angle === 'backlog_gap' || proposal.sourceKind === 'backlog_gap') {
+        return 'backlog gap';
+      }
+      if (proposal.angle === 'backlog_promotion') {
+        return 'backlog';
       }
       if (proposal.angle === 'roadmap_unblocked' || proposal.sourceKind === 'backlog') {
         const unblocks = Number(proposal.unblocksCount || 0);
@@ -15952,6 +15965,8 @@
         document.getElementById('cap-tokens').value = b.agyTokensCap ?? b.tokensCap ?? 400000;
         document.getElementById('cap-interval').value = b.scanCooldownMinutes ?? 15;
         document.getElementById('cap-validity-interval').value = b.validityCheckMinutes ?? 10;
+        const capBacklogIdeationEl = document.getElementById('cap-backlog-ideation-interval');
+        if (capBacklogIdeationEl) capBacklogIdeationEl.value = b.backlogIdeationMinutes ?? 240;
         document.getElementById('cap-proposal-ttl').value = b.proposalTtlHours ?? view.policy?.proposalTtlHours ?? 48;
         document.getElementById('cap-stale-ttl').value = b.staleTtlHours ?? view.policy?.staleTtlHours ?? 24;
         document.getElementById('cap-discard-ttl').value = b.discardBlockTtlHours ?? view.policy?.discardBlockTtlHours ?? 72;
@@ -16412,6 +16427,44 @@
 
     if (btnWgLaunchWave) {
       btnWgLaunchWave.addEventListener('click', () => runLaunchExecutionWave(btnWgLaunchWave));
+    }
+    if (btnWgIdeate) {
+      btnWgIdeate.addEventListener('click', async () => {
+        backlogIdeationInFlight = true;
+        btnWgIdeate.disabled = true;
+        btnWgIdeate.textContent = 'Sweeping...';
+        updateSyncStatus(true, currentView);
+        scheduleNextPoll(750);
+        try {
+          const activeRepo =
+            typeof activeWgRepoFilter === 'string' && activeWgRepoFilter && activeWgRepoFilter !== 'all'
+              ? activeWgRepoFilter
+              : '';
+          const res = await postJson('/api/backlog/ideate', {
+            force: true,
+            ...(activeRepo ? { repo: activeRepo } : {}),
+          });
+          backlogIdeationInFlight = false;
+          if (res.view) renderView(res.view);
+          if (res.ok === false) {
+            showFeedback(res.error || 'Backlog sweep could not run', true);
+          } else {
+            showFeedback(res.summary || `Backlog sweep added ${res.addedCount ?? 0} proposals`);
+          }
+        } catch (err) {
+          backlogIdeationInFlight = false;
+          updateSyncStatus(true, currentView);
+          showFeedback(err.message || 'Backlog sweep failed', true);
+        } finally {
+          backlogIdeationInFlight = false;
+          const stillRunning = Boolean(
+            currentView?.backlogIdeation?.running || currentView?.ambient?.backlogIdeating,
+          );
+          btnWgIdeate.disabled = stillRunning;
+          btnWgIdeate.textContent = stillRunning ? 'Sweeping...' : 'Sweep backlog';
+          updateSyncStatus(true, currentView);
+        }
+      });
     }
     if (btnWgReconcile) {
       btnWgReconcile.addEventListener('click', () => runWorkGraphReconcile(btnWgReconcile));
@@ -18424,6 +18477,7 @@
           tokenLimitOverflow: overflowChecked ? overflowChecked.value : 'drop',
           scanCooldownMinutes: Number(document.getElementById('cap-interval').value),
           validityCheckMinutes: Number(document.getElementById('cap-validity-interval').value),
+          backlogIdeationMinutes: Number(document.getElementById('cap-backlog-ideation-interval')?.value ?? 240),
           proposalTtlHours: Number(document.getElementById('cap-proposal-ttl').value),
           staleTtlHours: Number(document.getElementById('cap-stale-ttl').value),
           discardBlockTtlHours: Number(document.getElementById('cap-discard-ttl').value),
@@ -18507,13 +18561,23 @@
       const isValidityChecking = Boolean(
         view?.validityCheck?.checking || ambient.validityChecking || validityCheckInFlight,
       );
+      const isBacklogIdeating = Boolean(
+        view?.backlogIdeation?.running || ambient.backlogIdeating || backlogIdeationInFlight,
+      );
       const isVerifying = hasAnyVerifyingProposal(view);
+      if (btnWgIdeate && !backlogIdeationInFlight) {
+        btnWgIdeate.disabled = isBacklogIdeating;
+        btnWgIdeate.textContent = isBacklogIdeating ? 'Sweeping...' : 'Sweep backlog';
+      }
       if (ambient.scanning || btnScan.disabled) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Scanning';
       } else if (isValidityChecking) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Checking validity';
+      } else if (isBacklogIdeating) {
+        syncDot.dataset.state = 'scanning';
+        syncLabel.textContent = 'Sweeping backlog';
       } else if (isVerifying) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Checking';
@@ -18538,6 +18602,14 @@
         );
         const validityEnabled = view.validityCheck?.configEnabled !== false && validityMin > 0;
         parts.push(validityEnabled ? `Validity check: every ${validityMin}m` : 'Validity check: manual only');
+        const backlogSweepMin = Number(
+          view.backlogIdeation?.intervalMinutes ??
+            ambient.backlogIdeationMinutes ??
+            view.budget?.backlogIdeationMinutes ??
+            240,
+        );
+        const backlogSweepEnabled = view.backlogIdeation?.configEnabled !== false && backlogSweepMin > 0;
+        parts.push(backlogSweepEnabled ? `Backlog sweep: every ${backlogSweepMin}m` : 'Backlog sweep: manual only');
         const rotMin = Number(view.rotTracker?.intervalMinutes ?? ambient.rotSweepMinutes ?? view.budget?.rotSweepMinutes ?? 5);
         parts.push(rotMin > 0 ? `Rot sweep: every ${rotMin}m` : 'Rot sweep: manual only');
         if (ambient.nextScanEligibleAt) {
@@ -18552,6 +18624,9 @@
         parts.push(`Last scan ${formatRelativeTime(view.lastScanAt)}`);
         if (view.validityCheck?.lastCheckAt) {
           parts.push(`Last validity check ${formatRelativeTime(view.validityCheck.lastCheckAt)}`);
+        }
+        if (view.backlogIdeation?.lastRunAt) {
+          parts.push(`Last backlog sweep ${formatRelativeTime(view.backlogIdeation.lastRunAt)}`);
         }
         if (view.rotTracker?.lastSweepAt) {
           parts.push(`Last rot sweep ${formatRelativeTime(view.rotTracker.lastSweepAt)}`);
