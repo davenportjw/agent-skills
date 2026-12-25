@@ -15145,6 +15145,36 @@ async function runBacklogIdeationSweepInner(options = {}) {
             : 'Daily AGY token limit reached (gap ideation skipped; promoted existing backlog items).';
         if (!ideatorErrors.includes(capReason)) ideatorErrors.push(capReason);
       }
+      const titleTokensOf = (t) =>
+        new Set(
+          String(t || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+            .split(/\s+/)
+            .filter((w) => w.length >= 3),
+        );
+      const existingRepoTitleSets = initialState.proposals
+        .filter(
+          (p) =>
+            p &&
+            p.repoPath &&
+            path.resolve(p.repoPath) === path.resolve(reg.path) &&
+            ['proposed', 'queued', 'building', 'ready_branch'].includes(p.status),
+        )
+        .map((p) => titleTokensOf(p.title));
+      const isNearDuplicateTitle = (title) => {
+        const toks = titleTokensOf(title);
+        if (toks.size < 3) return false;
+        for (const other of existingRepoTitleSets) {
+          if (other.size < 3) continue;
+          let inter = 0;
+          for (const w of toks) if (other.has(w)) inter += 1;
+          const union = toks.size + other.size - inter;
+          if (union > 0 && inter / union >= 0.72) return true;
+        }
+        return false;
+      };
       const graph = evaluateBacklogGraph(trackedBacklogItems);
       let picked = 0;
       for (const item of graph.readyItems) {
@@ -15187,10 +15217,15 @@ async function runBacklogIdeationSweepInner(options = {}) {
           ...(normalizeSpecRelPath(item.specPath) ? { specPath: normalizeSpecRelPath(item.specPath) } : {}),
           unblocksCount: item.unblocksCount || 0,
         });
-        if (seenCandidateFingerprints.has(cand.fingerprint) || excludeFingerprints.has(cand.fingerprint)) {
+        if (
+          seenCandidateFingerprints.has(cand.fingerprint) ||
+          excludeFingerprints.has(cand.fingerprint) ||
+          isNearDuplicateTitle(cand.title)
+        ) {
           continue;
         }
         seenCandidateFingerprints.add(cand.fingerprint);
+        existingRepoTitleSets.push(titleTokensOf(cand.title));
         rawCandidates.push(cand);
         existingTitles.push(cand.title);
         picked += 1;
@@ -15218,18 +15253,23 @@ async function runBacklogIdeationSweepInner(options = {}) {
             branchContext: repoCtx.currentBranch || repoCtx.defaultBranch || 'main',
             sourceDoc: chk.relPath,
           });
-          if (seenCandidateFingerprints.has(cand.fingerprint) || excludeFingerprints.has(cand.fingerprint)) {
+          if (
+            seenCandidateFingerprints.has(cand.fingerprint) ||
+            excludeFingerprints.has(cand.fingerprint) ||
+            isNearDuplicateTitle(cand.title)
+          ) {
             continue;
           }
           seenCandidateFingerprints.add(cand.fingerprint);
+          existingRepoTitleSets.push(titleTokensOf(cand.title));
           rawCandidates.push(cand);
           existingTitles.push(cand.title);
           picked += 1;
         }
       }
-      if (!ideatorEnabled || picked > 0) {
-        succeededRepoPaths.push(reg.path);
-      }
+      // Always advance the repo cursor after evaluating it so empty/exhausted repos
+      // rotate cleanly to the back instead of hogging a slot on every sweep.
+      succeededRepoPaths.push(reg.path);
     }
   }
 
@@ -15424,18 +15464,24 @@ async function runBacklogIdeationSweepInner(options = {}) {
           ? 'partial'
           : 'ok';
   const repoListLabel = sweptRepos.map((r) => r.repoName).join(', ');
+  const gapCapNote = ideatorErrors.some((e) => /cap reached|limit reached/i.test(e))
+    ? ' · gap skipped: daily cap'
+    : '';
   const summary =
     scoredCandidates.length > 0
-      ? `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): +${scoredCandidates.length} Inbox proposal${scoredCandidates.length === 1 ? '' : 's'} (${promotedCount} backlog, ${gapCount} gap)`
+      ? `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): +${scoredCandidates.length} Inbox proposal${scoredCandidates.length === 1 ? '' : 's'} (${promotedCount} backlog, ${gapCount} gap${gapCapNote})`
       : finalStatus === 'error' && firstError
         ? `Backlog sweep blocked (${repoListLabel}): ${firstError}`
-        : `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): no net-new proposals`;
+        : `Swept ${sweptRepos.length} repo${sweptRepos.length === 1 ? '' : 's'} (${repoListLabel}): no net-new proposals${gapCapNote ? ` (${gapCapNote.slice(3)})` : ''}`;
 
   const commitRes = await withStateMutationLock(statePath, () => {
     const latest = loadSyncedStateAndConfig({ ...options, now });
     const nextCursors = { ...(latest.state.backlogIdeationCursorByRepo || {}) };
-    for (const rp of succeededRepoPaths) {
-      nextCursors[rp] = nowIso;
+    // Stagger timestamps by 1ms per position in sweep order so round-robin ties never
+    // bias back to whichever repo sorts first alphabetically.
+    const baseMs = now.getTime();
+    for (let i = 0; i < succeededRepoPaths.length; i += 1) {
+      nextCursors[succeededRepoPaths[i]] = new Date(baseMs + i).toISOString();
     }
     let nextState = {
       ...latest.state,

@@ -628,5 +628,89 @@ test('runBacklogIdeationSweep deterministically promotes existing unblocked back
   assert.equal(res.promotedCount, 1);
   assert.equal(res.gapCount, 0);
   assert.match(res.error, /Daily ideation call cap reached/);
+  assert.match(res.summary, /gap skipped: daily cap/);
   assert.equal(res.view.backlogIdeation.nextRepoName, 'turflight');
+});
+
+test('12-sweep round-robin rotation is mathematically fair (8/8/8 across 3 repos) even with empty repo & capped ideation, and 4h cadence still fires when ideation cap is exhausted', async () => {
+  const tmp = makeTempDir();
+  const repoA = path.join(tmp, 'freightfloor');
+  const repoB = path.join(tmp, 'turflight');
+  const repoC = path.join(tmp, 'wakeway');
+  initGitRepo(repoA, { 'docs/BACKLOG.md': '# A\n- [ ] **Alpha Feature One:** Build alpha.\n' });
+  initGitRepo(repoB, { 'docs/BACKLOG.md': '# B\n- [ ] **Beta Feature One:** Build beta.\n' });
+  initGitRepo(repoC, { 'README.md': '# C (no open backlog items)\n' });
+
+  const statePath = path.join(tmp, 'state.json');
+  const userConfigPath = path.join(tmp, 'config.json');
+  registerBacklogRepo(repoA, { statePath, userConfigPath });
+  registerBacklogRepo(repoB, { statePath, userConfigPath });
+  registerBacklogRepo(repoC, { statePath, userConfigPath });
+  saveUserConfig({ budget: { dailyIdeatorCalls: 1 } }, userConfigPath);
+
+  const baseNow = new Date('2026-12-25T00:00:00.000Z');
+  const st0 = readState(statePath, baseNow);
+  st0.dailyUsage.ideatorCalls = 1; // daily ideation cap exhausted
+  writeState(st0, statePath);
+
+  const fetchImpl = makeMockDecisionsFetch(0.7, 1.3);
+  const counts = { freightfloor: 0, turflight: 0, wakeway: 0 };
+  for (let i = 0; i < 12; i += 1) {
+    const res = await runBacklogIdeationSweep({
+      statePath,
+      userConfigPath,
+      env: { GEMINI_API_KEY: 'test-key-12345' },
+      agyExecImpl: makeMockAgyExec({ ideas: [] }),
+      existsSyncImpl: () => true,
+      fetchImpl,
+      now: new Date(baseNow.getTime() + (i + 1) * 5 * 60 * 60_000),
+    });
+    for (const r of res.sweptRepos) counts[r.repoName] += 1;
+  }
+  assert.deepEqual(counts, { freightfloor: 8, turflight: 8, wakeway: 8 });
+
+  // Cadence check under exhausted daily ideation cap: BOTH server triggerBacklogIdeation AND hook fallback must schedule!
+  const stOverdue = readState(statePath, new Date());
+  stOverdue.dailyUsage.ideatorCalls = 1;
+  stOverdue.lastBacklogIdeationAt = new Date(Date.now() - 5 * 60 * 60_000).toISOString();
+  writeState(stOverdue, statePath);
+
+  const srv = createSpeculativeServer({
+    statePath,
+    userConfigPath,
+    env: { GEMINI_API_KEY: 'test-key-12345' },
+    ambientEnabled: false,
+    reconcileOnStartup: false,
+    agyExecImpl: makeMockAgyExec({ ideas: [] }),
+    existsSyncImpl: () => true,
+    fetchImpl,
+  });
+  try {
+    assert.equal(
+      srv.triggerBacklogIdeation({ reason: 'cadence' }),
+      true,
+      'server 4h cadence must still fire in promotion-only mode when daily ideation cap is exhausted',
+    );
+  } finally {
+    await srv.close();
+  }
+
+  const spawned = [];
+  const hookRes = await handleHookEvent(
+    'stop',
+    JSON.stringify({ conversation_id: 'conv-capped-cadence', workspace_root: repoB, fully_idle: true }),
+    {
+      statePath,
+      userConfigPath,
+      env: { GEMINI_API_KEY: 'test-key-12345' },
+      notify: false,
+      spawnFn: (_exe, args) => {
+        spawned.push(args);
+        return { on() {}, unref() {} };
+      },
+      now: new Date(),
+    },
+  );
+  assert.equal(hookRes.spawnedBacklogIdeation, true, 'hook fallback 4h cadence must still fire when ideation cap is exhausted');
+  assert.ok(spawned.some((a) => a.includes('backlog-ideate')));
 });

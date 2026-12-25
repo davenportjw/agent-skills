@@ -1487,6 +1487,7 @@ export function createSpeculativeServer(options = {}) {
     allRepos = false,
     reposPerSweep,
     maxIdeasPerRepo,
+    ideator,
     force = false,
   } = {}) {
     if (activeBacklogIdeationPromise) {
@@ -1509,6 +1510,7 @@ export function createSpeculativeServer(options = {}) {
           allRepos: Boolean(allRepos),
           ...(reposPerSweep !== undefined ? { reposPerSweep } : {}),
           ...(maxIdeasPerRepo !== undefined ? { maxIdeasPerRepo } : {}),
+          ...(ideator !== undefined ? { ideator } : {}),
           force,
           onProgress: (evt = {}) => {
             setScanInFlightTokens(scanKey, evt);
@@ -1596,38 +1598,48 @@ export function createSpeculativeServer(options = {}) {
     if (!force && !auth.configured) return false;
 
     const state = readState(statePath);
+    let promotionOnly = false;
     if (!force) {
       const budget = getBudgetSnapshot(state, config);
-      if (
-        budget.decisionBudgetExhausted ||
-        budget.ideatorCallsRemaining <= 0 ||
-        budget.agyTokensRemaining <= 0
-      ) {
+      if (budget.decisionBudgetExhausted) {
         return false;
       }
+      // Allow the 4-hour cadence to proceed in zero-ideation promotion-only mode even
+      // when daily ideation calls/AGY tokens are exhausted or quota governor is constrained,
+      // so high-value backlog items still surface during heavy session-ideation days.
       if (
-        config.harvester?.respectQuotaGovernor !== false &&
-        isQuotaGovernorConstrained(
-          resolveAgyModelSlug(config.ideator?.model, config.ideator?.thinkingLevel || 'medium'),
-          { env },
-        )
+        budget.ideatorCallsRemaining <= 0 ||
+        budget.agyTokensRemaining <= 0 ||
+        (config.harvester?.respectQuotaGovernor !== false &&
+          isQuotaGovernorConstrained(
+            resolveAgyModelSlug(config.ideator?.model, config.ideator?.thinkingLevel || 'medium'),
+            { env },
+          ))
       ) {
-        return false;
+        promotionOnly = true;
       }
       const lastMs = resolveEffectiveBacklogIdeationMs(state);
       if (lastMs > 0 && Date.now() - lastMs < intervalMin * 60_000) return false;
     }
 
+    const triggerOpts = {
+      reason,
+      repo,
+      allRepos,
+      ...(promotionOnly ? { ideator: false } : {}),
+      force,
+    };
+
     if (backlogIdeationInFlight || activeBacklogIdeationPromise) return false;
     if (ambientInFlight || ambientLaunchTimer || validityInFlight || validityLaunchTimer) {
-      pendingBacklogIdeationTrigger = { reason, repo, allRepos, force };
+      pendingBacklogIdeationTrigger = triggerOpts;
       return true;
     }
 
     clearTimeout(backlogIdeationLaunchTimer);
     backlogIdeationLaunchTimer = setTimeout(() => {
       backlogIdeationLaunchTimer = null;
-      if (!closed) void executeBacklogIdeation({ reason, repo, allRepos, force });
+      if (!closed) void executeBacklogIdeation(triggerOpts);
     }, 60);
     backlogIdeationLaunchTimer.unref?.();
     return true;

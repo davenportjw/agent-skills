@@ -6795,8 +6795,8 @@
               <input id="cap-validity-interval" name="validityCheckMinutes" type="number" min="0" max="180" required title="Quick backlog validity scan cadence in minutes during active dev (0 = manual only)">
             </label>
             <label class="field" for="cap-backlog-ideation-interval">
-              Backlog sweep (min)
-              <input id="cap-backlog-ideation-interval" name="backlogIdeationMinutes" type="number" min="0" max="1440" required title="Scheduled Backlog &amp; Gap ideation cadence in minutes across watched repos (default 240 = 4h; 0 = manual only)">
+              Backlog ideas (min)
+              <input id="cap-backlog-ideation-interval" name="backlogIdeationMinutes" type="number" min="0" max="1440" required title="Scheduled Backlog &amp; Gap idea cadence in minutes across watched repos (default 240 = 4h; 0 = manual only)">
             </label>
             <label class="field" for="cap-proposal-ttl">
               Proposal TTL (h)
@@ -12466,6 +12466,29 @@
           title: `Idea size ${sizeMeta.id} · ${sizeMeta.label} (${sizeMeta.scope})`,
         }),
       );
+      if (proposal.angle === 'backlog_gap' || proposal.sourceKind === 'backlog_gap') {
+        eyebrowChildren.push(
+          el('span', {
+            className: 'pill',
+            textContent: 'Backlog gap',
+            title: 'Missing capability spotted during scheduled Backlog & Gap sweep',
+          }),
+        );
+      } else if (
+        proposal.angle === 'backlog_promotion' ||
+        proposal.sourceKind === 'backlog' ||
+        proposal.angle === 'roadmap_unblocked'
+      ) {
+        eyebrowChildren.push(
+          el('span', {
+            className: 'pill',
+            textContent: 'Backlog',
+            title: proposal.sourceDoc
+              ? `Promoted from ${proposal.sourceDoc}`
+              : 'Promoted from watched repository backlog',
+          }),
+        );
+      }
 
       const signalParts = [];
       if (proposal.status === 'ready_branch') {
@@ -18624,7 +18647,7 @@
         syncLabel.textContent = 'Checking validity';
       } else if (isBacklogIdeating) {
         syncDot.dataset.state = 'scanning';
-        syncLabel.textContent = 'Sweeping backlog';
+        syncLabel.textContent = 'Finding ideas';
       } else if (isVerifying) {
         syncDot.dataset.state = 'scanning';
         syncLabel.textContent = 'Checking';

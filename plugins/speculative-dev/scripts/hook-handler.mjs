@@ -440,11 +440,9 @@ async function shouldSpawnBackgroundBacklogIdeation(state, config, env, nowMs, o
   if (intervalMin <= 0) return false;
   if (!hasWatchedReposForBacklogIdeation(config, ledger)) return false;
   const budget = ledger.getBudgetSnapshot(state, config, { now: new Date(nowMs) });
-  if (
-    budget.decisionBudgetExhausted ||
-    budget.agyTokensRemaining <= 0 ||
-    budget.ideatorCallsRemaining <= 0
-  ) {
+  // Allow the 4-hour cadence to fire even when daily ideation calls/AGY tokens are exhausted:
+  // `runBacklogIdeationSweep` deterministically promotes existing unblocked backlog items with 0 ideation calls.
+  if (budget.decisionBudgetExhausted) {
     return false;
   }
   const lastMs = state.lastBacklogIdeationAt ? Date.parse(state.lastBacklogIdeationAt) : 0;
