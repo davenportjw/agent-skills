@@ -549,13 +549,10 @@
     }
 
     .auth-alert-banner {
-      position: sticky;
-      top: 8px;
-      z-index: 23;
       border-left: 4px solid var(--ui-err);
       background: var(--ui-err-bg);
       border-color: color-mix(in srgb, var(--ui-err) 45%, var(--ui-border));
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.10);
       gap: 8px;
     }
 
@@ -18198,11 +18195,9 @@
         try {
           const res = await postJson('/api/auth/reauth', {});
           if (res.view) renderView(res.view);
-          showFeedback(
-            res.alreadyRunning
-              ? 'Google sign-in is already open — finish in your browser to resume scoring.'
-              : 'Google sign-in opened in your browser — scoring will resume automatically once complete.',
-          );
+          if (res.alreadyRunning) {
+            showFeedback('Google sign-in is already open — finish in your browser to resume scoring.');
+          }
         } catch (err) {
           showFeedback(err.message || 'Failed to launch Google Cloud sign-in', true);
           if (currentView) renderView(currentView);
