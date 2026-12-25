@@ -532,6 +532,85 @@
 
     .auth-source[data-state="unconfigured"] {
       color: var(--ui-warn);
+      cursor: pointer;
+    }
+
+    .auth-source[data-state="reauth"] {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 8px;
+      border-radius: 999px;
+      background: var(--ui-err-bg);
+      color: var(--ui-err);
+      border: 1px solid var(--ui-err);
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .auth-alert-banner {
+      position: sticky;
+      top: 8px;
+      z-index: 23;
+      border-left: 4px solid var(--ui-err);
+      background: var(--ui-err-bg);
+      border-color: color-mix(in srgb, var(--ui-err) 45%, var(--ui-border));
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+      gap: 8px;
+    }
+
+    .auth-alert-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+    }
+
+    .auth-alert-title-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .auth-alert-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--ui-err);
+      flex: 0 0 auto;
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-err) 25%, transparent);
+    }
+
+    .auth-alert-banner .card-title {
+      color: var(--ui-err);
+    }
+
+    .auth-alert-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--ui-bg);
+      color: var(--ui-err);
+      border: 1px solid color-mix(in srgb, var(--ui-err) 45%, var(--ui-border));
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .auth-alert-banner .setup-desc {
+      color: var(--ui-fg);
+    }
+
+    .auth-alert-status {
+      font-size: 12px;
+      color: var(--ui-fg);
+      font-weight: 500;
+    }
+
+    .auth-alert-status[data-tone="error"] {
+      color: var(--ui-err);
     }
 
     .notice {
@@ -6182,6 +6261,27 @@
       <button id="btn-dismiss-reconcile" class="ghost-btn compact-btn" type="button">Dismiss</button>
     </div>
 
+    <section id="adc-reauth-card" class="card setup-card auth-alert-banner" role="alert" aria-labelledby="adc-reauth-title" hidden>
+      <div class="auth-alert-head">
+        <div class="auth-alert-title-wrap">
+          <span class="auth-alert-dot" aria-hidden="true"></span>
+          <h2 id="adc-reauth-title" class="card-title">Scoring paused — Google Cloud auth expired</h2>
+        </div>
+        <span id="adc-reauth-badge" class="auth-alert-badge" hidden></span>
+      </div>
+      <p class="setup-desc" id="adc-reauth-desc">
+        Your Google Cloud Vertex AI session expired. Sign in with Google to resume scoring automatically, or run the command below in your terminal.
+      </p>
+      <div id="adc-reauth-live-status" class="auth-alert-status" role="status" aria-live="polite" hidden></div>
+      <div class="actions">
+        <button id="btn-launch-adc-reauth" class="primary" type="button">Sign in with Google</button>
+        <button id="btn-check-adc-auth" type="button">Check auth</button>
+        <button id="btn-copy-adc-reauth" type="button" command="--copy" commandfor="adc-reauth-command" data-status-target="copy-adc-reauth-status">Copy command</button>
+        <span id="copy-adc-reauth-status" class="copy-status" role="status"></span>
+      </div>
+      <pre class="setup-cmd-box"><code id="adc-reauth-command">gcloud auth application-default login</code></pre>
+    </section>
+
     <div id="inbox-pane" class="pane-panel" role="tabpanel" aria-labelledby="tab-inbox">
       <section id="setup-card" class="card setup-card" aria-labelledby="setup-card-title" hidden>
         <div class="card-head">
@@ -6196,21 +6296,6 @@
           <button id="btn-copy-setup" type="button" command="--copy" commandfor="setup-command" data-status-target="copy-setup-status">Copy command</button>
           <button id="btn-check-key" type="button">Check key</button>
           <span id="copy-setup-status" class="copy-status" role="status"></span>
-        </div>
-      </section>
-
-      <section id="adc-reauth-card" class="card setup-card" aria-labelledby="adc-reauth-title" hidden>
-        <div class="card-head">
-          <h2 id="adc-reauth-title" class="card-title">Re-authenticate Google Cloud ADC</h2>
-        </div>
-        <p class="setup-desc" id="adc-reauth-desc">
-          Your Google Cloud Vertex AI session expired. Run this command in your terminal to refresh credentials, then click Check auth.
-        </p>
-        <pre class="setup-cmd-box"><code id="adc-reauth-command">gcloud auth application-default login</code></pre>
-        <div class="actions">
-          <button id="btn-copy-adc-reauth" type="button" command="--copy" commandfor="adc-reauth-command" data-status-target="copy-adc-reauth-status">Copy command</button>
-          <button id="btn-check-adc-auth" class="primary" type="button">Check auth</button>
-          <span id="copy-adc-reauth-status" class="copy-status" role="status"></span>
         </div>
       </section>
 
@@ -7192,7 +7277,10 @@
     const btnCheckKey = document.getElementById('btn-check-key');
     const adcReauthCard = document.getElementById('adc-reauth-card');
     const adcReauthTitle = document.getElementById('adc-reauth-title');
+    const adcReauthBadge = document.getElementById('adc-reauth-badge');
     const adcReauthDesc = document.getElementById('adc-reauth-desc');
+    const adcReauthLiveStatus = document.getElementById('adc-reauth-live-status');
+    const btnLaunchAdcReauth = document.getElementById('btn-launch-adc-reauth');
     const btnCheckAdcAuth = document.getElementById('btn-check-adc-auth');
     const apiNotice = document.getElementById('api-notice');
     const feedbackBanner = document.getElementById('feedback-banner');
@@ -15133,11 +15221,18 @@
       }
 
       const sourceText = formatAuthSource(view);
-      authSource.textContent = sourceText;
-      authSource.dataset.state = view.decisionsConfigured ? 'configured' : 'unconfigured';
-      authSource.title = view.decisionsConfigured
-        ? `Decisions API key loaded from ${sourceText}`
-        : view.decisionsAuthError || 'Decisions API key not configured';
+      const missingAdc = view.decisionsReauthKind === 'missing_adc';
+      if (view.decisionsNeedsReauth) {
+        authSource.textContent = missingAdc ? 'ADC missing' : 'Auth expired';
+        authSource.dataset.state = 'reauth';
+        authSource.title = 'Scoring paused — click to re-authenticate Google Cloud ADC';
+      } else {
+        authSource.textContent = sourceText;
+        authSource.dataset.state = view.decisionsConfigured ? 'configured' : 'unconfigured';
+        authSource.title = view.decisionsConfigured
+          ? `Decisions API key loaded from ${sourceText}`
+          : view.decisionsAuthError || 'Decisions API key not configured';
+      }
 
       if (!view.decisionsConfigured) {
         setupCard.hidden = false;
@@ -15151,17 +15246,48 @@
         }
       } else if (view.decisionsNeedsReauth && adcReauthCard) {
         setupCard.hidden = true;
-        const missingAdc = view.decisionsReauthKind === 'missing_adc';
+        const unscoredCount = Number(
+          view.unscoredProposalsCount ??
+            (view.activeProposals || []).filter((p) => p && p.status === 'proposed' && !p.decision).length,
+        );
         if (adcReauthTitle) {
           adcReauthTitle.textContent = missingAdc
-            ? 'Connect Google Cloud ADC'
-            : 'Re-authenticate Google Cloud ADC';
+            ? 'Scoring paused — Connect Google Cloud ADC'
+            : 'Scoring paused — Google Cloud auth expired';
+        }
+        if (adcReauthBadge) {
+          if (unscoredCount > 0) {
+            adcReauthBadge.textContent = `${unscoredCount} ${unscoredCount === 1 ? 'idea' : 'ideas'} unscored`;
+            adcReauthBadge.hidden = false;
+          } else {
+            adcReauthBadge.hidden = true;
+          }
         }
         if (adcReauthDesc) {
           adcReauthDesc.textContent = missingAdc
-            ? 'Google Cloud Application Default Credentials were not found. Run this command in your terminal, then click Check auth.'
-            : 'Your Google Cloud Vertex AI session expired and requires re-authentication. Run this command in your terminal, then click Check auth.';
+            ? 'Google Cloud Application Default Credentials were not found. Click Sign in with Google or run the command below in your terminal.'
+            : 'Your Google Cloud Vertex AI session expired and requires re-authentication. Click Sign in with Google to refresh automatically, or run the command below.';
           adcReauthDesc.title = view.decisionsReauthError || view.lastScanError || '';
+        }
+        const reauthBusy = Boolean(view.decisionsReauthInProgress);
+        if (btnLaunchAdcReauth) {
+          btnLaunchAdcReauth.disabled = reauthBusy;
+          btnLaunchAdcReauth.textContent = reauthBusy ? 'Waiting for sign-in...' : 'Sign in with Google';
+        }
+        if (adcReauthLiveStatus) {
+          if (reauthBusy) {
+            adcReauthLiveStatus.textContent = 'Google sign-in opened in your browser — finish signing in and scoring will resume automatically.';
+            adcReauthLiveStatus.dataset.tone = 'info';
+            adcReauthLiveStatus.hidden = false;
+          } else if (view.decisionsReauthActionError) {
+            adcReauthLiveStatus.textContent = view.decisionsReauthActionError;
+            adcReauthLiveStatus.dataset.tone = 'error';
+            adcReauthLiveStatus.hidden = false;
+          } else {
+            adcReauthLiveStatus.hidden = true;
+            adcReauthLiveStatus.textContent = '';
+            delete adcReauthLiveStatus.dataset.tone;
+          }
         }
         adcReauthCard.hidden = false;
         apiNotice.hidden = true;
@@ -18052,6 +18178,37 @@
         btnCheckKey.disabled = false;
       }
     });
+
+    if (authSource) {
+      authSource.addEventListener('click', () => {
+        if (authSource.dataset.state === 'reauth' && adcReauthCard && !adcReauthCard.hidden) {
+          adcReauthCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          btnLaunchAdcReauth?.focus?.();
+        } else if (authSource.dataset.state === 'unconfigured' && setupCard && !setupCard.hidden) {
+          activatePane('inbox');
+          setupCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
+
+    if (btnLaunchAdcReauth) {
+      btnLaunchAdcReauth.addEventListener('click', async () => {
+        btnLaunchAdcReauth.disabled = true;
+        btnLaunchAdcReauth.textContent = 'Opening browser...';
+        try {
+          const res = await postJson('/api/auth/reauth', {});
+          if (res.view) renderView(res.view);
+          showFeedback(
+            res.alreadyRunning
+              ? 'Google sign-in is already open — finish in your browser to resume scoring.'
+              : 'Google sign-in opened in your browser — scoring will resume automatically once complete.',
+          );
+        } catch (err) {
+          showFeedback(err.message || 'Failed to launch Google Cloud sign-in', true);
+          if (currentView) renderView(currentView);
+        }
+      });
+    }
 
     if (btnCheckAdcAuth) {
       btnCheckAdcAuth.addEventListener('click', async () => {

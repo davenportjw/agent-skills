@@ -19,6 +19,7 @@
  *   - Arbitrary `testCommand` execution over HTTP is forbidden; `/verify` only
  *     runs auto-detected allowlisted repo test commands non-blockingly.
  */
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -502,6 +503,10 @@ export function createSpeculativeServer(options = {}) {
   let activeValidityPromise = null;
   let rotSweepInFlight = false;
   let buildPollInFlight = false;
+  let reauthInProgress = false;
+  let lastReauthError = '';
+  let reauthChild = null;
+  let reauthTimeoutTimer = null;
   let pendingAmbientTrigger = null;
   let pendingValidityTrigger = null;
   let brainBaselineInitialized = false;
@@ -957,6 +962,8 @@ export function createSpeculativeServer(options = {}) {
     const mergeTrain = buildServerMergeTrainSnapshot(state, config);
     return {
       ...baseView,
+      decisionsReauthInProgress: Boolean(reauthInProgress),
+      ...(lastReauthError ? { decisionsReauthActionError: lastReauthError } : {}),
       monitor,
       workGraph: slimWorkGraphForView(workGraph),
       scheduler,
@@ -1021,6 +1028,8 @@ export function createSpeculativeServer(options = {}) {
     const mergeTrain = buildServerMergeTrainSnapshot(diskState, config);
     return {
       ...view,
+      decisionsReauthInProgress: Boolean(reauthInProgress),
+      ...(lastReauthError ? { decisionsReauthActionError: lastReauthError } : {}),
       budget,
       validityCheck,
       rotTracker,
@@ -3333,6 +3342,272 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
+      async function verifyVertexAuthAndReconcile() {
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const auth = resolveDecisionsAuth(config.decisions, env, hasAuthOpts ? authOpts : {});
+        if (auth.configured && auth.authType === 'vertex') {
+          const resolveAdc =
+            typeof options.resolveAdcTokenImpl === 'function'
+              ? options.resolveAdcTokenImpl
+              : resolveVertexAdcToken;
+          const adcRes = await resolveAdc({
+            env,
+            fetchImpl: options.fetchImpl,
+            execFileSyncImpl: options.execFileSyncImpl,
+            platform: options.platform,
+          });
+          if (adcRes?.ok && adcRes.accessToken) {
+            lastReauthError = '';
+            const curState = readState(statePath);
+            const clearErr =
+              curState.lastScanError &&
+              (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError));
+            const hasAuthErrorProposals = (curState.proposals || []).some(
+              (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision,
+            );
+            const hasAdcAuthErrorProposals = (curState.proposals || []).some(
+              (p) =>
+                p &&
+                p.status === 'proposed' &&
+                p.decisionStatus === 'auth_error' &&
+                !p.decision &&
+                isAdcReauthError(p.decisionError || ''),
+            );
+            const hadBogusZeroTokenCalls =
+              curState.dailyUsage?.authErrorCallsReconciled !== true &&
+              Number(curState.dailyUsage?.decisionCalls || 0) > 0 &&
+              Number(curState.dailyUsage?.decisionTokensUsed || 0) === 0 &&
+              (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAdcAuthErrorProposals);
+            if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
+              const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
+              const nextProposals = hasAuthErrorProposals
+                ? (curState.proposals || []).map((p) =>
+                    p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision
+                      ? { ...p, decisionStatus: 'unscored', decisionError: '' }
+                      : p,
+                  )
+                : curState.proposals;
+              writeState(
+                {
+                  ...curState,
+                  decisionsNeedsReauth: false,
+                  lastScanStatus: clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
+                  lastScanError: clearErr ? '' : curState.lastScanError,
+                  proposals: nextProposals,
+                  ...(refunded > 0
+                    ? {
+                        dailyUsage: {
+                          ...curState.dailyUsage,
+                          decisionCalls: 0,
+                          authErrorCallsReconciled: true,
+                        },
+                        stats: {
+                          ...curState.stats,
+                          decisionCallsTotal: Math.max(
+                            0,
+                            Number(curState.stats?.decisionCallsTotal || 0) - refunded,
+                          ),
+                        },
+                      }
+                    : {}),
+                },
+                statePath,
+              );
+            }
+            return { verified: true, authError: '', needsReauth: false };
+          }
+          const authError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
+          const needsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authError));
+          const curState = readState(statePath);
+          if (curState.lastScanError !== authError || curState.decisionsNeedsReauth !== needsReauth) {
+            writeState(
+              {
+                ...curState,
+                decisionsNeedsReauth: needsReauth,
+                lastScanStatus: 'error',
+                lastScanError: authError,
+              },
+              statePath,
+            );
+          }
+          return { verified: false, authError, needsReauth };
+        }
+        if (auth.configured) {
+          lastReauthError = '';
+          return { verified: true, authError: '', needsReauth: false };
+        }
+        return { verified: false, authError: auth.error || '', needsReauth: false };
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/reauth') {
+        await readJsonBody(req);
+        const config = loadConfig({ userConfigPath, defaultsPath });
+        const auth = resolveDecisionsAuth(config.decisions, env, hasAuthOpts ? authOpts : {});
+        if (!auth.configured || auth.authType !== 'vertex') {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'NOT_VERTEX_AUTH',
+            error: 'Browser re-authentication is only available when using Google Cloud Vertex AI ADC.',
+          });
+          return;
+        }
+        const reauthCommand = 'gcloud auth application-default login';
+        if (reauthInProgress) {
+          const view = getFreshView();
+          sendJson(res, 200, {
+            ok: true,
+            started: false,
+            alreadyRunning: true,
+            command: reauthCommand,
+            view,
+          });
+          return;
+        }
+
+        const spawnImpl = typeof options.spawnReauthImpl === 'function' ? options.spawnReauthImpl : spawn;
+        const reauthTimeoutMs = Math.max(5_000, Number(options.reauthTimeoutMs || 5 * 60_000));
+        reauthInProgress = true;
+        lastReauthError = '';
+
+        let child;
+        try {
+          child = spawnImpl('gcloud', ['auth', 'application-default', 'login'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env,
+          });
+        } catch (err) {
+          reauthInProgress = false;
+          lastReauthError =
+            err?.code === 'ENOENT'
+              ? 'gcloud CLI was not found on PATH. Run "gcloud auth application-default login" in a terminal where gcloud is installed.'
+              : `Failed to launch gcloud sign-in: ${err?.message || String(err)}`;
+          const view = broadcast(getFreshView());
+          sendJson(res, 500, { ok: false, code: 'REAUTH_SPAWN_FAILED', error: lastReauthError, view });
+          return;
+        }
+
+        reauthChild = child;
+        let stderrTail = '';
+        let finished = false;
+        const finishReauth = async ({ code, err = null, timedOut = false } = {}) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(reauthTimeoutTimer);
+          reauthTimeoutTimer = null;
+          reauthChild = null;
+          reauthInProgress = false;
+
+          if (err) {
+            lastReauthError =
+              err?.code === 'ENOENT'
+                ? 'gcloud CLI was not found on PATH. Run "gcloud auth application-default login" in a terminal where gcloud is installed.'
+                : `Failed to run gcloud sign-in: ${err?.message || String(err)}`;
+            if (!closed) broadcast(getFreshView());
+            return;
+          }
+          if (timedOut) {
+            lastReauthError = 'Browser sign-in timed out after 5 minutes. Click Sign in with Google to try again.';
+            if (!closed) broadcast(getFreshView());
+            return;
+          }
+          if (code === 0) {
+            clearAdcTokenCache();
+            clearKeychainCache();
+            const verifyRes = await verifyVertexAuthAndReconcile();
+            if (!verifyRes.verified) {
+              lastReauthError = verifyRes.authError || 'Sign-in finished, but ADC token verification still failed.';
+            }
+            if (!closed) broadcast(getFreshView());
+            if (verifyRes.verified && !closed && options.autoRescoreOnReauth !== false && !ambientState.scanning) {
+              const cfgNow = loadConfig({ userConfigPath, defaultsPath });
+              const prefsNow = normalizePreferences(cfgNow.preferences || {});
+              const stNow = readState(statePath);
+              const unscoredCandidates = (stNow.proposals || []).filter(
+                (p) =>
+                  p &&
+                  p.status === 'proposed' &&
+                  !p.decision &&
+                  p.decisionStatus !== 'api_error' &&
+                  !isRepoIgnored(p, prefsNow.ignoreRepos),
+              );
+              if (unscoredCandidates.length > 0) {
+                const scanKey = `reauth-rescore-${++nextScanSeq}`;
+                activeOpKeys.add(scanKey);
+                ambientState.scanning = true;
+                if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+                runSpeculativeScan({
+                  ...runnerOpts,
+                  workspaceRoot: options.workspaceRoot || env.SPECULATIVE_DEV_WORKSPACE || '',
+                  brainDir: options.brainDir,
+                  candidates: unscoredCandidates,
+                  forceIdeate: false,
+                  ideator: false,
+                  reuseExistingScores: true,
+                  onProgress: (evt = {}) => {
+                    setScanInFlightTokens(scanKey, evt);
+                    if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+                  },
+                })
+                  .then((scanRes) => {
+                    if (!closed && scanRes?.view) broadcast(scanRes.view);
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    activeOpKeys.delete(scanKey);
+                    setScanInFlightTokens(scanKey, 0);
+                    ambientState.scanning =
+                      ambientInFlight ||
+                      activeOpKeys.size > 0 ||
+                      activeScanTokens.size > 0 ||
+                      activeScanDecisionTokens.size > 0;
+                    if (!closed) broadcast(getFreshView());
+                  });
+              }
+            }
+          } else {
+            const firstErrLine = stderrTail
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .slice(-1)[0];
+            lastReauthError = firstErrLine
+              ? `Google sign-in did not complete (${firstErrLine.slice(0, 180)}).`
+              : `Google sign-in exited with code ${code}. Run "${reauthCommand}" in your terminal or try again.`;
+            if (!closed) broadcast(getFreshView());
+          }
+        };
+
+        child?.stderr?.on?.('data', (chunk) => {
+          stderrTail = `${stderrTail}${String(chunk || '')}`.slice(-1024);
+        });
+        child?.on?.('error', (err) => {
+          void finishReauth({ err });
+        });
+        child?.on?.('close', (code) => {
+          void finishReauth({ code });
+        });
+
+        reauthTimeoutTimer = setTimeout(() => {
+          try {
+            child?.kill?.('SIGTERM');
+          } catch {
+            // ignore
+          }
+          void finishReauth({ timedOut: true });
+        }, reauthTimeoutMs);
+        reauthTimeoutTimer.unref?.();
+
+        const view = broadcast(getFreshView());
+        sendJson(res, 202, {
+          ok: true,
+          started: true,
+          alreadyRunning: false,
+          command: reauthCommand,
+          view,
+        });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/auth/refresh') {
         const body = await readJsonBody(req);
         clearKeychainCache();
@@ -3341,100 +3616,10 @@ export function createSpeculativeServer(options = {}) {
         let authError = '';
         let needsReauth = false;
         if (body.verify === true) {
-          const config = loadConfig({ userConfigPath, defaultsPath });
-          const auth = resolveDecisionsAuth(config.decisions, env, hasAuthOpts ? authOpts : {});
-          if (auth.configured && auth.authType === 'vertex') {
-            const resolveAdc =
-              typeof options.resolveAdcTokenImpl === 'function'
-                ? options.resolveAdcTokenImpl
-                : resolveVertexAdcToken;
-            const adcRes = await resolveAdc({
-              env,
-              fetchImpl: options.fetchImpl,
-              execFileSyncImpl: options.execFileSyncImpl,
-              platform: options.platform,
-            });
-            if (adcRes?.ok && adcRes.accessToken) {
-              verified = true;
-              const curState = readState(statePath);
-              const clearErr =
-                curState.lastScanError &&
-                (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError));
-              const hasAuthErrorProposals = (curState.proposals || []).some(
-                (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision,
-              );
-              const hasAdcAuthErrorProposals = (curState.proposals || []).some(
-                (p) =>
-                  p &&
-                  p.status === 'proposed' &&
-                  p.decisionStatus === 'auth_error' &&
-                  !p.decision &&
-                  isAdcReauthError(p.decisionError || ''),
-              );
-              const hadBogusZeroTokenCalls =
-                curState.dailyUsage?.authErrorCallsReconciled !== true &&
-                Number(curState.dailyUsage?.decisionCalls || 0) > 0 &&
-                Number(curState.dailyUsage?.decisionTokensUsed || 0) === 0 &&
-                (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAdcAuthErrorProposals);
-              if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
-                const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
-                const nextProposals = hasAuthErrorProposals
-                  ? (curState.proposals || []).map((p) =>
-                      p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision
-                        ? { ...p, decisionStatus: 'unscored', decisionError: '' }
-                        : p,
-                    )
-                  : curState.proposals;
-                writeState(
-                  {
-                    ...curState,
-                    decisionsNeedsReauth: false,
-                    lastScanStatus: clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
-                    lastScanError: clearErr ? '' : curState.lastScanError,
-                    proposals: nextProposals,
-                    ...(refunded > 0
-                      ? {
-                          dailyUsage: {
-                            ...curState.dailyUsage,
-                            decisionCalls: 0,
-                            authErrorCallsReconciled: true,
-                          },
-                          stats: {
-                            ...curState.stats,
-                            decisionCallsTotal: Math.max(
-                              0,
-                              Number(curState.stats?.decisionCallsTotal || 0) - refunded,
-                            ),
-                          },
-                        }
-                      : {}),
-                  },
-                  statePath,
-                );
-              }
-            } else {
-              verified = false;
-              authError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
-              needsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authError));
-              const curState = readState(statePath);
-              if (curState.lastScanError !== authError || curState.decisionsNeedsReauth !== needsReauth) {
-                writeState(
-                  {
-                    ...curState,
-                    decisionsNeedsReauth: needsReauth,
-                    lastScanStatus: 'error',
-                    lastScanError: authError,
-                  },
-                  statePath,
-                );
-              }
-            }
-          } else if (auth.configured) {
-            verified = true;
-          } else {
-            verified = false;
-            authError = auth.error || '';
-          }
+          const verifyRes = await verifyVertexAuthAndReconcile();
+          verified = verifyRes.verified;
+          authError = verifyRes.authError;
+          needsReauth = verifyRes.needsReauth;
         }
         const view = broadcast(getFreshView());
         sendJson(res, 200, {
@@ -5190,6 +5375,15 @@ export function createSpeculativeServer(options = {}) {
     clearTimeout(ambientLaunchTimer);
     clearTimeout(validityLaunchTimer);
     clearTimeout(rotSweepLaunchTimer);
+    clearTimeout(reauthTimeoutTimer);
+    reauthTimeoutTimer = null;
+    reauthInProgress = false;
+    try {
+      reauthChild?.kill?.('SIGTERM');
+    } catch {
+      // ignore
+    }
+    reauthChild = null;
     clearInterval(ambientPollTimer);
     clearInterval(buildPollTimer);
     clearInterval(statTimer);

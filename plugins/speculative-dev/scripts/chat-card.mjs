@@ -22,7 +22,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeAutoshipConfig, normalizeIdeaSize } from './decisions-client.mjs';
+import { isAdcReauthError, normalizeAutoshipConfig, normalizeIdeaSize } from './decisions-client.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import { getBudgetSnapshot } from './ledger.mjs';
 
@@ -410,7 +410,33 @@ export function buildMissionControlChatSummary({
       : [];
   const tasteRules = Array.isArray(state.tasteMemory?.rules) ? state.tasteMemory.rules : [];
 
+  const allProposalsUnfiltered = Array.isArray(state.proposals) ? state.proposals : [];
+  const unscoredProposedAll = allProposalsUnfiltered.filter(
+    (p) => p && p.status === 'proposed' && !p.decision,
+  ).length;
+  const adcAuthErrProp = allProposalsUnfiltered.find(
+    (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && isAdcReauthError(p.decisionError),
+  );
+  const reauthErrText = isAdcReauthError(state.lastScanError)
+    ? String(state.lastScanError)
+    : state.decisionsNeedsReauth && state.lastScanError
+      ? String(state.lastScanError)
+      : String(adcAuthErrProp?.decisionError || '');
+  const needsReauth = Boolean(state.decisionsNeedsReauth || reauthErrText);
+  const authAlert = {
+    needsReauth,
+    kind: needsReauth ? (/not found/i.test(reauthErrText) ? 'missing_adc' : 'expired_session') : '',
+    unscoredCount: unscoredProposedAll,
+    command: 'gcloud auth application-default login',
+  };
+
   const needsYouItems = [];
+  if (authAlert.needsReauth) {
+    const label = authAlert.kind === 'missing_adc' ? 'Google Cloud ADC missing' : 'Vertex AI auth expired';
+    needsYouItems.push(
+      authAlert.unscoredCount > 0 ? `${label} (${authAlert.unscoredCount} unscored)` : label,
+    );
+  }
   if (waitingStreams.length > 0) {
     needsYouItems.push(`${waitingStreams.length} waiting for input`);
   }
@@ -705,12 +731,14 @@ export function buildMissionControlChatSummary({
     pendingFeedbackBlocks,
     staleProposals,
     settingsSummary,
+    authAlert,
   });
 
   return {
     view: activeView,
     mode: settingsSummary.mode,
     repoFilter,
+    authAlert,
     counts: {
       liveHuman: liveHuman.length,
       recentHuman: recentHuman.length,
@@ -796,6 +824,7 @@ function buildViewActionsAndFlow({
   pendingFeedbackBlocks,
   staleProposals,
   settingsSummary,
+  authAlert = { needsReauth: false, kind: '', unscoredCount: 0, command: 'gcloud auth application-default login' },
 }) {
   const suggestedActions = [];
 
@@ -1303,6 +1332,17 @@ function buildViewActionsAndFlow({
   }
 
   // Default: `overview` (Mission Control)
+  if (authAlert?.needsReauth) {
+    suggestedActions.push({
+      id: 'rescore_after_reauth',
+      label:
+        authAlert.unscoredCount > 0
+          ? `Re-check auth & score ${authAlert.unscoredCount} pending ideas`
+          : 'Re-check auth & scan now',
+      command: 'scan',
+      description: 'After running `gcloud auth application-default login`, verify ADC and score pending proposals.',
+    });
+  }
   if (trainRunnable > 0) {
     suggestedActions.push({
       id: 'run_merge_train',
@@ -1886,11 +1926,29 @@ export function renderChatCardHtml(summaryInput = {}) {
   const c = s.counts;
   const view = normalizeChatView(s.view);
   const dotColor =
-    c.liveCollisions > 0
+    s.authAlert?.needsReauth || c.liveCollisions > 0
       ? 'bg-[var(--error)]'
       : s.needsYou.length > 0
         ? 'bg-[var(--warning)]'
         : 'bg-[var(--success)]';
+
+  const authAlertBannerHtml = s.authAlert?.needsReauth
+    ? `<div id="card-auth-alert" role="alert" class="px-2.5 py-2 rounded-md border border-[var(--error)] bg-[var(--card)] text-xs space-y-1 min-w-0">
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
+        <span class="font-semibold text-[var(--error)]">${escapeHtml(
+          s.authAlert.kind === 'missing_adc'
+            ? 'Scoring paused · Google Cloud ADC missing'
+            : 'Scoring paused · Vertex AI auth expired',
+        )}</span>
+        ${
+          s.authAlert.unscoredCount > 0
+            ? `<span class="font-mono tabular-nums text-[var(--foreground)]">${s.authAlert.unscoredCount} unscored</span>`
+            : ''
+        }
+      </div>
+      <div class="text-[var(--muted-foreground)] font-mono truncate">Run: <code class="text-[var(--foreground)]">${escapeHtml(s.authAlert.command || 'gcloud auth application-default login')}</code></div>
+    </div>`
+    : '';
 
   const trainText = formatTrainSummaryText(s.mergeTrain);
   const waveText = s.wave1.count > 0
@@ -2016,6 +2074,8 @@ export function renderChatCardHtml(summaryInput = {}) {
         <span><span id="count-inbox">${c.inbox}</span> Inbox</span>
       </div>
     </div>
+
+    ${authAlertBannerHtml}
 
     ${renderScreenTabBar(s)}
 

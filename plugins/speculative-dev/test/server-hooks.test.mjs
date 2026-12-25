@@ -4845,3 +4845,254 @@ test('ui/index.html inline script parses cleanly and includes expandable card ti
     assert.doesNotThrow(() => new Function(code), 'Inline <script> in ui/index.html must be valid JS syntax');
   }
 });
+
+test('POST /api/auth/reauth launches single-flight browser sign-in, auto-verifies & rescores on exit 0, surfaces failure, and UI places alert outside tabs', async () => {
+  const paths = makeTempPaths();
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-proj-123', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.decisionsNeedsReauth = true;
+  st.lastScanStatus = 'error';
+  st.lastScanError = 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  st.proposals.push({
+    id: 'spec_reauth_flow1',
+    slug: 'reauth-flow-1',
+    fingerprint: 'fp-reauth-flow-1',
+    title: 'Shared helper extraction',
+    status: 'proposed',
+    repoPath: paths.dir,
+    repoName: 'demo-repo',
+    files: ['a.js'],
+    decisionStatus: 'auth_error',
+    decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt).',
+    createdAt: new Date().toISOString(),
+  });
+  writeState(st, paths.statePath);
+
+  const makeMockChild = () => {
+    const handlers = new Map();
+    const stderrHandlers = new Map();
+    return {
+      killed: false,
+      stderr: {
+        on(ev, fn) {
+          if (!stderrHandlers.has(ev)) stderrHandlers.set(ev, []);
+          stderrHandlers.get(ev).push(fn);
+        },
+        emit(ev, val) {
+          for (const fn of stderrHandlers.get(ev) || []) fn(val);
+        },
+      },
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(fn);
+      },
+      emit(ev, val) {
+        for (const fn of handlers.get(ev) || []) fn(val);
+      },
+      kill() {
+        this.killed = true;
+      },
+    };
+  };
+
+  let adcHealthy = false;
+  let scoreApiCalls = 0;
+  const spawnedCalls = [];
+  let activeChild = null;
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    env: {},
+    fetchImpl: async () => {
+      scoreApiCalls += 1;
+      const body = {
+        model: 'gemini-decision-2',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.84, confidence: 0.84 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.9, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 180, total_output_tokens: 0 },
+      };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(body),
+        json: async () => body,
+      };
+    },
+    resolveAdcTokenImpl: async () =>
+      adcHealthy
+        ? { ok: true, accessToken: 'ya29.test-reauth-recovered', source: 'adc-authorized-user' }
+        : {
+            ok: false,
+            accessToken: '',
+            source: 'none',
+            needsReauth: true,
+            error: 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.',
+          },
+    spawnReauthImpl: (cmd, args) => {
+      spawnedCalls.push({ cmd, args });
+      activeChild = makeMockChild();
+      return activeChild;
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // 1. UI HTML mounts #adc-reauth-card outside #inbox-pane so it stays visible across all tabs
+    const html = await fetch(`${baseUrl}/`).then((r) => r.text());
+    const reauthIdx = html.indexOf('id="adc-reauth-card"');
+    const inboxIdx = html.indexOf('id="inbox-pane"');
+    assert.ok(reauthIdx > 0 && inboxIdx > 0 && reauthIdx < inboxIdx, 'adc-reauth-card must render above inbox-pane across all tabs');
+    assert.ok(html.includes('id="btn-launch-adc-reauth"'));
+    assert.ok(html.includes('id="adc-reauth-badge"'));
+    assert.ok(html.includes('id="adc-reauth-live-status"'));
+    assert.ok(html.includes('.auth-source[data-state="reauth"]'));
+
+    // 2. CSRF is enforced on /api/auth/reauth
+    const noCsrf = await fetch(`${baseUrl}/api/auth/reauth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // 3. First POST /api/auth/reauth spawns exact gcloud command and marks decisionsReauthInProgress=true
+    const startRes = await fetch(`${baseUrl}/api/auth/reauth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: '{}',
+    });
+    assert.equal(startRes.status, 202);
+    const startBody = await startRes.json();
+    assert.equal(startBody.ok, true);
+    assert.equal(startBody.started, true);
+    assert.equal(startBody.alreadyRunning, false);
+    assert.equal(startBody.view.decisionsReauthInProgress, true);
+    assert.equal(startBody.view.unscoredProposalsCount, 1);
+    assert.equal(spawnedCalls.length, 1);
+    assert.equal(spawnedCalls[0].cmd, 'gcloud');
+    assert.deepEqual(spawnedCalls[0].args, ['auth', 'application-default', 'login']);
+
+    // 4. Second concurrent POST returns alreadyRunning=true without spawning a second browser flow
+    const dupRes = await fetch(`${baseUrl}/api/auth/reauth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: '{}',
+    });
+    assert.equal(dupRes.status, 200);
+    const dupBody = await dupRes.json();
+    assert.equal(dupBody.alreadyRunning, true);
+    assert.equal(spawnedCalls.length, 1);
+
+    // 5. Simulate failed exit -> clears in-progress and surfaces decisionsReauthActionError
+    activeChild.stderr.emit('data', 'ERROR: user cancelled login\n');
+    activeChild.emit('close', 1);
+    await new Promise((r) => setTimeout(r, 40));
+    const afterFail = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(afterFail.decisionsReauthInProgress, false);
+    assert.equal(afterFail.decisionsNeedsReauth, true);
+    assert.match(afterFail.decisionsReauthActionError, /user cancelled login/);
+
+    // 6. Retry and succeed -> clears decisionsNeedsReauth, clears error, and auto-rescores pending proposals
+    const retryRes = await fetch(`${baseUrl}/api/auth/reauth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: '{}',
+    });
+    assert.equal(retryRes.status, 202);
+    adcHealthy = true;
+    activeChild.emit('close', 0);
+
+    let finalView = null;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+      finalView = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (finalView.decisionsNeedsReauth === false && finalView.activeProposals[0]?.decisionStatus === 'scored') {
+        break;
+      }
+    }
+    assert.equal(finalView.decisionsReauthInProgress, false);
+    assert.equal(finalView.decisionsNeedsReauth, false);
+    assert.equal(finalView.decisionsReauthActionError || '', '');
+    assert.equal(finalView.activeProposals[0].decisionStatus, 'scored');
+    assert.equal(scoreApiCalls, 1);
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('SessionStart hook surfaces prominent auth-expired warning with unscored count even after onboarding', async () => {
+  const paths = makeTempPaths();
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-proj-123', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.onboardingNotifiedAt = new Date().toISOString();
+  st.decisionsNeedsReauth = true;
+  st.lastScanStatus = 'error';
+  st.lastScanError = 'ADC OAuth refresh failed: reauth related error (invalid_rapt).';
+  st.proposals.push({
+    id: 'spec_ss_unscored1',
+    slug: 'ss-unscored-1',
+    fingerprint: 'fp-ss-1',
+    title: 'Unscored idea 1',
+    status: 'proposed',
+    repoPath: paths.dir,
+    repoName: 'demo-repo',
+    decisionStatus: 'auth_error',
+    decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt).',
+    createdAt: new Date().toISOString(),
+  });
+  writeState(st, paths.statePath);
+
+  try {
+    const res1 = await handleHookEvent('SessionStart', JSON.stringify({ conversation_id: 'conv-reauth-1' }), {
+      statePath: paths.statePath,
+      userConfigPath: paths.userConfigPath,
+      env: {},
+      notify: false,
+      allowSpawn: false,
+    });
+    const msg1 = res1.stdout?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(msg1, /ACTION REQUIRED: Google Cloud Vertex AI auth expired/);
+    assert.match(msg1, /1 unscored idea/);
+    assert.match(msg1, /gcloud auth application-default login/);
+
+    // Also surfaces when there are 0 active proposals so expired auth is never silent
+    st.proposals = [];
+    writeState(st, paths.statePath);
+    const res2 = await handleHookEvent('SessionStart', JSON.stringify({ conversation_id: 'conv-reauth-2' }), {
+      statePath: paths.statePath,
+      userConfigPath: paths.userConfigPath,
+      env: {},
+      notify: false,
+      allowSpawn: false,
+    });
+    const msg2 = res2.stdout?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(msg2, /ACTION REQUIRED: Google Cloud Vertex AI auth expired/);
+  } finally {
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});

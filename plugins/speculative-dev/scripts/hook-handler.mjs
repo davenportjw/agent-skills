@@ -533,17 +533,51 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     }
 
     let showOnboardingNotice = false;
-    if (!state.onboardingNotifiedAt) {
-      const { resolveDecisionsAuth } = await loadDecisionsClient();
+    let reauthNotice = '';
+    const unscoredProposed = state.proposals.filter(
+      (p) => p && p.status === 'proposed' && !p.decision,
+    ).length;
+    const hasPotentialReauthSignal =
+      Boolean(state.decisionsNeedsReauth) ||
+      Boolean(state.lastScanError) ||
+      state.proposals.some(
+        (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error',
+      );
+    if (!state.onboardingNotifiedAt || hasPotentialReauthSignal) {
+      const { resolveDecisionsAuth, isAdcReauthError } = await loadDecisionsClient();
       const auth = resolveDecisionsAuth(
         config.decisions || {},
         env,
         Object.keys(authOpts).length > 0 ? authOpts : undefined,
       );
-      if (!auth.configured) {
+      if (!state.onboardingNotifiedAt && !auth.configured) {
         showOnboardingNotice = true;
         const latestState = ledger.readState(statePath, now);
         ledger.writeState({ ...latestState, onboardingNotifiedAt: now.toISOString() }, statePath);
+      }
+      if (auth.source === 'vertex-adc') {
+        const adcErrProposal = state.proposals.find(
+          (p) =>
+            p &&
+            p.status === 'proposed' &&
+            p.decisionStatus === 'auth_error' &&
+            isAdcReauthError(p.decisionError),
+        );
+        const reauthErr = isAdcReauthError(state.lastScanError)
+          ? state.lastScanError
+          : state.decisionsNeedsReauth && state.lastScanError
+            ? state.lastScanError
+            : adcErrProposal?.decisionError || '';
+        if (state.decisionsNeedsReauth || reauthErr) {
+          const missingAdc = /not found/i.test(reauthErr);
+          const unscoredSuffix =
+            unscoredProposed > 0
+              ? ` (${unscoredProposed} unscored ${unscoredProposed === 1 ? 'idea' : 'ideas'})`
+              : '';
+          reauthNotice = missingAdc
+            ? `ACTION REQUIRED: Google Cloud ADC missing — scoring paused${unscoredSuffix}. Run \`gcloud auth application-default login\` or click Sign in in the Inbox.`
+            : `ACTION REQUIRED: Google Cloud Vertex AI auth expired — scoring paused${unscoredSuffix}. Run \`gcloud auth application-default login\` or click Sign in in the Inbox.`;
+        }
       }
     }
 
@@ -585,10 +619,11 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const repoDocHints = [sharedBacklogHint, repoFeaturesHint].filter(Boolean).join(' · ');
 
     if (readyBranches === 0 && queued === 0 && proposed === 0 && pendingFeedbackItems === 0) {
-      if (!showOnboardingNotice && !repoDocHints) {
+      if (!showOnboardingNotice && !reauthNotice && !repoDocHints) {
         return { stdout: {}, spawnedScan: false };
       }
       const msgParts = [];
+      if (reauthNotice) msgParts.push(reauthNotice);
       if (repoDocHints) msgParts.push(`${repoDocHints}.`);
       if (showOnboardingNotice) {
         msgParts.push(
@@ -597,7 +632,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       }
       const msg = showOnboardingNotice
         ? `Speculative Dev: ${msgParts.join(' ')} [Speculative Inbox](sidecar://speculative-dev/speculative-daemon/).`
-        : `Speculative Dev: ${repoDocHints}. [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+        : `Speculative Dev: ${msgParts.join(' · ')} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
       return {
         stdout: {
           injectSteps: [
@@ -630,8 +665,9 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
     const onboardingSuffix = showOnboardingNotice
       ? ' Connect a Gemini API key via `/speculate` to enable scoring.'
       : '';
+    const reauthPrefix = reauthNotice ? `${reauthNotice} · ` : '';
     const repoDocSuffix = repoDocHints ? ` · ${repoDocHints}.` : '';
-    const msg = `Speculative Dev: ${parts.join(', ')} (${state.mode}).${repoDocSuffix}${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
+    const msg = `Speculative Dev: ${reauthPrefix}${parts.join(', ')} (${state.mode}).${repoDocSuffix}${onboardingSuffix} [Open Speculative Inbox](sidecar://speculative-dev/speculative-daemon/)`;
     return {
       stdout: {
         injectSteps: [
