@@ -27,6 +27,12 @@ Before spending opposite-family Claude Opus quota on a substantive UI, game, or 
   ```
 - **Iterative visual polish loops (zero Opus burn):** pass `--same-family` to `cross-review.mjs blind` (`cross-review.mjs blind --same-family --author-family gemini --premise "..." --images "..."`) during multi-wave lookdev polish, reserving default opposite-family `blind` / `run` for final sign-off once `VERDICT: READY_FOR_OPUS`.
 - **Hard separation:** Pre-Opus `critic` and `blind --same-family` emit `READY_FOR_OPUS` / `FIX_FIRST` (never `APPROVED`) and are strictly a pre-gate—never a substitute for final opposite-family verification via `cross-review.mjs run`.
+- **Automatic Post-Critic Worktree Compression & Media Retention:** After every `critic` run (or `blind --same-family` when `--repo` is explicitly passed), `cross-review.mjs` automatically keeps disk usage bounded across multi-round feedback loops (and `run` / opposite-family `blind` also prune `.cross-reviews/runs/` evidence older than `--keep-media` without mutating git or worktree caches):
+  1. Prunes heavy media, frame dumps, capture dirs, and probe scratch subdirs inside `<repo>/.cross-reviews/runs/*/evidence/` older than the most recent **3 rounds** (`--keep-media <N>` or `CROSS_REVIEW_KEEP_MEDIA_ROUNDS`, default `3`), preserving `manifest.json`, `review.md`, `brief.md`, `index.jsonl`, and small text logs for full lineage.
+  2. Invokes `<repo>/tools/worktree-gc.mjs --compact-current` when present to purge orphaned build/import caches in the active worktree.
+  3. On `VERDICT: FIX_FIRST`, safely compresses all unpushed local commits in a clean linked worktree since `merge-base` down to 1 checkpoint commit (verifying `HEAD^{tree}` unchanged; never mutating certified `READY_FOR_OPUS`/`APPROVED` commits anywhere in `mergeBase..HEAD`, primary checkouts, submodules, stacked branches/tags, merge commits, dirty trees, or pushed branches; pass `--no-squash` to preserve multi-commit branch structure) and runs `git gc --auto`.
+  4. Prunes superseded round-versioned videos (`_passN`, `_roundN`, `_rN`, `_vN`, `_waveN`, `_iterN`, `_revN`, or ISO timestamps — keeping the most recent 3 per series without touching player `_pN` or width `_wN` clips), raw sequential frame-dump dirs (including directly passed `--media-dir /tmp/<name>_frames` when an encoded `.mp4` is supplied via `--media-dir`, `--artifact-dir`, or `--images`), and leftover `.avi` capture intermediates in explicitly passed `--artifact-dir`, `--media-dir`, and `<repo>/artifacts/`.
+  - After inline `invoke_subagent(TypeName="critic", Model="inherit")` rounds, run `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs prune --repo <worktree> [--artifact-dir <dir>] [--media-dir <capture_dir,/tmp/foo_frames>] [--squash-wip]` directly.
 
 ## 1. Canonical Invocation (`cross-review.mjs`)
 
@@ -57,9 +63,10 @@ node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-revie
   - `cli` (`480s`, `high`): CLIs, plugins, skills, quickstarts — **Pass 1 verbatim command execution mandatory**.
   - `lib` (`240s`, `medium`): Pure libraries/algorithms — independent execution/repro script + boundary audit.
   - `recheck` (`360s`, `medium`): Round 2+ rework re-verification — pass `--parent <prev_review_id>` to chain lineage and auto-attach prior blocking findings.
-- **Inspecting lineage:**
+- **Inspecting lineage & disk hygiene:**
   - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs history --repo /abs/path/to/repo`
   - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs show <review_id> --repo /abs/path/to/repo`
+  - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs prune --repo /abs/path/to/repo [--keep-media 3] [--artifact-dir <dir>] [--media-dir <dir>] [--squash-wip] [--dry-run]`
 - *(Inside an active `/swarm` session, you may instead spawn an opposite-family swarm worker with the exact same two-pass brief and dedicated `<repo>/.cross-reviews/runs/<review_id>/evidence/` folder. Outside `/swarm`, never call `swarm{action:"models"}`—`cross-review.mjs` uses `agy models`.)*
 
 ## 2. Artifact Storage & Review Lineage

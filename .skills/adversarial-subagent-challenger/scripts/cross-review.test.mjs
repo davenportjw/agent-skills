@@ -30,6 +30,12 @@ import {
   parseVerdictFromMarkdown,
   checkProductProof,
   checkCriticProof,
+  DEFAULT_KEEP_MEDIA_ROUNDS,
+  classifyVideoSeries,
+  pruneCrossReviews,
+  pruneGeneratedMediaAssets,
+  compressWorktreeGit,
+  compactWorktreeAfterCritic,
 } from './cross-review.mjs';
 
 const SAMPLE_AGY_MODELS = `
@@ -1030,6 +1036,536 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     assert.equal(parsed.manifest.verifier_model, 'gemini-4-neon-high');
     assert.equal(parsed.agy_args_preview.includes('--sandbox'), false);
     assert.ok(fs.existsSync(parsed.manifest.brief_md));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('classifyVideoSeries and pruneGeneratedMediaAssets retain newest K rounds, clean raw frame dumps (nested and direct) and temp avis, and avoid player/width false positives', () => {
+  assert.deepEqual(
+    classifyVideoSeries('/tmp/plastic_platoon_room1_warzone_pass12_13.mp4'),
+    {
+      isVideo: true,
+      seriesKey: 'plastic_platoon_room1_warzone',
+      suffixKind: 'round',
+      roundTuple: [12, 13],
+      hasRoundSuffix: true,
+      base: 'plastic_platoon_room1_warzone_pass12_13.mp4',
+    },
+  );
+  assert.deepEqual(
+    classifyVideoSeries('/tmp/plastic_platoon_room1_warzone_r18.mp4').roundTuple,
+    [18],
+  );
+  assert.equal(classifyVideoSeries('/tmp/demo_20261220T100000Z.mp4').suffixKind, 'timestamp');
+  assert.equal(classifyVideoSeries('/tmp/standalone_demo.mp4').hasRoundSuffix, false);
+  assert.equal(classifyVideoSeries('/tmp/standalone_demo.mp4').suffixKind, 'none');
+  // Player suffixes (_p1.._p4) and pixel widths (_w480.._w1920) MUST NOT be treated as rounds!
+  assert.equal(classifyVideoSeries('/tmp/podium_p1.mp4').hasRoundSuffix, false);
+  assert.equal(classifyVideoSeries('/tmp/hero_w480.mp4').hasRoundSuffix, false);
+  assert.equal(classifyVideoSeries('/tmp/hero_w1920.mp4').hasRoundSuffix, false);
+  assert.equal(classifyVideoSeries('/tmp/clip_r1080.mp4').hasRoundSuffix, false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-media-prune-'));
+  try {
+    // 5 round videos in one series + canonical un-suffixed video + timestamped clip + player/width clips + avis
+    const videos = ['pass12_12', 'pass12_13', 'pass14', 'pass15', 'pass16'];
+    for (const tag of videos) {
+      fs.writeFileSync(path.join(tmp, `warzone_${tag}.mp4`), Buffer.alloc(1024, 1));
+    }
+    // Player 1..4 and width 480..1920 videos MUST all survive!
+    for (let p = 1; p <= 4; p++) {
+      fs.writeFileSync(path.join(tmp, `podium_p${p}.mp4`), Buffer.alloc(1024, p));
+    }
+    for (const w of [480, 720, 1280, 1920]) {
+      fs.writeFileSync(path.join(tmp, `hero_w${w}.mp4`), Buffer.alloc(1024, 5));
+    }
+    // Canonical un-suffixed video sharing stem "warzone" MUST NEVER be deleted by round series!
+    const canonical = path.join(tmp, 'warzone.mp4');
+    fs.writeFileSync(canonical, Buffer.alloc(1024, 9));
+    // Ancient timestamped clip sharing stem "warzone" MUST NOT compete with numeric rounds!
+    const ancientTs = path.join(tmp, 'warzone_20261220T100000Z.mp4');
+    fs.writeFileSync(ancientTs, Buffer.alloc(1024, 8));
+
+    const unrelated = path.join(tmp, 'standalone_trailer.mp4');
+    fs.writeFileSync(unrelated, Buffer.alloc(1024, 2));
+
+    // Explicit temp .avi AND matching-stem .avi are deleted; unrelated .avi MUST survive!
+    const rawAvi = path.join(tmp, 'raw_seg_0_demo.avi');
+    fs.writeFileSync(rawAvi, Buffer.alloc(2048, 3));
+    const matchedAvi = path.join(tmp, 'standalone_trailer.avi');
+    fs.writeFileSync(matchedAvi, Buffer.alloc(2048, 3));
+    const unrelatedAvi = path.join(tmp, 'unrelated_cutscene.avi');
+    fs.writeFileSync(unrelatedAvi, Buffer.alloc(2048, 3));
+
+    // Intermediate raw frame dump (>= 12 frame_XXXX.jpg files + optional audio_events.json, with encoded .mp4 present)
+    const framesDir = path.join(tmp, 'pp15_frames');
+    fs.mkdirSync(framesDir);
+    for (let i = 0; i < 15; i++) {
+      fs.writeFileSync(path.join(framesDir, `frame_${String(i).padStart(4, '0')}.jpg`), Buffer.alloc(512, 4));
+    }
+    fs.writeFileSync(path.join(framesDir, 'audio_events.json'), '{}');
+
+    // Kept rating run dir holding gameplay_60fps.mp4 + manifest.json + 15 PNGs MUST NEVER be deleted as raw frame dump!
+    const keptCaptureDir = path.join(tmp, 'run_latest');
+    fs.mkdirSync(keptCaptureDir);
+    for (let i = 0; i < 15; i++) {
+      fs.writeFileSync(path.join(keptCaptureDir, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+    }
+    fs.writeFileSync(path.join(keptCaptureDir, 'gameplay_60fps.mp4'), 'MP4');
+    fs.writeFileSync(path.join(keptCaptureDir, 'manifest.json'), '{}');
+
+    // Directory with code files must NOT be misclassified as a raw frame dump
+    const codeDir = path.join(tmp, 'mixed_frames_with_code');
+    fs.mkdirSync(codeDir);
+    for (let i = 0; i < 15; i++) {
+      fs.writeFileSync(path.join(codeDir, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+    }
+    fs.writeFileSync(path.join(codeDir, 'capture.gd'), 'extends Node\n');
+
+    // Dry run reports removals without deleting anything
+    const dry = pruneGeneratedMediaAssets([tmp], {
+      keepVideos: 3,
+      protectedPaths: [path.join(tmp, 'warzone_pass16.mp4')],
+      dryRun: true,
+    });
+    assert.equal(dry.removedVideos.length, 2);
+    assert.equal(dry.removedFrameDirs.length, 1);
+    assert.equal(dry.removedIntermediates.length, 2);
+    assert.ok(fs.existsSync(path.join(tmp, 'warzone_pass12_12.mp4')));
+    assert.ok(fs.existsSync(framesDir));
+
+    // Real run keeps newest 3 (pass16..14) + canonical + ancientTs + player/width videos + unrelated + unrelatedAvi + keptCaptureDir + codeDir
+    const real = pruneGeneratedMediaAssets([tmp], {
+      keepVideos: 3,
+      protectedPaths: [path.join(tmp, 'warzone_pass16.mp4')],
+      dryRun: false,
+    });
+    assert.equal(real.removedVideos.length, 2);
+    assert.equal(real.removedFrameDirs.length, 1);
+    assert.equal(real.removedIntermediates.length, 2);
+    assert.ok(fs.existsSync(path.join(tmp, 'warzone_pass16.mp4')));
+    assert.ok(fs.existsSync(path.join(tmp, 'warzone_pass15.mp4')));
+    assert.ok(fs.existsSync(path.join(tmp, 'warzone_pass14.mp4')));
+    assert.ok(fs.existsSync(path.join(tmp, 'podium_p1.mp4')));
+    assert.ok(fs.existsSync(path.join(tmp, 'hero_w480.mp4')));
+    assert.ok(fs.existsSync(canonical));
+    assert.ok(fs.existsSync(ancientTs));
+    assert.equal(fs.existsSync(path.join(tmp, 'warzone_pass12_13.mp4')), false);
+    assert.equal(fs.existsSync(path.join(tmp, 'warzone_pass12_12.mp4')), false);
+    assert.ok(fs.existsSync(unrelated));
+    assert.equal(fs.existsSync(rawAvi), false);
+    assert.equal(fs.existsSync(matchedAvi), false);
+    assert.ok(fs.existsSync(unrelatedAvi));
+    assert.equal(fs.existsSync(framesDir), false);
+    assert.ok(fs.existsSync(keptCaptureDir));
+    assert.ok(fs.existsSync(path.join(keptCaptureDir, 'gameplay_60fps.mp4')));
+    assert.ok(fs.existsSync(codeDir));
+
+    // Direct raw frame-dump root (`/tmp/direct_frames`) is removed when paired with an encoded video
+    const directFrames = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-direct-frames-'));
+    try {
+      for (let i = 0; i < 15; i++) {
+        fs.writeFileSync(path.join(directFrames, `frame_${String(i).padStart(4, '0')}.jpg`), 'JPG');
+      }
+      const directRes = pruneGeneratedMediaAssets([directFrames], {
+        protectedPaths: [path.join(tmp, 'warzone_pass16.mp4')],
+        dryRun: false,
+      });
+      assert.equal(directRes.removedFrameDirs.length, 1);
+      assert.equal(fs.existsSync(directFrames), false);
+    } finally {
+      fs.rmSync(directFrames, { recursive: true, force: true });
+    }
+
+    // Raw frame dump with NO encoded video anywhere MUST NOT be deleted
+    const noMp4Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-no-mp4-'));
+    try {
+      const unencodedFrames = path.join(noMp4Dir, 'raw_frames');
+      fs.mkdirSync(unencodedFrames);
+      for (let i = 0; i < 15; i++) {
+        fs.writeFileSync(path.join(unencodedFrames, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+      }
+      const noMp4Res = pruneGeneratedMediaAssets([noMp4Dir], { dryRun: false });
+      assert.equal(noMp4Res.removedFrameDirs.length, 0);
+      assert.ok(fs.existsSync(unencodedFrames));
+    } finally {
+      fs.rmSync(noMp4Dir, { recursive: true, force: true });
+    }
+
+    // Git-tracked asset dir outside hardcoded list (`assets/sprites`) MUST be refused and untouched
+    const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tracked-assets-'));
+    try {
+      execFileSync('git', ['init', '-q', gitTmp]);
+      execFileSync('git', ['-C', gitTmp, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', gitTmp, 'config', 'user.name', 't']);
+      const spritesDir = path.join(gitTmp, 'assets', 'sprites');
+      fs.mkdirSync(spritesDir, { recursive: true });
+      for (let i = 0; i < 15; i++) {
+        fs.writeFileSync(path.join(spritesDir, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+      }
+      fs.writeFileSync(path.join(gitTmp, 'assets', 'preview.mp4'), 'MP4');
+      execFileSync('git', ['-C', gitTmp, 'add', '.']);
+      execFileSync('git', ['-C', gitTmp, 'commit', '-qm', 'init']);
+      const trackedRes = pruneGeneratedMediaAssets([path.join(gitTmp, 'assets')], { dryRun: false });
+      assert.equal(trackedRes.scannedDirs.length, 0);
+      assert.equal(trackedRes.skippedUnsafeDirs.length, 1);
+      assert.ok(fs.existsSync(path.join(spritesDir, 'frame_0000.png')));
+    } finally {
+      fs.rmSync(gitTmp, { recursive: true, force: true });
+    }
+
+    // Unsafe roots (/, os.tmpdir(), /tmp symlink) are refused and reported in skippedUnsafeDirs
+    const unsafe = pruneGeneratedMediaAssets([os.tmpdir(), '/tmp', '/'], { dryRun: true });
+    assert.equal(unsafe.scannedDirs.length, 0);
+    assert.ok(unsafe.skippedUnsafeDirs.length >= 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('pruneCrossReviews keeps newest K runs intact and prunes heavy media/scratch dirs from older runs while preserving lineage', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-runs-prune-'));
+  try {
+    const runsDir = path.join(tmp, '.cross-reviews', 'runs');
+    const ids = [
+      '20261226T010000Z-r1-aaaa111-00000001',
+      '20261226T020000Z-r2-bbbb222-00000002',
+      '20261226T030000Z-r3-cccc333-00000003',
+      '20261226T040000Z-r4-dddd444-00000004',
+      '20261226T050000Z-r5-eeee555-00000005',
+    ];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const runDir = path.join(runsDir, id);
+      const evDir = path.join(runDir, 'evidence');
+      const captureDir = path.join(evDir, 'capture');
+      fs.mkdirSync(captureDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(runDir, 'manifest.json'),
+        JSON.stringify({ review_id: id, created_at: `2026-12-26T0${i + 1}:00:00.000Z` }),
+      );
+      fs.writeFileSync(path.join(runDir, 'review.md'), `VERDICT: FIX_FIRST\nRound ${i + 1}\n`);
+      fs.writeFileSync(path.join(runDir, 'brief.md'), 'brief');
+      fs.writeFileSync(path.join(evDir, 'probe.log'), 'small text log');
+      fs.writeFileSync(path.join(evDir, 'clip_01.mp4'), Buffer.alloc(4096, 7));
+      fs.writeFileSync(path.join(captureDir, 'frame_0001.png'), Buffer.alloc(4096, 8));
+    }
+
+    // Add 3 newer dry_run manifests: they MUST NOT consume keep slots or evict the 3 real runs!
+    for (let d = 6; d <= 8; d++) {
+      const did = `20261226T0${d}0000Z-r1-ffff00${d}-0000000${d}`;
+      const dryRunDir = path.join(runsDir, did);
+      fs.mkdirSync(path.join(dryRunDir, 'evidence'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dryRunDir, 'manifest.json'),
+        JSON.stringify({ review_id: did, dry_run: true, created_at: `2026-12-26T0${d}:00:00.000Z` }),
+      );
+    }
+
+    const res = pruneCrossReviews(tmp, { keepMediaRounds: 3 });
+    assert.equal(res.totalRuns, 8);
+    assert.equal(res.keptRuns, 3);
+    assert.equal(res.prunedRuns, 2);
+    assert.ok(res.reclaimedBytes >= 16384);
+
+    // Newest 3 runs keep their videos and capture dirs intact
+    for (const id of ids.slice(2)) {
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'evidence', 'clip_01.mp4')));
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'evidence', 'capture', 'frame_0001.png')));
+    }
+    // Oldest 2 runs lose heavy media/capture dirs, keep manifest/review/brief/small log + .pruned.json stub
+    for (const id of ids.slice(0, 2)) {
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'manifest.json')));
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'review.md')));
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'brief.md')));
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'evidence', 'probe.log')));
+      assert.ok(fs.existsSync(path.join(runsDir, id, 'evidence', '.pruned.json')));
+      assert.equal(fs.existsSync(path.join(runsDir, id, 'evidence', 'clip_01.mp4')), false);
+      assert.equal(fs.existsSync(path.join(runsDir, id, 'evidence', 'capture')), false);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('compressWorktreeGit squashes unpushed WIP commits in a clean linked worktree while refusing primary, dirty, or pushed branches', () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-wt-squash-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { env: gitEnv, encoding: 'utf8' }).trim();
+  try {
+    const primary = path.join(baseTmp, 'repo');
+    const bareRemote = path.join(baseTmp, 'remote.git');
+    const wt = path.join(primary, '.worktrees', 'polish');
+    fs.mkdirSync(primary, { recursive: true });
+    git(primary, ['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(primary, 'app.txt'), 'v0\n');
+    git(primary, ['add', 'app.txt']);
+    git(primary, ['commit', '-q', '-m', 'init']);
+
+    // Primary checkout must NEVER be squashed
+    const primaryRes = compressWorktreeGit(primary, { allowSquash: true });
+    assert.equal(primaryRes.squashAction, 'skipped');
+    assert.equal(primaryRes.squashReason, 'not_linked_worktree');
+
+    // Create linked worktree with 3 local WIP commits
+    git(primary, ['worktree', 'add', '-q', '-b', 'feat/polish', wt, 'HEAD']);
+    for (let r = 1; r <= 3; r++) {
+      fs.writeFileSync(path.join(wt, 'app.txt'), `v${r}\n`);
+      git(wt, ['add', 'app.txt']);
+      git(wt, ['commit', '-q', '-m', `fix: round ${r}`]);
+    }
+    assert.equal(Number(git(wt, ['rev-list', '--count', 'main..HEAD'])), 3);
+
+    // Dirty worktree must be refused
+    fs.writeFileSync(path.join(wt, 'dirty.tmp'), 'uncommitted');
+    const dirtyRes = compressWorktreeGit(wt, { allowSquash: true });
+    assert.equal(dirtyRes.squashAction, 'skipped');
+    assert.equal(dirtyRes.squashReason, 'dirty_worktree');
+    fs.unlinkSync(path.join(wt, 'dirty.tmp'));
+
+    // Dry-run reports would_squash without mutating commit count
+    const dryRes = compressWorktreeGit(wt, { allowSquash: true, dryRun: true });
+    assert.equal(dryRes.squashAction, 'would_squash');
+    assert.equal(dryRes.commitsBefore, 3);
+    assert.equal(Number(git(wt, ['rev-list', '--count', 'main..HEAD'])), 3);
+
+    // Real squash compresses 3 commits -> 1 while preserving exact file content & tree hash
+    const treeBefore = git(wt, ['rev-parse', 'HEAD^{tree}']);
+    const squashRes = compressWorktreeGit(wt, { allowSquash: true });
+    assert.equal(squashRes.squashAction, 'squashed');
+    assert.equal(squashRes.commitsBefore, 3);
+    assert.equal(Number(git(wt, ['rev-list', '--count', 'main..HEAD'])), 1);
+    assert.equal(git(wt, ['rev-parse', 'HEAD^{tree}']), treeBefore);
+    assert.equal(fs.readFileSync(path.join(wt, 'app.txt'), 'utf8'), 'v3\n');
+
+    // Push branch to bare remote, add 1 more commit -> must refuse to squash because commit 1 is pushed!
+    fs.mkdirSync(bareRemote, { recursive: true });
+    git(bareRemote, ['init', '-q', '--bare']);
+    git(primary, ['remote', 'add', 'origin', bareRemote]);
+    git(wt, ['push', '-q', 'origin', 'feat/polish']);
+    fs.writeFileSync(path.join(wt, 'app.txt'), 'v4\n');
+    git(wt, ['add', 'app.txt']);
+    git(wt, ['commit', '-q', '-m', 'fix: round 4']);
+    const pushedRes = compressWorktreeGit(wt, { allowSquash: true });
+    assert.equal(pushedRes.squashAction, 'skipped');
+    assert.equal(pushedRes.squashReason, 'has_pushed_commits');
+
+    // Stacked local branch & tag protection: MUST refuse squash when parent branch or tag points into mergeBase..HEAD
+    const stackedWt = path.join(primary, '.worktrees', 'stacked-child');
+    git(primary, ['branch', 'feat/stacked-parent', 'main']);
+    git(primary, ['worktree', 'add', '-q', '-b', 'feat/stacked-child', stackedWt, 'feat/stacked-parent']);
+    fs.writeFileSync(path.join(stackedWt, 'app.txt'), 'parent-v1\n');
+    git(stackedWt, ['add', 'app.txt']);
+    git(stackedWt, ['commit', '-q', '-m', 'parent commit']);
+    git(stackedWt, ['branch', '-f', 'feat/stacked-parent', 'HEAD']);
+    fs.writeFileSync(path.join(stackedWt, 'app.txt'), 'child-v2\n');
+    git(stackedWt, ['add', 'app.txt']);
+    git(stackedWt, ['commit', '-q', '-m', 'child commit']);
+    const stackedRes = compressWorktreeGit(stackedWt, { allowSquash: true });
+    assert.equal(stackedRes.squashAction, 'skipped');
+    assert.equal(stackedRes.squashReason, 'referenced_by_branch_or_tag');
+
+    // Tag protection after removing parent branch
+    git(stackedWt, ['branch', '-D', 'feat/stacked-parent']);
+    git(stackedWt, ['tag', 'milestone-1', 'HEAD~1']);
+    const taggedRes = compressWorktreeGit(stackedWt, { allowSquash: true });
+    assert.equal(taggedRes.squashAction, 'skipped');
+    assert.equal(taggedRes.squashReason, 'referenced_by_branch_or_tag');
+    git(stackedWt, ['tag', '-d', 'milestone-1']);
+
+    // Certified READY_FOR_OPUS commit ANYWHERE in mergeBase..HEAD (not just HEAD) is protected!
+    ensureGitExclude(stackedWt);
+    const certAncestor = git(stackedWt, ['rev-parse', '--short', 'HEAD~1']);
+    fs.mkdirSync(path.join(stackedWt, '.cross-reviews'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stackedWt, '.cross-reviews', 'index.jsonl'),
+      JSON.stringify({ review_id: 'r1', git_head: certAncestor, verdict: 'READY_FOR_OPUS' }) + '\n',
+    );
+    const certRes = compressWorktreeGit(stackedWt, { allowSquash: true });
+    assert.equal(certRes.squashAction, 'skipped');
+    assert.equal(certRes.squashReason, 'certified_review_head_protected');
+    fs.rmSync(path.join(stackedWt, '.cross-reviews'), { recursive: true, force: true });
+
+    // Merge commit protection
+    const helperWt = path.join(primary, '.worktrees', 'helper');
+    git(primary, ['worktree', 'add', '-q', '-b', 'feat/helper', helperWt, 'main']);
+    fs.writeFileSync(path.join(helperWt, 'helper.txt'), 'h\n');
+    git(helperWt, ['add', 'helper.txt']);
+    git(helperWt, ['commit', '-q', '-m', 'helper commit']);
+    git(stackedWt, ['merge', '--no-ff', '-q', 'feat/helper', '-m', 'merge helper']);
+    const mergeRes = compressWorktreeGit(stackedWt, { allowSquash: true });
+    assert.equal(mergeRes.squashAction, 'skipped');
+    assert.equal(mergeRes.squashReason, 'contains_merge_commits');
+
+    // Net-empty diff skips cleanly (no failure/rollback)
+    const emptyWt = path.join(primary, '.worktrees', 'empty-net');
+    git(primary, ['worktree', 'add', '-q', '-b', 'feat/empty-net', emptyWt, 'main']);
+    fs.writeFileSync(path.join(emptyWt, 'app.txt'), 'temp\n');
+    git(emptyWt, ['add', 'app.txt']);
+    git(emptyWt, ['commit', '-q', '-m', 'add temp']);
+    fs.writeFileSync(path.join(emptyWt, 'app.txt'), 'v0\n');
+    git(emptyWt, ['add', 'app.txt']);
+    git(emptyWt, ['commit', '-q', '-m', 'revert temp']);
+    const emptyNetRes = compressWorktreeGit(emptyWt, { allowSquash: true });
+    assert.equal(emptyNetRes.squashAction, 'skipped');
+    assert.equal(emptyNetRes.squashReason, 'empty_net_diff');
+
+    // Subdirectory inside a linked worktree resolves toplevel properly
+    const subDir = path.join(emptyWt, 'nested');
+    fs.mkdirSync(subDir, { recursive: true });
+    const subRes = compressWorktreeGit(subDir, { allowSquash: true });
+    assert.equal(subRes.isLinkedWorktree, true);
+    assert.equal(subRes.squashReason, 'empty_net_diff');
+
+    // Simulated git submodule (.git file pointing to gitdir WITHOUT commondir) must NOT be classified as linked worktree
+    const submodDir = path.join(baseTmp, 'fake-submod');
+    const submodGitDir = path.join(baseTmp, 'modules', 'submod');
+    fs.mkdirSync(submodDir, { recursive: true });
+    fs.mkdirSync(submodGitDir, { recursive: true });
+    execFileSync('git', ['--git-dir', submodGitDir, '--work-tree', submodDir, 'init', '-q', '-b', 'feat/sub'], {
+      env: gitEnv,
+    });
+    fs.writeFileSync(path.join(submodDir, '.git'), `gitdir: ${submodGitDir}\n`);
+    fs.writeFileSync(path.join(submodDir, 'f.txt'), '1\n');
+    git(submodDir, ['add', 'f.txt']);
+    git(submodDir, ['commit', '-q', '-m', 'sub init']);
+    const submodRes = compressWorktreeGit(submodDir, { allowSquash: true });
+    assert.equal(submodRes.isLinkedWorktree, false);
+    assert.equal(submodRes.squashReason, 'not_linked_worktree');
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI prune subcommand validates unknown flags, --flag=val, missing values, explicit --artifact-dir, and compacts end-to-end', () => {
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-cli-prune-'));
+  try {
+    const repo = path.join(tmp, 'repo');
+    const media = path.join(tmp, 'captures');
+    const envArt = path.join(tmp, 'env-artifact-dir');
+    fs.mkdirSync(path.join(repo, '.cross-reviews', 'runs', '20261226T010000Z-r1-111-111', 'evidence'), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(repo, '.cross-reviews', 'runs', '20261226T020000Z-r2-222-222', 'evidence'), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(repo, '.cross-reviews', 'runs', '20261226T010000Z-r1-111-111', 'evidence', 'old.mp4'),
+      Buffer.alloc(2048, 1),
+    );
+    fs.writeFileSync(
+      path.join(repo, '.cross-reviews', 'runs', '20261226T020000Z-r2-222-222', 'evidence', 'new.mp4'),
+      Buffer.alloc(2048, 2),
+    );
+    fs.mkdirSync(media, { recursive: true });
+    fs.mkdirSync(envArt, { recursive: true });
+    for (let i = 1; i <= 4; i++) {
+      fs.writeFileSync(path.join(media, `clip_r${i}.mp4`), Buffer.alloc(1024, i));
+      fs.writeFileSync(path.join(envArt, `env_r${i}.mp4`), Buffer.alloc(1024, i));
+    }
+
+    // Typo flag `--dryrun` must exit 2 and delete NOTHING
+    assert.throws(
+      () => execFileSync('node', [script, 'prune', '--repo', repo, '--media-dir', media, '--dryrun'], { stdio: 'pipe' }),
+      (err) => err.status === 2 && /Unknown option: --dryrun/.test(String(err.stderr)),
+    );
+    assert.ok(fs.existsSync(path.join(media, 'clip_r1.mp4')));
+
+    // Option-like token after value flag (`--media-dir --dry-run`) must exit 2 and delete NOTHING
+    assert.throws(
+      () => execFileSync('node', [script, 'prune', '--repo', repo, '--media-dir', '--dry-run'], { stdio: 'pipe' }),
+      (err) => err.status === 2 && /Missing or invalid value for --media-dir/.test(String(err.stderr)),
+    );
+    assert.ok(fs.existsSync(path.join(repo, '.cross-reviews', 'runs', '20261226T010000Z-r1-111-111', 'evidence', 'old.mp4')));
+
+    // `prune --no-compact` must exit 2 instead of misleadingly pruning
+    assert.throws(
+      () => execFileSync('node', [script, 'prune', '--repo', repo, '--no-compact'], { stdio: 'pipe' }),
+      (err) => err.status === 2 && /cannot be used with the "prune"/.test(String(err.stderr)),
+    );
+
+    // Unexpected positional arg on `prune` must exit 2 (never silently prune process.cwd())
+    assert.throws(
+      () => execFileSync('node', [script, 'prune', repo, '--dry-run'], { stdio: 'pipe' }),
+      (err) => err.status === 2 && /Unexpected positional argument/.test(String(err.stderr)),
+    );
+
+    // `--keep-media=5` inline syntax must be honored (keeps all 4 videos)
+    const keep5 = JSON.parse(
+      execFileSync('node', [script, 'prune', `--repo=${repo}`, '--keep-media=5', `--media-dir=${media}`, '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, AGY_ARTIFACT_DIR: envArt },
+      }),
+    );
+    assert.equal(keep5.keepMediaRounds, 5);
+    assert.equal(keep5.generatedMedia.removedVideos.length, 0);
+    // Implicit AGY_ARTIFACT_DIR MUST NOT be destructively pruned unless `--artifact-dir` is explicitly passed!
+    assert.ok(fs.existsSync(path.join(envArt, 'env_r1.mp4')));
+
+    const out = execFileSync(
+      'node',
+      [script, 'prune', '--repo', repo, '--keep-media', '1', '--media-dir', media, '--json'],
+      { encoding: 'utf8', env: { ...process.env, AGY_ARTIFACT_DIR: envArt } },
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(DEFAULT_KEEP_MEDIA_ROUNDS, 3);
+    assert.equal(parsed.crossReviews.prunedRuns, 1);
+    assert.equal(parsed.generatedMedia.removedVideos.length, 3);
+    assert.ok(fs.existsSync(path.join(media, 'clip_r4.mp4')));
+    assert.equal(fs.existsSync(path.join(media, 'clip_r1.mp4')), false);
+    assert.ok(fs.existsSync(path.join(envArt, 'env_r1.mp4')));
+    assert.ok(fs.existsSync(path.join(repo, '.cross-reviews', 'runs', '20261226T020000Z-r2-222-222', 'evidence', 'new.mp4')));
+    assert.equal(fs.existsSync(path.join(repo, '.cross-reviews', 'runs', '20261226T010000Z-r1-111-111', 'evidence', 'old.mp4')), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('compactWorktreeAfterCritic forwards --protect-path and --skip-git-gc and avoids double-counting artifacts/ratings on dry-run', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-repo-hook-'));
+  try {
+    const toolsDir = path.join(tmp, 'tools');
+    const ratingsDir = path.join(tmp, 'artifacts', 'ratings', 'run_old');
+    fs.mkdirSync(toolsDir, { recursive: true });
+    fs.mkdirSync(ratingsDir, { recursive: true });
+    const protectedClip = path.join(ratingsDir, 'gameplay_r1.mp4');
+    fs.writeFileSync(protectedClip, Buffer.alloc(1024, 1));
+    fs.writeFileSync(path.join(ratingsDir, 'gameplay_r2.mp4'), Buffer.alloc(1024, 2));
+    fs.writeFileSync(path.join(ratingsDir, 'gameplay_r3.mp4'), Buffer.alloc(1024, 3));
+    fs.writeFileSync(path.join(ratingsDir, 'gameplay_r4.mp4'), Buffer.alloc(1024, 4));
+    fs.writeFileSync(
+      path.join(toolsDir, 'worktree-gc.mjs'),
+      `const args = process.argv.slice(2);\nconsole.log(JSON.stringify({ mode: 'compact', ok: true, ratingsResult: { removedDirs: [], reclaimedBytes: 4096 }, receivedArgs: args, totalReclaimedBytes: 4096 }));\n`,
+      'utf8',
+    );
+    const report = compactWorktreeAfterCritic(tmp, {
+      keepMediaRounds: 1,
+      protectedPaths: [protectedClip],
+      dryRun: true,
+    });
+    assert.equal(report.repoCompactor?.ok, true);
+    assert.ok(report.repoCompactor?.receivedArgs?.includes('--compact-current'));
+    assert.ok(report.repoCompactor?.receivedArgs?.includes('--skip-cross-reviews'));
+    assert.ok(report.repoCompactor?.receivedArgs?.includes('--skip-git-gc'));
+    assert.ok(report.repoCompactor?.receivedArgs?.includes('--protect-path'));
+    assert.ok(report.repoCompactor?.receivedArgs?.includes('--dry-run'));
+    // Because repoCompactor handled artifacts/ratings, pruneGeneratedMediaAssets must NOT double-count it
+    assert.equal(report.generatedMedia.removedVideos.length, 0);
+    assert.equal(report.totalReclaimedBytes, 4096);
+
+    // Failed repo compactor emits an explicit advisory instead of silently printing clean
+    fs.writeFileSync(path.join(toolsDir, 'worktree-gc.mjs'), `console.error('stale script'); process.exit(2);\n`, 'utf8');
+    const failedReport = compactWorktreeAfterCritic(tmp, { keepMediaRounds: 1, dryRun: true });
+    assert.equal(failedReport.repoCompactor?.ok, false);
+    assert.ok(failedReport.advisories.some((a) => /worktree-gc\.mjs exit 2/.test(a)));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
