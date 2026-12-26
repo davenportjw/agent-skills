@@ -32,6 +32,18 @@ export const TIER_DEFAULTS = {
 };
 
 export const CRITIC_DEFAULTS = { effort: 'high', timeout: '300s' };
+export const DEFAULT_KEEP_MEDIA_ROUNDS = 3;
+const EVIDENCE_MAX_PRESERVE_BYTES = 2 * 1024 * 1024;
+const RAW_FRAME_DIR_MIN_FILES = 12;
+const MEDIA_EXT_RE =
+  /\.(?:mp4|mov|webm|mkv|avi|m4v|gif|png|jpe?g|webp|bmp|tiff?|exr|hdr|wav|flac|aiff?|mp3|ogg|m4a)$/i;
+const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|mkv|avi|m4v)$/i;
+const RAW_FRAME_FILE_RE =
+  /^(?:keyframe|frame|img|shot|capture|render|seq)?[_-]?\d{3,6}\.(?:png|jpe?g|bmp|webp|tga|tiff?)$/i;
+const HEAVY_EVIDENCE_DIR_RE =
+  /^(?:capture\d*|captures|frames\d*|raw(?:_frames)?|synth\d*|shots(?:_.*)?|clips|tiers|bay_crops|empty_captures|fresh_clone(?:_.*)?|\.godot|node_modules|target)$/i;
+const RAW_FRAME_ALLOWED_SIDECAR_RE = /^(?:audio_events\.json|playthrough_audit\.json|frame_times\.json|\.DS_Store)$/i;
+const PROTECTED_BRANCH_RE = /^(?:main|master|develop|release\/.+)$/i;
 
 export const QUICK_TIER_MAX_FILES = 3;
 export const QUICK_TIER_MAX_LINES = 80;
@@ -1284,8 +1296,14 @@ export function checkProductProof({ tier, verdict, reviewText, evidenceFiles }) 
 export function parseCliArgs(argv) {
   const args = [...argv];
   const subcommand = args[0] && !args[0].startsWith('-') ? args.shift() : 'run';
+  const envKeepRaw = process.env.CROSS_REVIEW_KEEP_MEDIA_ROUNDS;
+  const envKeepNum = envKeepRaw !== undefined && envKeepRaw !== '' ? Number(envKeepRaw) : NaN;
+  const defaultKeepMedia =
+    Number.isInteger(envKeepNum) && envKeepNum >= 0 ? envKeepNum : DEFAULT_KEEP_MEDIA_ROUNDS;
+
   const opts = {
     repo: process.cwd(),
+    explicitRepo: false,
     authorFamily: '',
     authorModel: '',
     authorConversation: '',
@@ -1301,6 +1319,13 @@ export function parseCliArgs(argv) {
     timeout: '',
     images: [],
     artifactDir: process.env.AGY_ARTIFACT_DIR || '',
+    explicitArtifactDir: false,
+    mediaDirs: [],
+    keepMedia: defaultKeepMedia,
+    noCompact: false,
+    noSquash: false,
+    squashWip: false,
+    json: false,
     globalLedger: DEFAULT_GLOBAL_LEDGER,
     sameFamily: false,
     dryRun: false,
@@ -1308,14 +1333,48 @@ export function parseCliArgs(argv) {
     positional: [],
   };
 
+  const BOOL_FLAGS = new Set([
+    '--same-family',
+    '--dry-run',
+    '--no-compact',
+    '--no-prune',
+    '--no-squash',
+    '--squash-wip',
+    '--json',
+    '--help',
+    '-h',
+  ]);
+  const FREE_TEXT_FLAGS = new Set(['--prompt', '-p', '--premise', '--launch', '--test-cmd']);
+
   for (let i = 0; i < args.length; i++) {
-    const a = args[i];
+    const raw = args[i];
+    let a = raw;
+    let inlineVal = null;
+    if (raw.startsWith('--') && raw.includes('=')) {
+      const eq = raw.indexOf('=');
+      a = raw.slice(0, eq);
+      inlineVal = raw.slice(eq + 1);
+      if (BOOL_FLAGS.has(a)) {
+        throw new Error(`Flag ${a} does not take a value`);
+      }
+    }
     const next = () => {
-      if (i + 1 >= args.length) throw new Error(`Missing value for ${a}`);
-      return args[++i];
+      let val;
+      if (inlineVal !== null) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) throw new Error(`Missing value for ${a}`);
+        val = args[++i];
+      }
+      if (!FREE_TEXT_FLAGS.has(a) && (val === '' || val.startsWith('-'))) {
+        throw new Error(`Missing or invalid value for ${a}: "${val}"`);
+      }
+      return val;
     };
-    if (a === '--repo') opts.repo = path.resolve(next());
-    else if (a === '--author-family') opts.authorFamily = next();
+    if (a === '--repo') {
+      opts.repo = path.resolve(next());
+      opts.explicitRepo = true;
+    } else if (a === '--author-family') opts.authorFamily = next();
     else if (a === '--author-model') opts.authorModel = next();
     else if (a === '--author-conversation') opts.authorConversation = next();
     else if (a === '--tier') opts.tier = next().toLowerCase();
@@ -1328,14 +1387,39 @@ export function parseCliArgs(argv) {
     else if (a === '--diff-base') opts.diffBase = next();
     else if (a === '--model') opts.model = next();
     else if (a === '--timeout') opts.timeout = next();
-    else if (a === '--images') opts.images = next().split(',').map((s) => s.trim()).filter(Boolean);
-    else if (a === '--artifact-dir') opts.artifactDir = path.resolve(next());
+    else if (a === '--images') {
+      opts.images.push(...next().split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (a === '--artifact-dir') {
+      opts.artifactDir = path.resolve(next());
+      opts.explicitArtifactDir = true;
+    } else if (a === '--media-dir') {
+      const vals = next().split(',').map((s) => s.trim()).filter(Boolean).map((p) => path.resolve(p));
+      opts.mediaDirs.push(...vals);
+    } else if (a === '--keep-media') {
+      const rawVal = next();
+      const parsed = Number(rawVal);
+      if (!/^\d+$/.test(rawVal) || !Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid --keep-media value: ${rawVal} (expected non-negative integer)`);
+      }
+      opts.keepMedia = parsed;
+    } else if (a === '--no-compact' || a === '--no-prune') opts.noCompact = true;
+    else if (a === '--no-squash') opts.noSquash = true;
+    else if (a === '--squash-wip') opts.squashWip = true;
+    else if (a === '--json') opts.json = true;
     else if (a === '--global-ledger') opts.globalLedger = path.resolve(next());
-    else if (a === '--limit') opts.limit = Number(next()) || 20;
-    else if (a === '--same-family') opts.sameFamily = true;
+    else if (a === '--limit') {
+      const rawLim = next();
+      const parsedLim = Number(rawLim);
+      if (!/^\d+$/.test(rawLim) || parsedLim <= 0) {
+        throw new Error(`Invalid --limit value: ${rawLim}`);
+      }
+      opts.limit = parsedLim;
+    } else if (a === '--same-family') opts.sameFamily = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--help' || a === '-h') opts.help = true;
-    else opts.positional.push(a);
+    else if (raw.startsWith('-')) {
+      throw new Error(`Unknown option: ${raw}`);
+    } else opts.positional.push(raw);
   }
   return { subcommand, opts };
 }
@@ -1365,10 +1449,11 @@ function printUsage() {
   node cross-review.mjs critic --repo <dir> --author-family <gemini|claude> [--images "<p1,p2>"] [--launch "<cmd|url>"] [options]
   node cross-review.mjs run --repo <dir> --author-family <gemini|claude> --prompt "<verbatim user request>" [options]
   node cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence plain-English genre premise>" --images "<p1,p2>" [--same-family] [options]
+  node cross-review.mjs prune --repo <dir> [--keep-media 3] [--artifact-dir <dir>] [--media-dir <d1,d2>] [--squash-wip] [--dry-run] [--json]
   node cross-review.mjs history [--repo <dir>] [--limit 20]
   node cross-review.mjs show <review_id> [--repo <dir>]
 
-Options (critic / run / blind):
+Options (critic / run / blind / prune):
   --tier <auto|quick|ui|api|cli|lib|recheck|blind>
                                          Review tier for \`run\` (default: auto, selects quick/lib/surface by non-generated diff size)
   --same-family                          (\`blind\` only) Run Pre-Opus blind critic on same-family frontier instead of burning opposite-family Opus quota during iterative polish
@@ -1382,8 +1467,1249 @@ Options (critic / run / blind):
   --model "<slug>"                       Explicit frontier model override (opposite-family on \`run\`/\`blind\`; same-family on \`critic\`/\`blind --same-family\`)
   --timeout "<duration>"                 Override timeout (e.g. 300s / 480s)
   --images "<p1,p2>"                     Comma-separated rendered screenshot/video paths
-  --artifact-dir "<dir>"                 Optional conversation artifact dir to mirror review.md
-  --dry-run                              Prepare run directory, brief, and manifest without calling agy`);
+  --artifact-dir "<dir>"                 Optional conversation artifact dir to mirror review.md and prune old round videos/frames
+  --media-dir "<d1,d2>"                  Additional generated capture/media dir(s) to prune superseded round videos & raw frame dumps
+  --keep-media <N>                       Keep heavy media/videos for the most recent N rounds (default: ${DEFAULT_KEEP_MEDIA_ROUNDS}, env: CROSS_REVIEW_KEEP_MEDIA_ROUNDS)
+  --no-compact                           Skip automatic post-critic worktree compression and media retention pruning
+  --no-squash                            Skip automatic FIX_FIRST WIP commit squashing in linked worktrees (preserves multi-commit branch history)
+  --squash-wip                           (\`prune\`) Squash unpushed local WIP commits in a clean linked worktree down to 1 checkpoint commit
+  --json                                 (\`prune\`) Emit machine-readable JSON compaction report
+  --dry-run                              Preview without calling agy or deleting/squashing files`);
+}
+
+function formatBytesCompact(bytes = 0) {
+  const b = Number(bytes) || 0;
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MiB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KiB`;
+  return `${b} B`;
+}
+
+function safeRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function measureTreeBytes(targetPath, maxEntries = 200_000) {
+  let st;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch {
+    return { bytes: 0, files: 0 };
+  }
+  if (st.isSymbolicLink()) return { bytes: 0, files: 1 };
+  if (st.isFile()) return { bytes: st.size, files: 1 };
+  if (!st.isDirectory()) return { bytes: 0, files: 0 };
+
+  let bytes = 0;
+  let files = 0;
+  let seen = 0;
+  const stack = [targetPath];
+  while (stack.length > 0 && seen < maxEntries) {
+    const cur = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      seen += 1;
+      if (seen > maxEntries) break;
+      if (ent.isSymbolicLink()) {
+        files += 1;
+        continue;
+      }
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        files += 1;
+        try {
+          bytes += fs.lstatSync(full).size;
+        } catch {
+          // ignore race
+        }
+      }
+    }
+  }
+  return { bytes, files };
+}
+
+function readRunManifestMeta(runDir, dirName) {
+  const manifestPath = path.join(runDir, 'manifest.json');
+  let isDryRun = false;
+  try {
+    if (fs.existsSync(manifestPath)) {
+      const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      isDryRun = Boolean(m?.dry_run);
+      const parsed = Date.parse(m?.created_at || '');
+      if (Number.isFinite(parsed)) return { sortMs: parsed, isDryRun };
+    }
+  } catch {
+    // fallback to dirName / mtime
+  }
+  const m = String(dirName).match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed)) return { sortMs: parsed, isDryRun };
+  }
+  try {
+    return { sortMs: fs.lstatSync(runDir).mtimeMs, isDryRun };
+  } catch {
+    return { sortMs: 0, isDryRun };
+  }
+}
+
+/**
+ * Classifies a video filename into its normalized feedback-round series key, suffix kind
+ * (`'round' | 'timestamp' | 'none'`), and round tuple so multi-round playthrough videos
+ * (e.g. `foo_p14.mp4`, `foo_p15.mp4`, `foo_pass9.mp4`, `foo_r10.mp4`, `foo_20261226T185905Z.mp4`)
+ * can be retained to the newest K rounds per series without conflating canonical videos or
+ * mixing timestamp and round-number spaces.
+ */
+export function classifyVideoSeries(filePath) {
+  const base = path.basename(String(filePath || ''));
+  const ext = path.extname(base).toLowerCase();
+  const isVideo = VIDEO_EXT_RE.test(base);
+  const stem = ext ? base.slice(0, -ext.length) : base;
+  if (!isVideo) {
+    return {
+      isVideo: false,
+      seriesKey: stem.toLowerCase(),
+      suffixKind: 'none',
+      roundTuple: [],
+      hasRoundSuffix: false,
+      base,
+    };
+  }
+
+  // Match unambiguous trailing round/pass/version markers: full words (pass, round, rev, iter, wave,
+  // run, attempt, try) OR short `_r<N>` / `_v<N>` (capped < 240 so resolution/width markers never match).
+  // Deliberately excludes bare `_p<N>` (conflicts with player numbers p1..p4) and `_w<N>` (pixel widths w480..w1920).
+  const roundMatch = stem.match(
+    /^(.+?)[_-](pass|round|rev|iter|wave|run|attempt|try|r|v)[_-]?(\d+(?:[_-]\d+)*)$/i,
+  );
+  if (roundMatch) {
+    const marker = roundMatch[2].toLowerCase();
+    const seriesKey = roundMatch[1].replace(/[_-]+$/, '').toLowerCase();
+    const roundTuple = roundMatch[3]
+      .split(/[_-]+/)
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n));
+    const isShortMarkerHighNum = (marker === 'r' || marker === 'v') && (roundTuple[0] ?? 0) >= 240;
+    if (!isShortMarkerHighNum) {
+      return {
+        isVideo: true,
+        seriesKey: seriesKey || stem.toLowerCase(),
+        suffixKind: 'round',
+        roundTuple,
+        hasRoundSuffix: true,
+        base,
+      };
+    }
+  }
+
+  // Match trailing ISO timestamps like _20261226T185905Z or _2026-12-26_18-59-05
+  const tsMatch = stem.match(
+    /^(.+?)[_-](\d{4})-?(\d{2})-?(\d{2})[T_-]?(\d{2})[-:]?(\d{2})[-:]?(\d{2})Z?$/i,
+  );
+  if (tsMatch) {
+    const seriesKey = tsMatch[1].replace(/[_-]+$/, '').toLowerCase();
+    const roundTuple = tsMatch.slice(2, 8).map((n) => Number(n));
+    return {
+      isVideo: true,
+      seriesKey: seriesKey || stem.toLowerCase(),
+      suffixKind: 'timestamp',
+      roundTuple,
+      hasRoundSuffix: true,
+      base,
+    };
+  }
+
+  return {
+    isVideo: true,
+    seriesKey: stem.toLowerCase(),
+    suffixKind: 'none',
+    roundTuple: [],
+    hasRoundSuffix: false,
+    base,
+  };
+}
+
+function compareRoundEntriesDesc(a, b) {
+  const ta = a.roundTuple || [];
+  const tb = b.roundTuple || [];
+  if (ta.length > 0 && tb.length > 0) {
+    const len = Math.max(ta.length, tb.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (tb[i] ?? 0) - (ta[i] ?? 0);
+      if (diff !== 0) return diff;
+    }
+  } else if (ta.length > 0 !== tb.length > 0) {
+    return tb.length - ta.length;
+  }
+  const mDiff = (b.mtimeMs || 0) - (a.mtimeMs || 0);
+  if (mDiff !== 0) return mDiff;
+  return String(b.filePath).localeCompare(String(a.filePath));
+}
+
+/**
+ * Prunes heavy media, frame dumps, capture dirs, and probe scratch subdirs inside
+ * `<repo>/.cross-reviews/runs/` for runs older than the most recent `keepMediaRounds`,
+ * while preserving `manifest.json`, `review.md`, `brief.md`, `index.jsonl`, and small text logs.
+ */
+export function pruneCrossReviews(
+  repoRoot,
+  { keepMediaRounds = DEFAULT_KEEP_MEDIA_ROUNDS, protectedRunIds = [], dryRun = false } = {},
+) {
+  const absRepo = path.resolve(repoRoot);
+  const keepCount =
+    Number.isInteger(keepMediaRounds) && keepMediaRounds >= 0 ? keepMediaRounds : DEFAULT_KEEP_MEDIA_ROUNDS;
+  const runsDir = path.join(absRepo, '.cross-reviews', 'runs');
+  const protectedSet = new Set((protectedRunIds || []).filter(Boolean));
+  const result = {
+    repoRoot: absRepo,
+    dryRun: Boolean(dryRun),
+    keepMediaRounds: keepCount,
+    totalRuns: 0,
+    keptRuns: 0,
+    prunedRuns: 0,
+    removedFiles: 0,
+    removedDirs: 0,
+    reclaimedBytes: 0,
+    details: [],
+  };
+
+  if (!fs.existsSync(runsDir)) return result;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(runsDir, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+
+  const runs = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+    const runDir = path.join(runsDir, ent.name);
+    const meta = readRunManifestMeta(runDir, ent.name);
+    runs.push({
+      id: ent.name,
+      runDir,
+      sortMs: meta.sortMs,
+      isDryRun: meta.isDryRun,
+    });
+  }
+  runs.sort((a, b) => b.sortMs - a.sortMs || b.id.localeCompare(a.id));
+  result.totalRuns = runs.length;
+
+  // Only real (non-dry_run) review runs consume `keepMediaRounds` keep slots so repeated
+  // `--dry-run` invocations can never evict evidence from actual review rounds.
+  let keptRealRuns = 0;
+  for (let idx = 0; idx < runs.length; idx++) {
+    const run = runs[idx];
+    if (protectedSet.has(run.id)) {
+      result.keptRuns += 1;
+      if (!run.isDryRun) keptRealRuns += 1;
+      continue;
+    }
+    if (run.isDryRun) {
+      continue;
+    }
+    if (keptRealRuns < keepCount) {
+      result.keptRuns += 1;
+      keptRealRuns += 1;
+      continue;
+    }
+
+    const evidenceDir = path.join(run.runDir, 'evidence');
+    if (!fs.existsSync(evidenceDir)) continue;
+    let evStat;
+    try {
+      evStat = fs.lstatSync(evidenceDir);
+    } catch {
+      continue;
+    }
+    if (!evStat.isDirectory() || evStat.isSymbolicLink()) continue;
+
+    let runRemovedFiles = 0;
+    let runRemovedDirs = 0;
+    let runReclaimedBytes = 0;
+    const removedSamples = [];
+
+    const pruneEvidenceDir = (dirPath, isTopLevel) => {
+      let children;
+      try {
+        children = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const child of children) {
+        if (child.name === '.pruned.json') continue;
+        const full = path.join(dirPath, child.name);
+        if (child.isSymbolicLink()) {
+          if (!dryRun) {
+            try {
+              fs.unlinkSync(full);
+            } catch {
+              // ignore
+            }
+          }
+          runRemovedFiles += 1;
+          continue;
+        }
+        if (child.isDirectory()) {
+          if (HEAVY_EVIDENCE_DIR_RE.test(child.name)) {
+            const m = measureTreeBytes(full);
+            runReclaimedBytes += m.bytes;
+            runRemovedFiles += m.files;
+            runRemovedDirs += 1;
+            if (removedSamples.length < 25) removedSamples.push(`${path.relative(evidenceDir, full)}/`);
+            if (!dryRun) {
+              try {
+                fs.rmSync(full, { recursive: true, force: true });
+              } catch {
+                // ignore
+              }
+            }
+            continue;
+          }
+          pruneEvidenceDir(full, false);
+          try {
+            const rem = fs.readdirSync(full);
+            if (rem.length === 0) {
+              runRemovedDirs += 1;
+              if (!dryRun) fs.rmdirSync(full);
+            }
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        if (!child.isFile()) continue;
+        let fst;
+        try {
+          fst = fs.lstatSync(full);
+        } catch {
+          continue;
+        }
+        const isMedia = MEDIA_EXT_RE.test(child.name);
+        const isOversized = fst.size > EVIDENCE_MAX_PRESERVE_BYTES;
+        if (isMedia || isOversized || (!isTopLevel && fst.size > 512 * 1024)) {
+          runReclaimedBytes += fst.size;
+          runRemovedFiles += 1;
+          if (removedSamples.length < 25) removedSamples.push(path.relative(evidenceDir, full));
+          if (!dryRun) {
+            try {
+              fs.unlinkSync(full);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    };
+
+    pruneEvidenceDir(evidenceDir, true);
+
+    if (runRemovedFiles > 0 || runRemovedDirs > 0) {
+      result.prunedRuns += 1;
+      result.removedFiles += runRemovedFiles;
+      result.removedDirs += runRemovedDirs;
+      result.reclaimedBytes += runReclaimedBytes;
+      result.details.push({
+        review_id: run.id,
+        removed_files: runRemovedFiles,
+        removed_dirs: runRemovedDirs,
+        reclaimed_bytes: runReclaimedBytes,
+        samples: removedSamples,
+      });
+      if (!dryRun) {
+        const stubPath = path.join(evidenceDir, '.pruned.json');
+        try {
+          fs.writeFileSync(
+            stubPath,
+            JSON.stringify(
+              {
+                pruned_at: new Date().toISOString(),
+                keep_media_rounds: keepCount,
+                removed_files: runRemovedFiles,
+                removed_dirs: runRemovedDirs,
+                reclaimed_bytes: runReclaimedBytes,
+                samples: removedSamples,
+              },
+              null,
+              2,
+            ) + '\n',
+            'utf8',
+          );
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+const ALLOWED_REPO_ARTIFACT_TOP_DIRS = new Set(['artifacts', '.cross-reviews', 'tmp', '.tmp', 'out']);
+
+function findEnclosingGitRepo(realDir) {
+  const parts = realDir.split(path.sep);
+  for (let i = parts.length; i >= 1; i--) {
+    const candidate = parts.slice(0, i).join(path.sep) || path.sep;
+    if (fs.existsSync(path.join(candidate, '.git'))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function hasAnyGitTrackedFiles(repoRoot, targetDir) {
+  const rel = path.relative(repoRoot, targetDir);
+  if (!rel || rel.startsWith('..')) return true;
+  const res = spawnSync('git', ['-C', repoRoot, 'ls-files', '--', rel], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  // Fail closed if git cannot confirm zero tracked files
+  if (res.status !== 0) return true;
+  return res.stdout.trim().length > 0;
+}
+
+function isUnsafeMediaScanRoot(absDir) {
+  const real = safeRealpath(absDir);
+  const rawHome = os.homedir();
+  const home = rawHome ? safeRealpath(rawHome) : '';
+  const rawTmp = os.tmpdir();
+  const tmp = rawTmp ? safeRealpath(rawTmp) : '';
+  const parsed = path.parse(real);
+  if (real === parsed.root || (home && real === home) || (tmp && real === tmp) || real === '/tmp' || real === '/private/tmp') {
+    return true;
+  }
+  const enclosingRepo = findEnclosingGitRepo(real);
+  if (enclosingRepo) {
+    if (safeRealpath(enclosingRepo) === real) return true;
+    const top = path.relative(enclosingRepo, real).split(path.sep)[0] || '';
+    if (!ALLOWED_REPO_ARTIFACT_TOP_DIRS.has(top)) return true;
+    if (hasAnyGitTrackedFiles(enclosingRepo, real)) return true;
+  }
+  return false;
+}
+
+function isRawFrameDumpDir(dirPath, protectedRealSet, { hasEncodedVideo = false } = {}) {
+  if (!hasEncodedVideo) return false;
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  let frameFiles = 0;
+  for (const ent of entries) {
+    if (RAW_FRAME_ALLOWED_SIDECAR_RE.test(ent.name)) continue;
+    // Reject any dotfile (except .DS_Store), symlink, or nested directory
+    if (ent.name.startsWith('.') || ent.isSymbolicLink() || ent.isDirectory()) return false;
+    if (!ent.isFile()) return false;
+    const full = path.join(dirPath, ent.name);
+    if (protectedRealSet.has(safeRealpath(full))) return false;
+    // Strictly allow ONLY sequential raw frame images (zero .mp4, manifest.json, code, etc.)
+    if (!RAW_FRAME_FILE_RE.test(ent.name)) return false;
+    frameFiles += 1;
+  }
+  if (frameFiles < RAW_FRAME_DIR_MIN_FILES) return false;
+  const realDir = safeRealpath(dirPath);
+  const enclosingRepo = findEnclosingGitRepo(realDir);
+  if (enclosingRepo && hasAnyGitTrackedFiles(enclosingRepo, realDir)) return false;
+  return true;
+}
+
+/**
+ * Inspects generated media/capture/artifact directories and:
+ *   1. Removes intermediate raw frame-dump directories (strictly >= 12 sequential `frame_XXXX.{png,jpg,...}`
+ *      with zero videos/manifests/code/tracked files, and ONLY when an encoded video exists)
+ *   2. Removes leftover raw `.avi` capture intermediates (`raw_seg_*.avi`, `movie_raw*.avi`, `capture_raw*.avi`,
+ *      or `<stem>.avi` with a matching same-stem `<stem>.mp4` in the same directory)
+ *   3. Retains only the most recent `keepVideos` (default 3) round-versioned videos per `(dir, series, suffixKind)`,
+ *      never removing canonical un-suffixed videos, protected paths, or unrelated videos.
+ */
+export function pruneGeneratedMediaAssets(
+  dirs = [],
+  { keepVideos = DEFAULT_KEEP_MEDIA_ROUNDS, protectedPaths = [], skipSubpaths = [], dryRun = false } = {},
+) {
+  const keepCount =
+    Number.isInteger(keepVideos) && keepVideos >= 0 ? keepVideos : DEFAULT_KEEP_MEDIA_ROUNDS;
+  const protectedRealSet = new Set(
+    (protectedPaths || []).filter(Boolean).map((p) => safeRealpath(path.resolve(p))),
+  );
+  const skipRealList = (skipSubpaths || []).filter(Boolean).map((p) => safeRealpath(path.resolve(p)));
+  const isSkippedSubpath = (realPath) =>
+    skipRealList.some((sp) => realPath === sp || realPath.startsWith(`${sp}${path.sep}`));
+
+  const result = {
+    dryRun: Boolean(dryRun),
+    keepVideos: keepCount,
+    scannedDirs: [],
+    skippedUnsafeDirs: [],
+    removedVideos: [],
+    keptVideos: [],
+    removedFrameDirs: [],
+    removedIntermediates: [],
+    reclaimedBytes: 0,
+  };
+
+  const SKIP_SUBDIRS = new Set([
+    '.git',
+    'node_modules',
+    'target',
+    '.godot',
+    '.ast-graph',
+    '.system_generated',
+    '.tempmediaStorage',
+    '.user_uploaded',
+    'cross-reviews',
+    '.cross-reviews',
+  ]);
+
+  const uniqueDirs = [...new Set((dirs || []).filter(Boolean).map((d) => path.resolve(d)))];
+  const safeRoots = [];
+  for (const rootDir of uniqueDirs) {
+    if (!fs.existsSync(rootDir)) continue;
+    let st;
+    try {
+      st = fs.lstatSync(rootDir);
+    } catch {
+      continue;
+    }
+    if (isUnsafeMediaScanRoot(rootDir)) {
+      result.skippedUnsafeDirs.push(rootDir);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      result.skippedUnsafeDirs.push(rootDir);
+      continue;
+    }
+    if (!st.isDirectory()) continue;
+    safeRoots.push(rootDir);
+    result.scannedDirs.push(rootDir);
+  }
+
+  // Detect whether any encoded (non-.avi) video exists in protectedPaths or scanned roots
+  const ENCODED_VIDEO_RE = /\.(?:mp4|mov|webm|mkv|m4v)$/i;
+  let globalHasEncodedVideo = (protectedPaths || []).some(
+    (p) => p && ENCODED_VIDEO_RE.test(p) && fs.existsSync(path.resolve(p)),
+  );
+  if (!globalHasEncodedVideo) {
+    const probeHasEncoded = (dir, depth) => {
+      if (depth > 3 || globalHasEncodedVideo) return;
+      let ents;
+      try {
+        ents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of ents) {
+        if (e.name.startsWith('.') || e.isSymbolicLink()) continue;
+        if (e.isFile() && ENCODED_VIDEO_RE.test(e.name)) {
+          globalHasEncodedVideo = true;
+          return;
+        }
+        if (e.isDirectory() && !SKIP_SUBDIRS.has(e.name)) {
+          probeHasEncoded(path.join(dir, e.name), depth + 1);
+        }
+      }
+    };
+    for (const r of safeRoots) probeHasEncoded(r, 0);
+  }
+
+  const videosByDirSeries = new Map();
+
+  for (const rootDir of safeRoots) {
+    if (isSkippedSubpath(safeRealpath(rootDir))) continue;
+    // Allow directly passed raw frame-dump directories (e.g. `--media-dir /tmp/pp15_frames`)
+    // when an encoded video exists in protectedPaths or sibling scanned roots.
+    if (isRawFrameDumpDir(rootDir, protectedRealSet, { hasEncodedVideo: globalHasEncodedVideo })) {
+      const m = measureTreeBytes(rootDir);
+      result.removedFrameDirs.push({ path: rootDir, files: m.files, bytes: m.bytes });
+      result.reclaimedBytes += m.bytes;
+      if (!dryRun) {
+        try {
+          fs.rmSync(rootDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      continue;
+    }
+
+    const walk = (curDir, depth) => {
+      if (depth > 3) return;
+      if (isSkippedSubpath(safeRealpath(curDir))) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(curDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      const mp4Stems = new Set(
+        entries
+          .filter((e) => e.isFile() && /\.mp4$/i.test(e.name))
+          .map((e) => e.name.slice(0, -4).toLowerCase()),
+      );
+
+      for (const ent of entries) {
+        if (ent.name.startsWith('.') || ent.isSymbolicLink()) continue;
+        const full = path.join(curDir, ent.name);
+        const realFull = safeRealpath(full);
+        if (isSkippedSubpath(realFull)) continue;
+
+        if (ent.isDirectory()) {
+          if (SKIP_SUBDIRS.has(ent.name)) continue;
+          if (isRawFrameDumpDir(full, protectedRealSet, { hasEncodedVideo: globalHasEncodedVideo })) {
+            const m = measureTreeBytes(full);
+            result.removedFrameDirs.push({ path: full, files: m.files, bytes: m.bytes });
+            result.reclaimedBytes += m.bytes;
+            if (!dryRun) {
+              try {
+                fs.rmSync(full, { recursive: true, force: true });
+              } catch {
+                // ignore
+              }
+            }
+            continue;
+          }
+          walk(full, depth + 1);
+          continue;
+        }
+
+        if (!ent.isFile()) continue;
+
+        // Remove leftover raw `.avi` capture intermediates ONLY if explicit temp prefix OR matching <same-stem>.mp4 exists
+        if (/\.avi$/i.test(ent.name) && !protectedRealSet.has(realFull)) {
+          const aviStem = ent.name.slice(0, -4).toLowerCase();
+          const isExplicitTempAvi = /^(?:raw_seg_|movie_raw|capture_raw)/i.test(ent.name);
+          const hasMatchingMp4 = mp4Stems.has(aviStem);
+          if (isExplicitTempAvi || hasMatchingMp4) {
+            let sz = 0;
+            try {
+              sz = fs.lstatSync(full).size;
+            } catch {
+              // ignore
+            }
+            result.removedIntermediates.push({ path: full, bytes: sz });
+            result.reclaimedBytes += sz;
+            if (!dryRun) {
+              try {
+                fs.unlinkSync(full);
+              } catch {
+                // ignore
+              }
+            }
+            continue;
+          }
+        }
+
+        const cls = classifyVideoSeries(full);
+        if (!cls.isVideo) continue;
+        // Canonical un-suffixed videos are NEVER pruned as round duplicates
+        if (!cls.hasRoundSuffix) {
+          result.keptVideos.push(full);
+          continue;
+        }
+
+        let fst;
+        try {
+          fst = fs.lstatSync(full);
+        } catch {
+          continue;
+        }
+        const bucketKey = `${curDir}\0${cls.seriesKey}\0${cls.suffixKind}`;
+        const list = videosByDirSeries.get(bucketKey) || [];
+        list.push({
+          filePath: full,
+          realPath: realFull,
+          seriesKey: cls.seriesKey,
+          suffixKind: cls.suffixKind,
+          roundTuple: cls.roundTuple,
+          hasRoundSuffix: cls.hasRoundSuffix,
+          mtimeMs: fst.mtimeMs,
+          bytes: fst.size,
+          protected: protectedRealSet.has(realFull),
+        });
+        videosByDirSeries.set(bucketKey, list);
+      }
+    };
+
+    walk(rootDir, 0);
+  }
+
+  for (const list of videosByDirSeries.values()) {
+    if (list.length <= keepCount) {
+      for (const item of list) result.keptVideos.push(item.filePath);
+      continue;
+    }
+    list.sort(compareRoundEntriesDesc);
+    let kept = 0;
+    for (const item of list) {
+      if (item.protected || kept < keepCount) {
+        result.keptVideos.push(item.filePath);
+        kept += 1;
+      } else {
+        result.removedVideos.push({ path: item.filePath, bytes: item.bytes });
+        result.reclaimedBytes += item.bytes;
+        if (!dryRun) {
+          try {
+            fs.unlinkSync(item.filePath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+function hasCertifiedCommitProvenance(toplevel, commitShas = []) {
+  const shas = (commitShas || [])
+    .map((s) => String(s || '').trim().toLowerCase())
+    .filter((s) => s.length >= 7);
+  if (shas.length === 0) return null;
+  const matchesAnySha = (raw) => {
+    const cand = String(raw || '').trim().toLowerCase();
+    if (cand.length < 7) return false;
+    return shas.some((full) => full.startsWith(cand) || cand.startsWith(full));
+  };
+  const indexPath = path.join(toplevel, '.cross-reviews', 'index.jsonl');
+  if (fs.existsSync(indexPath)) {
+    const rows = readJsonl(indexPath);
+    for (const row of rows) {
+      const v = String(row?.verdict || '').toUpperCase();
+      if (v !== 'READY_FOR_OPUS' && v !== 'APPROVED') continue;
+      if (matchesAnySha(row?.git_head)) {
+        return 'certified_review_head_protected';
+      }
+    }
+  }
+  const ratingsDir = path.join(toplevel, 'artifacts', 'ratings');
+  if (fs.existsSync(ratingsDir)) {
+    try {
+      for (const ent of fs.readdirSync(ratingsDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+        for (const rel of ['telemetry.json', path.join('evidence', 'telemetry.json')]) {
+          const tp = path.join(ratingsDir, ent.name, rel);
+          if (!fs.existsSync(tp)) continue;
+          try {
+            const t = JSON.parse(fs.readFileSync(tp, 'utf8'));
+            const gc =
+              t?.gitCommit || t?.commitSha || t?.provenance?.gitCommit || t?.provenance?.commitSha || '';
+            if (matchesAnySha(gc)) {
+              return 'certified_capture_head_protected';
+            }
+          } catch {
+            // ignore malformed telemetry
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+/**
+ * Safely compresses a linked worktree's git state to the latest:
+ *   - When `allowSquash` is true, collapses unpushed local WIP commits on a clean linked
+ *     worktree feature branch down to 1 checkpoint commit on top of merge-base (verifying
+ *     exact `HEAD^{tree}` preservation and rolling back atomically on any failure).
+ *   - Rejects primary checkouts, submodules, protected/detached branches, dirty trees,
+ *     in-progress merges/rebases, merge commits, pushed/tagged/stacked-branch commits,
+ *     and `READY_FOR_OPUS`/`APPROVED`/capture-certified `HEAD` SHAs.
+ *   - Runs non-destructive `git gc --auto --quiet`.
+ */
+export function compressWorktreeGit(repoRoot, { allowSquash = false, baseBranch = '', dryRun = false } = {}) {
+  const absRepo = path.resolve(repoRoot);
+  const report = {
+    repoRoot: absRepo,
+    dryRun: Boolean(dryRun),
+    isLinkedWorktree: false,
+    branch: null,
+    squashAction: 'skipped',
+    squashReason: null,
+    commitsBefore: 0,
+    headBefore: null,
+    headAfter: null,
+    gcRan: false,
+  };
+
+  const runGit = (args, { timeout = 30_000, cwd = absRepo, input = undefined } = {}) =>
+    spawnSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      timeout,
+      input,
+      stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+
+  const topRes = runGit(['rev-parse', '--show-toplevel']);
+  if (topRes.status !== 0 || !topRes.stdout.trim()) {
+    report.squashReason = 'not_git_repo';
+    return report;
+  }
+  const toplevel = path.resolve(topRes.stdout.trim());
+  report.repoRoot = toplevel;
+
+  const dotGit = path.join(toplevel, '.git');
+  let dotGitStat;
+  try {
+    dotGitStat = fs.lstatSync(dotGit);
+  } catch {
+    report.squashReason = 'not_git_repo';
+    return report;
+  }
+
+  const gitDirRes = runGit(['rev-parse', '--git-dir'], { cwd: toplevel });
+  const gitCommonRes = runGit(['rev-parse', '--git-common-dir'], { cwd: toplevel });
+  const resolvedGitDir =
+    gitDirRes.status === 0 && gitDirRes.stdout.trim()
+      ? path.resolve(toplevel, gitDirRes.stdout.trim())
+      : '';
+  const resolvedCommonDir =
+    gitCommonRes.status === 0 && gitCommonRes.stdout.trim()
+      ? path.resolve(toplevel, gitCommonRes.stdout.trim())
+      : '';
+
+  // True linked worktrees have a `.git` file, distinct git-dir vs common-dir, AND `<gitdir>/commondir`
+  // (git submodules have `.git` file -> `.git/modules/<name>` with NO `commondir`).
+  report.isLinkedWorktree = Boolean(
+    dotGitStat.isFile() &&
+      resolvedGitDir &&
+      resolvedCommonDir &&
+      safeRealpath(resolvedGitDir) !== safeRealpath(resolvedCommonDir) &&
+      fs.existsSync(path.join(resolvedGitDir, 'commondir')),
+  );
+
+  const branchRes = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: toplevel });
+  const branch = branchRes.status === 0 ? branchRes.stdout.trim() : '';
+  const headRes = runGit(['rev-parse', 'HEAD'], { cwd: toplevel });
+  const headBefore = headRes.status === 0 ? headRes.stdout.trim() : '';
+  report.branch = branch || null;
+  report.headBefore = headBefore || null;
+  report.headAfter = headBefore || null;
+
+  const hasInProgressOp =
+    resolvedGitDir &&
+    ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'].some((f) =>
+      fs.existsSync(path.join(resolvedGitDir, f)),
+    );
+
+  if (!allowSquash) {
+    report.squashReason = 'squash_disabled';
+  } else if (!report.isLinkedWorktree) {
+    report.squashReason = 'not_linked_worktree';
+  } else if (!branch || branch === 'HEAD' || PROTECTED_BRANCH_RE.test(branch)) {
+    report.squashReason = 'protected_or_detached_branch';
+  } else if (!headBefore) {
+    report.squashReason = 'no_head_commit';
+  } else if (hasInProgressOp) {
+    report.squashReason = 'git_operation_in_progress';
+  } else {
+    const certifiedReason = hasCertifiedCommitProvenance(toplevel, [headBefore]);
+    if (certifiedReason) {
+      report.squashReason = certifiedReason;
+    } else {
+      const statusRes = runGit(['status', '--porcelain'], { cwd: toplevel });
+      if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
+        report.squashReason = 'dirty_worktree';
+      } else {
+        const candidates = [baseBranch, 'main', 'master', 'origin/main', 'origin/master'].filter(Boolean);
+        let resolvedBase = '';
+        let mergeBase = '';
+        for (const cand of candidates) {
+          if (cand === branch) continue;
+          const mb = runGit(['merge-base', cand, 'HEAD'], { cwd: toplevel });
+          if (mb.status === 0 && mb.stdout.trim()) {
+            resolvedBase = cand;
+            mergeBase = mb.stdout.trim();
+            break;
+          }
+        }
+        if (!mergeBase) {
+          report.squashReason = 'no_merge_base';
+        } else {
+          const rangeShasRes = runGit(['rev-list', `${mergeBase}..HEAD`], { cwd: toplevel });
+          const rangeShas =
+            rangeShasRes.status === 0
+              ? rangeShasRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+              : [];
+          const aheadCount = rangeShas.length;
+          report.commitsBefore = aheadCount;
+          const rangeCertifiedReason = aheadCount > 1 ? hasCertifiedCommitProvenance(toplevel, rangeShas) : null;
+          if (aheadCount <= 1) {
+            report.squashReason = 'already_single_commit';
+          } else if (rangeCertifiedReason) {
+            report.squashReason = rangeCertifiedReason;
+          } else {
+            const mergeCountRes = runGit(['rev-list', '--merges', '--count', `${mergeBase}..HEAD`], { cwd: toplevel });
+            const mergeCount = mergeCountRes.status === 0 ? Number(mergeCountRes.stdout.trim()) || 0 : 1;
+            if (mergeCount > 0) {
+              report.squashReason = 'contains_merge_commits';
+            } else {
+              // 1. Check whether any commit in mergeBase..HEAD is pushed to any remote
+              const localOnlyRes = runGit(['rev-list', '--count', `${mergeBase}..HEAD`, '--not', '--remotes'], {
+                cwd: toplevel,
+              });
+              const localOnlyCount =
+                localOnlyRes.status === 0 ? Number(localOnlyRes.stdout.trim()) : -1;
+              let hasPushed = localOnlyCount !== aheadCount;
+              const upRes = runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd: toplevel });
+              if (!hasPushed && upRes.status === 0 && upRes.stdout.trim()) {
+                const unpushedRes = runGit(['rev-list', '--count', '@{u}..HEAD'], { cwd: toplevel });
+                const unpushed = unpushedRes.status === 0 ? Number(unpushedRes.stdout.trim()) : -1;
+                if (unpushed < aheadCount) hasPushed = true;
+              }
+              if (hasPushed) {
+                report.squashReason = 'has_pushed_commits';
+              } else {
+                // 2. Check whether any commit in mergeBase..HEAD is referenced by any other local branch or tag
+                const refsRes = runGit(
+                  ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags'],
+                  { cwd: toplevel },
+                );
+                const otherRefs =
+                  refsRes.status === 0
+                    ? refsRes.stdout
+                        .split(/\r?\n/)
+                        .map((r) => r.trim())
+                        .filter((r) => r && r !== `refs/heads/${branch}`)
+                    : null;
+                let referencedByOtherRef = otherRefs === null;
+                if (otherRefs && otherRefs.length > 0) {
+                  const exclInput = [`${mergeBase}..HEAD`, ...otherRefs.map((r) => `^${r}`)].join('\n') + '\n';
+                  const exclRes = runGit(['rev-list', '--count', '--stdin'], {
+                    cwd: toplevel,
+                    input: exclInput,
+                  });
+                  const exclCount = exclRes.status === 0 ? Number(exclRes.stdout.trim()) : -1;
+                  if (exclCount !== aheadCount) referencedByOtherRef = true;
+                }
+                if (referencedByOtherRef) {
+                  report.squashReason = 'referenced_by_branch_or_tag';
+                } else {
+                  const treeBeforeRes = runGit(['rev-parse', 'HEAD^{tree}'], { cwd: toplevel });
+                  const treeBefore = treeBeforeRes.status === 0 ? treeBeforeRes.stdout.trim() : '';
+                  const baseTreeRes = runGit(['rev-parse', `${mergeBase}^{tree}`], { cwd: toplevel });
+                  const baseTree = baseTreeRes.status === 0 ? baseTreeRes.stdout.trim() : '';
+                  if (!treeBefore || treeBefore === baseTree) {
+                    report.squashReason = 'empty_net_diff';
+                  } else if (dryRun) {
+                    report.squashAction = 'would_squash';
+                    report.squashReason = `merge_base=${resolvedBase}`;
+                  } else {
+                    const latestSubjectRes = runGit(['log', '-1', '--pretty=%s', 'HEAD'], { cwd: toplevel });
+                    const latestSubject =
+                      (latestSubjectRes.status === 0 ? latestSubjectRes.stdout.trim() : '') ||
+                      `chore(${branch}): compress feedback rounds`;
+                    const subjectsRes = runGit(['log', '--reverse', '--pretty=- %s', `${mergeBase}..HEAD`], {
+                      cwd: toplevel,
+                    });
+                    const roundLines =
+                      subjectsRes.status === 0
+                        ? subjectsRes.stdout
+                            .trim()
+                            .split(/\r?\n/)
+                            .slice(0, 12)
+                            .join('\n')
+                        : '';
+                    const commitMsg = [
+                      latestSubject,
+                      '',
+                      `Compressed ${aheadCount} local feedback-round commits onto ${resolvedBase} (${mergeBase.slice(0, 8)}).`,
+                      roundLines ? `\nSquashed rounds:\n${roundLines}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join('\n');
+
+                    const resetRes = runGit(['reset', '--soft', mergeBase], { cwd: toplevel });
+                    if (resetRes.status !== 0) {
+                      report.squashAction = 'failed';
+                      report.squashReason = 'reset_failed';
+                    } else {
+                      const commitRes = runGit(['commit', '--no-verify', '-m', commitMsg], { cwd: toplevel });
+                      const treeAfterRes = runGit(['rev-parse', 'HEAD^{tree}'], { cwd: toplevel });
+                      const treeAfter = treeAfterRes.status === 0 ? treeAfterRes.stdout.trim() : '';
+                      const headAfterRes = runGit(['rev-parse', 'HEAD'], { cwd: toplevel });
+                      const headAfter = headAfterRes.status === 0 ? headAfterRes.stdout.trim() : '';
+
+                      if (commitRes.status !== 0 || treeAfter !== treeBefore) {
+                        runGit(['reset', '--soft', headBefore], { cwd: toplevel });
+                        report.squashAction = 'failed';
+                        report.squashReason =
+                          commitRes.status !== 0 ? 'commit_failed_rolled_back' : 'tree_mismatch_rolled_back';
+                      } else {
+                        report.squashAction = 'squashed';
+                        report.squashReason = `compressed_${aheadCount}_to_1`;
+                        report.headAfter = headAfter || headBefore;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!dryRun) {
+    const gcRes = runGit(['gc', '--auto', '--quiet'], { cwd: toplevel, timeout: 60_000 });
+    report.gcRan = gcRes.status === 0;
+  }
+
+  return report;
+}
+
+function collectSiblingMediaAdvisories(protectedPaths = [], scannedDirs = [], keepCount = DEFAULT_KEEP_MEDIA_ROUNDS) {
+  const scannedReal = new Set(scannedDirs.map((d) => safeRealpath(d)));
+  const advisories = [];
+  const checkedParents = new Set();
+
+  for (const rawPath of protectedPaths || []) {
+    if (!rawPath) continue;
+    const abs = path.resolve(rawPath);
+    const parent = path.dirname(abs);
+    const parentReal = safeRealpath(parent);
+    if (checkedParents.has(parentReal)) continue;
+    checkedParents.add(parentReal);
+
+    // Check if parent itself is inside an already-scanned dir
+    let alreadyCovered = false;
+    for (const sr of scannedReal) {
+      if (parentReal === sr || parentReal.startsWith(`${sr}${path.sep}`)) {
+        alreadyCovered = true;
+        break;
+      }
+    }
+    if (alreadyCovered || isUnsafeMediaScanRoot(parent)) continue;
+
+    try {
+      const entries = fs.readdirSync(parent, { withFileTypes: true });
+      const siblingVideos = entries.filter((e) => e.isFile() && VIDEO_EXT_RE.test(e.name));
+      if (siblingVideos.length > keepCount) {
+        advisories.push(
+          `${parent} has ${siblingVideos.length} video(s) (pass --media-dir "${parent}" or run \`cross-review.mjs prune --media-dir "${parent}"\` to keep latest ${keepCount})`,
+        );
+      }
+      const rawDirs = entries.filter(
+        (e) =>
+          e.isDirectory() &&
+          !e.isSymbolicLink() &&
+          isRawFrameDumpDir(path.join(parent, e.name), new Set(), { hasEncodedVideo: true }),
+      );
+      if (rawDirs.length > 0) {
+        advisories.push(
+          `${parent} contains ${rawDirs.length} raw frame-dump dir(s) (${rawDirs.map((d) => d.name).slice(0, 3).join(', ')}); delete if no longer needed for next round`,
+        );
+      }
+    } catch {
+      // ignore unreadable parent
+    }
+  }
+
+  return advisories;
+}
+
+/**
+ * Post-critic disk & worktree compaction:
+ *   1. Prunes `.cross-reviews/runs/` heavy media/evidence older than `keepMediaRounds` (default 3)
+ *   2. Invokes repo-local `<repo>/tools/worktree-gc.mjs --compact-current` when present
+ *   3. Compresses linked worktree git history (when `allowSquash`) and runs `git gc --auto`
+ *   4. Prunes superseded round videos & raw frame dumps in `--artifact-dir`, `--media-dir`, and `<repo>/artifacts`
+ */
+export function compactWorktreeAfterCritic(
+  repoRoot,
+  {
+    keepMediaRounds = DEFAULT_KEEP_MEDIA_ROUNDS,
+    protectedRunIds = [],
+    artifactDir = '',
+    extraMediaDirs = [],
+    protectedPaths = [],
+    allowSquash = false,
+    runWorktreeCompactor = true,
+    dryRun = false,
+  } = {},
+) {
+  const absRepo = path.resolve(repoRoot);
+  const keepCount =
+    Number.isInteger(keepMediaRounds) && keepMediaRounds >= 0 ? keepMediaRounds : DEFAULT_KEEP_MEDIA_ROUNDS;
+
+  const crossReviews = pruneCrossReviews(absRepo, {
+    keepMediaRounds: keepCount,
+    protectedRunIds,
+    dryRun,
+  });
+
+  let repoCompactor = null;
+  let compactorHandledRatings = false;
+  const localGcScript = path.join(absRepo, 'tools', 'worktree-gc.mjs');
+  if (runWorktreeCompactor && fs.existsSync(localGcScript)) {
+    const gcArgs = [
+      localGcScript,
+      '--compact-current',
+      '--cwd',
+      absRepo,
+      '--keep-rounds',
+      String(keepCount),
+      '--skip-cross-reviews',
+      '--skip-git-gc',
+      '--json',
+    ];
+    for (const pp of protectedPaths || []) {
+      if (pp) gcArgs.push('--protect-path', path.resolve(pp));
+    }
+    if (dryRun) gcArgs.push('--dry-run');
+    const gcRes = spawnSync(process.execPath, gcArgs, {
+      cwd: absRepo,
+      encoding: 'utf8',
+      timeout: 60_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (gcRes.status === 0 && gcRes.stdout.trim()) {
+      try {
+        repoCompactor = JSON.parse(gcRes.stdout.trim());
+        compactorHandledRatings = Boolean(repoCompactor?.ratingsResult);
+      } catch {
+        repoCompactor = { ok: true, raw: gcRes.stdout.trim().slice(0, 500) };
+      }
+    } else {
+      repoCompactor = {
+        ok: false,
+        status: gcRes.status,
+        stderr: (gcRes.stderr || '').trim().slice(0, 400),
+      };
+    }
+  }
+
+  const git = compressWorktreeGit(absRepo, { allowSquash, dryRun });
+
+  const mediaDirs = [];
+  if (artifactDir) mediaDirs.push(path.resolve(artifactDir));
+  const repoArtifactsDir = path.join(absRepo, 'artifacts');
+  if (fs.existsSync(repoArtifactsDir)) mediaDirs.push(repoArtifactsDir);
+  for (const d of extraMediaDirs || []) {
+    if (d) mediaDirs.push(path.resolve(d));
+  }
+
+  const skipSubpaths = compactorHandledRatings ? [path.join(absRepo, 'artifacts', 'ratings')] : [];
+  const generatedMedia = pruneGeneratedMediaAssets(mediaDirs, {
+    keepVideos: keepCount,
+    protectedPaths,
+    skipSubpaths,
+    dryRun,
+  });
+
+  const advisories = collectSiblingMediaAdvisories(protectedPaths, generatedMedia.scannedDirs, keepCount);
+  if (repoCompactor && repoCompactor.ok === false) {
+    advisories.push(
+      `Repo worktree compactor failed (tools/worktree-gc.mjs exit ${repoCompactor.status ?? 'unknown'}): ${repoCompactor.stderr || 'no details'}`,
+    );
+  }
+
+  const compactorBytes = Number(repoCompactor?.totalReclaimedBytes) || 0;
+  const totalReclaimedBytes =
+    crossReviews.reclaimedBytes + generatedMedia.reclaimedBytes + compactorBytes;
+
+  return {
+    repoRoot: absRepo,
+    dryRun: Boolean(dryRun),
+    keepMediaRounds: keepCount,
+    crossReviews,
+    repoCompactor,
+    git,
+    generatedMedia,
+    advisories,
+    totalReclaimedBytes,
+  };
+}
+
+function formatCompactionSummary(report) {
+  if (!report) return '';
+  const parts = [];
+  if (report.crossReviews?.prunedRuns > 0) {
+    parts.push(
+      `pruned ${report.crossReviews.prunedRuns} old review run(s) (${formatBytesCompact(report.crossReviews.reclaimedBytes)})`,
+    );
+  }
+  if (report.repoCompactor && Number(report.repoCompactor.totalReclaimedBytes) > 0) {
+    parts.push(`worktree caches (${formatBytesCompact(report.repoCompactor.totalReclaimedBytes)})`);
+  }
+  if (report.generatedMedia?.removedVideos?.length > 0) {
+    parts.push(`removed ${report.generatedMedia.removedVideos.length} old video(s)`);
+  }
+  if (report.generatedMedia?.removedFrameDirs?.length > 0) {
+    parts.push(`removed ${report.generatedMedia.removedFrameDirs.length} raw frame dir(s)`);
+  }
+  if (report.generatedMedia?.removedIntermediates?.length > 0) {
+    parts.push(`removed ${report.generatedMedia.removedIntermediates.length} temp .avi file(s)`);
+  }
+  if (report.git?.squashAction === 'squashed') {
+    parts.push(`squashed ${report.git.commitsBefore} WIP commits -> ${String(report.git.headAfter || '').slice(0, 8)}`);
+  } else if (report.git?.squashAction === 'would_squash') {
+    parts.push(`would squash ${report.git.commitsBefore} WIP commits -> 1`);
+  }
+  const detail =
+    parts.length > 0
+      ? `${parts.join(', ')} -> ${report.dryRun ? 'would reclaim' : 'reclaimed'} ${formatBytesCompact(report.totalReclaimedBytes)}`
+      : `clean (kept latest ${report.keepMediaRounds} round(s))`;
+  return `Disk Hygiene: ${detail}`;
+}
+
+function runPrune(opts) {
+  if (opts.noCompact) {
+    console.error('Error: --no-compact / --no-prune cannot be used with the "prune" subcommand.');
+    return 2;
+  }
+  if (opts.positional && opts.positional.length > 0) {
+    console.error(
+      `Error: Unexpected positional argument(s): ${opts.positional.join(', ')} (use --repo <dir> or --media-dir <dir>).`,
+    );
+    return 2;
+  }
+  const repoRoot = path.resolve(opts.repo);
+  if (!fs.existsSync(repoRoot)) {
+    console.error(`Error: repo path does not exist: ${repoRoot}`);
+    return 2;
+  }
+  const report = compactWorktreeAfterCritic(repoRoot, {
+    keepMediaRounds: opts.keepMedia,
+    artifactDir: opts.explicitArtifactDir ? opts.artifactDir : '',
+    extraMediaDirs: opts.mediaDirs,
+    protectedPaths: (opts.images || []).map((p) => path.resolve(p)),
+    allowSquash: Boolean(opts.squashWip) && !opts.noSquash,
+    runWorktreeCompactor: true,
+    dryRun: opts.dryRun,
+  });
+
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return 0;
+  }
+  console.log(formatCompactionSummary(report));
+  for (const adv of report.advisories || []) {
+    console.log(`Advisory:     ${adv}`);
+  }
+  return 0;
 }
 
 function runHistory(opts) {
@@ -1611,6 +2937,35 @@ async function executeBlindReview(opts) {
     }
     appendJsonl(opts.globalLedger, manifest);
 
+    let diskReport = null;
+    if (!opts.noCompact && repoRoot && gitBefore.isRepo) {
+      if (sameFamily && opts.explicitRepo) {
+        diskReport = compactWorktreeAfterCritic(repoRoot, {
+          keepMediaRounds: opts.keepMedia,
+          protectedRunIds: [reviewId],
+          artifactDir: opts.explicitArtifactDir ? opts.artifactDir : '',
+          extraMediaDirs: opts.mediaDirs,
+          protectedPaths: opts.images.map((p) => path.resolve(p)),
+          allowSquash: verdict === 'FIX_FIRST' && !opts.noSquash,
+          runWorktreeCompactor: true,
+        });
+        if (diskReport?.git?.squashAction === 'squashed' && diskReport.git.headAfter) {
+          manifest.post_critic_squashed_head = diskReport.git.headAfter;
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+        }
+      } else {
+        const crossReviews = pruneCrossReviews(repoRoot, {
+          keepMediaRounds: opts.keepMedia,
+          protectedRunIds: [reviewId],
+        });
+        diskReport = {
+          keepMediaRounds: opts.keepMedia,
+          crossReviews,
+          totalReclaimedBytes: crossReviews.reclaimedBytes,
+        };
+      }
+    }
+
     console.log(
       sameFamily
         ? `=== BLIND IGNORANT REVIEW COMPLETE (PRE-OPUS SAME-FAMILY) ===`
@@ -1624,6 +2979,10 @@ async function executeBlindReview(opts) {
     );
     console.log(`Verdict:     ${manifest.verdict}`);
     console.log(`Artifacts:   ${manifest.review_md}`);
+    if (diskReport) {
+      console.log(formatCompactionSummary(diskReport));
+      for (const adv of diskReport.advisories || []) console.log(`Advisory:    ${adv}`);
+    }
     console.log(`\n--- BLIND CRITIC REPORT ---\n`);
     console.log(reviewText);
 
@@ -2123,6 +3482,27 @@ async function executeBrutalCritic(opts) {
     fs.writeFileSync(path.join(mirrorDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   }
 
+  let diskReport = null;
+  if (!opts.noCompact) {
+    diskReport = compactWorktreeAfterCritic(repoRoot, {
+      keepMediaRounds: opts.keepMedia,
+      protectedRunIds: [reviewId],
+      artifactDir: opts.explicitArtifactDir ? opts.artifactDir : '',
+      extraMediaDirs: opts.mediaDirs,
+      protectedPaths: resolvedImages,
+      allowSquash: verdict === 'FIX_FIRST' && !opts.noSquash,
+      runWorktreeCompactor: true,
+    });
+    if (diskReport?.git?.squashAction === 'squashed' && diskReport.git.headAfter) {
+      manifest.post_critic_squashed_head = diskReport.git.headAfter;
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      if (opts.artifactDir) {
+        const mirrorManifestPath = path.join(opts.artifactDir, 'cross-reviews', reviewId, 'manifest.json');
+        fs.writeFileSync(mirrorManifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      }
+    }
+  }
+
   console.log(`=== PRE-OPUS BRUTAL CRITIC COMPLETE (SAME-FAMILY PRE-GATE) ===`);
   console.log(`Review ID:   ${manifest.review_id}${manifest.parent_review_id ? ` (parent: ${manifest.parent_review_id}, round ${manifest.round})` : ''}`);
   console.log(`Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [PRE-OPUS]`);
@@ -2131,6 +3511,10 @@ async function executeBrutalCritic(opts) {
     console.log(`WARNING:     VERIFIER_MUTATED_REPO — Unexpected git status changes: ${mutatedEntries.join(', ')}`);
   }
   console.log(`Artifacts:   ${manifest.review_md}`);
+  if (diskReport) {
+    console.log(formatCompactionSummary(diskReport));
+    for (const adv of diskReport.advisories || []) console.log(`Advisory:    ${adv}`);
+  }
   console.log(`\n--- BRUTAL CRITIC REPORT ---\n`);
   console.log(reviewText);
 
@@ -2411,6 +3795,19 @@ async function executeReview(opts) {
     fs.writeFileSync(path.join(mirrorDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   }
 
+  let runPruneReport = null;
+  if (!opts.noCompact) {
+    const crossReviews = pruneCrossReviews(repoRoot, {
+      keepMediaRounds: opts.keepMedia,
+      protectedRunIds: [reviewId],
+    });
+    runPruneReport = {
+      keepMediaRounds: opts.keepMedia,
+      crossReviews,
+      totalReclaimedBytes: crossReviews.reclaimedBytes,
+    };
+  }
+
   // Emit crisp structured summary + full review text
   console.log(`=== CROSS-FAMILY REVIEW COMPLETE ===`);
   console.log(`Review ID:   ${manifest.review_id}${manifest.parent_review_id ? ` (parent: ${manifest.parent_review_id}, round ${manifest.round})` : ''}`);
@@ -2432,6 +3829,9 @@ async function executeReview(opts) {
   console.log(`Artifacts:   ${manifest.review_md}`);
   console.log(`Evidence:    ${evidenceDir}`);
   console.log(`Manifest:    ${manifestPath}`);
+  if (runPruneReport && runPruneReport.crossReviews.prunedRuns > 0) {
+    console.log(formatCompactionSummary(runPruneReport));
+  }
   console.log(`\n--- REVIEW REPORT ---\n`);
   console.log(reviewText);
 
@@ -2452,6 +3852,7 @@ if (isMain) {
     }
     if (subcommand === 'history') process.exit(runHistory(opts));
     if (subcommand === 'show') process.exit(runShow(opts));
+    if (subcommand === 'prune') process.exit(runPrune(opts));
     if (subcommand === 'critic') process.exit(await executeBrutalCritic(opts));
     if (subcommand === 'blind') process.exit(await executeBlindReview(opts));
     if (subcommand === 'run') process.exit(await executeReview(opts));
