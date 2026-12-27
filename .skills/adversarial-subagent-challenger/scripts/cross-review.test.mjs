@@ -22,6 +22,7 @@ import {
   ensureGitExclude,
   getGitContext,
   detectRepoMutations,
+  detectQualityBar,
   buildReviewId,
   buildVerifierPrompt,
   buildBrutalCriticPrompt,
@@ -929,6 +930,59 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.match(criticBrief, /\/tmp\/play\.mp4/);
   assert.ok(criticBrief.length < 2500, `expected lean critic prompt (<2500 chars), got ${criticBrief.length}`);
 
+  // When a repo defines docs/QUALITY_BAR.md, the brutal critic prompt enforces Quality Bar gameplay ratings
+  const qbCriticBrief = buildBrutalCriticPrompt({
+    repoRoot: '/tmp/r',
+    criticFamily: 'gemini',
+    criticModel: 'gemini-4-neon-high',
+    evidenceDir: '/tmp/r/.cross-reviews/runs/x/evidence',
+    qualityBarPath: '/tmp/r/docs/QUALITY_BAR.md',
+    images: ['/tmp/play.mp4'],
+  });
+  assert.match(qbCriticBrief, /docs\/QUALITY_BAR\.md/);
+  assert.match(qbCriticBrief, /Quality Bar Ratings/);
+  assert.match(qbCriticBrief, />= 9\.5\/10/);
+  assert.match(qbCriticBrief, /Omit ratings for pure non-gameplay/);
+  assert.ok(qbCriticBrief.length < 2500, `expected lean QB critic prompt (<2500 chars), got ${qbCriticBrief.length}`);
+
+  // detectQualityBar handles null/empty, dirs, broken/dir symlinks, file symlinks, and docs/ vs root precedence
+  assert.equal(detectQualityBar(null), null);
+  assert.equal(detectQualityBar(undefined), null);
+  assert.equal(detectQualityBar(''), null);
+  assert.equal(detectQualityBar('   '), null);
+  const qbTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-qb-detect-'));
+  try {
+    assert.equal(detectQualityBar(qbTmp), null);
+    // Directory named docs/QUALITY_BAR.md must NOT match and must fall through to root QUALITY_BAR.md
+    fs.mkdirSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'), { recursive: true });
+    assert.equal(detectQualityBar(qbTmp), null);
+    const rootQb = path.join(qbTmp, 'QUALITY_BAR.md');
+    fs.writeFileSync(rootQb, '# Quality Bar\n');
+    assert.equal(detectQualityBar(qbTmp), rootQb);
+    // Broken symlink and symlink-to-directory must NOT match
+    fs.rmSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'), { recursive: true, force: true });
+    fs.symlinkSync(path.join(qbTmp, 'does-not-exist.md'), path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    assert.equal(detectQualityBar(qbTmp), rootQb);
+    fs.unlinkSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    const realDir = path.join(qbTmp, 'subdir');
+    fs.mkdirSync(realDir);
+    fs.symlinkSync(realDir, path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    assert.equal(detectQualityBar(qbTmp), rootQb);
+    // Symlink to a real file DOES match
+    fs.unlinkSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    const targetQb = path.join(qbTmp, 'real_qb.md');
+    fs.writeFileSync(targetQb, '# Real Quality Bar\n');
+    fs.symlinkSync(targetQb, path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    assert.equal(detectQualityBar(qbTmp), path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    // Real docs/QUALITY_BAR.md file takes precedence over root QUALITY_BAR.md
+    fs.unlinkSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
+    const docsQb = path.join(qbTmp, 'docs', 'QUALITY_BAR.md');
+    fs.writeFileSync(docsQb, '# Docs Quality Bar\n');
+    assert.equal(detectQualityBar(qbTmp), docsQb);
+  } finally {
+    fs.rmSync(qbTmp, { recursive: true, force: true });
+  }
+
   const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-critic-'));
   try {
@@ -1029,6 +1083,31 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     );
     const parsed = JSON.parse(out);
     assert.equal(parsed.status, 'DRY_RUN');
+    assert.equal(parsed.manifest.quality_bar_path, null);
+
+    // End-to-end CLI `critic --dry-run` in a repo WITH docs/QUALITY_BAR.md wires it into brief.md + manifest.json
+    fs.mkdirSync(path.join(tmp, 'docs'), { recursive: true });
+    const tmpQb = path.join(tmp, 'docs', 'QUALITY_BAR.md');
+    fs.writeFileSync(tmpQb, '# Repo Quality Bar\n');
+    const qbOut = execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', tmp,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--images', shot,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    const qbParsed = JSON.parse(qbOut);
+    assert.equal(qbParsed.status, 'DRY_RUN');
+    assert.equal(qbParsed.manifest.quality_bar_path, tmpQb);
+    const qbBriefOnDisk = fs.readFileSync(qbParsed.manifest.brief_md, 'utf8');
+    assert.match(qbBriefOnDisk, /docs\/QUALITY_BAR\.md/);
+    assert.match(qbBriefOnDisk, /Quality Bar Ratings/);
     assert.equal(parsed.manifest.tier, 'critic');
     assert.equal(parsed.manifest.same_family, true);
     assert.equal(parsed.manifest.pre_opus_critic, true);
@@ -1191,6 +1270,79 @@ test('classifyVideoSeries and pruneGeneratedMediaAssets retain newest K rounds, 
       assert.ok(fs.existsSync(unencodedFrames));
     } finally {
       fs.rmSync(noMp4Dir, { recursive: true, force: true });
+    }
+
+    // Per-parent encoded-video scoping: nested raw_frames under dirB (no sibling mp4) MUST NOT be deleted
+    // even when dirA has clip.mp4, when clip.mp4 is passed in protectedPaths, or when an external unrelated
+    // .mp4 or fake.mp4 dir is in protectedPaths; hidden AppleDouble ._clip.mp4 and 0-byte empty.mp4 must also not trigger deletion.
+    const scopedParent = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-scoped-mp4-'));
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-ext-mp4-'));
+    try {
+      const dirA = path.join(scopedParent, 'dirA');
+      const dirAFrames = path.join(dirA, 'raw_frames');
+      const dirB = path.join(scopedParent, 'dirB');
+      const dirBFrames = path.join(dirB, 'raw_frames');
+      const dirC = path.join(scopedParent, 'dirC');
+      const dirCFrames = path.join(dirC, 'raw_frames');
+      const dirD = path.join(scopedParent, 'dirD');
+      const dirDFrames = path.join(dirD, 'raw_frames');
+      fs.mkdirSync(dirAFrames, { recursive: true });
+      fs.mkdirSync(dirBFrames, { recursive: true });
+      fs.mkdirSync(dirCFrames, { recursive: true });
+      fs.mkdirSync(dirDFrames, { recursive: true });
+
+      const dirAClip = path.join(dirA, 'clip.mp4');
+      fs.writeFileSync(dirAClip, 'MP4');
+      // dirC has only a hidden macOS AppleDouble dotfile ._clip.mp4
+      fs.writeFileSync(path.join(dirC, '._clip.mp4'), 'APPLEDOUBLE');
+      // dirD has only a 0-byte failed/truncated encode + matching empty.avi
+      fs.writeFileSync(path.join(dirD, 'empty.mp4'), '');
+      const dirDAvi = path.join(dirD, 'empty.avi');
+      fs.writeFileSync(dirDAvi, 'AVI');
+      // External unrelated mp4 + directory named fake.mp4
+      const extClip = path.join(externalDir, 'unrelated_other.mp4');
+      fs.writeFileSync(extClip, 'MP4');
+      const fakeMp4Dir = path.join(externalDir, 'fake.mp4');
+      fs.mkdirSync(fakeMp4Dir);
+
+      for (let i = 0; i < 15; i++) {
+        fs.writeFileSync(path.join(dirAFrames, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+        fs.writeFileSync(path.join(dirBFrames, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+        fs.writeFileSync(path.join(dirCFrames, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+        fs.writeFileSync(path.join(dirDFrames, `frame_${String(i).padStart(4, '0')}.png`), 'PNG');
+      }
+
+      // Passing dirAClip, extClip, and fakeMp4Dir in protectedPaths must ONLY prune dirA/raw_frames
+      const scopedRes = pruneGeneratedMediaAssets([scopedParent], {
+        protectedPaths: [dirAClip, extClip, fakeMp4Dir],
+        dryRun: false,
+      });
+      assert.equal(scopedRes.removedFrameDirs.length, 1);
+      assert.equal(scopedRes.removedFrameDirs[0].path, dirAFrames);
+      assert.equal(fs.existsSync(dirAFrames), false);
+      assert.ok(fs.existsSync(dirBFrames), 'dirB/raw_frames must survive unrelated protectedPaths');
+      assert.ok(fs.existsSync(dirCFrames), 'dirC/raw_frames must survive hidden ._clip.mp4');
+      assert.ok(fs.existsSync(dirDFrames), 'dirD/raw_frames must survive 0-byte empty.mp4');
+      assert.ok(fs.existsSync(dirDAvi), 'empty.avi must survive 0-byte empty.mp4');
+
+      // Directory named fake.mp4 alone must not trigger direct-root deletion either
+      const fakeDirect = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-fake-mp4-direct-'));
+      try {
+        for (let i = 0; i < 15; i++) {
+          fs.writeFileSync(path.join(fakeDirect, `frame_${String(i).padStart(4, '0')}.jpg`), 'JPG');
+        }
+        const fakeDirectRes = pruneGeneratedMediaAssets([fakeDirect], {
+          protectedPaths: [fakeMp4Dir],
+          dryRun: false,
+        });
+        assert.equal(fakeDirectRes.removedFrameDirs.length, 0);
+        assert.ok(fs.existsSync(fakeDirect));
+      } finally {
+        fs.rmSync(fakeDirect, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(scopedParent, { recursive: true, force: true });
+      fs.rmSync(externalDir, { recursive: true, force: true });
     }
 
     // Git-tracked asset dir outside hardcoded list (`assets/sprites`) MUST be refused and untouched
@@ -1566,6 +1718,100 @@ test('compactWorktreeAfterCritic forwards --protect-path and --skip-git-gc and a
     const failedReport = compactWorktreeAfterCritic(tmp, { keepMediaRounds: 1, dryRun: true });
     assert.equal(failedReport.repoCompactor?.ok, false);
     assert.ok(failedReport.advisories.some((a) => /worktree-gc\.mjs exit 2/.test(a)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('non-dry-run CLI run and critic serialize manifest, review, and ledger cleanly with stub agy', () => {
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-live-stub-'));
+  const binDir = path.join(tmp, 'bin');
+  const repoDir = path.join(tmp, 'repo');
+  const globalLedger = path.join(tmp, 'global-index.jsonl');
+  try {
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'docs'), { recursive: true });
+    execFileSync('git', ['init', '-q', repoDir]);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+    const qbPath = path.join(repoDir, 'docs', 'QUALITY_BAR.md');
+    fs.writeFileSync(qbPath, '# Quality Bar\n');
+    fs.writeFileSync(path.join(repoDir, 'index.js'), 'export const x = 1;\n');
+    execFileSync('git', ['-C', repoDir, 'add', '.']);
+    execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init']);
+
+    // Tiny executable stub `agy` returning valid JSON envelopes for both `run` and `critic`
+    const stubAgy = path.join(binDir, 'agy');
+    fs.writeFileSync(
+      stubAgy,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const printIdx = args.indexOf('--print');
+const prompt = printIdx >= 0 ? String(args[printIdx + 1] || '') : '';
+const isCritic = prompt.includes('PRE-OPUS BRUTAL CRITIC');
+const response = isCritic
+  ? 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## P0 (Fix Before Opus)\\n- None.\\n\\n## P1 (Worth Fixing)\\n- None.'
+  : 'VERDICT: APPROVED\\n\\n## Live Product Verification\\n- Ran live cli-probe and node --test (passed exit=0).\\n\\n## Blocking Findings\\n### Product & UX\\n- None.\\n### Technical & Security\\n- None.\\n\\n## Non-Blocking Notes\\n- None.\\n\\n## Unverified Gaps\\n- None.';
+console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.1, num_turns: 1, response }));
+`,
+      { mode: 0o755 },
+    );
+
+    const stubEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+
+    // 1. Non-dry-run `critic` serializes manifest (including quality_bar_path), review.md, and repo index
+    const criticOut = execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(criticOut, /VERDICT:\s*READY_FOR_OPUS/);
+    const repoIndexPath = path.join(repoDir, '.cross-reviews', 'index.jsonl');
+    const criticRows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(criticRows.length, 1);
+    assert.equal(criticRows[0].verdict, 'READY_FOR_OPUS');
+    const criticManifest = JSON.parse(
+      fs.readFileSync(path.join(criticRows[0].run_dir, 'manifest.json'), 'utf8'),
+    );
+    assert.equal(criticManifest.quality_bar_path, qbPath);
+    assert.equal(criticManifest.verdict, 'READY_FOR_OPUS');
+
+    // 2. Non-dry-run `run` serializes manifest, review.md, repo index, and global ledger without throwing
+    const runOut = execFileSync(
+      'node',
+      [
+        script,
+        'run',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'claude-opus-5-5-high',
+        '--tier', 'quick',
+        '--prompt', 'Verify quick run serialization',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(runOut, /VERDICT:\s*APPROVED/);
+    const allRows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(allRows.length, 2);
+    assert.equal(allRows[1].verdict, 'APPROVED');
+    const runManifest = JSON.parse(
+      fs.readFileSync(path.join(allRows[1].run_dir, 'manifest.json'), 'utf8'),
+    );
+    assert.equal(runManifest.verdict, 'APPROVED');
+    assert.equal('quality_bar_path' in runManifest, false);
+    const globalRows = fs.readFileSync(globalLedger, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(globalRows.length, 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

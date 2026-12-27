@@ -823,6 +823,19 @@ export function detectRepoInvariants(repoRoot) {
   return found;
 }
 
+export function detectQualityBar(repoRoot) {
+  if (typeof repoRoot !== 'string' || !repoRoot.trim()) return null;
+  for (const rel of ['docs/QUALITY_BAR.md', 'QUALITY_BAR.md']) {
+    const p = path.join(repoRoot, rel);
+    try {
+      if (fs.statSync(p).isFile()) return p;
+    } catch {
+      // ignore missing path or broken symlink
+    }
+  }
+  return null;
+}
+
 export function buildReviewId(round = 1, gitHead = null) {
   const ts = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const sha = (gitHead || 'nogit').slice(0, 7);
@@ -948,6 +961,7 @@ export function buildBrutalCriticPrompt({
   excludedGeneratedFiles = 0,
   statusPorcelain = '',
   astGraphCli = '',
+  qualityBarPath = null,
   images = [],
   parentReview = null,
 }) {
@@ -979,6 +993,9 @@ ${parentReview.reviewText.slice(0, 5000)}
   if (astGraphCli) {
     intake.push(`- **Code nav:** \`node ${astGraphCli} outline|symbol|refs|search|blast|tests <targets...> --workspace ${repoRoot}\``);
   }
+  if (qualityBarPath) {
+    intake.push(`- **Quality Bar (MANDATORY for gameplay/visual elements):** \`${qualityBarPath}\``);
+  }
   sections.push(`# INPUTS\n${intake.join('\n')}`);
 
   if (diffStat || diffPatch || statusPorcelain) {
@@ -1003,16 +1020,20 @@ ${parentReview.reviewText.slice(0, 5000)}
         ? `1. **Use the real product first:** Run the launch/test command above yourself to observe live behavior before judging from code alone.`
         : `1. **Verify real behavior first:** Inspect the live product or run targeted verification commands if applicable before relying on code reading alone.`;
 
+  const qualityBarRule = qualityBarPath
+    ? `\n4. **Quality Bar & Gameplay Gate:** For gameplay/visual/game-feel changes, enforce \`${qualityBarPath}\`: include \`## Quality Bar Ratings\` (\`/10\` scores for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`), and return \`VERDICT: FIX_FIRST\` on any P0 or dimension \`< 9.5/10\`. (Omit ratings for pure non-gameplay backend/infra/tooling changes.)`
+    : '';
+
   sections.push(`# BRUTAL CRITIC MANDATE (KEEP IT REAL)
 ${productStep}
 2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (missing collision/LOS checks, hardcoded paths, clipping, mocks, regressions).
-3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a "good for a prototype" curve. Skip praise, \`/10\` scorecards, and rubric padding.
+3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a "good for a prototype" curve. Skip praise and filler.${qualityBarRule}
 
 Start your reply with \`VERDICT: FIX_FIRST\` or \`VERDICT: READY_FOR_OPUS\`, then:
 ## Checked
-- Exact frames, videos, commands, and files you actually inspected.
+- Exact frames, videos, commands, and files you actually inspected.${qualityBarPath ? '\n## Quality Bar Ratings *(gameplay/visual scope only)*\n- Diagnostic `/10` scores per the 5 dimensions above + blunt 1-line justification each.' : ''}
 ## P0 (Fix Before Opus)
-- Blunt, concrete defects with exact frame/timestamp or \`file:///abs/path#Lstart-Lend\` citations. Write \`None.\` only if genuinely clean.
+- Blunt, concrete defects with exact frame/timestamp or \`file:///abs/path#Lstart-Lend\` citations. Write \`None.\` only if genuinely clean${qualityBarPath ? ' and at/above Quality Bar' : ''}.
 ## P1 (Worth Fixing)
 - Highest-leverage polish items.
 
@@ -2002,11 +2023,27 @@ export function pruneGeneratedMediaAssets(
     result.scannedDirs.push(rootDir);
   }
 
-  // Detect whether any encoded (non-.avi) video exists in protectedPaths or scanned roots
+  // Detect whether any real, non-empty encoded (non-.avi) video exists in protectedPaths or scanned roots
   const ENCODED_VIDEO_RE = /\.(?:mp4|mov|webm|mkv|m4v)$/i;
-  let globalHasEncodedVideo = (protectedPaths || []).some(
-    (p) => p && ENCODED_VIDEO_RE.test(p) && fs.existsSync(path.resolve(p)),
-  );
+  const isNonEmptyFile = (filePath) => {
+    try {
+      const fst = fs.statSync(filePath);
+      return fst.isFile() && fst.size > 0;
+    } catch {
+      return false;
+    }
+  };
+  const protectedVideoParentRealSet = new Set();
+  let hasProtectedEncodedVideo = false;
+  for (const p of protectedPaths || []) {
+    if (!p || !ENCODED_VIDEO_RE.test(p)) continue;
+    const abs = path.resolve(p);
+    if (!isNonEmptyFile(abs)) continue;
+    hasProtectedEncodedVideo = true;
+    protectedVideoParentRealSet.add(safeRealpath(path.dirname(abs)));
+    protectedVideoParentRealSet.add(safeRealpath(path.dirname(safeRealpath(abs))));
+  }
+  let globalHasEncodedVideo = hasProtectedEncodedVideo;
   if (!globalHasEncodedVideo) {
     const probeHasEncoded = (dir, depth) => {
       if (depth > 3 || globalHasEncodedVideo) return;
@@ -2018,7 +2055,7 @@ export function pruneGeneratedMediaAssets(
       }
       for (const e of ents) {
         if (e.name.startsWith('.') || e.isSymbolicLink()) continue;
-        if (e.isFile() && ENCODED_VIDEO_RE.test(e.name)) {
+        if (e.isFile() && ENCODED_VIDEO_RE.test(e.name) && isNonEmptyFile(path.join(dir, e.name))) {
           globalHasEncodedVideo = true;
           return;
         }
@@ -2060,9 +2097,26 @@ export function pruneGeneratedMediaAssets(
         return;
       }
 
+      const hasSiblingEncodedVideo = entries.some(
+        (e) =>
+          !e.name.startsWith('.') &&
+          !e.isSymbolicLink() &&
+          e.isFile() &&
+          ENCODED_VIDEO_RE.test(e.name) &&
+          isNonEmptyFile(path.join(curDir, e.name)),
+      );
+      const hasCurDirEncodedVideo =
+        hasSiblingEncodedVideo || protectedVideoParentRealSet.has(safeRealpath(curDir));
       const mp4Stems = new Set(
         entries
-          .filter((e) => e.isFile() && /\.mp4$/i.test(e.name))
+          .filter(
+            (e) =>
+              !e.name.startsWith('.') &&
+              !e.isSymbolicLink() &&
+              e.isFile() &&
+              /\.mp4$/i.test(e.name) &&
+              isNonEmptyFile(path.join(curDir, e.name)),
+          )
           .map((e) => e.name.slice(0, -4).toLowerCase()),
       );
 
@@ -2074,7 +2128,11 @@ export function pruneGeneratedMediaAssets(
 
         if (ent.isDirectory()) {
           if (SKIP_SUBDIRS.has(ent.name)) continue;
-          if (isRawFrameDumpDir(full, protectedRealSet, { hasEncodedVideo: globalHasEncodedVideo })) {
+          if (
+            isRawFrameDumpDir(full, protectedRealSet, {
+              hasEncodedVideo: hasCurDirEncodedVideo,
+            })
+          ) {
             const m = measureTreeBytes(full);
             result.removedFrameDirs.push({ path: full, files: m.files, bytes: m.bytes });
             result.reclaimedBytes += m.bytes;
@@ -3320,6 +3378,7 @@ async function executeBrutalCritic(opts) {
 
   const userPrompt = opts.promptFile ? fs.readFileSync(opts.promptFile, 'utf8') : opts.prompt;
   const astGraphCli = resolveAstGraphCli();
+  const qualityBarPath = detectQualityBar(repoRoot);
   const briefPath = path.join(runDir, 'brief.md');
   const diffPath = path.join(runDir, 'diff.patch');
   const rawPath = path.join(runDir, 'raw.json');
@@ -3340,6 +3399,7 @@ async function executeBrutalCritic(opts) {
     excludedGeneratedFiles: gitBefore.diffMetrics?.excluded_generated_files || 0,
     statusPorcelain: gitBefore.statusPorcelain,
     astGraphCli,
+    qualityBarPath,
     images: resolvedImages,
     parentReview,
   });
@@ -3378,6 +3438,7 @@ async function executeBrutalCritic(opts) {
       verifier_family: targetFamily,
       verifier_model: criticModel,
       timeout,
+      quality_bar_path: qualityBarPath,
       images: resolvedImages,
       run_dir: runDir,
       brief_md: briefPath,
@@ -3435,6 +3496,7 @@ async function executeBrutalCritic(opts) {
     usage: envelope?.usage ?? null,
     evidence_count: evidenceFiles.length + resolvedImages.length,
     evidence_files: evidenceFiles,
+    quality_bar_path: qualityBarPath,
     repo_mutated_by_verifier: mutatedEntries.length > 0,
     mutated_entries: mutatedEntries,
     run_dir: runDir,
