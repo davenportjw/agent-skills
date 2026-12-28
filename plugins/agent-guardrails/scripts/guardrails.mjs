@@ -1839,7 +1839,7 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
         return {
           decision: "deny",
           reason:
-            "Builder Work Order is missing a nonempty `Verify:` field. Include Scope, Do not touch, an explicit `Verify: <command>` line, and the 2-failure stop rule.",
+            "Builder Work Order is missing a nonempty verification field (`Verify:`, `Verification:`, `Test command:`, or `Check:`). Include Scope, Do not touch, an explicit verification command, and the 2-failure stop rule.",
         };
       }
       if (shouldDefaultModel) {
@@ -2443,15 +2443,20 @@ export function handlePostEdit(payload, opts = {}) {
 
     if (!payload?.error && state.files[key]) {
       const hadReads = (state.files[key].totalReads || 0) > 0;
-      if (hadReads && !isDisabled(cfg, "micro-loop")) {
+      const isChurnTrackedCode =
+        isCodeFilePath(key) && !isInsideDir(key, payload?.artifactDirectoryPath);
+      if (hadReads && isChurnTrackedCode && !isDisabled(cfg, "micro-loop")) {
         state.files[key].editRereadCycles = (state.files[key].editRereadCycles || 0) + 1;
         if (state.files[key].editRereadCycles >= cfg.repeatReadWarnCount && !state.files[key].churnWarned) {
           state.files[key].churnWarned = true;
           const bn = path.basename(rawPath);
+          const isSubagent = Boolean(rootCid && cid && rootCid !== cid);
           const builderModel = cfg.defaultSubagentBuilderModel || "Gemini Helium (Medium)";
+          const guidance = isSubagent
+            ? "Batch remaining edits cleanly instead of alternating small reads and edits."
+            : `Batch remaining edits cleanly or delegate this monolith slice to a fresh \`builder\` subagent (omit Model for ${builderModel}).`;
           state.pendingNotices.push(
-            `[GUARDRAIL: HOT FILE CHURN] You have run ${state.files[key].editRereadCycles} read-then-edit cycles on ${bn} in this session. ` +
-            `Batch remaining edits cleanly or delegate this monolith slice to a fresh \`builder\` subagent (omit Model for ${builderModel}).`
+            `[GUARDRAIL: HOT FILE CHURN] You have run ${state.files[key].editRereadCycles} read-then-edit cycles on ${bn} in this session. ${guidance}`
           );
         }
       }
@@ -2672,7 +2677,7 @@ function handlePreInvocationLocked(payload, opts, cfg, cid) {
             totalReads: Number(fEntry.totalReads) || 0,
             overlappingReads: 0,
             seenBeforeCheckpoint: (Number(fEntry.totalReads) || 0) > 0,
-            editRereadCycles: Number(fEntry.editRereadCycles) || 0,
+            editRereadCycles: 0,
             churnWarned: false,
             rereadWarned: Boolean(fEntry.rereadWarned),
             smallSlices: [],

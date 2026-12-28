@@ -309,15 +309,38 @@ test("read_file micro-loop allows 2 nearby slices untouched, auto-expands 3rd ne
   assert.match(dupMsg, /DUPLICATE READ/);
   assert.match(dupMsg, /HOT FILE RE-READ/);
 
-  // (c2) Edit-reread churn across 4 read->edit cycles on the same monolith emits HOT FILE CHURN
+  // (c2) Edit-reread churn across 4 read->edit cycles on the same code monolith emits HOT FILE CHURN;
+  // non-code/artifact files stay silent, and subagents get batching guidance instead of delegating to another builder
   const cidChurn = "conv-monolith-churn";
   const churnFile = "/tmp/fake/chameleon_stage.gd";
   for (let i = 0; i < 4; i++) {
     handlePreRead({ conversationId: cidChurn, toolCall: { args: { Path: churnFile, StartLine: 1, EndLine: 100 } } });
-    handlePostEdit({ conversationId: cidChurn, toolCall: { args: { Path: churnFile } } });
+    handlePostEdit({ conversationId: cidChurn, rootConversationId: cidChurn, toolCall: { args: { Path: churnFile } } });
   }
   const churnNotice = handlePreInvocation({ conversationId: cidChurn, invocationNum: 6, transcriptPath: "" });
-  assert.match(churnNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "", /HOT FILE CHURN.*4 read-then-edit cycles/);
+  const churnMsg = churnNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(churnMsg, /HOT FILE CHURN.*4 read-then-edit cycles/);
+  assert.match(churnMsg, /delegate this monolith slice/);
+
+  const cidSubChurn = "conv-subagent-churn";
+  const artDirChurn = path.join(tmpRoot, "churn-artifacts");
+  fs.mkdirSync(artDirChurn, { recursive: true });
+  const artDoc = path.join(artDirChurn, "task.md");
+  const artCode = path.join(artDirChurn, "scratch.ts");
+  for (let i = 0; i < 4; i++) {
+    handlePreRead({ conversationId: cidSubChurn, toolCall: { args: { Path: artDoc, StartLine: 1, EndLine: 50 } } });
+    handlePostEdit({ conversationId: cidSubChurn, rootConversationId: "conv-root-parent", artifactDirectoryPath: artDirChurn, toolCall: { args: { Path: artDoc } } });
+    handlePreRead({ conversationId: cidSubChurn, toolCall: { args: { Path: artCode, StartLine: 1, EndLine: 50 } } });
+    handlePostEdit({ conversationId: cidSubChurn, rootConversationId: "conv-root-parent", artifactDirectoryPath: artDirChurn, toolCall: { args: { Path: artCode } } });
+  }
+  assert.equal(handlePreInvocation({ conversationId: cidSubChurn, invocationNum: 1, transcriptPath: "" }).injectSteps, undefined);
+  for (let i = 0; i < 4; i++) {
+    handlePreRead({ conversationId: cidSubChurn, toolCall: { args: { Path: churnFile, StartLine: 1, EndLine: 100 } } });
+    handlePostEdit({ conversationId: cidSubChurn, rootConversationId: "conv-root-parent", toolCall: { args: { Path: churnFile } } });
+  }
+  const subChurnMsg = handlePreInvocation({ conversationId: cidSubChurn, invocationNum: 2, transcriptPath: "" }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(subChurnMsg, /HOT FILE CHURN.*4 read-then-edit cycles/);
+  assert.doesNotMatch(subChurnMsg, /delegate this monolith slice/);
 
   // (d) 46KB byte-cap awareness: reading lines past the 46KB truncation point of an earlier read must NOT trigger DUPLICATE READ
   const cidCap = "conv-byte-cap";
