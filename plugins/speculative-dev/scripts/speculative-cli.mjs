@@ -18,9 +18,9 @@
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
- *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]
- *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue
- *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]
+ *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--clear-lock] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]
+ *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue (--clear-lock removes an unheld stale index.lock)
+ *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--clear-lock] [--no-drain]
  *                                                  Run opposite-family cross-model review on a speculative worktree
  *   merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]
  *                                                  Merge checked branch into target branch, remove worktree/spec branch, mark complete & drain queue (use --no-merge to record completion only)
@@ -682,16 +682,16 @@ function usageText() {
     '  build <id> [--instructions "..."] [--force] [--no-queue] [--no-dispatch]',
     '                                                 Create isolated worktree or enqueue when slots/cap full',
     '  refine <id> --instructions "..." [--force]     1-shot spec rewrite incorporating your modification',
-    '  revise <id> --instructions "..." [--executor auto|local|fleet] [--force]',
+    '  revise <id> --instructions "..." [--executor auto|local|fleet] [--force] [--clear-lock]',
     '                                                 Apply follow-up changes in an existing building/ready worktree (continues warm Fleet job when available)',
     '  fleet-logs <id> [--raw]                        Inspect live or cached agy-fleet job steps, diff stat, and logs for a proposal',
     '  discuss <id> [--instructions "..."] [--new]    Open a plan/discuss Antigravity chat seeded with this proposal',
     '  queue [list|add <id> [--reason "..."] [--instructions "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]',
-    '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue',
-    '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]',
+    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--clear-lock] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]',
+    '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue (--clear-lock removes an unheld stale index.lock)',
+    '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--clear-lock] [--no-drain]',
     '                                                 Run opposite-family cross-model review on a speculative worktree',
     '  merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]',
     '                                                 Merge checked branch into target branch, clean up worktree & spec/* branch, mark complete & drain queue (--no-merge or --force records completion without merging)',
@@ -1888,7 +1888,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const id = args[0];
     const instructions = typeof flags.instructions === 'string' ? flags.instructions : args.slice(1).join(' ');
     if (!id || !instructions.trim()) {
-      errOut('Usage: speculative-cli.mjs revise <id> --instructions "<changes>" [--executor auto|local|fleet] [--force]');
+      errOut('Usage: speculative-cli.mjs revise <id> --instructions "<changes>" [--executor auto|local|fleet] [--force] [--clear-lock]');
       return 1;
     }
     const rawExec = typeof flags.executor === 'string' ? flags.executor.trim().toLowerCase() : '';
@@ -1902,13 +1902,19 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       requireInstructions: true,
       ...(rawExec ? { executorTarget: rawExec } : {}),
       force: Boolean(flags.force),
+      ...(flags['clear-lock'] ? { clearStaleLock: true } : {}),
       dispatchConversation: flags['no-dispatch'] ? false : undefined,
     });
     if (res.fleetCleanupPromise) {
       await res.fleetCleanupPromise;
     }
     if (!res.ok) {
-      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      const msg =
+        res.code === 'BUILDER_ACTIVE' && res.reason === 'git_index_locked'
+          ? `${res.error} (pass --clear-lock or --force to override)`
+          : res.error;
+      const { state: _omitState, view: _omitView, ...compactRes } = res;
+      errOut(flags.json ? JSON.stringify(compactRes, null, 2) : msg);
       return 1;
     }
     if (io.notify !== false) await notifyDaemonBestEffort(loadConfig({ userConfigPath }).port);
@@ -2233,6 +2239,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       ...runnerOpts,
       guardActiveBuilder: true,
       force: Boolean(flags.force),
+      ...(flags['clear-lock'] ? { clearStaleLock: true } : {}),
       ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
       ...(flags['ignore-diff-cap'] ? { ignoreDiffCap: true } : {}),
       ...(flags['ignore-uncovered-tests'] ? { ignoreUncoveredTests: true } : {}),
@@ -2247,7 +2254,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     ) {
       const msg =
         res.code === 'BUILDER_ACTIVE'
-          ? `${res.error} (pass --force to override)`
+          ? res.reason === 'git_index_locked'
+            ? `${res.error} (pass --clear-lock or --force to override)`
+            : `${res.error} (pass --force to override)`
           : res.error;
       const jsonPayload =
         res.code === 'BUILDER_ACTIVE'
@@ -2255,6 +2264,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               ok: false,
               code: res.code,
               reason: res.reason,
+              ...(res.staleLock !== undefined ? { staleLock: Boolean(res.staleLock) } : {}),
+              ...(typeof res.lockAgeMs === 'number' ? { lockAgeMs: res.lockAgeMs } : {}),
+              ...(res.heldByProcess !== undefined
+                ? { heldByProcess: Boolean(res.heldByProcess) }
+                : {}),
               activeTaskIds: res.activeTaskIds || [],
               ...(res.runState ? { runState: res.runState } : {}),
               error: res.error,
@@ -2291,12 +2305,14 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       const crNote = cr?.verdict
         ? `\nCross-review: ${cr.verdict} (${cr.authorFamily || '?'} -> ${cr.verifierModel || cr.verifierFamily || '?'}${cr.reviewId ? ` · ${cr.reviewId}` : ''})`
         : '';
+      const lockNote = res.clearedStaleLock ? 'Cleared stale git lock · ' : '';
       out(
         flags.json
           ? JSON.stringify(
               {
                 ok: res.ok,
                 outcome: res.outcome,
+                ...(res.clearedStaleLock ? { clearedStaleLock: true } : {}),
                 ...(res.autoMerged
                   ? {
                       autoMerged: true,
@@ -2314,7 +2330,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               null,
               2,
             )
-          : `${res.outcome}: ${res.verification.reason}${shaNote}${crNote}${drainNote}`,
+          : `${lockNote}${res.outcome}: ${res.verification.reason}${shaNote}${crNote}${drainNote}`,
       );
     }
     return res.ok ? 0 : 1;
@@ -2323,13 +2339,14 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   if (command === 'review') {
     const id = args[0];
     if (!id) {
-      errOut('Missing proposal id. Usage: speculative-cli.mjs review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force]');
+      errOut('Missing proposal id. Usage: speculative-cli.mjs review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--clear-lock]');
       return 1;
     }
     const res = await runCrossReviewForProposal(id, {
       ...runnerOpts,
       guardActiveBuilder: true,
       force: Boolean(flags.force),
+      ...(flags['clear-lock'] ? { clearStaleLock: true } : {}),
       ...(typeof flags.tier === 'string' && flags.tier.trim() ? { tier: flags.tier.trim() } : {}),
       ...(typeof flags.parent === 'string' && flags.parent.trim() ? { parentReviewId: flags.parent.trim() } : {}),
       ...(flags['no-verify'] ? { verifyAfter: false } : {}),
@@ -2340,7 +2357,29 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       res.code === 'ALREADY_RESOLVED' ||
       res.code === 'BUILDER_ACTIVE'
     ) {
-      errOut(flags.json ? JSON.stringify(res, null, 2) : res.error);
+      const msg =
+        res.code === 'BUILDER_ACTIVE'
+          ? res.reason === 'git_index_locked'
+            ? `${res.error} (pass --clear-lock or --force to override)`
+            : `${res.error} (pass --force to override)`
+          : res.error;
+      const jsonPayload =
+        res.code === 'BUILDER_ACTIVE'
+          ? {
+              ok: false,
+              code: res.code,
+              reason: res.reason,
+              ...(res.staleLock !== undefined ? { staleLock: Boolean(res.staleLock) } : {}),
+              ...(typeof res.lockAgeMs === 'number' ? { lockAgeMs: res.lockAgeMs } : {}),
+              ...(res.heldByProcess !== undefined
+                ? { heldByProcess: Boolean(res.heldByProcess) }
+                : {}),
+              activeTaskIds: res.activeTaskIds || [],
+              ...(res.runState ? { runState: res.runState } : {}),
+              error: res.error,
+            }
+          : res;
+      errOut(flags.json ? JSON.stringify(jsonPayload, null, 2) : msg);
       return 1;
     }
     let drainedCount = 0;

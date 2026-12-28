@@ -92,12 +92,20 @@ function runGitSync(cwd, args, options = {}) {
   if (!cwd || !fs.existsSync(cwd)) {
     return { ok: false, status: -1, stdout: '', stderr: `Directory not found: ${cwd || '(empty)'}` };
   }
+  const baseEnv = options.env || process.env;
   const res = spawnSync('git', args, {
     cwd,
     encoding: 'utf8',
     timeout: options.timeoutMs || 15000,
     maxBuffer: 4 * 1024 * 1024,
-    env: options.env || process.env,
+    env: {
+      ...baseEnv,
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_OPTIONAL_LOCKS:
+        options.env && options.env.GIT_OPTIONAL_LOCKS !== undefined
+          ? options.env.GIT_OPTIONAL_LOCKS
+          : '0',
+    },
   });
   return {
     ok: res.status === 0 && !res.error,

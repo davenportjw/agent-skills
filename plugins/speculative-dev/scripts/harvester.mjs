@@ -1093,7 +1093,13 @@ export function detectTestCommand(repoPath) {
 
 function runGitLines(cwd, args) {
   try {
-    const out = execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+    });
     return out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   } catch {
     return [];
@@ -1344,6 +1350,7 @@ export function listLiveGitBranches(repoPath) {
     encoding: 'utf8',
     timeout: 3000,
     stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
   });
   if (res.error || res.status !== 0) return null;
   const branches = new Set(String(res.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
@@ -1868,6 +1875,7 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
           timeout: 2000,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
         }).trim();
         const parsedTs = Number.parseInt(tsRaw, 10);
         if (Number.isFinite(parsedTs)) lastCommitTs = parsedTs * 1000;
@@ -1879,6 +1887,7 @@ export function discoverLocalRepos(scanRoots = ['~/Github'], options = {}) {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
           timeout: 2000,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
         }).trim();
       } catch {
         currentBranch = '';

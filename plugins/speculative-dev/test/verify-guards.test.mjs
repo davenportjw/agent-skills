@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,11 +8,16 @@ import vm from 'node:vm';
 
 import { emptyState, writeState } from '../scripts/ledger.mjs';
 import {
+  DEFAULT_STALE_GIT_INDEX_LOCK_MS,
   checkBuilderActiveForVerifySync,
+  clearStaleWorktreeGitIndexLock,
   createSpeculativeWorktree,
   flushWorktreeForProposalAsync,
+  inspectWorktreeGitIndexLock,
   pollActiveBuildsAndDrain,
+  reconcileBuildsOnStartup,
   runCrossReviewForProposal,
+  verifyAndGateWorktree,
 } from '../scripts/runner.mjs';
 import { runCli } from '../scripts/speculative-cli.mjs';
 import { createSpeculativeServer } from '../scripts/speculative-server.mjs';
@@ -1161,6 +1166,582 @@ test('UI isRiskCapNeedsAttention stays accurate across sensitive->risk_cap and r
       ignoreAstRiskCap: true,
       ignoreDiffCap: false,
     });
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unheld recent locks, live holders & symlinks fail closed, and poll self-heals markers', async () => {
+  const tmpDir = makeTempDir('spec-stale-lock-');
+  const repoDir = seedSimpleRepo(false);
+  const statePath = path.join(tmpDir, 'state.json');
+  const userConfigPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(
+    userConfigPath,
+    JSON.stringify({ mode: 'propose', budget: { maxDiffLines: 250 }, crossReview: { required: false } }),
+  );
+
+  const wt = createSpeculativeWorktree(repoDir, 'stale-lock-recovery');
+  fs.writeFileSync(path.join(wt.worktreePath, 'src', 'app.js'), 'export function run() { return 42; }\n');
+  const gitDir = path.resolve(wt.worktreePath, git(wt.worktreePath, ['rev-parse', '--git-dir']));
+  const lockPath = path.join(gitDir, 'index.lock');
+
+  const nowIso = new Date().toISOString();
+  const state = emptyState();
+  state.proposals.push({
+    id: 'spec_lockrec1',
+    slug: 'stale-lock-recovery',
+    fingerprint: 'fp-stale-lock-1',
+    title: 'Recover from stale worktree git index.lock',
+    category: 'reliability',
+    repoPath: repoDir,
+    repoName: path.basename(repoDir),
+    files: ['src/app.js'],
+    testHint: 'npm test',
+    status: 'building',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    build: {
+      repoRoot: repoDir,
+      worktreePath: wt.worktreePath,
+      branch: wt.branch,
+      baseBranch: wt.baseBranch,
+      baseCommit: wt.baseCommit,
+      dispatchStatus: 'worktree_ready',
+      launchedAt: nowIso,
+    },
+  });
+  writeState(state, statePath);
+
+  const srv = createSpeculativeServer({
+    port: 0,
+    statePath,
+    userConfigPath,
+    pollIntervalMs: 0,
+    scanOnStart: false,
+    reconcileOnStart: false,
+  });
+
+  try {
+    await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+    const port = srv.server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const html = await (await fetch(`${baseUrl}/`)).text();
+    const csrfMatch = html.match(/name="speculative-csrf"\s+content="([^"]+)"/);
+    assert.ok(csrfMatch, 'CSRF meta tag should be rendered');
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-speculative-csrf': csrfMatch[1],
+    };
+    // 1. Security confinement: never touch primary checkout, broken .worktrees/spec-* without .git,
+    //    tampered .git pointers, symlinked worktrees, or symlink index.lock
+    const primaryLock = path.join(repoDir, '.git', 'index.lock');
+    fs.writeFileSync(primaryLock, '');
+    const brokenWt = path.join(repoDir, '.worktrees', 'spec-broken-no-dotgit');
+    const tamperedWt = path.join(repoDir, '.worktrees', 'spec-tampered-dotgit');
+    const symlinkWt = path.join(repoDir, '.worktrees', 'spec-symlink-wt');
+    fs.mkdirSync(brokenWt, { recursive: true });
+    fs.mkdirSync(tamperedWt, { recursive: true });
+    fs.writeFileSync(path.join(tamperedWt, '.git'), `gitdir: ${path.join(repoDir, '.git')}\n`);
+    fs.symlinkSync(repoDir, symlinkWt);
+    try {
+      const confined = clearStaleWorktreeGitIndexLock(repoDir, { forceClearUnheld: true });
+      assert.equal(confined.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Must refuse to delete locks outside .worktrees/spec-*');
+
+      assert.equal(inspectWorktreeGitIndexLock(brokenWt).exists, false, 'Broken worktree without .git must never inspect primary .git/index.lock');
+      const brokenClear = clearStaleWorktreeGitIndexLock(brokenWt, { forceClearUnheld: true });
+      assert.equal(brokenClear.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Broken worktree without .git must never unlink primary .git/index.lock');
+
+      assert.equal(inspectWorktreeGitIndexLock(tamperedWt).exists, false, 'Tampered .git pointing to primary .git must fail closed');
+      const tamperedClear = clearStaleWorktreeGitIndexLock(tamperedWt, { forceClearUnheld: true });
+      assert.equal(tamperedClear.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Tampered .git pointer must never unlink primary .git/index.lock');
+
+      assert.equal(inspectWorktreeGitIndexLock(symlinkWt).exists, false, 'Symlinked worktree directory must fail closed');
+      const symlinkClear = clearStaleWorktreeGitIndexLock(symlinkWt, { forceClearUnheld: true });
+      assert.equal(symlinkClear.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Symlinked worktree must never unlink primary .git/index.lock');
+
+      // Crafted .git pointing to a sibling worktree's metadata dir must fail backlink verification
+      const siblingTamperWt = path.join(repoDir, '.worktrees', 'spec-sibling-tamper');
+      fs.mkdirSync(siblingTamperWt, { recursive: true });
+      fs.writeFileSync(path.join(siblingTamperWt, '.git'), `gitdir: ${gitDir}\n`);
+      fs.writeFileSync(lockPath, '');
+      try {
+        assert.equal(inspectWorktreeGitIndexLock(siblingTamperWt).exists, false, 'Crafted sibling .git pointer must fail backlink check');
+        const sibClear = clearStaleWorktreeGitIndexLock(siblingTamperWt, { forceClearUnheld: true });
+        assert.equal(sibClear.cleared, false);
+        assert.equal(fs.existsSync(lockPath), true, 'Crafted sibling .git pointer must never unlink sibling worktree index.lock');
+      } finally {
+        fs.rmSync(lockPath, { force: true });
+        fs.rmSync(siblingTamperWt, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(primaryLock, { force: true });
+      fs.rmSync(brokenWt, { recursive: true, force: true });
+      fs.rmSync(tamperedWt, { recursive: true, force: true });
+      fs.rmSync(symlinkWt, { force: true });
+    }
+
+    const outsideTarget = path.join(tmpDir, 'do-not-delete.txt');
+    fs.writeFileSync(outsideTarget, 'precious');
+    fs.symlinkSync(outsideTarget, lockPath);
+    try {
+      const symInfo = inspectWorktreeGitIndexLock(wt.worktreePath);
+      assert.equal(symInfo.exists, true);
+      assert.equal(symInfo.isRegularFile, false);
+      assert.equal(symInfo.stale, false);
+      const symClear = clearStaleWorktreeGitIndexLock(wt.worktreePath, { forceClearUnheld: true });
+      assert.equal(symClear.cleared, false);
+      assert.equal(fs.existsSync(outsideTarget), true, 'Must never unlink symlink target');
+      const symVerify = await fetch(`${baseUrl}/api/proposals/spec_lockrec1/verify`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ clearStaleLock: true }),
+      });
+      assert.equal(symVerify.status, 409);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+
+    // 2. Fresh unheld lock -> 409 BUILDER_ACTIVE with git_index_locked, invalid clearStaleLock -> 400,
+    //    then explicit clearStaleLock: true clears it and succeeds cleanly (200 ready_branch).
+    fs.writeFileSync(lockPath, '');
+    const freshInfo = inspectWorktreeGitIndexLock(wt.worktreePath);
+    assert.equal(freshInfo.exists, true);
+    assert.equal(freshInfo.stale, false);
+
+    const badTypeRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec1/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ clearStaleLock: 'yes' }),
+    });
+    assert.equal(badTypeRes.status, 400);
+
+    const blockedRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec1/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(blockedRes.status, 409);
+    const blockedBody = await blockedRes.json();
+    assert.equal(blockedBody.code, 'BUILDER_ACTIVE');
+    assert.equal(blockedBody.reason, 'git_index_locked');
+    assert.equal(blockedBody.staleLock, false);
+    assert.equal(blockedBody.heldByProcess, false);
+    assert.equal(blockedBody.proposal.build.autoVerifyDeferredReason, 'git_index_locked');
+
+    // Deterministic live-holder refusal (even with clearStaleLock: true and force: true)
+    const liveHeldRes = await flushWorktreeForProposalAsync('spec_lockrec1', {
+      statePath,
+      userConfigPath,
+      guardActiveBuilder: true,
+      clearStaleLock: true,
+      force: true,
+      isLockHeldImpl: () => true,
+    });
+    assert.equal(liveHeldRes.ok, false);
+    assert.equal(liveHeldRes.code, 'BUILDER_ACTIVE');
+    assert.equal(liveHeldRes.reason, 'git_index_locked');
+    assert.equal(liveHeldRes.heldByProcess, true);
+    assert.equal(fs.existsSync(lockPath), true, 'Must never unlink lock held by a live process');
+
+    // Real OS lsof live-holder check when lsof is installed on POSIX
+    const hasLsof = process.platform !== 'win32' && spawnSync('lsof', ['-v'], { stdio: 'ignore' }).error == null;
+    if (hasLsof) {
+      const holder = spawn(
+        process.execPath,
+        [
+          '-e',
+          'const fs=require("node:fs"); const fd=fs.openSync(process.argv[1],"r+"); process.stdout.write("READY\\n"); setInterval(()=>{}, 1000);',
+          lockPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      try {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('holder timeout')), 4000);
+          holder.stdout.once('data', () => {
+            clearTimeout(t);
+            resolve();
+          });
+          holder.once('exit', () => {
+            clearTimeout(t);
+            reject(new Error('holder exited early'));
+          });
+        });
+        const realHeldRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec1/verify`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ clearStaleLock: true }),
+        });
+        assert.equal(realHeldRes.status, 409);
+        const realHeldBody = await realHeldRes.json();
+        assert.equal(realHeldBody.reason, 'git_index_locked');
+        assert.equal(realHeldBody.heldByProcess, true);
+        assert.equal(fs.existsSync(lockPath), true, 'Real live holder must prevent index.lock deletion');
+      } finally {
+        holder.kill('SIGKILL');
+        await new Promise((resolve) => holder.once('close', resolve));
+      }
+    }
+
+    // Explicit clearStaleLock: true clears unheld fresh lock and completes verify -> 200 ready_branch
+    const clearedRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec1/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ clearStaleLock: true }),
+    });
+    assert.equal(clearedRes.status, 200);
+    const clearedBody = await clearedRes.json();
+    assert.equal(clearedBody.ok, true);
+    assert.equal(clearedBody.outcome, 'ready_branch');
+    assert.equal(clearedBody.clearedStaleLock, true);
+    assert.equal(fs.existsSync(lockPath), false, 'Cleared lock must be removed from disk');
+    assert.equal(clearedBody.proposal.build.autoVerifyDeferredReason, '');
+
+    // 3. Stale (>= 10m old) unheld lock auto-clears on normal POST /verify {} AND CLI --clear-lock works
+    const wt2 = createSpeculativeWorktree(repoDir, 'auto-stale-lock');
+    fs.writeFileSync(path.join(wt2.worktreePath, 'src', 'app.js'), 'export function run() { return 77; }\n');
+    const gitDir2 = path.resolve(wt2.worktreePath, git(wt2.worktreePath, ['rev-parse', '--git-dir']));
+    const lockPath2 = path.join(gitDir2, 'index.lock');
+    fs.writeFileSync(lockPath2, '');
+    const oldTime = new Date(Date.now() - DEFAULT_STALE_GIT_INDEX_LOCK_MS - 60_000);
+    fs.utimesSync(lockPath2, oldTime, oldTime);
+
+    const staleInfo = inspectWorktreeGitIndexLock(wt2.worktreePath);
+    assert.equal(staleInfo.exists, true);
+    assert.equal(staleInfo.stale, true);
+    assert.equal(staleInfo.heldByProcess, false);
+
+    const st2 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    st2.proposals.push({
+      id: 'spec_lockrec2',
+      slug: 'auto-stale-lock',
+      fingerprint: 'fp-stale-lock-2',
+      title: 'Auto-recover stale 10m+ lock on normal verify',
+      category: 'reliability',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['src/app.js'],
+      testHint: 'npm test',
+      status: 'building',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      build: {
+        repoRoot: repoDir,
+        worktreePath: wt2.worktreePath,
+        branch: wt2.branch,
+        baseBranch: wt2.baseBranch,
+        baseCommit: wt2.baseCommit,
+        dispatchStatus: 'worktree_ready',
+        autoVerifyDeferredReason: 'git_index_locked',
+        launchedAt: nowIso,
+      },
+    });
+    writeState(st2, statePath);
+
+    const autoRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec2/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(autoRes.status, 200);
+    const autoBody = await autoRes.json();
+    assert.equal(autoBody.ok, true);
+    assert.equal(autoBody.outcome, 'ready_branch');
+    assert.equal(autoBody.clearedStaleLock, true);
+    assert.equal(fs.existsSync(lockPath2), false);
+
+    // 4. pollActiveBuildsAndDrain self-heals persisted git_index_locked marker on needs_attention cards
+    const wt3 = createSpeculativeWorktree(repoDir, 'poll-self-heal-lock');
+    const gitDir3 = path.resolve(wt3.worktreePath, git(wt3.worktreePath, ['rev-parse', '--git-dir']));
+    const lockPath3 = path.join(gitDir3, 'index.lock');
+    fs.writeFileSync(lockPath3, '');
+    fs.utimesSync(lockPath3, oldTime, oldTime);
+
+    const st3 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    st3.proposals.push({
+      id: 'spec_lockrec3',
+      slug: 'poll-self-heal-lock',
+      fingerprint: 'fp-stale-lock-3',
+      title: 'Poll clears stale lock marker on needs_attention build',
+      category: 'reliability',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['src/app.js'],
+      testHint: 'npm test',
+      status: 'building',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      build: {
+        repoRoot: repoDir,
+        worktreePath: wt3.worktreePath,
+        branch: wt3.branch,
+        baseBranch: wt3.baseBranch,
+        baseCommit: wt3.baseCommit,
+        dispatchStatus: 'worktree_ready',
+        autoVerifyStatus: 'needs_attention',
+        holdKind: 'sensitive',
+        autoVerifyDeferredReason: 'git_index_locked',
+        launchedAt: nowIso,
+      },
+    });
+    writeState(st3, statePath);
+
+    const pollRes = await pollActiveBuildsAndDrain({
+      statePath,
+      userConfigPath,
+      drain: false,
+      promoteDeferred: false,
+      forceRotSweep: false,
+    });
+    const healed = pollRes.state.proposals.find((p) => p.id === 'spec_lockrec3');
+    assert.equal(healed.build.autoVerifyDeferredReason, '', 'poll must self-heal stale git_index_locked marker');
+    assert.equal(fs.existsSync(lockPath3), false, 'poll must remove confirmed-stale unheld index.lock');
+
+    // 5. POST /api/proposals/:id/revise (e.g. Fix secrets) hitting a recent index.lock persists
+    //    autoVerifyDeferredReason: 'git_index_locked' and returns updated view so Clear lock CTA renders immediately
+    fs.writeFileSync(path.join(wt3.worktreePath, 'src', 'app.js'), 'export function run() { return 88; }\n');
+    fs.writeFileSync(lockPath3, '');
+    const reviseBlockedRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec3/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ instructions: 'Clean up synthetic test fixture token.' }),
+    });
+    assert.equal(reviseBlockedRes.status, 409);
+    const reviseBlockedBody = await reviseBlockedRes.json();
+    assert.equal(reviseBlockedBody.code, 'BUILDER_ACTIVE');
+    assert.equal(reviseBlockedBody.reason, 'git_index_locked');
+    assert.equal(reviseBlockedBody.staleLock, false);
+    assert.equal(reviseBlockedBody.heldByProcess, false);
+    assert.equal(reviseBlockedBody.state, undefined, 'Must not leak internal state object over HTTP');
+    assert.equal(reviseBlockedBody.proposal.build.autoVerifyDeferredReason, 'git_index_locked');
+    const viewLockedProp = reviseBlockedBody.view?.activeProposals?.find((p) => p.id === 'spec_lockrec3');
+    assert.equal(
+      viewLockedProp?.build?.autoVerifyDeferredReason,
+      'git_index_locked',
+      'Returned view must reflect git_index_locked so Clear lock button renders immediately',
+    );
+
+    // 6. CLI verify --clear-lock clears a recent unheld lock cleanly and reports clearedStaleLock: true
+    const outLines = [];
+    const errLines = [];
+    const cliCode = await runCli(
+      ['verify', 'spec_lockrec3', '--clear-lock', '--state', statePath, '--config', userConfigPath, '--no-drain', '--json'],
+      {
+        notify: false,
+        stdout: (l) => outLines.push(l),
+        stderr: (l) => errLines.push(l),
+      },
+    );
+    assert.equal(cliCode, 0, `CLI verify --clear-lock failed: ${errLines.join('\n')}`);
+    assert.equal(fs.existsSync(lockPath3), false);
+    const cliParsed = JSON.parse(outLines.join('\n'));
+    assert.equal(cliParsed.ok, true);
+    assert.equal(cliParsed.outcome, 'ready_branch');
+    assert.equal(cliParsed.clearedStaleLock, true);
+
+    // 7. Repro A (Running builder): clearStaleLock: true MUST check builder activity FIRST and
+    //    preserve index.lock when the builder conversation is RUN_STATE_RUNNING.
+    const wt4 = createSpeculativeWorktree(repoDir, 'running-builder-lock');
+    fs.writeFileSync(path.join(wt4.worktreePath, 'src', 'app.js'), 'export function run() { return 99; }\n');
+    const gitDir4 = path.resolve(wt4.worktreePath, git(wt4.worktreePath, ['rev-parse', '--git-dir']));
+    const lockPath4 = path.join(gitDir4, 'index.lock');
+    fs.writeFileSync(lockPath4, '');
+
+    const st4 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    st4.proposals.push({
+      id: 'spec_lockrec4',
+      slug: 'running-builder-lock',
+      fingerprint: 'fp-stale-lock-4',
+      title: 'Running builder must keep its index.lock intact on clearStaleLock',
+      category: 'reliability',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['src/app.js'],
+      testHint: 'npm test',
+      status: 'building',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      build: {
+        repoRoot: repoDir,
+        worktreePath: wt4.worktreePath,
+        branch: wt4.branch,
+        baseBranch: wt4.baseBranch,
+        baseCommit: wt4.baseCommit,
+        conversationId: 'conv-running-lock-guard-123',
+        dispatchStatus: 'dispatched',
+        autoVerifyDeferredReason: 'git_index_locked',
+        launchedAt: nowIso,
+      },
+    });
+    writeState(st4, statePath);
+
+    const fakeRunningLsFetch = async () => ({
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          conversation: {
+            state: { runState: 'RUN_STATE_RUNNING', updateTime: new Date().toISOString() },
+          },
+        });
+      },
+    });
+    const fakeLsEnv = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41998',
+      ANTIGRAVITY_CSRF_TOKEN: 'test-ls-token',
+    };
+    const runningClearRes = await flushWorktreeForProposalAsync('spec_lockrec4', {
+      statePath,
+      userConfigPath,
+      guardActiveBuilder: true,
+      clearStaleLock: true,
+      fetchImpl: fakeRunningLsFetch,
+      env: fakeLsEnv,
+    });
+    assert.equal(runningClearRes.ok, false);
+    assert.equal(runningClearRes.code, 'BUILDER_ACTIVE');
+    assert.equal(runningClearRes.reason, 'builder_running');
+    assert.equal(
+      fs.existsSync(lockPath4),
+      true,
+      'clearStaleLock: true MUST NOT delete index.lock while builder is RUN_STATE_RUNNING',
+    );
+
+    // Stale 10m+ lock ALSO must survive pollActiveBuildsAndDrain when builder is RUN_STATE_RUNNING
+    fs.utimesSync(lockPath4, oldTime, oldTime);
+    await pollActiveBuildsAndDrain({
+      statePath,
+      userConfigPath,
+      drain: false,
+      promoteDeferred: false,
+      forceRotSweep: false,
+      fetchImpl: fakeRunningLsFetch,
+      env: fakeLsEnv,
+    });
+    assert.equal(
+      fs.existsSync(lockPath4),
+      true,
+      'pollActiveBuildsAndDrain must NOT auto-clear stale index.lock while builder is RUN_STATE_RUNNING',
+    );
+    fs.rmSync(lockPath4, { force: true });
+
+    // 8. Repro B (Real git commit -a running a pre-commit hook where git closes index.lock fd):
+    //    isActiveGitProcessInWorktree detects the live git process and refuses clearStaleLock,
+    //    allowing git commit -a to finish cleanly with exit 0 and an uncorrupted index.
+    if (process.platform !== 'win32') {
+      const hooksDir = path.join(repoDir, '.git', 'hooks');
+      const hookMarker = path.join(tmpDir, 'pre-commit-started');
+      const hookRelease = path.join(tmpDir, 'pre-commit-release');
+      const hookPath = path.join(hooksDir, 'pre-commit');
+      fs.mkdirSync(hooksDir, { recursive: true });
+      fs.writeFileSync(
+        hookPath,
+        `#!/bin/sh\ntouch "${hookMarker}"\nwhile [ ! -f "${hookRelease}" ]; do sleep 0.05; done\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const gitCommitProc = spawn('git', ['commit', '-a', '-m', 'hook-active commit'], {
+        cwd: wt4.worktreePath,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      try {
+        // Wait until the pre-commit hook is running (git has closed index.lock fd while waiting on hook)
+        const hookDeadline = Date.now() + 5000;
+        while (!fs.existsSync(hookMarker) && Date.now() < hookDeadline) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.equal(fs.existsSync(hookMarker), true, 'pre-commit hook must have started');
+        assert.equal(fs.existsSync(lockPath4), true, 'git commit -a must hold index.lock during pre-commit hook');
+
+        const midHookClear = clearStaleWorktreeGitIndexLock(wt4.worktreePath, {
+          forceClearUnheld: true,
+        });
+        assert.equal(midHookClear.cleared, false, 'Must refuse to clear index.lock while git commit -a pre-commit hook is running');
+        assert.equal(midHookClear.heldByProcess, true);
+        assert.equal(fs.existsSync(lockPath4), true, 'index.lock must survive mid-hook clear attempt');
+
+        // Release pre-commit hook and confirm git commit -a finishes cleanly with intact index
+        fs.writeFileSync(hookRelease, 'go');
+        const exitCode = await new Promise((resolve) => gitCommitProc.once('close', resolve));
+        assert.equal(exitCode, 0, 'git commit -a must exit 0 with uncorrupted index');
+        const postStatus = git(wt4.worktreePath, ['status', '--porcelain']);
+        assert.equal(postStatus, '', 'worktree index must stay clean and aligned with HEAD after commit');
+      } finally {
+        fs.writeFileSync(hookRelease, 'go');
+        if (gitCommitProc.exitCode === null) gitCommitProc.kill('SIGKILL');
+        fs.rmSync(hookPath, { force: true });
+      }
+    }
+
+    // 9. Startup reconcile clears BOTH a stale 10m+ lock AND the persisted git_index_locked marker
+    const wt5 = createSpeculativeWorktree(repoDir, 'startup-clear-marker');
+    const gitDir5 = path.resolve(wt5.worktreePath, git(wt5.worktreePath, ['rev-parse', '--git-dir']));
+    const lockPath5 = path.join(gitDir5, 'index.lock');
+    fs.writeFileSync(lockPath5, '');
+    fs.utimesSync(lockPath5, oldTime, oldTime);
+    const st5 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    st5.proposals.push({
+      id: 'spec_lockrec5',
+      slug: 'startup-clear-marker',
+      fingerprint: 'fp-stale-lock-5',
+      title: 'Startup reconcile clears stale lock and UI lock marker',
+      category: 'reliability',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['src/app.js'],
+      testHint: 'npm test',
+      status: 'building',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      build: {
+        repoRoot: repoDir,
+        worktreePath: wt5.worktreePath,
+        branch: wt5.branch,
+        baseBranch: wt5.baseBranch,
+        baseCommit: wt5.baseCommit,
+        dispatchStatus: 'worktree_ready',
+        autoVerifyDeferredReason: 'git_index_locked',
+        launchedAt: nowIso,
+      },
+    });
+    writeState(st5, statePath);
+    const recStartup = await reconcileBuildsOnStartup({ statePath, userConfigPath });
+    const recProp5 = recStartup.state.proposals.find((p) => p.id === 'spec_lockrec5');
+    assert.equal(fs.existsSync(lockPath5), false, 'Startup reconcile must remove stale 10m+ lock');
+    assert.equal(
+      recProp5.build.autoVerifyDeferredReason,
+      '',
+      'Startup reconcile must clear stale git_index_locked marker so card copy stays current',
+    );
+
+    // 10. Concurrent index.lock during git add staging preserves worktree as needs_attention instead of flushing
+    fs.writeFileSync(path.join(wt5.worktreePath, 'src', 'app.js'), 'export function run() { return 123; }\n');
+    fs.writeFileSync(lockPath5, '');
+    try {
+      const stageLockedRes = verifyAndGateWorktree(wt5.worktreePath, {
+        repoRoot: repoDir,
+        branch: wt5.branch,
+        baseBranch: wt5.baseBranch,
+        baseCommit: wt5.baseCommit,
+        maxDiffLines: 250,
+        testCommands: [],
+        preserveOnFailure: true,
+      });
+      assert.equal(stageLockedRes.ok, false);
+      assert.equal(stageLockedRes.outcome, 'needs_attention');
+      assert.equal(stageLockedRes.holdKind, 'git_index_locked');
+      assert.equal(stageLockedRes.flushed, false);
+      assert.equal(fs.existsSync(wt5.worktreePath), true, 'Concurrent index.lock during staging must preserve worktree');
+    } finally {
+      fs.rmSync(lockPath5, { force: true });
+    }
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

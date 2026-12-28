@@ -752,6 +752,7 @@ function resolvePrimaryRepoFromPath(repoPath) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 2000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
     }).trim();
     if (common) {
       const absCommon = path.resolve(gitRoot, common);
@@ -797,6 +798,7 @@ function inspectGitFileState(rootDir, relPath) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 2000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
     });
     tracked = true;
   } catch {
@@ -807,6 +809,7 @@ function inspectGitFileState(rootDir, relPath) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 2000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
     }).trim();
     dirty = Boolean(st);
   } catch {

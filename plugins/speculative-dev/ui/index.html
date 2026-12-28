@@ -8510,6 +8510,23 @@
       return b.holdKind === 'test_failed';
     }
 
+    function isSensitiveNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      const b = proposal.build;
+      if (!b || b.autoVerifyStatus !== 'needs_attention') return false;
+      if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
+      return (
+        b.holdKind === 'sensitive' ||
+        (Array.isArray(b.mergeReadiness?.sensitiveFiles) && b.mergeReadiness.sensitiveFiles.length > 0) ||
+        (Array.isArray(b.sensitiveFiles) && b.sensitiveFiles.length > 0)
+      );
+    }
+
+    function isGitIndexLockedNeedsAttention(proposal) {
+      if (!proposal || proposal.status !== 'building') return false;
+      return proposal.build?.autoVerifyDeferredReason === 'git_index_locked';
+    }
+
     function hasAnyVerifyingProposal(view = currentView) {
       for (const actions of inFlightProposalActions.values()) {
         if (actions?.has('verify')) return true;
@@ -8544,6 +8561,9 @@
         }
         if (isProposalVerifying(proposal.id, view)) {
           return { label: 'Checking', cls: 'pill verifying' };
+        }
+        if (isGitIndexLockedNeedsAttention(proposal)) {
+          return { label: 'Git locked', cls: 'pill building' };
         }
         if (isCrossReviewNeedsAttention(proposal)) {
           return { label: 'Cross-review needed', cls: 'pill building' };
@@ -10582,6 +10602,12 @@
           el('span', { textContent: 'Worktree missing · discard or rebuild' }),
         ]);
       }
+      if (isGitIndexLockedNeedsAttention(proposal)) {
+        return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
+          el('span', { className: 'live-dot is-amber', 'aria-hidden': 'true' }),
+          el('span', { textContent: 'Git locked · worktree preserved' }),
+        ]);
+      }
       if (needsAttention) {
         const isCrHold = isCrossReviewNeedsAttention(proposal);
         return el('div', { className: 'build-live-strip', 'data-state': 'interrupted' }, [
@@ -10768,8 +10794,22 @@
           !diffCapHeld &&
           !uncoveredTestsHeld &&
           isTestFailedNeedsAttention(proposal);
+        const sensitiveHeld =
+          !riskCapHeld &&
+          !astRiskBlockedHeld &&
+          !diffCapHeld &&
+          !uncoveredTestsHeld &&
+          !testFailedHeld &&
+          isSensitiveNeedsAttention(proposal);
+        const gitIndexLockedHeld = isGitIndexLockedNeedsAttention(proposal);
         const specialHold =
-          riskCapHeld || astRiskBlockedHeld || diffCapHeld || uncoveredTestsHeld || testFailedHeld;
+          riskCapHeld ||
+          astRiskBlockedHeld ||
+          diffCapHeld ||
+          uncoveredTestsHeld ||
+          testFailedHeld ||
+          sensitiveHeld ||
+          gitIndexLockedHeld;
         const interrupted = isBuildInterruptedOnRestart(proposal);
         const chatUrl = resolveBuilderChatUrl(proposal);
         const noticeId = `${inDrawer ? 'drawer-proposal-notice' : 'proposal-notice'}-${safeDomId(proposal.id)}`;
@@ -10800,6 +10840,29 @@
             [createInlineSpinner(), 'Checking...'],
           );
           primaryButtons.push(btnVerify);
+        } else if (gitIndexLockedHeld) {
+          const btnClearLock = el('button', {
+            className: 'primary',
+            type: 'button',
+            'data-action': 'clear-git-lock',
+            'aria-describedby': noticeId,
+            title: 'Remove stale git index.lock if no git process is active and re-run checks',
+            textContent: 'Clear lock',
+          });
+          btnClearLock.addEventListener('click', () =>
+            runProposalAction(proposal.id, 'verify', btnClearLock, { clearStaleLock: true }),
+          );
+          primaryButtons.push(btnClearLock);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
         } else if (crossReviewHeld) {
           const btnReview = el('button', {
             className: 'primary',
@@ -11006,6 +11069,69 @@
           });
           btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
           primaryButtons.push(btnRecheck);
+          if (chatUrl) {
+            secondaryButtons.push(
+              el('a', {
+                className: inDrawer ? 'btn-link' : 'card-icon-btn',
+                href: chatUrl,
+                textContent: inDrawer ? 'Open chat' : 'Chat',
+                title: 'Open builder conversation',
+              }),
+            );
+          }
+        } else if (sensitiveHeld) {
+          const btnRecheck = el('button', {
+            className: 'primary',
+            type: 'button',
+            'data-action': 'recheck-sensitive',
+            'aria-describedby': noticeId,
+            title: 'Re-run checks in the preserved worktree',
+            textContent: 'Run checks',
+          });
+          btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
+          primaryButtons.push(btnRecheck);
+
+          const flaggedFiles = Array.from(
+            new Set([
+              ...(Array.isArray(proposal.build?.mergeReadiness?.sensitiveFiles)
+                ? proposal.build.mergeReadiness.sensitiveFiles
+                : []),
+              ...(Array.isArray(proposal.build?.sensitiveFiles) ? proposal.build.sensitiveFiles : []),
+            ].filter(Boolean)),
+          );
+          const sensitiveFixPrompt = [
+            'Resolve the sensitive-file / inline-secret verification hold in this preserved worktree:',
+            flaggedFiles.length > 0
+              ? `Flagged file(s): ${flaggedFiles.join(', ')}`
+              : proposal.build?.verifyReason || 'Inspect the flagged files in this branch.',
+            'If a flagged file is a real credential or secret file (e.g. .env, .npmrc, *.key), remove it from the branch and working tree. If it is a synthetic token/secret fixture in a test file, construct the fixture string dynamically or use a non-matching placeholder so no literal secret pattern appears in source.',
+            'Re-run targeted tests, commit the fix, and leave the worktree clean.',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+          const isFixingSecrets = isActionBusy('revise');
+          const btnFixSecrets = el(
+            'button',
+            {
+              type: 'button',
+              className: isFixingSecrets ? 'is-busy' : '',
+              'data-action': 'fix-sensitive-hold',
+              'aria-describedby': noticeId,
+              title: 'Dispatch builder to clean up flagged secrets or test fixtures in the preserved worktree',
+              ...(isFixingSecrets
+                ? { disabled: true, 'aria-busy': 'true' }
+                : { textContent: 'Fix secrets' }),
+            },
+            isFixingSecrets ? [createInlineSpinner(), 'Starting...'] : [],
+          );
+          if (!isFixingSecrets) {
+            btnFixSecrets.addEventListener('click', () =>
+              runProposalAction(proposal.id, 'revise', btnFixSecrets, {
+                instructions: sensitiveFixPrompt,
+              }),
+            );
+          }
+          primaryButtons.push(btnFixSecrets);
           if (chatUrl) {
             secondaryButtons.push(
               el('a', {
@@ -11300,6 +11426,30 @@
               className: 'setup-cmd-box',
               'data-merge-fallback-cmd': 'true',
               textContent: inlineNotice.command,
+            }),
+          );
+        }
+      } else if (isGitIndexLockedNeedsAttention(proposal)) {
+        nodes.push(
+          el('p', {
+            id: cardNoticeId,
+            className: 'queue-note error',
+            role: 'alert',
+            'data-git-lock-notice': 'true',
+            textContent:
+              'Worktree git index is locked. Wait for any active git operation to finish, or click Clear lock to remove a stale lock and run checks.',
+          }),
+        );
+        if (
+          inDrawer &&
+          proposal.build?.autoVerifyStatus === 'needs_attention' &&
+          proposal.build?.verifyReason
+        ) {
+          nodes.push(
+            el('p', {
+              className: 'queue-note',
+              role: 'status',
+              textContent: `Previous check: ${proposal.build.verifyReason}`,
             }),
           );
         }
@@ -11930,7 +12080,10 @@
       const conflictOrAudit = Number(train?.conflictedCount || 0) + Number(train?.needsAuditCount || 0);
       const activeList = Array.isArray(view?.activeProposals) ? view.activeProposals : [];
       const attentionBuilds = activeList.filter(
-        (p) => p && p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention',
+        (p) =>
+          p &&
+          p.status === 'building' &&
+          (p.build?.autoVerifyStatus === 'needs_attention' || isGitIndexLockedNeedsAttention(p)),
       );
       const liveCols = Number(monitor?.summary?.liveCollisionCount || 0);
 
@@ -17608,6 +17761,7 @@
         } else if (action === 'unqueue') {
           showFeedback('Removed from build queue');
         } else if (action === 'verify') {
+          const lockPrefix = res.clearedStaleLock ? 'Cleared stale git lock · ' : '';
           const drainSuffix =
             res.drainedCount > 0
               ? ` · Started ${res.drainedCount} queued build${res.drainedCount === 1 ? '' : 's'}`
@@ -17615,11 +17769,11 @@
           if (res.ok && res.autoMerged) {
             const nLines = Number(res.verification?.diffLines ?? 0);
             showFeedback(
-              `Checks passed and auto-merged into ${res.targetBranch || 'base'} (${nLines} line${nLines === 1 ? '' : 's'})${drainSuffix}`,
+              `${lockPrefix}Checks passed and auto-merged into ${res.targetBranch || 'base'} (${nLines} line${nLines === 1 ? '' : 's'})${drainSuffix}`,
             );
           } else if (res.ok) {
             const nLines = Number(res.verification?.diffLines ?? 0);
-            showFeedback(`Checks passed (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge${drainSuffix}`);
+            showFeedback(`${lockPrefix}Checks passed (${nLines} line${nLines === 1 ? '' : 's'}) — ready to merge${drainSuffix}`);
           } else if (res.outcome === 'empty_diff' || res.outcome === 'needs_attention') {
             const inOpenDrawer = Boolean(
               proposalDrawer && proposalDrawer.open && openDrawerProposalId === proposalId,
@@ -17636,35 +17790,43 @@
                 holdKind === 'diff_cap';
               const isUncoveredHold = holdKind === 'uncovered_tests';
               const isTestFailedHold = holdKind === 'test_failed';
+              const isSensitiveHold = holdKind === 'sensitive';
               const testsRan = Number(res.verification?.testsRan ?? res.proposal?.build?.testsRan ?? 0);
               const drawerMsg =
                 res.outcome === 'empty_diff'
-                  ? 'No code changes in this branch yet — see the notice above.'
+                  ? `${lockPrefix}No code changes in this branch yet — see the notice above.`
                   : isUncoveredHold
-                    ? 'Worktree preserved — changed test files could not be auto-run. Run manually or click Verify anyway.'
+                    ? `${lockPrefix}Worktree preserved — changed test files could not be auto-run. Run manually or click Verify anyway.`
                     : isTestFailedHold
-                      ? 'Worktree preserved — verification checks failed. Click Fix checks or inspect the notice above.'
-                      : isCapHold
-                        ? testsRan > 0
-                          ? 'Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
-                          : 'Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.'
-                        : 'Checks finished — branch still needs review (see notice above).';
+                      ? `${lockPrefix}Worktree preserved — verification checks failed. Click Fix checks or inspect the notice above.`
+                      : isSensitiveHold
+                        ? `${lockPrefix}Worktree preserved — flagged secrets or sensitive files need cleanup. Click Fix secrets or inspect the notice above.`
+                        : isCapHold
+                          ? testsRan > 0
+                            ? `${lockPrefix}Tests passed, but diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.`
+                            : `${lockPrefix}Diff still exceeds the cap — click Verify anyway to accept, or trim the diff first.`
+                          : `${lockPrefix}Checks finished — branch still needs review (see notice above).`;
               showFeedback(
                 drawerMsg,
                 isCapHold || isUncoveredHold || res.outcome === 'empty_diff' ? 'warn' : true,
               );
             } else if (!cardVisible) {
-              showFeedback(verifyDetail || res.verification?.reason || 'Branch needs review before running checks.', true);
+              showFeedback(
+                `${lockPrefix}${verifyDetail || res.verification?.reason || 'Branch needs review before running checks.'}`,
+                true,
+              );
+            } else if (res.clearedStaleLock) {
+              showFeedback('Cleared stale git lock — branch still needs review (see card notice).', 'warn');
             } else {
               clearFeedback();
             }
           } else if (res.outcome === 'rework_dispatched') {
             showFeedback(
-              `Cross-model review requested rework — dispatched builder fix round ${res.reworkRound ?? 1}`,
+              `${lockPrefix}Cross-model review requested rework — dispatched builder fix round ${res.reworkRound ?? 1}`,
             );
           } else {
             showFeedback(
-              `Checks failed: ${res.verification?.reason || 'checks failed'}${drainSuffix}`,
+              `${lockPrefix}Checks failed: ${res.verification?.reason || 'checks failed'}${drainSuffix}`,
               true,
             );
           }

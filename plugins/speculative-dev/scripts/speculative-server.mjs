@@ -4870,6 +4870,13 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          if (body.clearStaleLock !== undefined && typeof body.clearStaleLock !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid clearStaleLock flag. Expected boolean.',
+            });
+            return;
+          }
           let executorTarget = '';
           if (body.executorTarget !== undefined || body.executorPreference !== undefined) {
             const rawTarget = body.executorTarget ?? body.executorPreference;
@@ -4917,6 +4924,7 @@ export function createSpeculativeServer(options = {}) {
             result = await resumeSpeculativeBuild(proposalId, {
               ...runnerOpts,
               force: body.force === true,
+              ...(body.clearStaleLock === true ? { clearStaleLock: true } : {}),
               ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
               ...(executorTarget ? { executorTarget } : {}),
               requireInstructions: action === 'revise',
@@ -4943,7 +4951,8 @@ export function createSpeculativeServer(options = {}) {
                       ? 409
                       : 400;
             const nextView = result.view ? broadcast(result.view) : getFreshView();
-            sendJson(res, status, { ...result, view: nextView });
+            const { state: _omitState, ...publicResult } = result;
+            sendJson(res, status, { ...publicResult, view: nextView });
             return;
           }
           const view = broadcast(result.view);
@@ -5169,6 +5178,13 @@ export function createSpeculativeServer(options = {}) {
             });
             return;
           }
+          if (body.clearStaleLock !== undefined && typeof body.clearStaleLock !== 'boolean') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Invalid clearStaleLock flag. Expected boolean.',
+            });
+            return;
+          }
           if (body.ignoreAstRisk !== undefined && typeof body.ignoreAstRisk !== 'boolean') {
             sendJson(res, 400, {
               ok: false,
@@ -5222,6 +5238,7 @@ export function createSpeculativeServer(options = {}) {
               ...runnerOpts,
               guardActiveBuilder: true,
               force: body.force === true,
+              ...(body.clearStaleLock === true ? { clearStaleLock: true } : {}),
               activeReviews,
               onReviewChange: () => {
                 if (!closed && sseClients.size > 0) {
@@ -5257,6 +5274,11 @@ export function createSpeculativeServer(options = {}) {
               ok: false,
               code: 'BUILDER_ACTIVE',
               reason: result.reason,
+              ...(result.staleLock !== undefined ? { staleLock: Boolean(result.staleLock) } : {}),
+              ...(typeof result.lockAgeMs === 'number' ? { lockAgeMs: result.lockAgeMs } : {}),
+              ...(result.heldByProcess !== undefined
+                ? { heldByProcess: Boolean(result.heldByProcess) }
+                : {}),
               activeTaskIds: result.activeTaskIds || [],
               ...(result.runState ? { runState: result.runState } : {}),
               error: result.error,
@@ -5289,6 +5311,7 @@ export function createSpeculativeServer(options = {}) {
           sendJson(res, 200, {
             ok: result.ok,
             outcome: result.outcome,
+            ...(result.clearedStaleLock ? { clearedStaleLock: true } : {}),
             ...(result.autoMerged
               ? {
                   autoMerged: true,
@@ -5314,6 +5337,10 @@ export function createSpeculativeServer(options = {}) {
         if (action === 'review') {
           if (body.force !== undefined && typeof body.force !== 'boolean') {
             sendJson(res, 400, { ok: false, error: 'Invalid force flag. Expected boolean.' });
+            return;
+          }
+          if (body.clearStaleLock !== undefined && typeof body.clearStaleLock !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'Invalid clearStaleLock flag. Expected boolean.' });
             return;
           }
           if (body.verifyAfter !== undefined && typeof body.verifyAfter !== 'boolean') {
@@ -5360,6 +5387,7 @@ export function createSpeculativeServer(options = {}) {
               ...runnerOpts,
               guardActiveBuilder: true,
               force: body.force === true,
+              ...(body.clearStaleLock === true ? { clearStaleLock: true } : {}),
               ...(tierOverride ? { tier: tierOverride } : {}),
               ...(body.verifyAfter !== undefined ? { verifyAfter: body.verifyAfter } : {}),
               activeReviews,

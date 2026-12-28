@@ -111,12 +111,14 @@ export function inspectRepoFileGitStatus(repoPath, relPath) {
   const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
   if (!norm) return { tracked: false, ignored: false, dirty: false, statusOk: false };
 
+  const gitReadEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
   let tracked = false;
   try {
     execFileSync('git', ['-C', resolved.primary, 'ls-files', '--error-unmatch', '--', norm], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 4000,
+      env: gitReadEnv,
     });
     tracked = true;
   } catch {
@@ -130,6 +132,7 @@ export function inspectRepoFileGitStatus(repoPath, relPath) {
         encoding: 'utf8',
         stdio: ['ignore', 'ignore', 'ignore'],
         timeout: 4000,
+        env: gitReadEnv,
       });
       ignored = true;
     } catch {
@@ -144,6 +147,7 @@ export function inspectRepoFileGitStatus(repoPath, relPath) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 4000,
+      env: gitReadEnv,
     }).trim();
     dirty = Boolean(porcelain);
     statusOk = true;
@@ -2330,6 +2334,7 @@ export function toggleMarkdownChecklistLine(
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 4000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
       }).trim();
       if (statusOut) {
         const currentHash = sha256Text(rawBuf);
@@ -2459,12 +2464,14 @@ function readRecentRepoCommits(repoPath, { sinceSha = '', mergeCommit = '', maxC
     }
   }
 
+  const gitReadEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
   let headSha = '';
   try {
     headSha = execFileSync('git', ['-C', repoPath, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 2000,
+      env: gitReadEnv,
     }).trim();
   } catch {
     return { headSha: '', commits };
@@ -2498,6 +2505,7 @@ function readRecentRepoCommits(repoPath, { sinceSha = '', mergeCommit = '', maxC
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3500,
       maxBuffer: 512 * 1024,
+      env: gitReadEnv,
     });
     parseLogOutput(out);
   } catch {
@@ -2517,7 +2525,7 @@ function readRecentRepoCommits(repoPath, { sinceSha = '', mergeCommit = '', maxC
             '--name-only',
             '--format=%x1eCOMMIT%x1f%H%x1f%s%x1f%b',
           ],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3500, maxBuffer: 512 * 1024 },
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3500, maxBuffer: 512 * 1024, env: gitReadEnv },
         );
         parseLogOutput(out);
       } catch {
