@@ -324,6 +324,7 @@ function runGitCapture(cwd, args, timeoutMs = 15_000) {
     timeout: timeoutMs,
     maxBuffer: 15 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
   });
   return {
     ok: !res.error && res.status === 0,

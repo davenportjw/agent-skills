@@ -325,6 +325,8 @@ test('Live Building helpers format elapsed time, review time, chat URL, restart 
     'isUncoveredTestsNeedsAttention',
     'isAstRiskBlockedNeedsAttention',
     'isTestFailedNeedsAttention',
+    'isSensitiveNeedsAttention',
+    'isGitIndexLockedNeedsAttention',
   ].map((name) => extractFunctionSource(script, name));
 
   let fleetLogFetchCount = 0;
@@ -433,6 +435,8 @@ test('Flow Board card, live building strip, compact queued row, and Detail Drawe
     'isUncoveredTestsNeedsAttention',
     'isAstRiskBlockedNeedsAttention',
     'isTestFailedNeedsAttention',
+    'isSensitiveNeedsAttention',
+    'isGitIndexLockedNeedsAttention',
     'isProposalReviewing',
     'isCrossReviewNeedsAttention',
     'isCrossReviewReworkNeedsAttention',
@@ -1252,6 +1256,8 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
     'isUncoveredTestsNeedsAttention',
     'isAstRiskBlockedNeedsAttention',
     'isTestFailedNeedsAttention',
+    'isSensitiveNeedsAttention',
+    'isGitIndexLockedNeedsAttention',
     'isProposalReviewing',
     'isCrossReviewNeedsAttention',
     'isCrossReviewReworkNeedsAttention',
@@ -1441,19 +1447,86 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
     payload: { ignoreDiffCap: true },
   });
 
-  // 4. Sensitive hold keeps Run checks as primary and never shows Verify anyway
-  sandbox.renderProposalDrawer({
+  // 4. Sensitive hold keeps Run checks as primary, never shows Verify anyway, and offers Fix secrets
+  const sensHeldProposal = {
     ...riskHeldProposal,
     id: 'spec_sens_1',
     build: {
       ...riskHeldProposal.build,
       holdKind: 'sensitive',
+      verifyReason:
+        'Branch contains added inline secrets in: plugins/agent-guardrails/scripts/hook-replay.test.mjs; worktree preserved for review.',
+      mergeReadiness: {
+        clean: false,
+        sensitiveFiles: ['plugins/agent-guardrails/scripts/hook-replay.test.mjs'],
+      },
     },
-  });
+  };
+  const sensCard = sandbox.renderProposalCard(sensHeldProposal);
+  const sensCardPrimaryRow = sensCard.querySelector('.card-primary-actions');
+  assert.ok(sensCardPrimaryRow, 'Sensitive card must render primary action row');
+  assert.equal(sensCardPrimaryRow.children[0].textContent, 'Run checks');
+  assert.equal(sensCardPrimaryRow.children[0].classList.contains('primary'), true);
+  assert.equal(sensCardPrimaryRow.children[1].textContent, 'Fix secrets');
+  assert.equal(sensCardPrimaryRow.children[1].classList.contains('primary'), false);
+  assert.equal(sensCardPrimaryRow.children[1].getAttribute('data-action'), 'fix-sensitive-hold');
+  assert.equal(
+    sensCardPrimaryRow.children[1].getAttribute('aria-describedby'),
+    'proposal-notice-spec_sens_1',
+  );
+  sensCardPrimaryRow.children[1].listeners.get('click')[0]();
+  assert.equal(actionCalls.at(-1).id, 'spec_sens_1');
+  assert.equal(actionCalls.at(-1).action, 'revise');
+  assert.match(
+    actionCalls.at(-1).payload.instructions,
+    /plugins\/agent-guardrails\/scripts\/hook-replay\.test\.mjs/,
+  );
+
+  sandbox.renderProposalDrawer(sensHeldProposal);
   assert.equal(drawerFooter.children[0].textContent, 'Run checks');
   assert.equal(drawerFooter.children[0].classList.contains('primary'), true);
+  assert.equal(drawerFooter.children[1].textContent, 'Fix secrets');
+  assert.equal(drawerFooter.children[1].getAttribute('data-action'), 'fix-sensitive-hold');
   assert.equal(drawerFooter.querySelector('[data-action="verify-ignore-ast-risk"]'), null);
   assert.equal(drawerFooter.querySelector('[data-action="verify-ignore-diff-cap"]'), null);
+
+  // 4b. Git index.lock hold surfaces Clear lock CTA (even over sensitive hold) and routes clearStaleLock: true
+  const lockedProposal = {
+    ...sensHeldProposal,
+    id: 'spec_locked_1',
+    build: {
+      ...sensHeldProposal.build,
+      autoVerifyDeferredReason: 'git_index_locked',
+    },
+  };
+  const lockedCard = sandbox.renderProposalCard(lockedProposal);
+  const lockedStrip = lockedCard.querySelector('.build-live-strip');
+  assert.ok(lockedStrip, 'Locked card must render live build strip');
+  assert.match(lockedStrip.textContent, /Git locked · worktree preserved/);
+  const lockedNotice = lockedCard.querySelector('[data-git-lock-notice="true"]');
+  assert.ok(lockedNotice, 'Locked card must render explicit git lock alert');
+  assert.equal(lockedNotice.getAttribute('role'), 'alert');
+  const lockedPrimaryRow = lockedCard.querySelector('.card-primary-actions');
+  assert.equal(lockedPrimaryRow.children[0].textContent, 'Clear lock');
+  assert.equal(lockedPrimaryRow.children[0].classList.contains('primary'), true);
+  assert.equal(lockedPrimaryRow.children[0].getAttribute('data-action'), 'clear-git-lock');
+  assert.equal(
+    lockedPrimaryRow.children[0].getAttribute('aria-describedby'),
+    'proposal-notice-spec_locked_1',
+  );
+  lockedPrimaryRow.children[0].listeners.get('click')[0]();
+  assert.deepEqual(JSON.parse(JSON.stringify(actionCalls.at(-1))), {
+    id: 'spec_locked_1',
+    action: 'verify',
+    payload: { clearStaleLock: true },
+  });
+
+  sandbox.renderProposalDrawer(lockedProposal);
+  assert.equal(drawerFooter.children[0].textContent, 'Clear lock');
+  assert.equal(drawerFooter.children[0].classList.contains('primary'), true);
+  assert.equal(drawerFooter.children[0].getAttribute('data-action'), 'clear-git-lock');
+  assert.match(drawerBody.textContent, /Worktree git index is locked/);
+  assert.match(drawerBody.textContent, /Previous check:.*hook-replay\.test\.mjs/);
 
   // 5. showFeedback routes announcements into #drawer-feedback when modal is open (never inert #feedback-banner)
   proposalDrawer.open = true;

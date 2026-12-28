@@ -18,9 +18,9 @@
  *   queue [list|add <id>|promote <id>|remove <id>|drain]
  *                                                  Inspect, reorder, or drain the speculative build queue
  *   unqueue <id>                                   Remove a queued proposal back to proposed
- *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]
- *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue
- *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]
+ *   check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--clear-lock] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]
+ *                                                  Run diff-cap, test, cross-model review & merge-readiness checks & drain queue (--clear-lock removes an unheld stale index.lock)
+ *   review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--clear-lock] [--no-drain]
  *                                                  Run opposite-family cross-model review on a speculative worktree
  *   merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]
  *                                                  Merge checked branch into target branch, remove worktree/spec branch, mark complete & drain queue (use --no-merge to record completion only)
@@ -689,9 +689,9 @@ function usageText() {
     '  queue [list|add <id> [--reason "..."] [--instructions "..."]|promote <id>|remove <id>|drain]',
     '                                                 Inspect, enqueue, reorder, cancel, or drain build queue',
     '  unqueue <id>                                   Remove a queued proposal back to proposed',
-    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]',
-    '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue',
-    '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--no-drain]',
+    '  check|verify <id> [--test-cmd "..."] [--max-diff N] [--force] [--clear-lock] [--no-ast-risk] [--ignore-diff-cap] [--ignore-uncovered-tests] [--no-drain]',
+    '                                                 Run diff-cap, test, cross-model review & merge-readiness checks & drain queue (--clear-lock removes an unheld stale index.lock)',
+    '  review <id> [--tier auto|quick|ui|api|cli|lib|recheck] [--parent <reviewId>] [--force] [--clear-lock] [--no-drain]',
     '                                                 Run opposite-family cross-model review on a speculative worktree',
     '  merge|adopt <id> [--reason "..."] [--no-merge] [--force] [--no-drain]',
     '                                                 Merge checked branch into target branch, clean up worktree & spec/* branch, mark complete & drain queue (--no-merge or --force records completion without merging)',
@@ -2233,6 +2233,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       ...runnerOpts,
       guardActiveBuilder: true,
       force: Boolean(flags.force),
+      ...(flags['clear-lock'] ? { clearStaleLock: true } : {}),
       ...(flags['no-ast-risk'] ? { astRiskGate: false } : {}),
       ...(flags['ignore-diff-cap'] ? { ignoreDiffCap: true } : {}),
       ...(flags['ignore-uncovered-tests'] ? { ignoreUncoveredTests: true } : {}),
@@ -2247,7 +2248,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     ) {
       const msg =
         res.code === 'BUILDER_ACTIVE'
-          ? `${res.error} (pass --force to override)`
+          ? res.reason === 'git_index_locked'
+            ? `${res.error} (pass --clear-lock or --force to override)`
+            : `${res.error} (pass --force to override)`
           : res.error;
       const jsonPayload =
         res.code === 'BUILDER_ACTIVE'
@@ -2255,6 +2258,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
               ok: false,
               code: res.code,
               reason: res.reason,
+              ...(res.staleLock !== undefined ? { staleLock: Boolean(res.staleLock) } : {}),
+              ...(typeof res.lockAgeMs === 'number' ? { lockAgeMs: res.lockAgeMs } : {}),
+              ...(res.heldByProcess !== undefined
+                ? { heldByProcess: Boolean(res.heldByProcess) }
+                : {}),
               activeTaskIds: res.activeTaskIds || [],
               ...(res.runState ? { runState: res.runState } : {}),
               error: res.error,
@@ -2330,6 +2338,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       ...runnerOpts,
       guardActiveBuilder: true,
       force: Boolean(flags.force),
+      ...(flags['clear-lock'] ? { clearStaleLock: true } : {}),
       ...(typeof flags.tier === 'string' && flags.tier.trim() ? { tier: flags.tier.trim() } : {}),
       ...(typeof flags.parent === 'string' && flags.parent.trim() ? { parentReviewId: flags.parent.trim() } : {}),
       ...(flags['no-verify'] ? { verifyAfter: false } : {}),

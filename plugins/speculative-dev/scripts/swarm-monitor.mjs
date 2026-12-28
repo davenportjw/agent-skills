@@ -453,6 +453,7 @@ export function readWorktreeDirtyFilesFast(dirPath, cache = new Map(), nowMs = D
         encoding: 'utf8',
         timeout: 1500,
         maxBuffer: 512 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
       });
       if (res.status === 0 && res.stdout) {
         const seen = new Set();
@@ -509,6 +510,7 @@ export function readBranchChangedFilesFast(worktreePath, baseBranch = '', cache 
           encoding: 'utf8',
           timeout: 1500,
           maxBuffer: 512 * 1024,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
         });
         if (diffRes.status === 0 && diffRes.stdout) {
           for (const line of String(diffRes.stdout).split('\n')) {
@@ -898,6 +900,9 @@ export function buildMonitorSnapshot({
         p.build.recoveryState === 'worktree_missing'
           ? 'Worktree missing after restart'
           : 'Paused after restart · ready to resume';
+    } else if (p.build?.autoVerifyDeferredReason === 'git_index_locked') {
+      phase = 'needs_you';
+      needsYouReason = 'Worktree git index is locked · click Clear lock to recover';
     } else if (p.build?.autoVerifyStatus === 'needs_attention') {
       phase = 'needs_you';
       needsYouReason = p.build?.verifyReason || 'Needs review before merging';
