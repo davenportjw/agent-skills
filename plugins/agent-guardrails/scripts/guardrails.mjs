@@ -9,27 +9,28 @@
  *       3. Block structural declaration regex `grep`/`egrep`/`rg`/`git grep` on code targets
  *       4. Auto-quarantine un-redirected verbose commands not compressed by rtk
  *   - pre-read       (PreToolUse: read_file|view_file)
- *       Auto-expand adjacent <=260-line micro-slicing loops to 700 lines (or deny when autoExpandMicroLoop=false) and flag >=4 unedited re-reads
+ *       Auto-expand adjacent <=260-line micro-slicing loops to 700 lines (or deny when autoExpandMicroLoop=false), flag overlapping re-reads, and detect edit-reread monolith churn
  *   - session-start  (SessionStart)
  *       Emit a [GUARDRAIL: QUOTA] notice listing all available buckets (and save the local bucket list) only when a quota bucket is already AMBER/RED (silent when GREEN)
  *   - pre-edit       (PreToolUse: edit_file|write_file)
- *       Root-edit latch: redirect frontier root edits past rootEditBudget distinct code files to builder / run_workflow
+ *       Root-edit latch: redirect frontier root edits past rootEditBudget distinct code files or rootEditCallBudget code edit calls/turn to builder / run_workflow
  *   - pre-swarm      (PreToolUse: swarm|invoke_subagent)
  *       Validate swarm worker names, normalize display model names, enforce Helium floor + monitor pinning + single-cron hygiene,
- *       apply dynamic quota-governor defaults/fan-out caps/RED bucket ask gates, inject worker hygiene blocks,
- *       default omitted/disallowed builder/scout invoke_subagent models while preserving explicit eligible choices (including inherit), and check builder Work Order verification step
+ *       apply dynamic quota-governor defaults/fan-out caps/RED bucket ask gates, inject worker hygiene blocks (including rtk prefixing),
+ *       default omitted/disallowed builder/scout invoke_subagent models while preserving explicit eligible choices (including inherit), cap Carbon/XHigh critic spawns to Neon (High), and check builder Work Order verification step
  *   - post-swarm     (PostToolUse: swarm)
  *       Track confirmed active non-monitor swarm workers for fan-out caps
  *   - post-edit      (PostToolUse: edit/write tools)
- *       Reset read counters for edited files and record confirmed root code edits
+ *       Reset read slice counters for edited files, track monolith edit-reread churn cycles, and record confirmed root code edits
  *   - pre-invocation (PreInvocation)
- *       Inject non-blocking 380K/420K context boundary advisories (preserving hot-file read counts across compaction,
+ *       Inject non-blocking 220K fan-out advisory and 380K/420K context boundary advisories (preserving hot-file read counts across compaction,
  *       with optional repeat advisories via ctxRepeatStep), transition-only quota advisories listing all available buckets, truncated-log quarantine,
  *       and swarm-polling nudges
  *
  * Machine-local / private overrides (never committed to git):
  *   Place optional JSON at `~/.gemini/config/agent-guardrails.local.json` (or set `AGY_GUARDRAILS_CONFIG`):
  *   {
+ *     "ctxFanoutLimit": 220000,       // Non-blocking root fan-out delegation pivot advisory (0 disables)
  *     "ctxSoftLimit": 380000,
  *     "ctxHardLimit": 420000,
  *     "ctxRepeatStep": 0,             // Optional follow-up advisory increment past ctxHardLimit (0 disables)
@@ -44,11 +45,13 @@
  *     "defaultSubagentBuilderModel": "Gemini Helium (Medium)",
  *     "amberSubagentBuilderModel": "Gemini Helium (Low)",
  *     "defaultSubagentScoutModel": "Gemini Helium (Low)",
+ *     "defaultSubagentCriticModel": "Gemini Neon (High)",
  *     "maxSwarmWorkersGreen": 4,
  *     "maxSwarmWorkersAmber": 2,
  *     "quotaCacheTtlSec": 90,
  *     "rootEditBudget": 1,
- *     "rootEditAction": "ask",
+ *     "rootEditCallBudget": 3,
+ *     "rootEditAction": "deny",
  *     "requireBuilderWorkOrder": true,
  *     "disableChecks": [],            // e.g. ["missing-rg", "sed-code", "structural-grep", "chained-ast", "log-quarantine", "micro-loop", "swarm-process", "quota-governor", "root-edit-latch", "builder-work-order", "context", "swarm-poll"]
  *     "blockedExecutables": [],       // extra machine-specific executables to deny
@@ -68,10 +71,12 @@ import {
   formatQuotaEntry,
   isBelowFloorModel,
   isDisallowedAlias,
+  normalizeModelKey,
   readQuotaSnapshot,
   resolveRoleModel,
   sanitizeInline,
   saveLocalAvailableBuckets,
+  SEVERITY,
 } from "./quota-governor.mjs";
 
 const STATE_DIR = process.env.AGY_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "agy-guardrails");
@@ -91,6 +96,7 @@ const TRANSCRIPT_TAIL_BYTES = 192 * 1024;
 
 export function loadConfig() {
   const defaults = {
+    ctxFanoutLimit: 220_000,
     ctxSoftLimit: 380_000,
     ctxHardLimit: 420_000,
     ctxRepeatStep: 0,
@@ -105,12 +111,14 @@ export function loadConfig() {
     defaultSubagentBuilderModel: "Gemini Helium (Medium)",
     amberSubagentBuilderModel: "Gemini Helium (Low)",
     defaultSubagentScoutModel: "Gemini Helium (Low)",
+    defaultSubagentCriticModel: "Gemini Neon (High)",
     subagentModelMode: "auto", // "auto" | "explicit" | "alias"
     maxSwarmWorkersGreen: 4,
     maxSwarmWorkersAmber: 2,
     quotaCacheTtlSec: 90,
     rootEditBudget: 1,
-    rootEditAction: "ask",
+    rootEditCallBudget: 3,
+    rootEditAction: "deny",
     requireBuilderWorkOrder: true,
     disableChecks: [],
     blockedExecutables: [],
@@ -126,6 +134,7 @@ export function loadConfig() {
     const rawAction = String(raw.rootEditAction || "").trim().toLowerCase();
     const rawSubMode = String(raw.subagentModelMode || "").trim().toLowerCase();
     return {
+      ctxFanoutLimit: nonNegIntOr(raw.ctxFanoutLimit, defaults.ctxFanoutLimit),
       ctxSoftLimit: Number.isFinite(raw.ctxSoftLimit) ? raw.ctxSoftLimit : defaults.ctxSoftLimit,
       ctxHardLimit: Number.isFinite(raw.ctxHardLimit) ? raw.ctxHardLimit : defaults.ctxHardLimit,
       ctxRepeatStep:
@@ -144,6 +153,7 @@ export function loadConfig() {
       defaultSubagentBuilderModel: strOr(raw.defaultSubagentBuilderModel, defaults.defaultSubagentBuilderModel),
       amberSubagentBuilderModel: strOr(raw.amberSubagentBuilderModel, defaults.amberSubagentBuilderModel),
       defaultSubagentScoutModel: strOr(raw.defaultSubagentScoutModel, defaults.defaultSubagentScoutModel),
+      defaultSubagentCriticModel: strOr(raw.defaultSubagentCriticModel, defaults.defaultSubagentCriticModel),
       subagentModelMode:
         rawSubMode === "auto" || rawSubMode === "explicit" || rawSubMode === "alias"
           ? rawSubMode
@@ -155,6 +165,7 @@ export function loadConfig() {
           ? raw.quotaCacheTtlSec
           : defaults.quotaCacheTtlSec,
       rootEditBudget: nonNegIntOr(raw.rootEditBudget, defaults.rootEditBudget),
+      rootEditCallBudget: nonNegIntOr(raw.rootEditCallBudget, defaults.rootEditCallBudget),
       rootEditAction: rawAction === "deny" || rawAction === "ask" ? rawAction : defaults.rootEditAction,
       requireBuilderWorkOrder:
         typeof raw.requireBuilderWorkOrder === "boolean"
@@ -216,6 +227,7 @@ function loadState(conversationId) {
     return {
       files: parsed.files || {},
       pendingNotices: Array.isArray(parsed.pendingNotices) ? parsed.pendingNotices : [],
+      ctxFanoutWarned: Boolean(parsed.ctxFanoutWarned),
       ctxSoftWarned: Boolean(parsed.ctxSoftWarned),
       ctxHardWarned: Boolean(parsed.ctxHardWarned),
       nextCtxWarnAt:
@@ -240,6 +252,7 @@ function loadState(conversationId) {
       lastUserInputStepIdx: Number.isFinite(parsed.lastUserInputStepIdx) ? parsed.lastUserInputStepIdx : -1,
       editGeneration: Number.isFinite(parsed.editGeneration) ? parsed.editGeneration : 0,
       rootEditedFiles: Array.isArray(parsed.rootEditedFiles) ? parsed.rootEditedFiles.map(String) : [],
+      rootEditCalls: Number.isFinite(parsed.rootEditCalls) ? Math.max(0, Math.floor(parsed.rootEditCalls)) : 0,
       pendingRootEdits: Array.isArray(parsed.pendingRootEdits) ? parsed.pendingRootEdits : [],
       activeSwarmWorkers: Array.isArray(parsed.activeSwarmWorkers)
         ? parsed.activeSwarmWorkers.map(String)
@@ -260,6 +273,7 @@ function loadState(conversationId) {
     return {
       files: {},
       pendingNotices: [],
+      ctxFanoutWarned: false,
       ctxSoftWarned: false,
       ctxHardWarned: false,
       nextCtxWarnAt: 0,
@@ -275,6 +289,7 @@ function loadState(conversationId) {
       lastUserInputStepIdx: -1,
       editGeneration: 0,
       rootEditedFiles: [],
+      rootEditCalls: 0,
       pendingRootEdits: [],
       activeSwarmWorkers: [],
       activeSwarmOverflow: [],
@@ -1063,69 +1078,204 @@ export function handlePreRead(payload, opts = {}) {
   const rawPath = String(args.Path || args.AbsolutePath || "").trim();
   if (!rawPath) return { decision: "allow" };
 
-  const cid = payload?.conversationId || "default";
-  const state = loadState(cid);
-  const key = resolvePayloadPath(rawPath, payload?.cwd);
-  const entry = state.files[key] || {
-    totalReads: 0,
-    smallSlices: [],
-    coveredRanges: [],
-    duplicateOverlaps: 0,
-    duplicateWarned: false,
-    nudgedMicroLoop: false,
-    rereadWarned: false,
-  };
-  if (!Array.isArray(entry.coveredRanges)) entry.coveredRanges = [];
-  if (!Number.isFinite(entry.duplicateOverlaps)) entry.duplicateOverlaps = 0;
+  const cid = String(payload?.conversationId || "default").trim() || "default";
+  return withStateLock(
+    cid,
+    () => {
+      const state = loadState(cid);
+      const key = resolvePayloadPath(rawPath, payload?.cwd);
+      const entry = state.files[key] || {
+        totalReads: 0,
+        overlappingReads: 0,
+        seenBeforeCheckpoint: false,
+        editRereadCycles: 0,
+        churnWarned: false,
+        smallSlices: [],
+        coveredRanges: [],
+        duplicateOverlaps: 0,
+        duplicateWarned: false,
+        nudgedMicroLoop: false,
+        rereadWarned: false,
+      };
+      if (!Array.isArray(entry.coveredRanges)) entry.coveredRanges = [];
+      if (!Number.isFinite(entry.duplicateOverlaps)) entry.duplicateOverlaps = 0;
+      if (!Number.isFinite(entry.overlappingReads)) entry.overlappingReads = 0;
+      if (!Number.isFinite(entry.editRereadCycles)) entry.editRereadCycles = 0;
 
-  const hasStart = args.StartLine !== undefined && args.StartLine !== null;
-  const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
-  const s = hasStart ? Number(args.StartLine) : null;
-  const e = hasEnd ? Number(args.EndLine) : null;
-  const isSmallSlice = Number.isFinite(s) && Number.isFinite(e) && e >= s && (e - s + 1) <= cfg.smallSliceMaxLines;
+      const hasStart = args.StartLine !== undefined && args.StartLine !== null;
+      const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
+      const s = hasStart ? Number(args.StartLine) : null;
+      const e = hasEnd ? Number(args.EndLine) : null;
+      const validStart = hasStart && Number.isFinite(s) && s >= 1;
+      const validEnd = hasEnd && Number.isFinite(e) && e >= 1;
+      const byteOffset = Number(args.ByteOffset);
+      const isByteContinuation = Number.isFinite(byteOffset) && byteOffset > 0;
+      const isSmallSlice =
+        !isByteContinuation &&
+        validStart &&
+        validEnd &&
+        e >= s &&
+        (e - s + 1) <= cfg.smallSliceMaxLines;
 
-  const isAlreadyCovered =
-    Number.isFinite(s) &&
-    Number.isFinite(e) &&
-    entry.coveredRanges.some((prev) => s >= prev.s && e <= prev.e);
-
-  // Count small slices that form a contiguous/nearby chunk scan (within 120 lines of another slice)
-  // OR clustered jumping reads on the same unedited code monolith (within 400 lines on the 4th+ read,
-  // or >=5 small slices anywhere on the same unedited code file) while leaving 3-4 distant symbol reads untouched.
-  const isNearExistingSlice =
-    isSmallSlice &&
-    entry.smallSlices.some((prev) => s <= prev.e + 120 && e >= prev.s - 120);
-  const isWithinMonolithCluster =
-    isSmallSlice &&
-    entry.smallSlices.some((prev) => s <= prev.e + 400 && e >= prev.s - 400);
-  const isJumpingCodeMicroLoop =
-    isSmallSlice &&
-    !isAlreadyCovered &&
-    CODE_EXT_RE.test(key) &&
-    ((entry.smallSlices.length >= cfg.microLoopTriggerCount + 1 && isWithinMonolithCluster) ||
-      entry.smallSlices.length >= cfg.microLoopTriggerCount + 3);
-
-  if (cfg.autoExpandMicroLoop !== false) {
-    if (
-      isSmallSlice &&
-      !isAlreadyCovered &&
-      ((isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount) || isJumpingCodeMicroLoop)
-    ) {
-      const targetEnd = Math.max(e, s + 699);
-      let expandedEnd = targetEnd;
-      const spanInfo = inspectFileSpan(key, s, targetEnd, { needTotalLines: true });
-      if (spanInfo && spanInfo.totalLines > 0) {
-        expandedEnd = Math.min(spanInfo.totalLines, targetEnd);
+      // Compute effective [effStart, effEnd] and covered span for scoped, half-bounded, and unscoped reads.
+      // ByteOffset > 0 continuations of 46KB-truncated reads are treated as non-overlapping.
+      let effStart = null;
+      let effEnd = null;
+      let coveredSpan = null;
+      if (!isByteContinuation) {
+        if (validStart && validEnd && e >= s) {
+          effStart = s;
+          effEnd = e;
+          const info = inspectFileSpan(key, s, e, { needTotalLines: false });
+          const loadedEnd = info ? Math.min(e, info.loadedEnd) : e;
+          if (loadedEnd >= s) {
+            effEnd = loadedEnd;
+            coveredSpan = { s, e: loadedEnd };
+          }
+        } else if (validStart && !hasEnd) {
+          const targetEnd = s + 799;
+          const info = inspectFileSpan(key, s, targetEnd, { needTotalLines: false });
+          const loadedEnd = info ? Math.min(targetEnd, info.loadedEnd) : targetEnd;
+          if (loadedEnd >= s) {
+            effStart = s;
+            effEnd = loadedEnd;
+            coveredSpan = { s, e: loadedEnd };
+          }
+        } else if (!hasStart && validEnd) {
+          const targetEnd = Math.min(800, e);
+          const info = inspectFileSpan(key, 1, targetEnd, { needTotalLines: false });
+          const loadedEnd = info ? Math.min(targetEnd, info.loadedEnd) : targetEnd;
+          if (loadedEnd >= 1) {
+            effStart = 1;
+            effEnd = loadedEnd;
+            coveredSpan = { s: 1, e: loadedEnd };
+          }
+        } else if (!hasStart && !hasEnd) {
+          const info = inspectFileSpan(key, 1, 800, { needTotalLines: false });
+          const loadedEnd = info ? Math.min(800, info.loadedEnd) : 800;
+          if (loadedEnd >= 1) {
+            effStart = 1;
+            effEnd = loadedEnd;
+            coveredSpan = { s: 1, e: loadedEnd };
+          }
+        }
       }
-      const loadedCoveredEnd = spanInfo ? Math.min(expandedEnd, spanInfo.loadedEnd) : expandedEnd;
+
+      const hasEffectiveRange = effStart !== null && effEnd !== null && effEnd >= effStart;
+      const isAlreadyCovered =
+        !isByteContinuation &&
+        hasEffectiveRange &&
+        entry.coveredRanges.some((prev) => effStart >= prev.s && effEnd <= prev.e);
+
+      const hasRangeOverlap =
+        !isByteContinuation &&
+        (isAlreadyCovered ||
+          (!hasStart && !hasEnd && entry.totalReads > 0) ||
+          (hasEffectiveRange &&
+            entry.coveredRanges.some((prev) => {
+              const overlapLines = Math.min(effEnd, prev.e) - Math.max(effStart, prev.s) + 1;
+              return overlapLines >= 5;
+            })));
+
+      // Count small slices that form a contiguous/nearby chunk scan (within 120 lines of another slice).
+      // Intentionally leave distant / jumping symbol reads unexpanded so they don't bloat context or hit 46KB truncation.
+      const isNearExistingSlice =
+        isSmallSlice &&
+        entry.smallSlices.some((prev) => s <= prev.e + 120 && e >= prev.s - 120);
+
+      if (cfg.autoExpandMicroLoop !== false) {
+        if (
+          isSmallSlice &&
+          !isAlreadyCovered &&
+          isNearExistingSlice &&
+          entry.smallSlices.length >= cfg.microLoopTriggerCount
+        ) {
+          const targetEnd = Math.max(e, s + 699);
+          let expandedEnd = targetEnd;
+          const spanInfo = inspectFileSpan(key, s, targetEnd, { needTotalLines: true });
+          if (spanInfo && spanInfo.totalLines > 0) {
+            expandedEnd = Math.min(spanInfo.totalLines, targetEnd);
+          }
+          const loadedCoveredEnd = spanInfo ? Math.min(expandedEnd, spanInfo.loadedEnd) : expandedEnd;
+
+          entry.totalReads += 1;
+          if (hasRangeOverlap) entry.overlappingReads += 1;
+          // Record the originally requested narrow span so distant subsequent reads are not falsely adjacent,
+          // and track the byte-capped loaded range in coveredRanges to detect duplicate unedited re-reads.
+          entry.smallSlices.push({ s, e, span: e - s + 1 });
+          if (loadedCoveredEnd >= s) {
+            entry.coveredRanges.push({ s, e: loadedCoveredEnd });
+          }
+          entry.nudgedMicroLoop = true;
+          if (
+            entry.totalReads >= cfg.repeatReadWarnCount &&
+            !entry.rereadWarned &&
+            (entry.overlappingReads > 0 || entry.seenBeforeCheckpoint)
+          ) {
+            entry.rereadWarned = true;
+            const bn = path.basename(rawPath);
+            state.pendingNotices.push(
+              `[GUARDRAIL: HOT FILE RE-READ] You have read ${bn} ${entry.totalReads} times in this session without editing it. ` +
+              `Use ast-graph outline/symbol or one contiguous <=800-line read instead of re-reading.`
+            );
+          }
+          state.files[key] = entry;
+          saveState(cid, state);
+
+          if (expandedEnd > e) {
+            return {
+              decision: "allow",
+              reason: `Auto-expanded adjacent small read slice to ${expandedEnd - s + 1} contiguous lines to prevent micro-slicing loop.`,
+              overwrite: { StartLine: s, EndLine: expandedEnd },
+            };
+          }
+          return { decision: "allow" };
+        }
+      } else if (
+        isSmallSlice &&
+        isNearExistingSlice &&
+        entry.smallSlices.length >= cfg.microLoopTriggerCount &&
+        !entry.nudgedMicroLoop
+      ) {
+        entry.nudgedMicroLoop = true;
+        state.files[key] = entry;
+        saveState(cid, state);
+        const bn = path.basename(rawPath);
+        const suggestedEnd = s + 799;
+        const n = entry.smallSlices.length + 1;
+        return {
+          decision: "deny",
+          reason:
+            `Micro-slicing loop prevented (slice #${n} of <=${cfg.smallSliceMaxLines} lines on ${bn} in this session). ` +
+            `Read up to 800 contiguous lines in ONE read_file call (e.g., StartLine=${s}, EndLine=${suggestedEnd}) ` +
+            `or run ast-graph outline first. (If you specifically need this narrow span, retry once to proceed.)`,
+        };
+      }
 
       entry.totalReads += 1;
-      // Record the originally requested narrow span so distant subsequent reads are not falsely adjacent,
-      // and track the byte-capped loaded range in coveredRanges to detect duplicate unedited re-reads.
-      entry.smallSlices.push({ s, e, span: e - s + 1 });
-      entry.coveredRanges.push({ s, e: loadedCoveredEnd });
-      entry.nudgedMicroLoop = true;
-      if (entry.totalReads >= cfg.repeatReadWarnCount && !entry.rereadWarned) {
+      if (hasRangeOverlap) entry.overlappingReads += 1;
+      if (isAlreadyCovered) {
+        entry.duplicateOverlaps += 1;
+        if (entry.duplicateOverlaps >= 2 && !entry.duplicateWarned) {
+          entry.duplicateWarned = true;
+          const bn = path.basename(rawPath);
+          state.pendingNotices.push(
+            `[GUARDRAIL: DUPLICATE READ] You re-read already-loaded lines of unedited ${bn} (${entry.duplicateOverlaps} times). ` +
+            `Reuse the lines already in context instead of re-reading.`
+          );
+        }
+      }
+      if (coveredSpan) {
+        entry.coveredRanges.push(coveredSpan);
+      }
+      if (isSmallSlice) {
+        entry.smallSlices.push({ s, e, span: e - s + 1 });
+      }
+      if (
+        entry.totalReads >= cfg.repeatReadWarnCount &&
+        !entry.rereadWarned &&
+        (entry.overlappingReads > 0 || entry.seenBeforeCheckpoint)
+      ) {
         entry.rereadWarned = true;
         const bn = path.basename(rawPath);
         state.pendingNotices.push(
@@ -1135,65 +1285,10 @@ export function handlePreRead(payload, opts = {}) {
       }
       state.files[key] = entry;
       saveState(cid, state);
-
-      if (expandedEnd > e) {
-        return {
-          decision: "allow",
-          reason: `Auto-expanded adjacent small read slice to ${expandedEnd - s + 1} contiguous lines to prevent micro-slicing loop.`,
-          overwrite: { StartLine: s, EndLine: expandedEnd },
-        };
-      }
       return { decision: "allow" };
-    }
-  } else if (isSmallSlice && isNearExistingSlice && entry.smallSlices.length >= cfg.microLoopTriggerCount && !entry.nudgedMicroLoop) {
-    entry.nudgedMicroLoop = true;
-    state.files[key] = entry;
-    saveState(cid, state);
-    const bn = path.basename(rawPath);
-    const suggestedEnd = s + 799;
-    const n = entry.smallSlices.length + 1;
-    return {
-      decision: "deny",
-      reason:
-        `Micro-slicing loop prevented (slice #${n} of <=${cfg.smallSliceMaxLines} lines on ${bn} in this session). ` +
-        `Read up to 800 contiguous lines in ONE read_file call (e.g., StartLine=${s}, EndLine=${suggestedEnd}) ` +
-        `or run ast-graph outline first. (If you specifically need this narrow span, retry once to proceed.)`,
-    };
-  }
-
-  entry.totalReads += 1;
-  if (isAlreadyCovered) {
-    entry.duplicateOverlaps += 1;
-    if (entry.duplicateOverlaps >= 2 && !entry.duplicateWarned) {
-      entry.duplicateWarned = true;
-      const bn = path.basename(rawPath);
-      state.pendingNotices.push(
-        `[GUARDRAIL: DUPLICATE READ] You re-read already-loaded lines of unedited ${bn} (${entry.duplicateOverlaps} times). ` +
-        `Reuse the lines already in context instead of re-reading.`
-      );
-    }
-  }
-  if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
-    const info = inspectFileSpan(key, s, e, { needTotalLines: false });
-    const coveredEnd = info ? Math.min(e, info.loadedEnd) : e;
-    if (coveredEnd >= s) {
-      entry.coveredRanges.push({ s, e: coveredEnd });
-    }
-  }
-  if (isSmallSlice) {
-    entry.smallSlices.push({ s, e, span: e - s + 1 });
-  }
-  if (entry.totalReads >= cfg.repeatReadWarnCount && !entry.rereadWarned) {
-    entry.rereadWarned = true;
-    const bn = path.basename(rawPath);
-    state.pendingNotices.push(
-      `[GUARDRAIL: HOT FILE RE-READ] You have read ${bn} ${entry.totalReads} times in this session without editing it. ` +
-      `Use ast-graph outline/symbol or one contiguous <=800-line read instead of re-reading.`
-    );
-  }
-  state.files[key] = entry;
-  saveState(cid, state);
-  return { decision: "allow" };
+    },
+    () => ({ decision: "allow" })
+  );
 }
 
 const SWARM_DISPLAY_MODELS = new Map([
@@ -1243,7 +1338,7 @@ function buildSwarmWorkerHygieneBlock(rawBrief) {
   return (
     "\n\n[SWARM WORKER HYGIENE] (1) Scope budget: <=65 turns (hard ceiling 80) — finish your deliverable, run targeted tests, post a <=15-line summary, and stop.\n" +
     `${line2}\n` +
-    "(3) Command & task hygiene: pipe verbose test/build logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops)."
+    "(3) Command & task hygiene: native swarm workers do not run plugin hooks — prefix git/npm/npx/cargo/vitest/pytest/go commands with `rtk` (e.g., `rtk git status`, `rtk cargo test`), pipe other verbose build/test/Godot logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec), and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops)."
   );
 }
 
@@ -1276,24 +1371,123 @@ function isNonFrontierCriticModel(model) {
     LEGACY_GEMINI_CRITIC_RE.test(s)
   );
 }
-const BUILDER_VERIFY_FIELD_RE =
-  /(?:^|[\r\n]|[.!?;][ \t]+)[ \t]*(?:[-*>]|\d+[.)])?[ \t]*(?:\*{1,2}|_{1,2}|`)?verify(?:[ \t]+(?:command|cmd|step|check))?(?:\*{1,2}|_{1,2}|`)?[ \t]*:[ \t]*([^\r\n]+)/i;
+const VERIFY_LABEL_CORE =
+  "(?:verify(?:[ \\t]+(?:command|cmd|step|check))?|verification(?:[ \\t]+(?:command|cmd|step|check))?|test(?:ing)?[ \\t]+(?:command|cmd|check|step)|check(?:[ \\t]+command)?)";
+const INLINE_VERIFY_LABEL_RE = new RegExp(
+  `(?:^[ \\t]*|[.!?;][ \\t]+)(?:(?:[-*>]|\\d+[.)])[ \\t]*|#{1,6}[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)?${VERIFY_LABEL_CORE}(?:[ \\t]*:(?:\\*{1,2}|_{1,2}|\`)?|(?:\\*{1,2}|_{1,2}|\`)?[ \\t]*:)[ \\t]*`,
+  "gi"
+);
+const HEADING_VERIFY_RE = new RegExp(
+  `^[ \\t]*#{1,6}[ \\t]+(?:\\*{1,2}|_{1,2}|\`)?${VERIFY_LABEL_CORE}(?:\\*{1,2}|_{1,2}|\`)?[ \\t]*$`,
+  "i"
+);
+const WORK_ORDER_FIELD_HEADER_RE =
+  /^(?:\*{1,2}|_{1,2}|`)?(?:scope|do[ \t]+not[ \t]+touch|stop[ \t]+rule|files?|goal|context|notes?|output|deliverable|verify(?:[ \t]+(?:command|cmd|step|check))?|verification(?:[ \t]+(?:command|cmd|step|check))?|test(?:ing)?[ \t]+(?:command|cmd|check|step)|check(?:[ \t]+command)?)(?:[ \t]*:(?:\*{1,2}|_{1,2}|`)?|(?:\*{1,2}|_{1,2}|`)?[ \t]*:)/i;
 const PLACEHOLDER_VERIFY_RE =
   /^(?:none|n\/a|na|tbd|todo|null|skip|nothing|unknown|<[^>]+>|\[[^\]]+\]|\.{2,}|_+|-+)$/i;
+const STOP_RULE_SENTENCE_RE = /^stop\s+(?:after|at|on|if)\b/i;
+const CODE_FENCE_LINE_RE = /^(?:`{3,}|~{3,})/;
+const OPENING_CODE_FENCE_RE = /^(?:`{3,}|~{3,})[ \t]*[A-Za-z0-9_.+-]*[ \t]*$/;
+const MARKDOWN_HEADING_RE = /^#{1,6}(?:\s|$)/;
+const ULTRA_EXPENSIVE_CRITIC_PARENT_RE = /\b(?:carbon|neon\s+xhigh)\b/i;
 const PENDING_ROOT_EDIT_TTL_MS = 300_000;
 const PENDING_SWARM_ADD_TTL_MS = 120_000;
 const MONITOR_NAME_RE = /^monitor(?:[-_](?:r?\d+))?$/i;
 
-function hasBuilderVerifyField(prompt) {
-  const text = String(prompt || "").trim();
-  if (!text) return false;
-  const m = text.match(BUILDER_VERIFY_FIELD_RE);
-  if (!m) return false;
-  const val = m[1]
+function cleanVerifyValue(raw) {
+  return String(raw || "")
     .replace(/^(?:\*{1,2}|_{1,2}|`|[ \t])+/, "")
     .replace(/(?:\*{1,2}|_{1,2}|`|[.,;]|[ \t])+$/, "")
     .trim();
-  return val.length >= 2 && !PLACEHOLDER_VERIFY_RE.test(val);
+}
+
+function isValidVerifyValue(raw, { allowListPrefix = false } = {}) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return false;
+  if (CODE_FENCE_LINE_RE.test(trimmed) || MARKDOWN_HEADING_RE.test(trimmed)) return false;
+  const candidate = allowListPrefix
+    ? trimmed.replace(/^(?:[-*>]|\d+[.)])[ \t]+/, "").trim()
+    : trimmed;
+  if (!candidate) return false;
+  if (CODE_FENCE_LINE_RE.test(candidate) || MARKDOWN_HEADING_RE.test(candidate)) return false;
+  if (WORK_ORDER_FIELD_HEADER_RE.test(candidate)) return false;
+  const val = cleanVerifyValue(candidate);
+  if (val.length < 2) return false;
+  if (PLACEHOLDER_VERIFY_RE.test(val)) return false;
+  if (WORK_ORDER_FIELD_HEADER_RE.test(val)) return false;
+  if (STOP_RULE_SENTENCE_RE.test(val)) return false;
+  return true;
+}
+
+function hasBuilderVerifyField(prompt) {
+  const text = String(prompt || "");
+  if (!text.trim()) return false;
+  const lines = text.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let isBlockLabel = false;
+
+    const inlineMatches = Array.from(line.matchAll(INLINE_VERIFY_LABEL_RE));
+    if (inlineMatches.length > 0) {
+      for (let mIdx = 0; mIdx < inlineMatches.length; mIdx++) {
+        const m = inlineMatches[mIdx];
+        const start = m.index + m[0].length;
+        const end = mIdx + 1 < inlineMatches.length ? inlineMatches[mIdx + 1].index : line.length;
+        const rest = line.slice(start, end).trim();
+        if (rest) {
+          if (isValidVerifyValue(rest, { allowListPrefix: false })) {
+            return true;
+          }
+        } else if (mIdx === inlineMatches.length - 1) {
+          isBlockLabel = true;
+        }
+      }
+    } else if (HEADING_VERIFY_RE.test(line)) {
+      isBlockLabel = true;
+    }
+
+    if (!isBlockLabel) continue;
+
+    let j = i + 1;
+    while (j < lines.length && !lines[j].trim()) {
+      j += 1;
+    }
+    if (j >= lines.length) continue;
+
+    let inFence = false;
+    if (OPENING_CODE_FENCE_RE.test(lines[j].trim())) {
+      inFence = true;
+      j += 1;
+      while (j < lines.length && !lines[j].trim()) {
+        j += 1;
+      }
+      if (j >= lines.length) continue;
+    }
+
+    if (isValidVerifyValue(lines[j], { allowListPrefix: !inFence })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveCriticCapModel(cfg, snapshot) {
+  const rawDesired = cfg.defaultSubagentCriticModel || "Gemini Neon (High)";
+  const desired = isNonFrontierCriticModel(rawDesired) ? "Gemini Neon (High)" : rawDesired;
+  const catalog = Array.isArray(snapshot?.models) ? snapshot.models : [];
+  if (catalog.length === 0) return desired;
+  const candidates = [desired, "Gemini Neon (High)", "Gemini 4 Neon (High)", "gemini-4-neon-high"];
+  for (const cand of candidates) {
+    const ck = normalizeModelKey(cand);
+    const hit = catalog.find(
+      (m) => normalizeModelKey(m.slug) === ck || normalizeModelKey(m.display) === ck
+    );
+    if (hit && hit.display && !isNonFrontierCriticModel(hit.slug) && !isNonFrontierCriticModel(hit.display)) {
+      return hit.display;
+    }
+  }
+  return null;
 }
 
 function escapeRegex(str) {
@@ -1680,10 +1874,45 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
         }
       }
     } else if (typeName === "critic") {
-      if (rawModel && rawLower !== "inherit" && isNonFrontierCriticModel(rawModel)) {
+      const rewroteNonFrontier = Boolean(rawModel && rawLower !== "inherit" && isNonFrontierCriticModel(rawModel));
+      const criticInheritsParent = !rawModel || rawLower === "inherit" || rewroteNonFrontier;
+      let capped = null;
+      if (
+        criticInheritsParent &&
+        explicitAllowed &&
+        parentModel &&
+        !isNonFrontierCriticModel(parentModel) &&
+        ULTRA_EXPENSIVE_CRITIC_PARENT_RE.test(normalizeModelKey(parentModel))
+      ) {
+        const candidate = resolveCriticCapModel(cfg, snapshot);
+        if (candidate) {
+          const parentBucket = getModelBucketState(snapshot, evaluated, parentModel);
+          const capBucket = getModelBucketState(snapshot, evaluated, candidate);
+          const parentSev = SEVERITY[parentBucket.state];
+          const capSev = SEVERITY[capBucket.state];
+          const capBucketWorse =
+            (capBucket.state === "RED" && parentBucket.state !== "RED") ||
+            (capSev !== undefined && parentSev !== undefined && capSev > parentSev);
+          if (!capBucketWorse) {
+            capped = candidate;
+          }
+        }
+      }
+
+      if (rewroteNonFrontier && capped) {
+        overwrite.Model = capped;
+        reasons.push(
+          `Rewrote critic subagent model "${rawModel}" to "${capped}" (critic requires a frontier model and is capped from "${parentModel}").`
+        );
+      } else if (rewroteNonFrontier) {
         overwrite.Model = "inherit";
         reasons.push(
           `Rewrote critic subagent model "${rawModel}" to "inherit" (critic requires a frontier model, never lightweight, legacy Gemini <4, or orchestrator models).`
+        );
+      } else if (capped && capped !== args.Model) {
+        overwrite.Model = capped;
+        reasons.push(
+          `Capped critic subagent model from "${parentModel}" to "${capped}" to avoid Carbon/XHigh critic overspend.`
         );
       }
     } else if (rawLower === "pro") {
@@ -2133,6 +2362,7 @@ export function handlePreEdit(payload, opts = {}) {
         state.lastUserInputHash = inputHash;
         state.editGeneration = (state.editGeneration || 0) + 1;
         state.rootEditedFiles = [];
+        state.rootEditCalls = 0;
         // Keep prior-generation pendingRootEdits solely so late PostToolUse calls match and drop them.
         dirty = true;
       }
@@ -2155,8 +2385,11 @@ export function handlePreEdit(payload, opts = {}) {
     const gen = state.editGeneration || 0;
     const currentGenPending = freshPending.filter((e) => (e.gen ?? gen) === gen);
     const usedPaths = new Set([...(state.rootEditedFiles || []), ...currentGenPending.map((e) => e.path)]);
+    const totalEditCalls = (state.rootEditCalls || 0) + currentGenPending.length;
+    const fileAllowed = usedPaths.has(resolvedPath) || usedPaths.size < cfg.rootEditBudget;
+    const callAllowed = cfg.rootEditCallBudget <= 0 || totalEditCalls < cfg.rootEditCallBudget;
 
-    if (usedPaths.has(resolvedPath) || usedPaths.size < cfg.rootEditBudget) {
+    if (fileAllowed && callAllowed) {
       // Reserve every allowed call individually (even same-path) so one failed call
       // cannot prematurely drop a concurrent live call's reservation.
       state.pendingRootEdits.push({
@@ -2174,10 +2407,14 @@ export function handlePreEdit(payload, opts = {}) {
     const isOrchestrator = Boolean(modelName && ORCHESTRATOR_MODEL_RE.test(modelName));
     const decision = isOrchestrator ? "ask" : cfg.rootEditAction;
     const builderModel = cfg.defaultSubagentBuilderModel || "Gemini Helium (Medium)";
+    const singleFileScope = usedPaths.size <= 1 && cfg.rootEditBudget <= 1;
+    const limitDesc = !fileAllowed
+      ? `${cfg.rootEditBudget} code file${cfg.rootEditBudget === 1 ? "" : "s"}/turn`
+      : `${cfg.rootEditCallBudget} code edit${cfg.rootEditCallBudget === 1 ? "" : "s"}/turn${singleFileScope ? ` on ${path.basename(rawPath)}` : ""}`;
     return {
       decision,
       reason:
-        `Root edit budget (${cfg.rootEditBudget} code file${cfg.rootEditBudget === 1 ? "" : "s"}/turn) reached. ` +
+        `Root edit budget (${limitDesc}) reached. ` +
         `Delegate remaining edits to a \`builder\` subagent (omit \`Model\` for the quota-aware default \`${builderModel}\`, ` +
         `or pick an explicit eligible tier / \`inherit\` based on complexity and available quota) with a 4-field Work Order ` +
         `(Scope, Do not touch, \`Verify: <cmd>\`, stop after 2 identical failures), or use \`run_workflow\` for 3+ homogeneous items. ` +
@@ -2189,7 +2426,8 @@ export function handlePreEdit(payload, opts = {}) {
 /**
  * Evaluate PostToolUse for edit/write tools (reset micro-slice counter & reconcile root edit reservation).
  */
-export function handlePostEdit(payload) {
+export function handlePostEdit(payload, opts = {}) {
+  const cfg = opts.config || loadConfig();
   const args = payload?.toolCall?.args || {};
   const rawPath = String(args.Path || args.TargetFile || "").trim();
   if (!rawPath) return {};
@@ -2203,13 +2441,28 @@ export function handlePostEdit(payload) {
     const state = loadState(cid);
     let dirty = false;
 
-    if (state.files[key]) {
+    if (!payload?.error && state.files[key]) {
+      const hadReads = (state.files[key].totalReads || 0) > 0;
+      if (hadReads && !isDisabled(cfg, "micro-loop")) {
+        state.files[key].editRereadCycles = (state.files[key].editRereadCycles || 0) + 1;
+        if (state.files[key].editRereadCycles >= cfg.repeatReadWarnCount && !state.files[key].churnWarned) {
+          state.files[key].churnWarned = true;
+          const bn = path.basename(rawPath);
+          const builderModel = cfg.defaultSubagentBuilderModel || "Gemini Helium (Medium)";
+          state.pendingNotices.push(
+            `[GUARDRAIL: HOT FILE CHURN] You have run ${state.files[key].editRereadCycles} read-then-edit cycles on ${bn} in this session. ` +
+            `Batch remaining edits cleanly or delegate this monolith slice to a fresh \`builder\` subagent (omit Model for ${builderModel}).`
+          );
+        }
+      }
       state.files[key].smallSlices = [];
       state.files[key].coveredRanges = [];
       state.files[key].duplicateOverlaps = 0;
       state.files[key].duplicateWarned = false;
       state.files[key].nudgedMicroLoop = false;
       state.files[key].totalReads = 0;
+      state.files[key].overlappingReads = 0;
+      state.files[key].seenBeforeCheckpoint = false;
       state.files[key].rereadWarned = false;
       dirty = true;
     }
@@ -2242,9 +2495,10 @@ export function handlePostEdit(payload) {
       !isInsideDir(key, payload?.artifactDirectoryPath) &&
       isCodeFilePath(key)
     ) {
+      state.rootEditCalls = (state.rootEditCalls || 0) + 1;
+      dirty = true;
       if (!state.rootEditedFiles.includes(key)) {
         state.rootEditedFiles.push(key);
-        dirty = true;
       }
     }
 
@@ -2404,16 +2658,22 @@ function handlePreInvocationLocked(payload, opts, cfg, cid) {
     const ckKey = checkpointKey(records[latestCkptIdx]);
     if (ckKey !== state.lastCheckpointKey) {
       state.lastCheckpointKey = ckKey;
+      state.ctxFanoutWarned = false;
       state.ctxSoftWarned = false;
       state.ctxHardWarned = false;
       state.nextCtxWarnAt = 0;
       state.editGeneration = (state.editGeneration || 0) + 1;
       state.rootEditedFiles = [];
+      state.rootEditCalls = 0;
       const preservedFiles = {};
       for (const [fpKey, fEntry] of Object.entries(state.files || {})) {
         if (fEntry && typeof fEntry === "object") {
           preservedFiles[fpKey] = {
             totalReads: Number(fEntry.totalReads) || 0,
+            overlappingReads: 0,
+            seenBeforeCheckpoint: (Number(fEntry.totalReads) || 0) > 0,
+            editRereadCycles: Number(fEntry.editRereadCycles) || 0,
+            churnWarned: false,
             rereadWarned: Boolean(fEntry.rereadWarned),
             smallSlices: [],
             coveredRanges: [],
@@ -2444,31 +2704,40 @@ function handlePreInvocationLocked(payload, opts, cfg, cid) {
     }
 
     // Also clear latches when freshly compacted (no post-checkpoint turn yet) or if context
-    // dropped well below ctxSoftLimit after the CHECKPOINT scrolled past the tail window.
-    const resetThreshold = Math.max(0, Math.min(100_000, Math.floor(cfg.ctxSoftLimit * 0.7)));
+    // dropped well below the lowest active context threshold after the CHECKPOINT scrolled past the tail window.
+    const minActiveLimit =
+      cfg.ctxFanoutLimit > 0 && cfg.ctxFanoutLimit < cfg.ctxSoftLimit
+        ? cfg.ctxFanoutLimit
+        : cfg.ctxSoftLimit;
+    const resetThreshold = Math.max(0, Math.min(100_000, Math.floor(minActiveLimit * 0.7)));
     const droppedBelowReset =
       (latestCkptIdx >= 0 && !foundLatestCtx) ||
       (foundLatestCtx && latestCtx > 0 && latestCtx < resetThreshold);
-    if (droppedBelowReset && (state.ctxSoftWarned || state.ctxHardWarned || state.nextCtxWarnAt > 0)) {
+    if (droppedBelowReset && (state.ctxFanoutWarned || state.ctxSoftWarned || state.ctxHardWarned || state.nextCtxWarnAt > 0)) {
+      state.ctxFanoutWarned = false;
       state.ctxSoftWarned = false;
       state.ctxHardWarned = false;
       state.nextCtxWarnAt = 0;
       state.editGeneration = (state.editGeneration || 0) + 1;
       state.rootEditedFiles = [];
+      state.rootEditCalls = 0;
       dirty = true;
     }
 
     if (foundLatestCtx) {
       const hardK = Math.round(cfg.ctxHardLimit / 1000);
+      const rootCid = String(payload?.rootConversationId || "").trim();
+      const isSubagent = Boolean(rootCid && cid && rootCid !== cid);
       if (latestCtx >= cfg.ctxHardLimit && !state.ctxHardWarned) {
         state.ctxHardWarned = true;
         state.ctxSoftWarned = true;
+        state.ctxFanoutWarned = true;
         state.nextCtxWarnAt = cfg.ctxRepeatStep > 0 ? latestCtx + cfg.ctxRepeatStep : 0;
         dirty = true;
         notices.push(
           `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${hardK}K] ` +
           `High-context boundary advisory — do NOT halt or pause active work mid-task (native auto-compaction handles continuous runs automatically). ` +
-          `Finish the current deliverable completely; avoid starting a brand-new unrelated wave in this session, and mention /compact or a fresh session only when wrapping up.`
+          `Finish the current deliverable completely; delegate any remaining independent slices/fixes to fresh \`builder\` subagents, avoid starting a brand-new unrelated wave in this session, and mention /compact or a fresh session only when wrapping up.`
         );
       } else if (state.ctxHardWarned && cfg.ctxRepeatStep > 0 && latestCtx >= cfg.ctxHardLimit) {
         const escalateAt = state.nextCtxWarnAt > 0
@@ -2479,16 +2748,31 @@ function handlePreInvocationLocked(payload, opts, cfg, cid) {
           dirty = true;
           notices.push(
             `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K] High-context advisory (above ${hardK}K) — ` +
-            `continue finishing the active deliverable without pausing mid-task; once complete, suggest /compact or a fresh session before starting unrelated work.`
+            `continue finishing the active deliverable without pausing mid-task; delegate remaining multi-part fixes to \`builder\` subagents and suggest /compact or a fresh session before starting unrelated work.`
           );
         }
       } else if (latestCtx >= cfg.ctxSoftLimit && !state.ctxSoftWarned) {
         state.ctxSoftWarned = true;
+        state.ctxFanoutWarned = true;
         dirty = true;
         notices.push(
           `[GUARDRAIL: CONTEXT ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxSoftLimit / 1000)}K] ` +
           `Boundary advisory only — do NOT stop or interrupt active work (native auto-compaction handles continuous runs automatically). ` +
-          `Complete the current task normally and only suggest /compact at a clean topic switch or before a >5m idle break.`
+          `Delegate any remaining multi-file edits or Brutal Critic FIX_FIRST findings to fresh \`builder\` subagents and only suggest /compact at a clean topic switch or before a >5m idle break.`
+        );
+      } else if (
+        !isSubagent &&
+        cfg.ctxFanoutLimit > 0 &&
+        cfg.ctxFanoutLimit < cfg.ctxSoftLimit &&
+        latestCtx >= cfg.ctxFanoutLimit &&
+        !state.ctxFanoutWarned
+      ) {
+        state.ctxFanoutWarned = true;
+        dirty = true;
+        const builderModel = cfg.defaultSubagentBuilderModel || "Gemini Helium (Medium)";
+        notices.push(
+          `[GUARDRAIL: FAN-OUT ADVISORY ${Math.round(latestCtx / 1000)}K >= ${Math.round(cfg.ctxFanoutLimit / 1000)}K] ` +
+          `Non-blocking delegation nudge — do NOT halt mid-step, but delegate remaining multi-file edits, monolith refactors, or Brutal Critic FIX_FIRST findings to parallel \`builder\` subagents (omit Model for ${builderModel}) instead of grinding serially in one session.`
         );
       }
     }
@@ -2560,13 +2844,14 @@ function handlePreInvocationLocked(payload, opts, cfg, cid) {
   }
   if (
     (latestUserStepIdx > (state.lastUserInputStepIdx ?? -1)) ||
-    (invNum === 0 && (state.rootEditedFiles.length > 0 || state.pendingRootEdits.length > 0))
+    (invNum === 0 && (state.rootEditedFiles.length > 0 || (state.rootEditCalls || 0) > 0 || state.pendingRootEdits.length > 0))
   ) {
     if (latestUserStepIdx > (state.lastUserInputStepIdx ?? -1)) {
       state.lastUserInputStepIdx = latestUserStepIdx;
     }
     state.editGeneration = (state.editGeneration || 0) + 1;
     state.rootEditedFiles = [];
+    state.rootEditCalls = 0;
     // Keep prior-generation pendingRootEdits solely so late PostToolUse calls match and drop them cleanly.
     dirty = true;
   }

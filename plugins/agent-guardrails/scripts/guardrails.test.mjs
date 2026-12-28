@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -288,19 +288,36 @@ test("read_file micro-loop allows 2 nearby slices untouched, auto-expands 3rd ne
   assert.equal(distantFourth.decision, "allow");
   assert.equal(distantFourth.overwrite, undefined);
 
-  // (c) Jumping 4th small read on an unedited code monolith auto-expands to 700 lines, and repeated reads of already-covered spans emit DUPLICATE READ notice
+  // (c) Jumping reads (>120 lines apart) on an unedited code monolith stay unexpanded (avoiding 46KB truncation bloat),
+  // while repeated reads of already-covered spans still emit DUPLICATE READ notice
   const cidJump = "conv-jumping-code-monolith";
   const gdFile = "/tmp/fake/monolith_stage.gd";
   assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 1, EndLine: 100 } } }).overwrite, undefined);
   assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 300, EndLine: 400 } } }).overwrite, undefined);
   assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 600, EndLine: 700 } } }).overwrite, undefined);
   const jumpFourth = handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 900, EndLine: 1000 } } });
-  assert.deepEqual(jumpFourth.overwrite, { StartLine: 900, EndLine: 1599 });
-  // Two duplicate reads of already-covered spans (L10-50 and L950-990) trigger DUPLICATE READ advisory on PreInvocation
+  assert.equal(jumpFourth.decision, "allow");
+  assert.equal(jumpFourth.overwrite, undefined);
+  // Sequential disjoint reads (zero overlap) must NOT fire HOT FILE RE-READ
+  const disjointInv = handlePreInvocation({ conversationId: cidJump, invocationNum: 4, transcriptPath: "" });
+  assert.equal(disjointInv.injectSteps, undefined);
+  // Two duplicate reads of already-covered spans (L10-50 and L950-990) trigger DUPLICATE READ & HOT FILE RE-READ advisories
   assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 10, EndLine: 50 } } }).overwrite, undefined);
   assert.equal(handlePreRead({ conversationId: cidJump, toolCall: { args: { Path: gdFile, StartLine: 950, EndLine: 990 } } }).overwrite, undefined);
   const dupNotice = handlePreInvocation({ conversationId: cidJump, invocationNum: 5, transcriptPath: "" });
-  assert.match(dupNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "", /DUPLICATE READ/);
+  const dupMsg = dupNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(dupMsg, /DUPLICATE READ/);
+  assert.match(dupMsg, /HOT FILE RE-READ/);
+
+  // (c2) Edit-reread churn across 4 read->edit cycles on the same monolith emits HOT FILE CHURN
+  const cidChurn = "conv-monolith-churn";
+  const churnFile = "/tmp/fake/chameleon_stage.gd";
+  for (let i = 0; i < 4; i++) {
+    handlePreRead({ conversationId: cidChurn, toolCall: { args: { Path: churnFile, StartLine: 1, EndLine: 100 } } });
+    handlePostEdit({ conversationId: cidChurn, toolCall: { args: { Path: churnFile } } });
+  }
+  const churnNotice = handlePreInvocation({ conversationId: cidChurn, invocationNum: 6, transcriptPath: "" });
+  assert.match(churnNotice.injectSteps?.[0]?.systemMessage?.systemMessage || "", /HOT FILE CHURN.*4 read-then-edit cycles/);
 
   // (d) 46KB byte-cap awareness: reading lines past the 46KB truncation point of an earlier read must NOT trigger DUPLICATE READ
   const cidCap = "conv-byte-cap";
@@ -332,17 +349,33 @@ test("read_file micro-loop allows 2 nearby slices untouched, auto-expands 3rd ne
   assert.equal(handlePreRead({ conversationId: cidDeny, toolCall: { args: { Path: virtualLongFile, StartLine: 401, EndLine: 600 } } }, { config: denyCfg }).decision, "allow");
 });
 
-test("PreInvocation stays silent at 150K-379K, fires non-blocking 380K/420K boundary advisories once per threshold, and keeps log-quarantine & swarm-polling alerts", () => {
+test("PreInvocation stays silent below 220K, fires non-blocking 220K fan-out advisory on roots, fires 380K/420K boundary advisories once per threshold, and keeps log-quarantine & swarm-polling alerts", () => {
   const cid = "conv-pre-inv";
   const txPath = path.join(tmpRoot, "transcript.jsonl");
 
-  // 220K turn alone must NOT fire any context halt or alert
+  // 180K turn stays completely silent
+  fs.writeFileSync(
+    txPath,
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 175000, tool_calls: [{ name: "edit_file" }] }) + "\n",
+    "utf8"
+  );
+  assert.equal(handlePreInvocation({ conversationId: cid, rootConversationId: cid, invocationNum: 7, transcriptPath: txPath }).injectSteps, undefined);
+
+  // 220K turn fires non-blocking FAN-OUT ADVISORY once on root (silent on subagents)
   fs.writeFileSync(
     txPath,
     JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 215000, tool_calls: [{ name: "edit_file" }] }) + "\n",
     "utf8"
   );
-  assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 8, transcriptPath: txPath }).injectSteps, undefined);
+  assert.equal(
+    handlePreInvocation({ conversationId: "conv-child-sub", rootConversationId: cid, invocationNum: 8, transcriptPath: txPath }).injectSteps,
+    undefined
+  );
+  const fanout = handlePreInvocation({ conversationId: cid, rootConversationId: cid, invocationNum: 8, transcriptPath: txPath });
+  const fanoutMsg = fanout.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(fanoutMsg, /FAN-OUT ADVISORY 220K >= 220K/);
+  assert.doesNotMatch(fanoutMsg, /STOP launching/);
+  assert.equal(handlePreInvocation({ conversationId: cid, rootConversationId: cid, invocationNum: 9, transcriptPath: txPath }).injectSteps, undefined);
 
   const lines = [
     JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 380000, tool_calls: [{ name: "read_board" }] }),
@@ -625,16 +658,16 @@ test("PreInvocation defaults ctxRepeatStep to 0, supports opt-in repeat advisori
   assert.doesNotMatch(escMsg, /STOP launching/);
   assert.equal(handlePreInvocation({ conversationId: cid, invocationNum: 19, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps, undefined);
 
-  // Stale old 150K/185K state file (ctx185Warned=true, nextCtxWarnAt=220000) must NOT fire a phantom nudge at 225K
+  // Stale old 150K/185K state file (ctx185Warned=true, nextCtxWarnAt=200000) must NOT fire a phantom CONTEXT escalation at 205K
   const cidStale185 = "conv-stale-185-state";
   fs.writeFileSync(
     path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidStale185}.json`),
-    JSON.stringify({ files: {}, pendingNotices: [], ctx150Warned: true, ctx185Warned: true, nextCtxWarnAt: 220000, lastTruncWarnInv: -10, lastPollWarnInv: -10 }),
+    JSON.stringify({ files: {}, pendingNotices: [], ctx150Warned: true, ctx185Warned: true, nextCtxWarnAt: 200000, lastTruncWarnInv: -10, lastPollWarnInv: -10 }),
     "utf8"
   );
   fs.writeFileSync(
     txPath,
-    JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 220000 }) + "\n",
+    JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 200000 }) + "\n",
     "utf8"
   );
   assert.equal(handlePreInvocation({ conversationId: cidStale185, invocationNum: 20, transcriptPath: txPath }, { config: cfgRepeat }).injectSteps, undefined);
@@ -847,6 +880,7 @@ test("pre-swarm normalizes known display models (with or without parens), distin
   assert.match(builderDefault.overwrite?.brief || "", /ast-graph\/dist\/cli\.js outline\|symbol\|refs\|search\|blast\|tests/);
   assert.match(builderDefault.overwrite?.brief || "", /<=65 turns \(hard ceiling 80\)/);
   assert.match(builderDefault.overwrite?.brief || "", /<=800-line read_file/);
+  assert.match(builderDefault.overwrite?.brief || "", /prefix git\/npm\/npx\/cargo\/vitest\/pytest\/go commands with `rtk`/);
   assert.match(builderDefault.overwrite?.brief || "", /WaitMsBeforeAsync: 10000/);
 
   // 3. Parenthesized & unparenthesized known display models map cleanly, while unknown display names are not guessed
@@ -1201,6 +1235,22 @@ test("pre-swarm enforces strict Verify: field, CLI alias mode, and final-decisio
     assert.equal(r.decision, "deny", `expected deny for prompt: ${JSON.stringify(badPrompt)}`);
   }
 
+  // Natural verification field variants (Verification:, Test command:, Check:, **Verify:** inline/multiline, ## Verify newline) are accepted
+  for (const goodPrompt of [
+    "Scope: src/a.ts\nVerification: npm test",
+    "Scope: src/a.ts\nTest command: npx vitest run a.test.ts",
+    "Scope: src/a.ts\nCheck: cargo test -p sim-core",
+    "Scope: src/a.ts\n**Verify:** `npm test`",
+    "Scope: src/a.ts\n## Verify\n`npm test`",
+    "Scope: src/a.ts\n**Verify:**\n- `npm test`",
+  ]) {
+    const r = handlePreSwarm({
+      modelName: "gemini-4-neon-high",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: goodPrompt } },
+    });
+    assert.equal(r.decision, "allow", `expected allow for prompt: ${JSON.stringify(goodPrompt)}`);
+  }
+
   // CLI transcriptPath clamps even subagentModelMode: "explicit" to "inherit"
   const cliBuilder = handlePreSwarm(
     {
@@ -1369,7 +1419,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
     "allow"
   );
 
-  // Second distinct code file in parallel triggers ask (and does not consume budget)
+  // Second distinct code file in parallel triggers deny by default (and does not consume budget)
   const second = handlePreEdit(
     {
       conversationId: cid,
@@ -1380,7 +1430,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
     },
     { nowMs: now + 200 }
   );
-  assert.equal(second.decision, "ask");
+  assert.equal(second.decision, "deny");
   assert.match(second.reason, /Root edit budget \(1 code file\/turn\)/);
 
   // Failing only t1 while t1b is still live on /repo/a.ts keeps /repo/a.ts reserved!
@@ -1401,7 +1451,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       },
       { nowMs: now + 250 }
     ).decision,
-    "ask"
+    "deny"
   );
 
   // Now failing t1b too releases /repo/a.ts so /repo/b.ts is allowed
@@ -1429,6 +1479,40 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
     rootConversationId: cid,
     toolCall: { id: "t3", args: { Path: "/repo/b.ts" } },
   });
+
+  // Single-file monolith cap: 2nd and 3rd edits on /repo/b.ts allowed, 4th denied by rootEditCallBudget (3)
+  for (const id of ["t3b", "t3c"]) {
+    assert.equal(
+      handlePreEdit(
+        {
+          conversationId: cid,
+          rootConversationId: cid,
+          modelName: "gemini-4-neon-high",
+          lastUserInput: "Update handlers",
+          toolCall: { id, args: { Path: "/repo/b.ts" } },
+        },
+        { nowMs: now + 310 }
+      ).decision,
+      "allow"
+    );
+    handlePostEdit({
+      conversationId: cid,
+      rootConversationId: cid,
+      toolCall: { id, args: { Path: "/repo/b.ts" } },
+    });
+  }
+  const fourthSameFile = handlePreEdit(
+    {
+      conversationId: cid,
+      rootConversationId: cid,
+      modelName: "gemini-4-neon-high",
+      lastUserInput: "Update handlers",
+      toolCall: { id: "t3d", args: { Path: "/repo/b.ts" } },
+    },
+    { nowMs: now + 320 }
+  );
+  assert.equal(fourthSameFile.decision, "deny");
+  assert.match(fourthSameFile.reason, /Root edit budget \(3 code edits\/turn on b\.ts\)/);
 
   // Orchestrator slug capped at "ask" even when rootEditAction is "deny"
   const orch = handlePreEdit(
@@ -1524,7 +1608,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       },
       { nowMs: now + 900 }
     ).decision,
-    "ask"
+    "deny"
   );
 
   // Dangling symlink inside artifact directory pointing to non-existent repo code file is NOT exempted
@@ -1542,7 +1626,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       },
       { nowMs: now + 950 }
     ).decision,
-    "ask"
+    "deny"
   );
 
   // Dangling symlink with `..` after a symlinked directory: linkdir/../missing -> realRepo/missing (NOT exempted!)
@@ -1562,7 +1646,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       },
       { nowMs: now + 960 }
     ).decision,
-    "ask"
+    "deny"
   );
   const freshCid = "conv-unmatched-post";
   handlePostEdit({
@@ -1936,8 +2020,40 @@ test("pre-swarm keeps critic subagent strictly on frontier models and refuses no
     assert.deepEqual(rewritten.overwrite, { Model: "inherit" });
   }
 
+  // Carbon or Neon XHigh parent with omitted or "inherit" critic -> capped to Neon (High) on App
+  for (const expensiveParent of ["gemini-4-carbon-high", "gemini-4-neon-xhigh"]) {
+    for (const modelArg of [undefined, "inherit"]) {
+      const capped = handlePreSwarm(
+        {
+          conversationId: "conv-critic-cap",
+          transcriptPath: appTx,
+          modelName: expensiveParent,
+          toolCall: {
+            name: "invoke_subagent",
+            args: {
+              TypeName: "critic",
+              ...(modelArg !== undefined ? { Model: modelArg } : {}),
+              Role: "Pre-Opus Brutal Critic",
+              Prompt: "Critique live video and diff.",
+            },
+          },
+        },
+        { quotaSnapshot: snap, nowMs: now }
+      );
+      assert.equal(capped.decision, "allow");
+      assert.deepEqual(capped.overwrite, { Model: "Gemini 4 Neon (High)" });
+      assert.match(capped.reason || "", /Capped critic subagent model/);
+    }
+  }
+
   // Non-frontier parent models (including legacy Gemini <4 and orchestrator) -> denied when inheriting
-  for (const badParent of ["gemini-helium-medium", "gemini-2.5-pro", "Gemini 3 Pro", "gemini-pro-orchestrator"]) {
+  for (const badParent of [
+    "gemini-helium-medium",
+    "gemini-2.5-pro",
+    "Gemini 3 Pro",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-carbon",
+  ]) {
     const denied = handlePreSwarm(
       {
         conversationId: "conv-critic-1",
@@ -1953,4 +2069,404 @@ test("pre-swarm keeps critic subagent strictly on frontier models and refuses no
     assert.equal(denied.decision, "deny", `expected deny for non-frontier parent ${badParent}`);
     assert.match(denied.reason, /frontier model/i);
   }
+
+  // Display names like "Gemini Neon (XHigh)" and "Gemini 4 Neon (XHigh)" match ultra-expensive cap
+  for (const displayParent of ["Gemini Neon (XHigh)", "Gemini 4 Neon (XHigh)"]) {
+    const cappedDisplay = handlePreSwarm(
+      {
+        conversationId: "conv-critic-display-cap",
+        transcriptPath: appTx,
+        modelName: displayParent,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "critic", Role: "Pre-Opus Brutal Critic", Prompt: "Critique." },
+        },
+      },
+      { quotaSnapshot: snap, nowMs: now }
+    );
+    assert.equal(cappedDisplay.decision, "allow");
+    assert.deepEqual(cappedDisplay.overwrite, { Model: "Gemini 4 Neon (High)" });
+    assert.match(cappedDisplay.reason || "", /Capped critic subagent model/);
+  }
+
+  // Lightweight model passed under Carbon parent emits ONE non-contradictory reason matching overwrite.Model
+  const singleReason = handlePreSwarm(
+    {
+      conversationId: "conv-critic-single-reason",
+      transcriptPath: appTx,
+      modelName: "Gemini 4 Carbon (High)",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "critic", Model: "Gemini Helium (Low)", Prompt: "Critique." },
+      },
+    },
+    { quotaSnapshot: snap, nowMs: now }
+  );
+  assert.equal(singleReason.decision, "allow");
+  assert.deepEqual(singleReason.overwrite, { Model: "Gemini 4 Neon (High)" });
+  assert.match(singleReason.reason || "", /Rewrote critic subagent model "Gemini Helium \(Low\)" to "Gemini 4 Neon \(High\)"/);
+  assert.doesNotMatch(singleReason.reason || "", /to "inherit"/);
+
+  // Skip capping when Neon bucket is RED (or worse severity) while Carbon bucket is GREEN
+  const splitBucketSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-4-carbon-high", display: "Gemini 4 Carbon (High)" },
+      { slug: "gemini-4-neon-high", display: "Gemini 4 Neon (High)" },
+    ],
+    groups: [
+      {
+        name: "Carbon Pool",
+        models: ["Gemini 4 Carbon (High)"],
+        buckets: [
+          { id: "c-20h", key: "Carbon Pool::c-20h", window: "20h", windowSec: 72000, remainingFraction: 0.9, resetTime: "2026-12-26T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Neon Pool",
+        models: ["Gemini 4 Neon (High)"],
+        buckets: [
+          { id: "n-20h", key: "Neon Pool::n-20h", window: "20h", windowSec: 72000, remainingFraction: 0.08, resetTime: "2026-12-26T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+  const skipCapWhenNeonRed = handlePreSwarm(
+    {
+      conversationId: "conv-critic-red-cap",
+      transcriptPath: appTx,
+      modelName: "gemini-4-carbon-high",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "critic", Prompt: "Critique." },
+      },
+    },
+    { quotaSnapshot: splitBucketSnap, nowMs: now }
+  );
+  assert.equal(skipCapWhenNeonRed.decision, "allow");
+  assert.equal(skipCapWhenNeonRed.overwrite, undefined);
+
+  // Populated catalog with no Neon entry returns no overwrite (never injects an unverified model)
+  const noNeonCatalogSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-4-carbon-high", display: "Gemini 4 Carbon (High)" },
+      { slug: "claude-opus-5-5-high", display: "Claude Opus 5.5 (High)" },
+    ],
+    groups: [
+      {
+        name: "Carbon Pool",
+        models: ["Gemini 4 Carbon (High)"],
+        buckets: [
+          { id: "c-20h", key: "Carbon Pool::c-20h", window: "20h", windowSec: 72000, remainingFraction: 0.9, resetTime: "2026-12-26T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+  const noNeonOverwrite = handlePreSwarm(
+    {
+      conversationId: "conv-critic-no-neon",
+      transcriptPath: appTx,
+      modelName: "gemini-4-carbon-high",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "critic", Prompt: "Critique." },
+      },
+    },
+    { quotaSnapshot: noNeonCatalogSnap, nowMs: now }
+  );
+  assert.equal(noNeonOverwrite.decision, "allow");
+  assert.equal(noNeonOverwrite.overwrite, undefined);
+});
+
+test("pre-read handles ByteOffset continuations, unscoped/half-bounded reads, 1-line boundary touches, and preserves state on failed post-edit", () => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "pread-overlap-"));
+
+  // 1. ByteOffset > 0 continuations must NOT trigger DUPLICATE READ or HOT FILE RE-READ
+  const cidByte = "conv-byte-offset";
+  const bigFile = path.join(dir, "huge.ts");
+  fs.writeFileSync(bigFile, Array.from({ length: 1200 }, (_, i) => `export const x${i} = "${"a".repeat(80)}";`).join("\n") + "\n", "utf8");
+  handlePreRead({ conversationId: cidByte, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 800 } } });
+  handlePreRead({ conversationId: cidByte, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 800, ByteOffset: 46080 } } });
+  handlePreRead({ conversationId: cidByte, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 800, ByteOffset: 92160 } } });
+  handlePreRead({ conversationId: cidByte, toolCall: { args: { Path: bigFile, StartLine: 1, EndLine: 800, ByteOffset: 138240 } } });
+  const byteInv = handlePreInvocation({ conversationId: cidByte, invocationNum: 1 });
+  assert.equal(byteInv.injectSteps, undefined);
+
+  // 2. Unscoped full-file read records [1, loadedEnd] so subsequent scoped reads trigger DUPLICATE READ & HOT FILE RE-READ
+  const cidUnscoped = "conv-unscoped-read";
+  const medFile = path.join(dir, "medium.ts");
+  fs.writeFileSync(medFile, Array.from({ length: 300 }, (_, i) => `export const l${i + 1} = ${i + 1};`).join("\n") + "\n", "utf8");
+  handlePreRead({ conversationId: cidUnscoped, toolCall: { args: { Path: medFile } } });
+  handlePreRead({ conversationId: cidUnscoped, toolCall: { args: { Path: medFile, StartLine: 10, EndLine: 50 } } });
+  handlePreRead({ conversationId: cidUnscoped, toolCall: { args: { Path: medFile, StartLine: 60, EndLine: 100 } } });
+  handlePreRead({ conversationId: cidUnscoped, toolCall: { args: { Path: medFile, StartLine: 110, EndLine: 150 } } });
+  const unscopedMsg = handlePreInvocation({ conversationId: cidUnscoped, invocationNum: 1 }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(unscopedMsg, /DUPLICATE READ/);
+  assert.match(unscopedMsg, /HOT FILE RE-READ/);
+
+  // 3. Half-bounded reads ({ StartLine: 1 } and { EndLine: 200 }) detect subsequent scoped overlaps
+  const cidHalfStart = "conv-half-start";
+  handlePreRead({ conversationId: cidHalfStart, toolCall: { args: { Path: medFile, StartLine: 1 } } });
+  handlePreRead({ conversationId: cidHalfStart, toolCall: { args: { Path: medFile, StartLine: 50, EndLine: 120 } } });
+  handlePreRead({ conversationId: cidHalfStart, toolCall: { args: { Path: medFile, StartLine: 150, EndLine: 220 } } });
+  handlePreRead({ conversationId: cidHalfStart, toolCall: { args: { Path: medFile, StartLine: 230, EndLine: 280 } } });
+  const halfStartMsg = handlePreInvocation({ conversationId: cidHalfStart, invocationNum: 1 }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(halfStartMsg, /DUPLICATE READ/);
+  assert.match(halfStartMsg, /HOT FILE RE-READ/);
+
+  const cidHalfEnd = "conv-half-end";
+  handlePreRead({ conversationId: cidHalfEnd, toolCall: { args: { Path: medFile, EndLine: 200 } } });
+  handlePreRead({ conversationId: cidHalfEnd, toolCall: { args: { Path: medFile, StartLine: 20, EndLine: 80 } } });
+  handlePreRead({ conversationId: cidHalfEnd, toolCall: { args: { Path: medFile, StartLine: 100, EndLine: 160 } } });
+  handlePreRead({ conversationId: cidHalfEnd, toolCall: { args: { Path: medFile, StartLine: 180, EndLine: 250 } } });
+  const halfEndMsg = handlePreInvocation({ conversationId: cidHalfEnd, invocationNum: 1 }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(halfEndMsg, /DUPLICATE READ/);
+  assert.match(halfEndMsg, /HOT FILE RE-READ/);
+
+  // 4. 1-line boundary fencepost touch (1-100 then 100-200, etc.) is NOT flagged as overlap
+  const cidFence = "conv-fencepost";
+  const virtualFile = "/tmp/fake/fencepost.ts";
+  const noExpandCfg = { ...loadConfig(), autoExpandMicroLoop: false, microLoopTriggerCount: 10 };
+  handlePreRead({ conversationId: cidFence, toolCall: { args: { Path: virtualFile, StartLine: 1, EndLine: 100 } } }, { config: noExpandCfg });
+  handlePreRead({ conversationId: cidFence, toolCall: { args: { Path: virtualFile, StartLine: 100, EndLine: 200 } } }, { config: noExpandCfg });
+  handlePreRead({ conversationId: cidFence, toolCall: { args: { Path: virtualFile, StartLine: 200, EndLine: 300 } } }, { config: noExpandCfg });
+  handlePreRead({ conversationId: cidFence, toolCall: { args: { Path: virtualFile, StartLine: 300, EndLine: 400 } } }, { config: noExpandCfg });
+  assert.equal(handlePreInvocation({ conversationId: cidFence, invocationNum: 1 }).injectSteps, undefined);
+  const fenceState = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidFence}.json`), "utf8"));
+  assert.equal(Object.values(fenceState.files)[0].overlappingReads, 0);
+
+  // 5-line overlap (96-200 against 1-100) DOES count as overlap
+  handlePreRead({ conversationId: cidFence, toolCall: { args: { Path: virtualFile, StartLine: 96, EndLine: 200 } } }, { config: noExpandCfg });
+  const fenceOverlapMsg = handlePreInvocation({ conversationId: cidFence, invocationNum: 2 }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(fenceOverlapMsg, /HOT FILE RE-READ/);
+
+  // 5. Failed post-edit preserves unedited read tracking (totalReads & coveredRanges remain intact)
+  const cidFailEdit = "conv-failed-post-edit";
+  const failFile = "/tmp/fake/unedited-on-error.ts";
+  handlePreRead({ conversationId: cidFailEdit, toolCall: { args: { Path: failFile, StartLine: 1, EndLine: 100 } } });
+  handlePreRead({ conversationId: cidFailEdit, toolCall: { args: { Path: failFile, StartLine: 1, EndLine: 100 } } });
+  handlePreRead({ conversationId: cidFailEdit, toolCall: { args: { Path: failFile, StartLine: 1, EndLine: 100 } } });
+  handlePostEdit({
+    conversationId: cidFailEdit,
+    rootConversationId: cidFailEdit,
+    error: "Target not found",
+    toolCall: { args: { Path: failFile } },
+  });
+  const afterFailState = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cidFailEdit}.json`), "utf8"));
+  const failEntry = Object.values(afterFailState.files)[0];
+  assert.equal(failEntry.totalReads, 3);
+  assert.equal(failEntry.coveredRanges.length, 3);
+  assert.equal(failEntry.editRereadCycles, 0);
+  // 4th read now crosses repeatReadWarnCount (4) because failed edit did not reset counters
+  handlePreRead({ conversationId: cidFailEdit, toolCall: { args: { Path: failFile, StartLine: 1, EndLine: 100 } } });
+  const afterFailMsg = handlePreInvocation({ conversationId: cidFailEdit, invocationNum: 1 }).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(afterFailMsg, /HOT FILE RE-READ/);
+});
+
+test("concurrent CLI pre-read and post-edit hooks share state lock without losing rootEditCalls or editRereadCycles", async () => {
+  const scriptSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), "guardrails.mjs");
+  const cid = "conv-cli-lock-race";
+  const editFiles = [
+    "/tmp/fake/race-edit-1.ts",
+    "/tmp/fake/race-edit-2.ts",
+    "/tmp/fake/race-edit-3.ts",
+  ];
+  const readFile = "/tmp/fake/race-reader.ts";
+
+  // Seed 1 read on each edited file so each post-edit increments editRereadCycles 0 -> 1
+  for (const fp of editFiles) {
+    handlePreRead({ conversationId: cid, toolCall: { args: { Path: fp, StartLine: 1, EndLine: 50 } } });
+  }
+
+  const runHook = (mode, payload) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--no-warnings", scriptSrc, mode], {
+        env: { ...process.env },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { err += d; });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) reject(new Error(`${mode} exited ${code}: ${err}`));
+        else resolve(out.trim());
+      });
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  const tasks = [
+    ...editFiles.map((fp) =>
+      runHook("post-edit", {
+        conversationId: cid,
+        rootConversationId: cid,
+        toolCall: { args: { Path: fp } },
+      })
+    ),
+    ...[0, 1, 2, 3, 4].map((idx) =>
+      runHook("pre-read", {
+        conversationId: cid,
+        toolCall: { args: { Path: readFile, StartLine: idx * 300 + 1, EndLine: idx * 300 + 50 } },
+      })
+    ),
+  ];
+  await Promise.all(tasks);
+
+  const finalState = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cid}.json`), "utf8"));
+  assert.equal(finalState.rootEditCalls, editFiles.length);
+  assert.equal(finalState.rootEditedFiles.length, editFiles.length);
+  for (const fp of editFiles) {
+    const entry = Object.entries(finalState.files).find(([k]) => k.endsWith(path.basename(fp)))?.[1];
+    assert.equal(entry?.editRereadCycles, 1, `expected editRereadCycles === 1 for ${fp}`);
+  }
+  const readerEntry = Object.entries(finalState.files).find(([k]) => k.endsWith(path.basename(readFile)))?.[1];
+  assert.equal(readerEntry?.totalReads, 5);
+});
+
+test("hasBuilderVerifyField line-by-line parser handles Critic edge cases (code fences, blank lines, headings, stop rules, earlier placeholders)", () => {
+  for (const badPrompt of [
+    "Scope: src/a.ts\nVerify:\nStop after 2 identical failures.",
+    "Scope: src/a.ts\n## Verify\n## Do not touch\nsrc/b.ts",
+    "Scope: src/a.ts\nVerify:\n```bash\n```",
+    "Scope: src/a.ts\n## Verify\n```bash\n```",
+    "Scope: src/a.ts\nVerify:\n```bash",
+  ]) {
+    const r = handlePreSwarm({
+      modelName: "gemini-4-neon-high",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: badPrompt } },
+    });
+    assert.equal(r.decision, "deny", `expected deny for prompt: ${JSON.stringify(badPrompt)}`);
+  }
+
+  for (const goodPrompt of [
+    "Scope: src/a.ts\n## Verify\n\nnpm test",
+    "Scope: src/a.ts\n**Verify:**\n\n- `npm test`",
+    "Scope: src/a.ts\nVerify:\n```\nnpm test\n```",
+    "Scope: src/a.ts\n## Verify\n```bash\nnpm test\n```",
+    "Scope: src/a.ts\n**Check:**\n- npm test",
+    "Scope: src/a.ts\nCheck: N/A\nVerify: npm test",
+  ]) {
+    const r = handlePreSwarm({
+      modelName: "gemini-4-neon-high",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "builder", Prompt: goodPrompt } },
+    });
+    assert.equal(r.decision, "allow", `expected allow for prompt: ${JSON.stringify(goodPrompt)}`);
+  }
+});
+
+test("ctxFanoutLimit < 100K does not reset rootEditCalls or infinitely re-fire at 90K, and multi-file rootEditCallBudget omits single-file suffix", () => {
+  const cid = "conv-low-fanout-limit";
+  const txPath = path.join(tmpRoot, "transcript-low-fanout.jsonl");
+  const lowFanoutCfg = {
+    ...loadConfig(),
+    ctxFanoutLimit: 80_000,
+    defaultSubagentBuilderModel: "Custom Builder (Fast)",
+  };
+
+  // Spend the 1-file root edit budget
+  assert.equal(
+    handlePreEdit(
+      {
+        conversationId: cid,
+        rootConversationId: cid,
+        modelName: "gemini-4-neon-high",
+        lastUserInput: "Refactor module",
+        toolCall: { id: "lf-1", args: { Path: "/repo/a.ts" } },
+      },
+      { config: lowFanoutCfg }
+    ).decision,
+    "allow"
+  );
+  handlePostEdit(
+    {
+      conversationId: cid,
+      rootConversationId: cid,
+      toolCall: { id: "lf-1", args: { Path: "/repo/a.ts" } },
+    },
+    { config: lowFanoutCfg }
+  );
+
+  // At 85K: fan-out advisory fires once using configured defaultSubagentBuilderModel
+  fs.writeFileSync(
+    txPath,
+    JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 80000 }) + "\n",
+    "utf8"
+  );
+  const firstFanout = handlePreInvocation(
+    { conversationId: cid, rootConversationId: cid, invocationNum: 5, transcriptPath: txPath },
+    { config: lowFanoutCfg }
+  );
+  const firstMsg = firstFanout.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(firstMsg, /FAN-OUT ADVISORY 85K >= 80K/);
+  assert.match(firstMsg, /omit Model for Custom Builder \(Fast\)/);
+
+  // At 90K: must NOT reset rootEditCalls or re-fire FAN-OUT ADVISORY (resetThreshold is floor(80K * 0.7) = 56K)
+  fs.appendFileSync(
+    txPath,
+    JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 85000 }) + "\n",
+    "utf8"
+  );
+  const secondFanout = handlePreInvocation(
+    { conversationId: cid, rootConversationId: cid, invocationNum: 6, transcriptPath: txPath },
+    { config: lowFanoutCfg }
+  );
+  assert.equal(secondFanout.injectSteps, undefined);
+  const stateAt90K = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${cid}.json`), "utf8"));
+  assert.equal(stateAt90K.rootEditCalls, 1);
+  assert.equal(stateAt90K.rootEditedFiles.length, 1);
+
+  // Multi-file rootEditCallBudget message omits "on <file>" when rootEditBudget > 1
+  const multiCid = "conv-multi-call-budget";
+  const multiCfg = { ...loadConfig(), rootEditBudget: 2, rootEditCallBudget: 3 };
+  for (const [id, fp] of [["m1", "/repo/a.ts"], ["m2", "/repo/a.ts"], ["m3", "/repo/b.ts"]]) {
+    assert.equal(
+      handlePreEdit(
+        {
+          conversationId: multiCid,
+          rootConversationId: multiCid,
+          modelName: "gemini-4-neon-high",
+          lastUserInput: "Edit two files",
+          toolCall: { id, args: { Path: fp } },
+        },
+        { config: multiCfg }
+      ).decision,
+      "allow"
+    );
+    handlePostEdit(
+      {
+        conversationId: multiCid,
+        rootConversationId: multiCid,
+        toolCall: { id, args: { Path: fp } },
+      },
+      { config: multiCfg }
+    );
+  }
+  const fourthMulti = handlePreEdit(
+    {
+      conversationId: multiCid,
+      rootConversationId: multiCid,
+      modelName: "gemini-4-neon-high",
+      lastUserInput: "Edit two files",
+      toolCall: { id: "m4", args: { Path: "/repo/b.ts" } },
+    },
+    { config: multiCfg }
+  );
+  assert.equal(fourthMulti.decision, "deny");
+  assert.match(fourthMulti.reason, /Root edit budget \(3 code edits\/turn\) reached\./);
+  assert.doesNotMatch(fourthMulti.reason, /on b\.ts/);
+
+  // invNum === 0 resets rootEditCalls even if rootEditedFiles was empty
+  const inv0Cid = "conv-inv0-calls-reset";
+  fs.writeFileSync(
+    path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${inv0Cid}.json`),
+    JSON.stringify({ rootEditedFiles: [], rootEditCalls: 3, pendingRootEdits: [] }),
+    "utf8"
+  );
+  handlePreInvocation({ conversationId: inv0Cid, invocationNum: 0 });
+  const afterInv0 = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${inv0Cid}.json`), "utf8"));
+  assert.equal(afterInv0.rootEditCalls, 0);
 });
