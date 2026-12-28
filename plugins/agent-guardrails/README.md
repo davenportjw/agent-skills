@@ -25,7 +25,7 @@ Auto-discovered by Antigravity once the plugin is linked:
 
 - `builder.md` (`subagent: true`, `excludeDefaultComponents: true`): lean implementation worker executing a 4-field Work Order (`Scope`, `Do not touch`, `Verify`, stop after 2 identical failures) and returning a `<=150`-token receipt.
 - `scout.md` (`subagent: true`, `excludeDefaultComponents: true`): inspection / entropy-sponge subagent (no edit/write tools; sandboxed `run_command` restricted by policy to read-only inspection) returning a `<=250`-token summary with `file://` links.
-- `critic.md` (`subagent: true`, `excludeDefaultComponents: true`): lean read-only Pre-Opus Brutal Critic (frontier same-family `model: inherit`; no edit/write tools) that inspects live runs, videos/screenshots, and touched code with fresh eyes and zero charity before opposite-family Opus verification.
+- `critic.md` (`subagent: true`, `excludeDefaultComponents: true`): lean read-only Pre-Opus Brutal Critic (frontier same-family `model: inherit`; no edit/write tools) that inspects live runs, videos/screenshots, and touched code with fresh eyes, applies the repo's quality rubric when appropriate (or defines its own concise rubric on Pass 1 and locks it across passes), and tracks distance-to-bar before opposite-family Opus verification.
 - `lead.md` (`mainAgent: true`, `excludeDefaultComponents: true`): strict planner-only main agent omitting `edit_file`, `write_file`, and `run_command`.
 
 ## CLI Statusline Helper

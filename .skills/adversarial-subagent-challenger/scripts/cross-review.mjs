@@ -836,6 +836,156 @@ export function detectQualityBar(repoRoot) {
   return null;
 }
 
+/**
+ * Discovers repo quality/design rubrics in priority order (Quality Bar first, then dedicated
+ * rubric/rater/design docs) while deduplicating symlinks and ignoring dirs/broken links.
+ */
+export function detectQualityRubrics(repoRoot) {
+  if (typeof repoRoot !== 'string' || !repoRoot.trim()) return [];
+  const groups = [
+    ['docs/QUALITY_BAR.md', 'QUALITY_BAR.md'],
+    ['docs/RUBRIC.md', 'RUBRIC.md'],
+    ['RATERS.md'],
+    ['DESIGN.md', 'docs/DESIGN.md'],
+    ['docs/UI_DESIGN_SYSTEM.md'],
+  ];
+  const found = [];
+  const seenReal = new Set();
+  for (const candidates of groups) {
+    for (const rel of candidates) {
+      const p = path.join(repoRoot, rel);
+      try {
+        if (fs.statSync(p).isFile()) {
+          const real = safeRealpath(p);
+          if (!seenReal.has(real)) {
+            seenReal.add(real);
+            found.push(p);
+          }
+          break;
+        }
+      } catch {
+        // ignore missing path or broken symlink
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Resolves an explicit `--rubric <path-or-text>` override.
+ * Existing files resolve to `{ source: 'explicit_file', path, text: '' }`; path-like strings
+ * pointing to missing files fail closed; concise inline criteria resolve to `'explicit_inline'`.
+ */
+export function resolveExplicitRubric(raw = '', repoRoot = process.cwd()) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  const expanded = trimmed.startsWith('~/') ? path.join(os.homedir(), trimmed.slice(2)) : trimmed;
+  const candidates = path.isAbsolute(expanded)
+    ? [expanded]
+    : [path.resolve(repoRoot, expanded), path.resolve(expanded)];
+  for (const cand of candidates) {
+    try {
+      if (fs.statSync(cand).isFile()) {
+        return { source: 'explicit_file', path: cand, text: '' };
+      }
+    } catch {
+      // not an existing file
+    }
+  }
+  const looksLikePath =
+    /^(?:~\/|\.\.?\/|\/)/.test(trimmed) ||
+    (!/\s/.test(trimmed) && /\.(?:md|txt|ya?ml|json|rst)$/i.test(trimmed));
+  if (looksLikePath) {
+    throw new Error(`Rubric file not found: ${trimmed}`);
+  }
+  return { source: 'explicit_inline', path: null, text: trimmed };
+}
+
+/**
+ * Extracts a compact rubric & distance-to-bar summary from a Pre-Opus Brutal Critic report
+ * so manifest.json, index.jsonl, and `history` display Pass 1 -> Pass N convergence at a glance.
+ */
+export function parseRubricSummaryFromMarkdown(text = '') {
+  const s = String(text || '');
+  const sectionMatch = s.match(
+    /##\s+(?:Quality Rubric(?:\s*&\s*Distance-to-Bar)?|Quality Bar Ratings)[^\n]*\n([\s\S]*?)(?=\n##\s+|$)/i,
+  );
+  if (!sectionMatch) return null;
+  const body = sectionMatch[1];
+
+  let rubricSource = null;
+  const srcMatch = body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Rubric(?:\s+Source)?(?:\*\*)?:\s*(.+)$/im);
+  if (srcMatch) {
+    rubricSource = srcMatch[1]
+      .replace(/[`*]/g, '')
+      .replace(/\s*\((?:target|bar)[^)]*\)\s*$/i, '')
+      .trim() || null;
+  }
+
+  let targetBar = null;
+  const cleanBody = body.replace(/[`*]/g, '');
+  const barMatch =
+    cleanBody.match(/(?:target|bar)\s*(?:>=|≥|of|:)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i) ||
+    cleanBody.match(/vs\.?\s*(\d+(?:\.\d+)?)\s*\/\s*10/i) ||
+    cleanBody.match(/(?:>=|≥)\s*(\d+(?:\.\d+)?)\s*\/\s*10/i);
+  if (barMatch) {
+    const n = Number(barMatch[1]);
+    if (Number.isFinite(n) && n > 0 && n <= 10) targetBar = n;
+  }
+
+  let overallScore = null;
+  let previousOverall = null;
+  const overallLine =
+    body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Overall(?:\s*(?:&|\/)\s*Distance[^:]*)?(?:\*\*)?:\s*(.+)$/im) ||
+    body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\*\*)?\s*\|(.+)$/im);
+  if (overallLine) {
+    const val = overallLine[1].replace(/[`*]/g, '');
+    const deltaMatch = val.match(/(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
+    if (deltaMatch) {
+      const prev = Number(deltaMatch[1]);
+      const curr = Number(deltaMatch[2]);
+      if (Number.isFinite(prev) && Number.isFinite(curr) && prev >= 0 && prev <= 10 && curr >= 0 && curr <= 10) {
+        previousOverall = prev;
+        overallScore = curr;
+      }
+    }
+    if (overallScore === null) {
+      const singleMatch = val.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
+      if (singleMatch) {
+        const curr = Number(singleMatch[1]);
+        if (Number.isFinite(curr) && curr >= 0 && curr <= 10) overallScore = curr;
+      }
+    }
+  }
+
+  let distanceLabel = null;
+  const distMatch = body.match(/(?:\*\*)?Distance(?:\s+to\s+(?:READY_FOR_OPUS|Ready))?(?:\*\*)?:\s*([^\n|]+)/i);
+  if (distMatch) {
+    distanceLabel = distMatch[1].replace(/[`*]/g, '').trim().slice(0, 120) || null;
+  }
+
+  if (overallScore === null && targetBar === null && !rubricSource && !distanceLabel) {
+    return null;
+  }
+
+  const gap =
+    overallScore !== null && targetBar !== null ? Number((overallScore - targetBar).toFixed(2)) : null;
+  const delta =
+    overallScore !== null && previousOverall !== null
+      ? Number((overallScore - previousOverall).toFixed(2))
+      : null;
+
+  return {
+    rubric_source: rubricSource,
+    overall_score: overallScore,
+    previous_overall: previousOverall,
+    delta,
+    target_bar: targetBar,
+    gap,
+    distance: distanceLabel,
+  };
+}
+
 export function buildReviewId(round = 1, gitHead = null) {
   const ts = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const sha = (gitHead || 'nogit').slice(0, 7);
@@ -882,6 +1032,7 @@ export function buildBlindIgnorantPrompt({
   premise,
   stagedFiles = [],
   sameFamily = false,
+  parentReview = null,
 }) {
   const fileList = stagedFiles
     .map((f) => `- \`${f.sandboxPath}\` (\`${f.neutralName}\`)`)
@@ -900,6 +1051,31 @@ export function buildBlindIgnorantPrompt({
     ? `Pre-Opus Blind Critic: ${verifierFamily} (${verifierModel}) [same-family pre-gate]`
     : `Blind Ignorant Critic: ${verifierFamily} (${verifierModel})`;
 
+  const sameFamilyParentBlock =
+    sameFamily && parentReview
+      ? `\n\n---\n\n# PRIOR BLIND CRITIC ROUND (Round ${parentReview.round + 1}, parent: ${parentReview.review_id})
+Re-check every prior WTF/immersion breaker below and **reuse the exact commercial rubric dimensions & target bar from the prior blind round** so you report \`prev -> now (delta)\` progress and remaining distance to \`READY_FOR_OPUS\`:
+
+\`\`\`markdown
+${parentReview.reviewText.slice(0, 4000)}
+\`\`\``
+      : '';
+
+  const sameFamilyRubricStep = sameFamily
+    ? `\n4. **Self-Defined Commercial Rubric & Distance-to-Bar:** ${
+        parentReview
+          ? 'Reuse the exact 3-5 rubric dimensions and target bar (`>= 9.5/10`) from the prior round above and show `prev -> now (delta)` per dimension plus remaining distance to `READY_FOR_OPUS`.'
+          : 'Define a concise 3-5 dimension commercial-bar rubric for this genre (e.g., Visual Craft, Clarity/Readability, Staging/Composition, UI/HUD Fit, Commercial Polish; `/10`, target `>= 9.5/10`) so initial and subsequent passes track exact distance to `READY_FOR_OPUS`.'
+      } Emit \`VERDICT: FIX_FIRST\` on any P0 blocker or dimension below bar.`
+    : '';
+
+  const sameFamilyRubricSection = sameFamily
+    ? `\n\n## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.5/10\`)
+- Per-dimension \`/10\` scores${parentReview ? ' (`prev -> now`, delta)' : ''}, gap to bar, and blunt 1-line justification each.
+- **Overall:** \`<score>/10\`${parentReview ? ' (`prev -> now`, delta)' : ''} | **Distance to Ready:** \`<Ready | Close | Moderate | Far — remaining gap summary>\``
+    : '';
+
   return [
     `${roleHeading}
 ${roleLead}
@@ -907,7 +1083,7 @@ ${roleLead}
 - Do **NOT** search outside your current working directory or grade on a "prototype milestone" curve.
 - Judge **strictly** what your own eyes see in the rendered frames below, held to the bar of real shipped commercial products in this genre.`,
     `# PRODUCT PREMISE (ALL YOU KNOW)
-${premise.trim()}`,
+${premise.trim()}${sameFamilyParentBlock}`,
     `# RENDERED ARTIFACTS TO INSPECT (CALL \`read_file\` ON EVERY ONE)
 ${fileList || '(none supplied)'}`,
     `# MANDATORY BLIND-EYES AUDIT PROTOCOL
@@ -917,7 +1093,7 @@ Inspect EVERY artifact above with \`read_file\` before writing a single word of 
    - Unexplained foreground obstructions, bizarre staging, or camera framing errors
    - UI/HUD patterns that feel unnatural for the genre (layout clutter, awkward text presentation, duplicated info, clipping)
    - Weak silhouettes, sparse/empty composition, mismatched skies/lighting, placeholder shapes, or cheap visuals
-3. **Commercial Bar Verdict:** Ask bluntly: *"If a paying customer or kid walked up to this expecting a real shipped commercial title, what would instantly feel wrong, confusing, cheap, or broken?"* Never approve with a "good for a prototype" pass.`,
+3. **Commercial Bar Verdict:** Ask bluntly: *"If a paying customer or kid walked up to this expecting a real shipped commercial title, what would instantly feel wrong, confusing, cheap, or broken?"* Never approve with a "good for a prototype" pass.${sameFamilyRubricStep}`,
     `# REQUIRED OUTPUT FORMAT (STRICT)
 Your final response MUST start with one of these exact lines:
 ${verdictLines}
@@ -927,7 +1103,7 @@ Followed by these exact markdown sections:
 - List every \`frame_XX\` / \`clip_XX\` file you inspected via \`read_file\`.
 
 ## Literal What-I-See Inventory
-- Bullet list of literal, charitable-free visual descriptions (Foreground, Midground, Background, UI/HUD).
+- Bullet list of literal, charitable-free visual descriptions (Foreground, Midground, Background, UI/HUD).${sameFamilyRubricSection}
 
 ## Blocking Findings
 ### Immediate WTF & Immersion Breakers
@@ -944,8 +1120,8 @@ End with: \`${footerLine}\``,
 }
 
 /**
- * Builds an intentionally lean, fresh-eyes Pre-Opus Brutal Critic prompt.
- * Zero rubric bloat: inspect the real product/media + touched code with zero developer charity.
+ * Builds a lean, fresh-eyes Pre-Opus Brutal Critic prompt that uses the repo's quality rubric
+ * when appropriate (or defines its own concise rubric) to track distance-to-bar across passes.
  */
 export function buildBrutalCriticPrompt({
   repoRoot,
@@ -962,10 +1138,17 @@ export function buildBrutalCriticPrompt({
   statusPorcelain = '',
   astGraphCli = '',
   qualityBarPath = null,
+  rubricPaths = [],
+  explicitRubric = null,
   images = [],
   parentReview = null,
 }) {
   const sections = [];
+  const allRepoRubrics = [
+    ...(qualityBarPath ? [qualityBarPath] : []),
+    ...(Array.isArray(rubricPaths) ? rubricPaths : []),
+  ].filter((p, idx, arr) => p && arr.indexOf(p) === idx);
+  const extraRepoRubrics = allRepoRubrics.filter((p) => p !== qualityBarPath);
 
   sections.push(`# PRE-OPUS BRUTAL CRITIC (${criticFamily} / ${criticModel})
 You are a ruthless, fresh-eyes **Pre-Opus Brutal Critic** catching everything broken, ugly, physically impossible, unfun, or confusing *before* this goes to opposite-family Opus verification.
@@ -977,7 +1160,7 @@ You are a ruthless, fresh-eyes **Pre-Opus Brutal Critic** catching everything br
 
   if (parentReview) {
     sections.push(`# PRIOR CRITIC ROUND (Round ${parentReview.round + 1}, parent: ${parentReview.review_id})
-Re-check every prior P0 below and look closely for anything newly broken:
+Re-check every prior P0 below, hunt for regressions, and **lock/reuse the exact rubric dimensions & target bar from the prior round** to report \`prev -> now (delta)\` and remaining distance to \`READY_FOR_OPUS\`:
 
 \`\`\`markdown
 ${parentReview.reviewText.slice(0, 5000)}
@@ -993,8 +1176,15 @@ ${parentReview.reviewText.slice(0, 5000)}
   if (astGraphCli) {
     intake.push(`- **Code nav:** \`node ${astGraphCli} outline|symbol|refs|search|blast|tests <targets...> --workspace ${repoRoot}\``);
   }
-  if (qualityBarPath) {
-    intake.push(`- **Quality Bar (MANDATORY for gameplay/visual elements):** \`${qualityBarPath}\``);
+  if (explicitRubric?.source === 'explicit_file') {
+    intake.push(`- **Quality Rubric (explicit):** \`${explicitRubric.path}\``);
+  } else if (explicitRubric?.source === 'explicit_inline') {
+    intake.push(`- **Quality Rubric (explicit):** ${explicitRubric.text}`);
+  } else if (qualityBarPath) {
+    const extras = extraRepoRubrics.length > 0 ? ` (also: ${extraRepoRubrics.map((p) => `\`${p}\``).join(', ')})` : '';
+    intake.push(`- **Quality Bar / Repo Rubrics:** \`${qualityBarPath}\`${extras}`);
+  } else if (allRepoRubrics.length > 0) {
+    intake.push(`- **Repo Quality Rubrics:** ${allRepoRubrics.map((p) => `\`${p}\``).join(', ')}`);
   }
   sections.push(`# INPUTS\n${intake.join('\n')}`);
 
@@ -1020,20 +1210,36 @@ ${parentReview.reviewText.slice(0, 5000)}
         ? `1. **Use the real product first:** Run the launch/test command above yourself to observe live behavior before judging from code alone.`
         : `1. **Verify real behavior first:** Inspect the live product or run targeted verification commands if applicable before relying on code reading alone.`;
 
-  const qualityBarRule = qualityBarPath
-    ? `\n4. **Quality Bar & Gameplay Gate:** For gameplay/visual/game-feel changes, enforce \`${qualityBarPath}\`: include \`## Quality Bar Ratings\` (\`/10\` scores for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`), and return \`VERDICT: FIX_FIRST\` on any P0 or dimension \`< 9.5/10\`. (Omit ratings for pure non-gameplay backend/infra/tooling changes.)`
-    : '';
+  const roundLockClause = parentReview
+    ? ' Reuse prior dimensions & bar with `prev -> now` deltas.'
+    : ' Lock these dimensions on Round 1 to track progress across passes.';
 
+  let rubricRule;
+  if (explicitRubric) {
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (target bar stated there, default \`>= 9.0/10\`).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+  } else if (qualityBarPath) {
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visual scope, enforce \`${qualityBarPath}\` (\`/10\` for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`). When that does not fit (non-gameplay UI/CLI/backend), use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+  } else if (allRepoRubrics.length > 0) {
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above when appropriate; otherwise **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+  } else {
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 objective \`/10\` dimensions with explicit target bar, e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+  }
+
+  const deltaHint = parentReview ? ' (`prev -> now`, delta)' : '';
   sections.push(`# BRUTAL CRITIC MANDATE (KEEP IT REAL)
 ${productStep}
-2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (missing collision/LOS checks, hardcoded paths, clipping, mocks, regressions).
-3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a "good for a prototype" curve. Skip praise and filler.${qualityBarRule}
+2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (collision/LOS, hardcoded paths, clipping, mocks, regressions).
+3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a prototype curve. Skip praise and filler.${rubricRule}
 
 Start your reply with \`VERDICT: FIX_FIRST\` or \`VERDICT: READY_FOR_OPUS\`, then:
 ## Checked
-- Exact frames, videos, commands, and files you actually inspected.${qualityBarPath ? '\n## Quality Bar Ratings *(gameplay/visual scope only)*\n- Diagnostic `/10` scores per the 5 dimensions above + blunt 1-line justification each.' : ''}
+- Exact frames, videos, commands, and files inspected.
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`<repo path or "self-defined">\` (target \`>= <bar>/10\`)
+- Dimension \`/10\` scores${deltaHint}, gap to bar, and 1-line justification.
+- **Overall:** \`<score>/10\`${deltaHint} | **Distance to Ready:** \`<Ready | Close | Moderate | Far — remaining gap>\`
 ## P0 (Fix Before Opus)
-- Blunt, concrete defects with exact frame/timestamp or \`file:///abs/path#Lstart-Lend\` citations. Write \`None.\` only if genuinely clean${qualityBarPath ? ' and at/above Quality Bar' : ''}.
+- Concrete defects with frame/timestamp or \`file:///abs/path#Lstart-Lend\`. Write \`None.\` only if clean and at/above bar.
 ## P1 (Worth Fixing)
 - Highest-leverage polish items.
 
@@ -1334,6 +1540,7 @@ export function parseCliArgs(argv) {
     premise: '',
     launch: '',
     testCmd: '',
+    rubric: '',
     parent: '',
     diffBase: 'HEAD',
     model: '',
@@ -1404,6 +1611,7 @@ export function parseCliArgs(argv) {
     else if (a === '--premise') opts.premise = next();
     else if (a === '--launch') opts.launch = next();
     else if (a === '--test-cmd') opts.testCmd = next();
+    else if (a === '--rubric') opts.rubric = next();
     else if (a === '--parent') opts.parent = next();
     else if (a === '--diff-base') opts.diffBase = next();
     else if (a === '--model') opts.model = next();
@@ -1481,6 +1689,7 @@ Options (critic / run / blind / prune):
   --premise "<1-sentence premise>"       Plain-English user premise for structurally ignorant blind review (zero code/jargon)
   --launch "<cmd or URL>"                How the verifier/critic boots or opens the product
   --test-cmd "<cmd>"                     Exact native test command
+  --rubric "<path or inline criteria>"   (\`critic\` only) Explicit rubric file or concise criteria (overrides auto-detected repo rubrics)
   --author-model "<slug>"                Author model name for lineage metadata
   --author-conversation "<cid>"          Author conversation ID for conversation:// lineage
   --parent "<review_id>"                 Parent review_id for Round 2+ rework re-verification
@@ -2770,6 +2979,22 @@ function runPrune(opts) {
   return 0;
 }
 
+function formatRubricBadge(summary) {
+  if (!summary || summary.overall_score === null || summary.overall_score === undefined) return '';
+  const scorePart =
+    summary.previous_overall !== null && summary.previous_overall !== undefined
+      ? `${summary.previous_overall}->${summary.overall_score}`
+      : `${summary.overall_score}`;
+  const barPart = summary.target_bar !== null && summary.target_bar !== undefined ? `/${summary.target_bar}` : '/10';
+  const gapPart =
+    summary.gap !== null && summary.gap !== undefined
+      ? summary.gap >= 0
+        ? ' (met)'
+        : ` (gap ${summary.gap})`
+      : '';
+  return ` | rubric=${scorePart}${barPart}${gapPart}`;
+}
+
 function runHistory(opts) {
   const repoLedger = path.join(opts.repo, '.cross-reviews', 'index.jsonl');
   const source = fs.existsSync(repoLedger) ? repoLedger : opts.globalLedger;
@@ -2784,8 +3009,9 @@ function runHistory(opts) {
     const preTag = r.same_family || r.pre_opus_critic || r.tier === 'critic' ? ' [PRE-OPUS]' : '';
     const proof = r.product_used ? `prod=YES(${r.evidence_count || 0})` : `prod=NO`;
     const warn = r.product_proof_warning ? ' [MISSING_PRODUCT_PROOF]' : '';
+    const rubricTag = formatRubricBadge(r.rubric_summary);
     console.log(
-      `${r.review_id}${parentTag}${preTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict} | ${proof}${warn} | ${r.review_md}`,
+      `${r.review_id}${parentTag}${preTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict}${rubricTag} | ${proof}${warn} | ${r.review_md}`,
     );
   }
   return 0;
@@ -2821,6 +3047,10 @@ function runShow(opts) {
 }
 
 async function executeBlindReview(opts) {
+  if (opts.rubric) {
+    console.error('Error: --rubric is only supported on the "critic" subcommand (blind mode stays structurally isolated from repo docs).');
+    return 2;
+  }
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
   if (!authorFamily) {
     console.error('Error: --author-family <gemini|claude> is required.');
@@ -2879,7 +3109,43 @@ async function executeBlindReview(opts) {
   const gitBefore = repoRoot ? getGitContext(repoRoot, opts.diffBase) : { isRepo: false, head: null, branch: null };
   if (repoRoot && gitBefore.isRepo) ensureGitExclude(repoRoot);
 
-  const reviewId = buildReviewId(1, gitBefore.head || 'blind');
+  let round = 1;
+  let rootReviewId = null;
+  let parentReview = null;
+  if (opts.parent) {
+    const repoRows =
+      repoRoot && gitBefore.isRepo ? readJsonl(path.join(repoRoot, '.cross-reviews', 'index.jsonl')) : [];
+    const globalRows = readJsonl(opts.globalLedger);
+    const parentRow =
+      repoRows.find((r) => r.review_id === opts.parent) ||
+      globalRows.find((r) => r.review_id === opts.parent);
+    if (parentRow) {
+      if (!parentRow.blind_isolated && parentRow.tier !== 'blind') {
+        console.error(
+          `Error: --parent "${opts.parent}" is not a blind review; refusing to chain non-blind context into an isolated blind sandbox.`,
+        );
+        return 2;
+      }
+      round = (Number(parentRow.round) || 1) + 1;
+      rootReviewId = parentRow.root_review_id || parentRow.review_id;
+      if (sameFamily) {
+        const prevMd =
+          parentRow.review_md && fs.existsSync(parentRow.review_md)
+            ? fs.readFileSync(parentRow.review_md, 'utf8')
+            : '';
+        parentReview = {
+          review_id: parentRow.review_id,
+          round: Number(parentRow.round) || 1,
+          reviewText: prevMd,
+        };
+      }
+    } else {
+      round = 2;
+      rootReviewId = opts.parent;
+    }
+  }
+
+  const reviewId = buildReviewId(round, gitBefore.head || 'blind');
   const runDir =
     repoRoot && gitBefore.isRepo
       ? path.join(repoRoot, '.cross-reviews', 'runs', reviewId)
@@ -2902,6 +3168,7 @@ async function executeBlindReview(opts) {
       premise,
       stagedFiles,
       sameFamily,
+      parentReview,
     });
 
     const briefPath = path.join(runDir, 'brief.md');
@@ -2923,9 +3190,9 @@ async function executeBlindReview(opts) {
     if (opts.dryRun) {
       const manifest = {
         review_id: reviewId,
-        root_review_id: reviewId,
+        root_review_id: rootReviewId || reviewId,
         parent_review_id: opts.parent || null,
-        round: 1,
+        round,
         dry_run: true,
         blind_isolated: true,
         same_family: sameFamily,
@@ -2960,12 +3227,13 @@ async function executeBlindReview(opts) {
 
     let verdict = parseVerdictFromMarkdown(reviewText, { preOpus: sameFamily });
     if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
+    const rubricSummary = sameFamily ? parseRubricSummaryFromMarkdown(reviewText) : null;
 
     const manifest = {
       review_id: reviewId,
-      root_review_id: reviewId,
+      root_review_id: rootReviewId || reviewId,
       parent_review_id: opts.parent || null,
-      round: 1,
+      round,
       blind_isolated: true,
       same_family: sameFamily,
       pre_opus_critic: sameFamily,
@@ -2980,6 +3248,7 @@ async function executeBlindReview(opts) {
       verifier_model: verifierModel,
       verifier_conversation_id: envelope?.conversation_id || null,
       verdict,
+      ...(sameFamily ? { rubric_summary: rubricSummary } : {}),
       exit_code: res.status,
       duration_seconds: envelope?.duration_seconds ?? elapsedSec,
       evidence_count: stagedFiles.length,
@@ -3029,13 +3298,20 @@ async function executeBlindReview(opts) {
         ? `=== BLIND IGNORANT REVIEW COMPLETE (PRE-OPUS SAME-FAMILY) ===`
         : `=== BLIND IGNORANT REVIEW COMPLETE ===`,
     );
-    console.log(`Review ID:   ${manifest.review_id}`);
+    console.log(`Review ID:   ${manifest.review_id}${manifest.parent_review_id ? ` (parent: ${manifest.parent_review_id}, round ${manifest.round})` : ''}`);
     console.log(
       `Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [${
         sameFamily ? 'PRE-OPUS BLIND SANDBOX' : 'BLIND SANDBOX'
       }]`,
     );
     console.log(`Verdict:     ${manifest.verdict}`);
+    if (sameFamily && manifest.rubric_summary) {
+      const rs = manifest.rubric_summary;
+      const badge = formatRubricBadge(rs).replace(/^ \| rubric=/, '');
+      const dist = rs.distance ? ` — ${rs.distance}` : '';
+      const src = rs.rubric_source ? ` [${rs.rubric_source}]` : '';
+      console.log(`Rubric:      ${badge || 'reported'}${dist}${src}`);
+    }
     console.log(`Artifacts:   ${manifest.review_md}`);
     if (diskReport) {
       console.log(formatCompactionSummary(diskReport));
@@ -3379,6 +3655,26 @@ async function executeBrutalCritic(opts) {
   const userPrompt = opts.promptFile ? fs.readFileSync(opts.promptFile, 'utf8') : opts.prompt;
   const astGraphCli = resolveAstGraphCli();
   const qualityBarPath = detectQualityBar(repoRoot);
+  const rubricPaths = detectQualityRubrics(repoRoot);
+  let explicitRubric = null;
+  if (opts.rubric) {
+    try {
+      explicitRubric = resolveExplicitRubric(opts.rubric, repoRoot);
+    } catch (err) {
+      console.error(`Error: ${err.message}`);
+      return 2;
+    }
+  }
+  const rubricSourceMode = explicitRubric
+    ? explicitRubric.source
+    : qualityBarPath
+      ? 'repo_quality_bar'
+      : rubricPaths.length > 0
+        ? 'repo_rubrics'
+        : 'self_defined';
+  const primaryRubricPath = explicitRubric
+    ? explicitRubric.path
+    : qualityBarPath || rubricPaths[0] || null;
   const briefPath = path.join(runDir, 'brief.md');
   const diffPath = path.join(runDir, 'diff.patch');
   const rawPath = path.join(runDir, 'raw.json');
@@ -3400,6 +3696,8 @@ async function executeBrutalCritic(opts) {
     statusPorcelain: gitBefore.statusPorcelain,
     astGraphCli,
     qualityBarPath,
+    rubricPaths,
+    explicitRubric,
     images: resolvedImages,
     parentReview,
   });
@@ -3439,6 +3737,9 @@ async function executeBrutalCritic(opts) {
       verifier_model: criticModel,
       timeout,
       quality_bar_path: qualityBarPath,
+      rubric_source: rubricSourceMode,
+      rubric_path: primaryRubricPath,
+      repo_rubric_paths: rubricPaths,
       images: resolvedImages,
       run_dir: runDir,
       brief_md: briefPath,
@@ -3468,6 +3769,7 @@ async function executeBrutalCritic(opts) {
   let verdict = parseVerdictFromMarkdown(reviewText, { preOpus: true });
   if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
   const productUsed = checkCriticProof({ reviewText, resolvedImages, evidenceFiles });
+  const rubricSummary = parseRubricSummaryFromMarkdown(reviewText);
 
   const manifest = {
     review_id: reviewId,
@@ -3497,6 +3799,10 @@ async function executeBrutalCritic(opts) {
     evidence_count: evidenceFiles.length + resolvedImages.length,
     evidence_files: evidenceFiles,
     quality_bar_path: qualityBarPath,
+    rubric_source: rubricSourceMode,
+    rubric_path: primaryRubricPath,
+    repo_rubric_paths: rubricPaths,
+    rubric_summary: rubricSummary,
     repo_mutated_by_verifier: mutatedEntries.length > 0,
     mutated_entries: mutatedEntries,
     run_dir: runDir,
@@ -3526,6 +3832,7 @@ async function executeBrutalCritic(opts) {
     verifier_model: manifest.verifier_model,
     verifier_conversation_id: manifest.verifier_conversation_id,
     verdict: manifest.verdict,
+    rubric_summary: manifest.rubric_summary,
     product_used: productUsed,
     product_proof_warning: false,
     evidence_count: manifest.evidence_count,
@@ -3569,6 +3876,13 @@ async function executeBrutalCritic(opts) {
   console.log(`Review ID:   ${manifest.review_id}${manifest.parent_review_id ? ` (parent: ${manifest.parent_review_id}, round ${manifest.round})` : ''}`);
   console.log(`Lineage:     ${manifest.author_family} -> ${manifest.verifier_family} (${manifest.verifier_model}) [PRE-OPUS]`);
   console.log(`Verdict:     ${manifest.verdict} (fix P0s, then run \`cross-review.mjs run\` for final opposite-family sign-off)`);
+  if (manifest.rubric_summary) {
+    const rs = manifest.rubric_summary;
+    const badge = formatRubricBadge(rs).replace(/^ \| rubric=/, '');
+    const dist = rs.distance ? ` — ${rs.distance}` : '';
+    const src = rs.rubric_source ? ` [${rs.rubric_source}]` : '';
+    console.log(`Rubric:      ${badge || 'reported'}${dist}${src}`);
+  }
   if (manifest.repo_mutated_by_verifier) {
     console.log(`WARNING:     VERIFIER_MUTATED_REPO — Unexpected git status changes: ${mutatedEntries.join(', ')}`);
   }
@@ -3588,6 +3902,12 @@ async function executeReview(opts) {
   if (opts.sameFamily) {
     console.error(
       'Error: --same-family is not allowed on "run" (cross-family verification requires the opposite family). Use "critic" or "blind --same-family" for pre-Opus checks.',
+    );
+    return 2;
+  }
+  if (opts.rubric) {
+    console.error(
+      'Error: --rubric is only supported on the "critic" subcommand (opposite-family "run" stays binary APPROVED / REWORK_REQUESTED).',
     );
     return 2;
   }

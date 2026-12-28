@@ -23,6 +23,9 @@ import {
   getGitContext,
   detectRepoMutations,
   detectQualityBar,
+  detectQualityRubrics,
+  resolveExplicitRubric,
+  parseRubricSummaryFromMarkdown,
   buildReviewId,
   buildVerifierPrompt,
   buildBrutalCriticPrompt,
@@ -818,7 +821,11 @@ test('blind ignorant mode stages opaque neutral filenames, leaks zero repo/diff/
     assert.match(sfBrief, /PRE-OPUS BLIND CRITIC/);
     assert.match(sfBrief, /READY_FOR_OPUS/);
     assert.match(sfBrief, /FIX_FIRST/);
+    assert.match(sfBrief, /Quality Rubric & Distance-to-Bar/);
+    assert.match(sfBrief, /self-defined/);
     assert.ok(!sfBrief.includes('VERDICT: APPROVED'));
+    // Opposite-family blind prompt stays strictly binary (no /10 rubric)
+    assert.ok(!prompt.includes('Quality Rubric & Distance-to-Bar'));
 
     // blind --same-family rejects lightweight models (helium/flash/hydrogen) and opposite-family models
     assert.throws(
@@ -915,7 +922,7 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     false,
   );
 
-  // Lean brutal critic prompt stays concise and includes media + diff + P0/P1 structure
+  // Lean brutal critic prompt stays concise, defines its own rubric when no repo rubric exists, and tracks distance-to-bar
   const criticBrief = buildBrutalCriticPrompt({
     repoRoot: '/tmp/r',
     criticFamily: 'gemini',
@@ -928,37 +935,109 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.match(criticBrief, /READY_FOR_OPUS/);
   assert.match(criticBrief, /FIX_FIRST/);
   assert.match(criticBrief, /\/tmp\/play\.mp4/);
+  assert.match(criticBrief, /Quality Rubric & Distance-to-Bar/);
+  assert.match(criticBrief, /Define your own concise, task-specific rubric/i);
   assert.ok(criticBrief.length < 2500, `expected lean critic prompt (<2500 chars), got ${criticBrief.length}`);
 
-  // When a repo defines docs/QUALITY_BAR.md, the brutal critic prompt enforces Quality Bar gameplay ratings
+  // When a repo defines docs/QUALITY_BAR.md, the brutal critic enforces it for gameplay/visuals OR defines its own concise rubric when scope doesn't fit
   const qbCriticBrief = buildBrutalCriticPrompt({
     repoRoot: '/tmp/r',
     criticFamily: 'gemini',
     criticModel: 'gemini-4-neon-high',
     evidenceDir: '/tmp/r/.cross-reviews/runs/x/evidence',
     qualityBarPath: '/tmp/r/docs/QUALITY_BAR.md',
+    rubricPaths: ['/tmp/r/docs/QUALITY_BAR.md', '/tmp/r/DESIGN.md'],
     images: ['/tmp/play.mp4'],
   });
   assert.match(qbCriticBrief, /docs\/QUALITY_BAR\.md/);
-  assert.match(qbCriticBrief, /Quality Bar Ratings/);
+  assert.match(qbCriticBrief, /DESIGN\.md/);
+  assert.match(qbCriticBrief, /Quality Rubric & Distance-to-Bar/);
   assert.match(qbCriticBrief, />= 9\.5\/10/);
-  assert.match(qbCriticBrief, /Omit ratings for pure non-gameplay/);
+  assert.match(qbCriticBrief, /define your own concise 3-5 dimension rubric/i);
   assert.ok(qbCriticBrief.length < 2500, `expected lean QB critic prompt (<2500 chars), got ${qbCriticBrief.length}`);
 
-  // detectQualityBar handles null/empty, dirs, broken/dir symlinks, file symlinks, and docs/ vs root precedence
+  // Round 2+ parentReview locks prior rubric dimensions and asks for prev -> now deltas
+  const r2Brief = buildBrutalCriticPrompt({
+    repoRoot: '/tmp/r',
+    criticFamily: 'gemini',
+    criticModel: 'gemini-4-neon-high',
+    evidenceDir: '/tmp/r/.cross-reviews/runs/r2/evidence',
+    parentReview: {
+      review_id: 'r1-id',
+      round: 1,
+      reviewText: 'VERDICT: FIX_FIRST\n\n## Quality Rubric & Distance-to-Bar\n- **Rubric:** `self-defined` (target `>= 9.0/10`)\n- **Overall:** 6.8/10 | **Distance to Ready:** Far',
+    },
+  });
+  assert.match(r2Brief, /PRIOR CRITIC ROUND \(Round 2, parent: r1-id\)/);
+  assert.match(r2Brief, /lock\/reuse the exact rubric dimensions & target bar/i);
+  assert.match(r2Brief, /prev -> now/);
+
+  // parseRubricSummaryFromMarkdown parses Pass 1, Pass 2 delta formats, bold/code markdown, and table rows
+  const p1Sum = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`docs/QUALITY_BAR.md\` (target \`>= 9.5/10\`)
+- Visuals: 7.0/10 (-2.5)
+- **Overall:** **7.4/10** | **Distance to Ready:** Far — 3 dimensions below bar`);
+  assert.deepEqual(p1Sum, {
+    rubric_source: 'docs/QUALITY_BAR.md',
+    overall_score: 7.4,
+    previous_overall: null,
+    delta: null,
+    target_bar: 9.5,
+    gap: -2.1,
+    distance: 'Far — 3 dimensions below bar',
+  });
+
+  const p2Sum = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Overall:** 9.2/10 (7.4 -> 9.2, +1.8) | **Distance to Ready:** Ready — all dimensions met`);
+  assert.deepEqual(p2Sum, {
+    rubric_source: 'self-defined',
+    overall_score: 9.2,
+    previous_overall: 7.4,
+    delta: 1.8,
+    target_bar: 9.0,
+    gap: 0.2,
+    distance: 'Ready — all dimensions met',
+  });
+  assert.equal(parseRubricSummaryFromMarkdown('VERDICT: READY_FOR_OPUS\n\n## Checked\n- ok'), null);
+
+  // detectQualityBar & detectQualityRubrics handle null/empty, dirs, broken/dir symlinks, file symlinks, and precedence
   assert.equal(detectQualityBar(null), null);
   assert.equal(detectQualityBar(undefined), null);
   assert.equal(detectQualityBar(''), null);
   assert.equal(detectQualityBar('   '), null);
+  assert.deepEqual(detectQualityRubrics(null), []);
   const qbTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-qb-detect-'));
   try {
     assert.equal(detectQualityBar(qbTmp), null);
+    assert.deepEqual(detectQualityRubrics(qbTmp), []);
     // Directory named docs/QUALITY_BAR.md must NOT match and must fall through to root QUALITY_BAR.md
     fs.mkdirSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'), { recursive: true });
     assert.equal(detectQualityBar(qbTmp), null);
     const rootQb = path.join(qbTmp, 'QUALITY_BAR.md');
     fs.writeFileSync(rootQb, '# Quality Bar\n');
     assert.equal(detectQualityBar(qbTmp), rootQb);
+    // Additional rubrics (DESIGN.md, RATERS.md) are discovered after Quality Bar
+    const designMd = path.join(qbTmp, 'DESIGN.md');
+    fs.writeFileSync(designMd, '# Design\n');
+    assert.deepEqual(detectQualityRubrics(qbTmp), [rootQb, designMd]);
+    // resolveExplicitRubric resolves files, rejects missing path-like inputs, and supports inline criteria
+    assert.deepEqual(resolveExplicitRubric('DESIGN.md', qbTmp), {
+      source: 'explicit_file',
+      path: designMd,
+      text: '',
+    });
+    assert.deepEqual(resolveExplicitRubric('Correctness, Latency, Error Handling (target >= 9.0/10)', qbTmp), {
+      source: 'explicit_inline',
+      path: null,
+      text: 'Correctness, Latency, Error Handling (target >= 9.0/10)',
+    });
+    assert.throws(() => resolveExplicitRubric('./missing-rubric.md', qbTmp), /Rubric file not found/);
+    assert.throws(() => resolveExplicitRubric('missing.md', qbTmp), /Rubric file not found/);
     // Broken symlink and symlink-to-directory must NOT match
     fs.rmSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'), { recursive: true, force: true });
     fs.symlinkSync(path.join(qbTmp, 'does-not-exist.md'), path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
@@ -1084,6 +1163,55 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     const parsed = JSON.parse(out);
     assert.equal(parsed.status, 'DRY_RUN');
     assert.equal(parsed.manifest.quality_bar_path, null);
+    assert.equal(parsed.manifest.rubric_source, 'self_defined');
+    assert.equal(parsed.manifest.rubric_path, null);
+
+    // Explicit --rubric inline criteria and missing-file rejection + refusal on `run` / `blind`
+    const inlineOut = JSON.parse(
+      execFileSync(
+        'node',
+        [
+          script,
+          'critic',
+          '--repo', tmp,
+          '--author-family', 'gemini',
+          '--model', 'gemini-4-neon-high',
+          '--rubric', 'Correctness, UX clarity, Perf (target >= 9.0/10)',
+          '--dry-run',
+        ],
+        { encoding: 'utf8' },
+      ),
+    );
+    assert.equal(inlineOut.manifest.rubric_source, 'explicit_inline');
+    assert.match(fs.readFileSync(inlineOut.manifest.brief_md, 'utf8'), /Correctness, UX clarity, Perf/);
+
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [script, 'critic', '--repo', tmp, '--author-family', 'gemini', '--model', 'gemini-4-neon-high', '--rubric', './nope.md', '--dry-run'],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /Rubric file not found/.test(String(err.stderr)),
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [script, 'run', '--repo', tmp, '--author-family', 'gemini', '--model', 'claude-opus-5-5-high', '--prompt', 'x', '--rubric', 'foo', '--dry-run'],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /--rubric is only supported on the "critic"/.test(String(err.stderr)),
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [script, 'blind', '--same-family', '--repo', tmp, '--author-family', 'gemini', '--model', 'gemini-4-neon-high', '--premise', 'x', '--images', shot, '--rubric', 'foo', '--dry-run'],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /--rubric is only supported on the "critic"/.test(String(err.stderr)),
+    );
 
     // End-to-end CLI `critic --dry-run` in a repo WITH docs/QUALITY_BAR.md wires it into brief.md + manifest.json
     fs.mkdirSync(path.join(tmp, 'docs'), { recursive: true });
@@ -1105,9 +1233,11 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     const qbParsed = JSON.parse(qbOut);
     assert.equal(qbParsed.status, 'DRY_RUN');
     assert.equal(qbParsed.manifest.quality_bar_path, tmpQb);
+    assert.equal(qbParsed.manifest.rubric_source, 'repo_quality_bar');
+    assert.equal(qbParsed.manifest.rubric_path, tmpQb);
     const qbBriefOnDisk = fs.readFileSync(qbParsed.manifest.brief_md, 'utf8');
     assert.match(qbBriefOnDisk, /docs\/QUALITY_BAR\.md/);
-    assert.match(qbBriefOnDisk, /Quality Bar Ratings/);
+    assert.match(qbBriefOnDisk, /Quality Rubric & Distance-to-Bar/);
     assert.equal(parsed.manifest.tier, 'critic');
     assert.equal(parsed.manifest.same_family, true);
     assert.equal(parsed.manifest.pre_opus_critic, true);
@@ -1741,7 +1871,7 @@ test('non-dry-run CLI run and critic serialize manifest, review, and ledger clea
     execFileSync('git', ['-C', repoDir, 'add', '.']);
     execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init']);
 
-    // Tiny executable stub `agy` returning valid JSON envelopes for both `run` and `critic`
+    // Tiny executable stub `agy` returning valid JSON envelopes for `critic` (R1 -> R2), `blind --same-family`, and `run`
     const stubAgy = path.join(binDir, 'agy');
     fs.writeFileSync(
       stubAgy,
@@ -1750,9 +1880,20 @@ const args = process.argv.slice(2);
 const printIdx = args.indexOf('--print');
 const prompt = printIdx >= 0 ? String(args[printIdx + 1] || '') : '';
 const isCritic = prompt.includes('PRE-OPUS BRUTAL CRITIC');
-const response = isCritic
-  ? 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## P0 (Fix Before Opus)\\n- None.\\n\\n## P1 (Worth Fixing)\\n- None.'
-  : 'VERDICT: APPROVED\\n\\n## Live Product Verification\\n- Ran live cli-probe and node --test (passed exit=0).\\n\\n## Blocking Findings\\n### Product & UX\\n- None.\\n### Technical & Security\\n- None.\\n\\n## Non-Blocking Notes\\n- None.\\n\\n## Unverified Gaps\\n- None.';
+const isBlindSf = prompt.includes('PRE-OPUS BLIND CRITIC');
+const isRound2 = prompt.includes('PRIOR CRITIC ROUND') || prompt.includes('PRIOR BLIND CRITIC ROUND');
+let response;
+if (isCritic) {
+  response = isRound2
+    ? 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`docs/QUALITY_BAR.md\` (target \`>= 9.5/10\`)\\n- **Overall:** 9.6/10 (7.2 -> 9.6, +2.4) | **Distance to Ready:** Ready — all dimensions >= 9.5/10\\n\\n## P0 (Fix Before Opus)\\n- None.\\n\\n## P1 (Worth Fixing)\\n- None.'
+    : 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`docs/QUALITY_BAR.md\` (target \`>= 9.5/10\`)\\n- **Overall:** 7.2/10 | **Distance to Ready:** Far — gap -2.3 on pacing\\n\\n## P0 (Fix Before Opus)\\n- Fix pacing hitch.\\n\\n## P1 (Worth Fixing)\\n- None.';
+} else if (isBlindSf) {
+  response = isRound2
+    ? 'VERDICT: READY_FOR_OPUS\\n\\n## Live Product Verification\\n- Inspected frame_01.png via read_file.\\n\\n## Literal What-I-See Inventory\\n- Clean scene.\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.5/10\`)\\n- **Overall:** 9.5/10 (7.5 -> 9.5, +2.0) | **Distance to Ready:** Ready\\n\\n## Blocking Findings\\n### Immediate WTF & Immersion Breakers\\n- None.'
+    : 'VERDICT: FIX_FIRST\\n\\n## Live Product Verification\\n- Inspected frame_01.png via read_file.\\n\\n## Literal What-I-See Inventory\\n- Rough lighting.\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.5/10\`)\\n- **Overall:** 7.5/10 | **Distance to Ready:** Moderate — lighting gap -2.0\\n\\n## Blocking Findings\\n### Immediate WTF & Immersion Breakers\\n- Flat lighting in frame_01.png.';
+} else {
+  response = 'VERDICT: APPROVED\\n\\n## Live Product Verification\\n- Ran live cli-probe and node --test (passed exit=0).\\n\\n## Blocking Findings\\n### Product & UX\\n- None.\\n### Technical & Security\\n- None.\\n\\n## Non-Blocking Notes\\n- None.\\n\\n## Unverified Gaps\\n- None.';
+}
 console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.1, num_turns: 1, response }));
 `,
       { mode: 0o755 },
@@ -1760,8 +1901,8 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
 
     const stubEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
 
-    // 1. Non-dry-run `critic` serializes manifest (including quality_bar_path), review.md, and repo index
-    const criticOut = execFileSync(
+    // 1. Non-dry-run `critic` Round 1 -> Round 2 (`--parent`) serializes rubric_summary, manifest, review.md, and history deltas
+    const criticR1Out = execFileSync(
       'node',
       [
         script,
@@ -1774,16 +1915,102 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
       ],
       { encoding: 'utf8', env: stubEnv },
     );
-    assert.match(criticOut, /VERDICT:\s*READY_FOR_OPUS/);
+    assert.match(criticR1Out, /VERDICT:\s*FIX_FIRST/);
+    assert.match(criticR1Out, /Rubric:\s*7\.2\/9\.5 \(gap -2\.3\)/);
     const repoIndexPath = path.join(repoDir, '.cross-reviews', 'index.jsonl');
-    const criticRows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(criticRows.length, 1);
-    assert.equal(criticRows[0].verdict, 'READY_FOR_OPUS');
-    const criticManifest = JSON.parse(
-      fs.readFileSync(path.join(criticRows[0].run_dir, 'manifest.json'), 'utf8'),
+    const r1Rows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(r1Rows.length, 1);
+    assert.equal(r1Rows[0].verdict, 'FIX_FIRST');
+    assert.equal(r1Rows[0].rubric_summary.overall_score, 7.2);
+    assert.equal(r1Rows[0].rubric_summary.gap, -2.3);
+    const criticR1Manifest = JSON.parse(
+      fs.readFileSync(path.join(r1Rows[0].run_dir, 'manifest.json'), 'utf8'),
     );
-    assert.equal(criticManifest.quality_bar_path, qbPath);
-    assert.equal(criticManifest.verdict, 'READY_FOR_OPUS');
+    assert.equal(criticR1Manifest.quality_bar_path, qbPath);
+    assert.equal(criticR1Manifest.rubric_source, 'repo_quality_bar');
+
+    const criticR2Out = execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--parent', r1Rows[0].review_id,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(criticR2Out, /VERDICT:\s*READY_FOR_OPUS/);
+    assert.match(criticR2Out, /Rubric:\s*7\.2->9\.6\/9\.5 \(met\)/);
+
+    const histOut = execFileSync('node', [script, 'history', '--repo', repoDir], { encoding: 'utf8' });
+    assert.match(histOut, /rubric=7\.2->9\.6\/9\.5 \(met\)/);
+    assert.match(histOut, /rubric=7\.2\/9\.5 \(gap -2\.3\)/);
+
+    // 1b. Non-dry-run `blind --same-family` Round 1 -> Round 2 chains prior blind rubric, while rejecting non-blind --parent
+    const fakeFrame = path.join(tmp, 'scene.png');
+    fs.writeFileSync(fakeFrame, 'PNG');
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'blind',
+            '--same-family',
+            '--repo', repoDir,
+            '--author-family', 'gemini',
+            '--model', 'gemini-4-neon-high',
+            '--premise', 'Arcade game',
+            '--images', fakeFrame,
+            '--parent', r1Rows[0].review_id,
+            '--global-ledger', globalLedger,
+          ],
+          { encoding: 'utf8', stdio: 'pipe', env: stubEnv },
+        ),
+      (err) => err.status === 2 && /not a blind review/.test(String(err.stderr)),
+    );
+    const blindR1Out = execFileSync(
+      'node',
+      [
+        script,
+        'blind',
+        '--same-family',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--premise', 'Arcade game',
+        '--images', fakeFrame,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(blindR1Out, /Rubric:\s*7\.5\/9\.5 \(gap -2\)/);
+    const afterBlindR1Rows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const blindR1Row = afterBlindR1Rows[afterBlindR1Rows.length - 1];
+    const blindR2Out = execFileSync(
+      'node',
+      [
+        script,
+        'blind',
+        '--same-family',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--premise', 'Arcade game',
+        '--images', fakeFrame,
+        '--parent', blindR1Row.review_id,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(blindR2Out, /round 2\)/);
+    assert.match(blindR2Out, /Rubric:\s*7\.5->9\.5\/9\.5 \(met\)/);
 
     // 2. Non-dry-run `run` serializes manifest, review.md, repo index, and global ledger without throwing
     const runOut = execFileSync(
@@ -1803,15 +2030,15 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
     );
     assert.match(runOut, /VERDICT:\s*APPROVED/);
     const allRows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(allRows.length, 2);
-    assert.equal(allRows[1].verdict, 'APPROVED');
+    assert.equal(allRows.length, 5);
+    assert.equal(allRows[4].verdict, 'APPROVED');
     const runManifest = JSON.parse(
-      fs.readFileSync(path.join(allRows[1].run_dir, 'manifest.json'), 'utf8'),
+      fs.readFileSync(path.join(allRows[4].run_dir, 'manifest.json'), 'utf8'),
     );
     assert.equal(runManifest.verdict, 'APPROVED');
     assert.equal('quality_bar_path' in runManifest, false);
     const globalRows = fs.readFileSync(globalLedger, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(globalRows.length, 2);
+    assert.equal(globalRows.length, 5);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
