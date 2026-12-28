@@ -12071,7 +12071,10 @@
       const conflictOrAudit = Number(train?.conflictedCount || 0) + Number(train?.needsAuditCount || 0);
       const activeList = Array.isArray(view?.activeProposals) ? view.activeProposals : [];
       const attentionBuilds = activeList.filter(
-        (p) => p && p.status === 'building' && p.build?.autoVerifyStatus === 'needs_attention',
+        (p) =>
+          p &&
+          p.status === 'building' &&
+          (p.build?.autoVerifyStatus === 'needs_attention' || isGitIndexLockedNeedsAttention(p)),
       );
       const liveCols = Number(monitor?.summary?.liveCollisionCount || 0);
 
@@ -17800,7 +17803,7 @@
               );
             } else if (!cardVisible) {
               showFeedback(
-                `${lockPrefix}${res.verification?.reason || 'Branch needs review before running checks.'}`,
+                `${lockPrefix}${verifyDetail || res.verification?.reason || 'Branch needs review before running checks.'}`,
                 true,
               );
             } else if (res.clearedStaleLock) {

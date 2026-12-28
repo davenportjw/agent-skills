@@ -937,7 +937,14 @@ export async function collectFleetBuildIntoWorktree(build = {}, executorConfig =
     });
     const summary = JSON.parse(String(stdout || '{}').trim() || '{}');
     const hasCommits = Boolean(summary.has_commits);
-    const runGit = options.gitSpawnImpl || ((cwd, gArgs) => spawnSync('git', gArgs, { cwd, encoding: 'utf8' }));
+    const runGit =
+      options.gitSpawnImpl ||
+      ((cwd, gArgs) =>
+        spawnSync('git', gArgs, {
+          cwd,
+          encoding: 'utf8',
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+        }));
     let headSha = String(summary.head_sha || '').trim();
 
     if (hasCommits) {
@@ -1001,7 +1008,12 @@ export function resolveRepoKeyHint(repoRoot = '') {
   const dir = String(repoRoot || '').trim();
   if (!dir) return '';
   try {
-    const res = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: dir, encoding: 'utf8', timeout: 2000 });
+    const res = spawnSync('git', ['remote', 'get-url', 'origin'], {
+      cwd: dir,
+      encoding: 'utf8',
+      timeout: 2000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+    });
     if (res.status === 0 && res.stdout) {
       let s = String(res.stdout).trim().replace(/\.git$/i, '').replace(/\/+$/, '');
       if (s.startsWith('git@') && s.includes(':')) {

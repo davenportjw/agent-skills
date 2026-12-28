@@ -4951,7 +4951,8 @@ export function createSpeculativeServer(options = {}) {
                       ? 409
                       : 400;
             const nextView = result.view ? broadcast(result.view) : getFreshView();
-            sendJson(res, status, { ...result, view: nextView });
+            const { state: _omitState, ...publicResult } = result;
+            sendJson(res, status, { ...publicResult, view: nextView });
             return;
           }
           const view = broadcast(result.view);

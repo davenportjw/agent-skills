@@ -1233,15 +1233,41 @@ test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unhel
       'Content-Type': 'application/json',
       'x-speculative-csrf': csrfMatch[1],
     };
-    // 1. Security confinement: never touch primary checkout or symlinks
+    // 1. Security confinement: never touch primary checkout, broken .worktrees/spec-* without .git,
+    //    tampered .git pointers, symlinked worktrees, or symlink index.lock
     const primaryLock = path.join(repoDir, '.git', 'index.lock');
     fs.writeFileSync(primaryLock, '');
+    const brokenWt = path.join(repoDir, '.worktrees', 'spec-broken-no-dotgit');
+    const tamperedWt = path.join(repoDir, '.worktrees', 'spec-tampered-dotgit');
+    const symlinkWt = path.join(repoDir, '.worktrees', 'spec-symlink-wt');
+    fs.mkdirSync(brokenWt, { recursive: true });
+    fs.mkdirSync(tamperedWt, { recursive: true });
+    fs.writeFileSync(path.join(tamperedWt, '.git'), `gitdir: ${path.join(repoDir, '.git')}\n`);
+    fs.symlinkSync(repoDir, symlinkWt);
     try {
       const confined = clearStaleWorktreeGitIndexLock(repoDir, { forceClearUnheld: true });
       assert.equal(confined.cleared, false);
       assert.equal(fs.existsSync(primaryLock), true, 'Must refuse to delete locks outside .worktrees/spec-*');
+
+      assert.equal(inspectWorktreeGitIndexLock(brokenWt).exists, false, 'Broken worktree without .git must never inspect primary .git/index.lock');
+      const brokenClear = clearStaleWorktreeGitIndexLock(brokenWt, { forceClearUnheld: true });
+      assert.equal(brokenClear.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Broken worktree without .git must never unlink primary .git/index.lock');
+
+      assert.equal(inspectWorktreeGitIndexLock(tamperedWt).exists, false, 'Tampered .git pointing to primary .git must fail closed');
+      const tamperedClear = clearStaleWorktreeGitIndexLock(tamperedWt, { forceClearUnheld: true });
+      assert.equal(tamperedClear.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Tampered .git pointer must never unlink primary .git/index.lock');
+
+      assert.equal(inspectWorktreeGitIndexLock(symlinkWt).exists, false, 'Symlinked worktree directory must fail closed');
+      const symlinkClear = clearStaleWorktreeGitIndexLock(symlinkWt, { forceClearUnheld: true });
+      assert.equal(symlinkClear.cleared, false);
+      assert.equal(fs.existsSync(primaryLock), true, 'Symlinked worktree must never unlink primary .git/index.lock');
     } finally {
       fs.rmSync(primaryLock, { force: true });
+      fs.rmSync(brokenWt, { recursive: true, force: true });
+      fs.rmSync(tamperedWt, { recursive: true, force: true });
+      fs.rmSync(symlinkWt, { force: true });
     }
 
     const outsideTarget = path.join(tmpDir, 'do-not-delete.txt');
@@ -1461,9 +1487,31 @@ test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unhel
     assert.equal(healed.build.autoVerifyDeferredReason, '', 'poll must self-heal stale git_index_locked marker');
     assert.equal(fs.existsSync(lockPath3), false, 'poll must remove confirmed-stale unheld index.lock');
 
-    // 5. CLI verify --clear-lock clears a recent unheld lock cleanly
+    // 5. POST /api/proposals/:id/revise (e.g. Fix secrets) hitting a recent index.lock persists
+    //    autoVerifyDeferredReason: 'git_index_locked' and returns updated view so Clear lock CTA renders immediately
     fs.writeFileSync(path.join(wt3.worktreePath, 'src', 'app.js'), 'export function run() { return 88; }\n');
     fs.writeFileSync(lockPath3, '');
+    const reviseBlockedRes = await fetch(`${baseUrl}/api/proposals/spec_lockrec3/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ instructions: 'Clean up synthetic test fixture token.' }),
+    });
+    assert.equal(reviseBlockedRes.status, 409);
+    const reviseBlockedBody = await reviseBlockedRes.json();
+    assert.equal(reviseBlockedBody.code, 'BUILDER_ACTIVE');
+    assert.equal(reviseBlockedBody.reason, 'git_index_locked');
+    assert.equal(reviseBlockedBody.staleLock, false);
+    assert.equal(reviseBlockedBody.heldByProcess, false);
+    assert.equal(reviseBlockedBody.state, undefined, 'Must not leak internal state object over HTTP');
+    assert.equal(reviseBlockedBody.proposal.build.autoVerifyDeferredReason, 'git_index_locked');
+    const viewLockedProp = reviseBlockedBody.view?.activeProposals?.find((p) => p.id === 'spec_lockrec3');
+    assert.equal(
+      viewLockedProp?.build?.autoVerifyDeferredReason,
+      'git_index_locked',
+      'Returned view must reflect git_index_locked so Clear lock button renders immediately',
+    );
+
+    // 6. CLI verify --clear-lock clears a recent unheld lock cleanly and reports clearedStaleLock: true
     const outLines = [];
     const errLines = [];
     const cliCode = await runCli(
@@ -1479,6 +1527,7 @@ test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unhel
     const cliParsed = JSON.parse(outLines.join('\n'));
     assert.equal(cliParsed.ok, true);
     assert.equal(cliParsed.outcome, 'ready_branch');
+    assert.equal(cliParsed.clearedStaleLock, true);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -7077,6 +7077,48 @@ function findConversationTranscriptPaths(conversationId, options = {}) {
 
 export const DEFAULT_STALE_GIT_INDEX_LOCK_MS = 10 * 60_000;
 
+function scanLinuxProcFdHolders(filePath) {
+  if (process.platform !== 'linux') {
+    return { checked: false, held: false, pids: [] };
+  }
+  let realTarget = '';
+  try {
+    realTarget = fs.realpathSync(filePath);
+  } catch {
+    return { checked: false, held: false, pids: [] };
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    return { checked: false, held: false, pids: [] };
+  }
+  const pids = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const fdDir = `/proc/${name}/fd`;
+    let fds;
+    try {
+      fds = fs.readdirSync(fdDir);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      try {
+        const target = fs.readlinkSync(`${fdDir}/${fd}`);
+        if (target === realTarget || target === `${realTarget} (deleted)`) {
+          const pid = Number.parseInt(name, 10);
+          if (Number.isFinite(pid) && pid > 0) pids.push(pid);
+          break;
+        }
+      } catch {
+        // ignore transient or permission-denied fd entries
+      }
+    }
+  }
+  return { checked: true, held: pids.length > 0, pids };
+}
+
 function isFileHeldByLiveProcess(filePath, options = {}) {
   if (!filePath || typeof filePath !== 'string') {
     return { checked: false, held: false, pids: [] };
@@ -7100,7 +7142,30 @@ function isFileHeldByLiveProcess(filePath, options = {}) {
     });
     if (res.error) {
       if (res.error.code === 'ENOENT') {
-        return { checked: false, held: false, pids: [] };
+        // Fallback for minimal Linux hosts without lsof: try fuser, then /proc/<pid>/fd
+        const fuser = spawnSync('fuser', ['--', filePath], {
+          encoding: 'utf8',
+          timeout: 2500,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        if (!fuser.error) {
+          if (fuser.status === 0) {
+            const pids = String(fuser.stdout || '')
+              .trim()
+              .split(/\s+/)
+              .map((tok) => Number.parseInt(tok.replace(/\D/g, ''), 10))
+              .filter((pid) => Number.isFinite(pid) && pid > 0);
+            return { checked: true, held: pids.length > 0, pids };
+          }
+          if (fuser.status === 1) {
+            return { checked: true, held: false, pids: [] };
+          }
+          return { checked: false, held: true, pids: [] };
+        }
+        if (fuser.error.code === 'ENOENT') {
+          return scanLinuxProcFdHolders(filePath);
+        }
+        return { checked: false, held: true, pids: [] };
       }
       return { checked: false, held: true, pids: [] };
     }
@@ -7121,8 +7186,75 @@ function isFileHeldByLiveProcess(filePath, options = {}) {
 }
 
 /**
+ * Resolves a linked speculative worktree's real `<commonDir>/worktrees/<name>` gitdir
+ * with strict confinement:
+ *  - `worktreePath` must be a real directory (not a symlink).
+ *  - `<worktreePath>/.git` must be a regular file (never missing, never a symlink, never a `.git` dir).
+ *  - Resolved `gitDir` must reside strictly inside `<gitCommonDir>/worktrees/` and never equal `gitCommonDir`.
+ */
+function resolveConfinedLinkedWorktreeGitDir(worktreePath) {
+  if (!worktreePath || typeof worktreePath !== 'string') {
+    return { ok: false, gitDir: '', reason: 'Worktree path is empty.' };
+  }
+  let wtStat;
+  try {
+    wtStat = fs.lstatSync(worktreePath);
+  } catch {
+    return { ok: false, gitDir: '', reason: 'Worktree directory does not exist.' };
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return { ok: false, gitDir: '', reason: 'Refused: worktree path is not a regular directory.' };
+  }
+  const dotGitPath = path.join(worktreePath, '.git');
+  let dotGitStat;
+  try {
+    dotGitStat = fs.lstatSync(dotGitPath);
+  } catch {
+    return { ok: false, gitDir: '', reason: 'Worktree has no linked .git file; refusing parent gitdir lookup.' };
+  }
+  if (dotGitStat.isSymbolicLink() || !dotGitStat.isFile()) {
+    return { ok: false, gitDir: '', reason: 'Refused: worktree .git must be a regular linked-worktree pointer file.' };
+  }
+  let gitDir = '';
+  let gitCommonDir = '';
+  try {
+    gitDir = resolveGitDir(worktreePath);
+    gitCommonDir = resolveGitCommonDir(worktreePath);
+  } catch {
+    return { ok: false, gitDir: '', reason: 'Unable to resolve linked worktree gitdir.' };
+  }
+  if (!gitDir || !gitCommonDir) {
+    return { ok: false, gitDir: '', reason: 'Unable to resolve linked worktree gitdir.' };
+  }
+  let realGitDir = '';
+  let realCommonDir = '';
+  let realWorktreesMetaDir = '';
+  try {
+    realGitDir = fs.realpathSync(gitDir);
+    realCommonDir = fs.realpathSync(gitCommonDir);
+    realWorktreesMetaDir = fs.realpathSync(path.join(realCommonDir, 'worktrees'));
+  } catch {
+    return { ok: false, gitDir: '', reason: 'Linked worktree metadata directory does not exist.' };
+  }
+  if (
+    realGitDir === realCommonDir ||
+    !realGitDir.startsWith(`${realWorktreesMetaDir}${path.sep}`) ||
+    path.dirname(realGitDir) !== realWorktreesMetaDir
+  ) {
+    return {
+      ok: false,
+      gitDir: '',
+      reason: 'Refused: resolved gitdir escapes <git-common-dir>/worktrees/.',
+    };
+  }
+  return { ok: true, gitDir: realGitDir, reason: '' };
+}
+
+/**
  * Read-only inspection of a worktree's `<gitdir>/index.lock` file.
- * Uses `lstatSync` (never following symlinks) and classifies locks older than
+ * Uses `lstatSync` (never following symlinks), enforces strict linked-worktree gitdir
+ * confinement for `.worktrees/spec-*` paths so a broken worktree can never inspect or
+ * target the primary checkout's `.git/index.lock`, and classifies locks older than
  * `staleGitIndexLockMs` (default 10m) with no live holder as `stale: true`.
  */
 export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
@@ -7135,14 +7267,23 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
     ageMs: 0,
     sizeBytes: 0,
     heldByProcess: false,
+    holderChecked: false,
     isRegularFile: false,
   };
   if (!worktreePath || !fs.existsSync(worktreePath)) return empty;
   let gitDir = '';
-  try {
-    gitDir = resolveGitDir(worktreePath);
-  } catch {
-    return empty;
+  if (isSpeculativeWorktreePath(worktreePath)) {
+    const confined = resolveConfinedLinkedWorktreeGitDir(worktreePath);
+    if (!confined.ok) return empty;
+    gitDir = confined.gitDir;
+  } else {
+    // Non-speculative read-only check still requires a local .git entry instead of walking up parents
+    try {
+      fs.lstatSync(path.join(worktreePath, '.git'));
+      gitDir = resolveGitDir(worktreePath);
+    } catch {
+      return empty;
+    }
   }
   if (!gitDir) return empty;
   const lockPath = path.join(gitDir, 'index.lock');
@@ -7162,6 +7303,7 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
       ageMs: 0,
       sizeBytes: 0,
       heldByProcess: false,
+      holderChecked: false,
       isRegularFile: false,
     };
   }
@@ -7174,8 +7316,11 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
   const ageMs = futureSkew ? 0 : Math.max(0, nowMs - stat.mtimeMs);
   const pastThreshold = !futureSkew && ageMs >= staleThresholdMs;
   let heldByProcess = false;
+  let holderChecked = false;
   if (options.checkProcess === true || pastThreshold) {
-    heldByProcess = isFileHeldByLiveProcess(lockPath, options).held;
+    const procRes = isFileHeldByLiveProcess(lockPath, options);
+    heldByProcess = procRes.held;
+    holderChecked = procRes.checked;
   }
   return {
     exists: true,
@@ -7186,6 +7331,7 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
     ageMs,
     sizeBytes: Number(stat.size || 0),
     heldByProcess,
+    holderChecked,
     isRegularFile: true,
   };
 }
@@ -7193,7 +7339,9 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
 /**
  * Safely removes an orphaned `<gitdir>/index.lock` inside an isolated `.worktrees/spec-*`
  * worktree when no live process holds it open.
- * - Never touches paths outside `.worktrees/spec-*`.
+ * - Never touches paths outside `.worktrees/spec-*` or primary `<repo>/.git/index.lock`.
+ * - Requires `<worktree>/.git` to be a regular linked-worktree file whose real gitdir is
+ *   directly under `<git-common-dir>/worktrees/`.
  * - Never follows or removes symlinks / non-regular files.
  * - Never removes a lock held open by an active process (even with `forceClearUnheld: true`).
  * - By default (`forceClearUnheld: false`), only removes locks older than `staleGitIndexLockMs`.
@@ -7207,6 +7355,17 @@ export function clearStaleWorktreeGitIndexLock(worktreePath, options = {}) {
       stale: false,
       lockAgeMs: 0,
       reason: 'Refused: path is not an isolated .worktrees/spec-* worktree.',
+    };
+  }
+  const confined = resolveConfinedLinkedWorktreeGitDir(worktreePath);
+  if (!confined.ok) {
+    return {
+      cleared: false,
+      existed: false,
+      heldByProcess: false,
+      stale: false,
+      lockAgeMs: 0,
+      reason: confined.reason,
     };
   }
   const info = inspectWorktreeGitIndexLock(worktreePath, {
@@ -7246,9 +7405,19 @@ export function clearStaleWorktreeGitIndexLock(worktreePath, options = {}) {
       reason: 'Worktree git index.lock is recent; wait for it to finish or click Clear lock.',
     };
   }
-  // Re-verify regular file and exact basename right before unlink.
+  if (!info.stale && options.forceClearUnheld === true && !info.holderChecked && options.force !== true) {
+    return {
+      cleared: false,
+      existed: true,
+      heldByProcess: false,
+      stale: false,
+      lockAgeMs: info.ageMs,
+      reason: 'Unable to verify whether a live git process holds this recent index.lock; wait until it expires or pass --force.',
+    };
+  }
+  // Re-verify regular file and exact basename inside the confined linked-worktree gitdir right before unlink.
   try {
-    if (path.basename(info.lockPath) !== 'index.lock' || path.dirname(info.lockPath) !== info.gitDir) {
+    if (path.basename(info.lockPath) !== 'index.lock' || path.dirname(info.lockPath) !== confined.gitDir) {
       return {
         cleared: false,
         existed: true,
@@ -7889,6 +8058,19 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
     };
   }
 
+  const persistResumeActiveGuard = (guardCheck) =>
+    withStateMutationLock(statePath, () => {
+      const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
+      return buildActiveBuilderGuardResponse(
+        fresh.state,
+        fresh.config,
+        fresh.statePath,
+        proposalId,
+        guardCheck,
+        options,
+      );
+    });
+
   if (proposal.status === 'building' && isSpeculativeWorktreePath(worktreePath)) {
     const wantForceLockClear = options.clearStaleLock === true || options.force === true;
     if (wantForceLockClear || options.autoClearStaleLock !== false) {
@@ -7898,19 +8080,19 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
         forceClearUnheld: wantForceLockClear,
       });
       if (wantForceLockClear && lockRes.existed && !lockRes.cleared) {
-        return {
-          ok: false,
-          code: 'BUILDER_ACTIVE',
+        return persistResumeActiveGuard({
+          active: true,
           reason: 'git_index_locked',
-          heldByProcess: Boolean(lockRes.heldByProcess),
+          staleLock: false,
           lockAgeMs: lockRes.lockAgeMs || 0,
+          heldByProcess: Boolean(lockRes.heldByProcess),
           activeTaskIds: [],
-          error:
+          message:
             lockRes.reason ||
             formatActiveBuilderGuardMessage('git_index_locked', build, {
               heldByProcess: Boolean(lockRes.heldByProcess),
             }),
-        };
+        });
       }
     }
   }
@@ -7919,26 +8101,18 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
     if (build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt) {
       const fleetSync = checkBuilderActiveForVerifySync(proposal, options);
       if (fleetSync.active) {
-        return {
-          ok: false,
-          code: 'BUILDER_ACTIVE',
-          reason: fleetSync.reason,
-          ...(fleetSync.runState ? { runState: fleetSync.runState } : {}),
-          activeTaskIds: fleetSync.activeTaskIds || [],
-          error: fleetSync.message || 'Remote fleet build is still running.',
-        };
+        return persistResumeActiveGuard({
+          ...fleetSync,
+          message: fleetSync.message || 'Remote fleet build is still running.',
+        });
       }
     }
     const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
     if (activeCheck.active) {
-      return {
-        ok: false,
-        code: 'BUILDER_ACTIVE',
-        reason: activeCheck.reason,
-        ...(activeCheck.runState ? { runState: activeCheck.runState } : {}),
-        activeTaskIds: activeCheck.activeTaskIds || [],
-        error: activeCheck.message || 'Builder conversation is still actively running.',
-      };
+      return persistResumeActiveGuard({
+        ...activeCheck,
+        message: activeCheck.message || 'Builder conversation is still actively running.',
+      });
     }
   }
 
