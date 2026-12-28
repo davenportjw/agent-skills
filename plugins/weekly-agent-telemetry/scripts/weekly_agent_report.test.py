@@ -2143,6 +2143,67 @@ class WeeklyAgentReportTests(unittest.TestCase):
         self.assertEqual(evals["chg-web"]["verdict"], "INVALID_ENTRY")
         self.assertIn("invalid surface_filter", evals["chg-web"]["details"])
 
+    def test_lineage_symmetric_14d_post_window_excludes_later_drift(self):
+        now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+        change_ts = now - timedelta(days=20)
+
+        def glob_tx(has_err):
+            return [
+                {
+                    "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 5000, "cache_read_tokens": 0, "output_tokens": 500,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls *.missing"}}],
+                },
+                {"type": "TOOL_RESPONSE", "content": "zsh: no matches found: *.missing" if has_err else "ok", "exit_code": 1 if has_err else 0},
+            ]
+
+        # 2 pre-change sessions with errors, 3 post sessions inside +14d clean,
+        # plus 5 unrelated sessions at +18d with errors (must be excluded by default 14d post-window)
+        for i in range(2):
+            write_session(self.data_dir, self.conn, f"sym-pre-{i}", change_ts - timedelta(days=2, hours=i), "repo", glob_tx(True))
+        for i in range(3):
+            write_session(self.data_dir, self.conn, f"sym-post-in-{i}", change_ts + timedelta(days=3, hours=i), "repo", glob_tx(False))
+        for i in range(5):
+            write_session(self.data_dir, self.conn, f"sym-post-late-{i}", change_ts + timedelta(days=18, hours=i), "repo", glob_tx(True))
+        self.conn.commit()
+
+        malformed_str = "bad\t\n" + ("x" * 90)
+        with open(self.ledger_path, "w", encoding="utf-8") as f:
+            for cid, extra in (
+                ("chg-default-14d", {}),
+                ("chg-custom-21d", {"post_window_days": 21}),
+                ("chg-bad-days", {"post_window_days": -5}),
+                ("chg-bool-days", {"post_window_days": True}),
+                ("chg-malformed-str-days", {"post_window_days": malformed_str}),
+            ):
+                entry = {
+                    "change_id": cid,
+                    "timestamp": change_ts.isoformat().replace("+00:00", "Z"),
+                    "title": f"Test {cid}",
+                    "min_post_sessions": 3,
+                    "primary_metrics": [{"metric": "zsh_glob_errors_per_100_cmds", "direction": "down", "min_effect": 10.0}],
+                }
+                entry.update(extra)
+                f.write(json.dumps(entry) + "\n")
+
+        mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
+        evals = {ev["change_id"]: ev for ev in mod.evaluate_change_lineage(now)}
+        self.assertEqual(evals["chg-default-14d"]["pre_n"], 2)
+        self.assertEqual(evals["chg-default-14d"]["post_n"], 3)
+        self.assertEqual(evals["chg-default-14d"]["verdict"], "BENEFIT")
+        self.assertEqual(evals["chg-custom-21d"]["post_n"], 8)
+        self.assertEqual(evals["chg-bad-days"]["verdict"], "INVALID_ENTRY")
+        self.assertIn("invalid post_window_days", evals["chg-bad-days"]["details"])
+        self.assertEqual(evals["chg-bool-days"]["verdict"], "INVALID_ENTRY")
+        self.assertEqual(evals["chg-malformed-str-days"]["verdict"], "INVALID_ENTRY")
+        malformed_details = evals["chg-malformed-str-days"]["details"]
+        self.assertIn("invalid post_window_days", malformed_details)
+        self.assertNotIn("\t", malformed_details)
+        self.assertNotIn("\n", malformed_details)
+        self.assertNotIn("\r", malformed_details)
+        self.assertLessEqual(len(malformed_details), 120)
+        self.assertNotIn("x" * 60, malformed_details)
+
     def test_host_id_recovery_concurrency_and_require_persistent(self):
         mod = load_module(self.data_dir, self.ledger_path, home_dir=self.home_dir)
         hid_re = re.compile(r"^host-[0-9a-f]{16}$")

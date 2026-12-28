@@ -2079,6 +2079,25 @@ def evaluate_change_lineage(now_local, data_dirs=None, exclude_nonlocal=True):
                     continue
                 surface_filter = sf_val
 
+            raw_post_days = ch.get("post_window_days", 14)
+            if raw_post_days is None:
+                post_window_days = 14.0
+            elif isinstance(raw_post_days, bool) or not isinstance(raw_post_days, (int, float)) or not math.isfinite(raw_post_days) or raw_post_days <= 0 or raw_post_days > 45:
+                evals.append({
+                    "change_id": change_id,
+                    "date": str(ts_raw)[:10],
+                    "title": title,
+                    "pre_n": 0,
+                    "post_n": 0,
+                    "verdict": "INVALID_ENTRY",
+                    "details": f"invalid post_window_days {sanitize_tsv(repr(raw_post_days))[:60]} (expected number in (0, 45])",
+                    "impact_est": "N/A",
+                })
+                continue
+            else:
+                post_window_days = float(raw_post_days)
+
+            post_end_utc = min(now_utc, ch_utc + timedelta(days=post_window_days))
             pre_s = [
                 s for s in all_sessions
                 if s["id"] not in exclude
@@ -2089,7 +2108,7 @@ def evaluate_change_lineage(now_local, data_dirs=None, exclude_nonlocal=True):
             post_s = [
                 s for s in all_sessions
                 if s["id"] not in exclude
-                and ch_utc <= s["dt_utc"] <= now_utc
+                and ch_utc <= s["dt_utc"] <= post_end_utc
                 and (not ws_filter or ws_filter in s["ws"])
                 and (not surface_filter or s.get("surface") == surface_filter)
             ]
