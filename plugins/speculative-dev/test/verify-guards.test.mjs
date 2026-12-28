@@ -15,7 +15,9 @@ import {
   flushWorktreeForProposalAsync,
   inspectWorktreeGitIndexLock,
   pollActiveBuildsAndDrain,
+  reconcileBuildsOnStartup,
   runCrossReviewForProposal,
+  verifyAndGateWorktree,
 } from '../scripts/runner.mjs';
 import { runCli } from '../scripts/speculative-cli.mjs';
 import { createSpeculativeServer } from '../scripts/speculative-server.mjs';
@@ -1676,6 +1678,69 @@ test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unhel
         if (gitCommitProc.exitCode === null) gitCommitProc.kill('SIGKILL');
         fs.rmSync(hookPath, { force: true });
       }
+    }
+
+    // 9. Startup reconcile clears BOTH a stale 10m+ lock AND the persisted git_index_locked marker
+    const wt5 = createSpeculativeWorktree(repoDir, 'startup-clear-marker');
+    const gitDir5 = path.resolve(wt5.worktreePath, git(wt5.worktreePath, ['rev-parse', '--git-dir']));
+    const lockPath5 = path.join(gitDir5, 'index.lock');
+    fs.writeFileSync(lockPath5, '');
+    fs.utimesSync(lockPath5, oldTime, oldTime);
+    const st5 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    st5.proposals.push({
+      id: 'spec_lockrec5',
+      slug: 'startup-clear-marker',
+      fingerprint: 'fp-stale-lock-5',
+      title: 'Startup reconcile clears stale lock and UI lock marker',
+      category: 'reliability',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['src/app.js'],
+      testHint: 'npm test',
+      status: 'building',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      build: {
+        repoRoot: repoDir,
+        worktreePath: wt5.worktreePath,
+        branch: wt5.branch,
+        baseBranch: wt5.baseBranch,
+        baseCommit: wt5.baseCommit,
+        dispatchStatus: 'worktree_ready',
+        autoVerifyDeferredReason: 'git_index_locked',
+        launchedAt: nowIso,
+      },
+    });
+    writeState(st5, statePath);
+    const recStartup = await reconcileBuildsOnStartup({ statePath, userConfigPath });
+    const recProp5 = recStartup.state.proposals.find((p) => p.id === 'spec_lockrec5');
+    assert.equal(fs.existsSync(lockPath5), false, 'Startup reconcile must remove stale 10m+ lock');
+    assert.equal(
+      recProp5.build.autoVerifyDeferredReason,
+      '',
+      'Startup reconcile must clear stale git_index_locked marker so card copy stays current',
+    );
+
+    // 10. Concurrent index.lock during git add staging preserves worktree as needs_attention instead of flushing
+    fs.writeFileSync(path.join(wt5.worktreePath, 'src', 'app.js'), 'export function run() { return 123; }\n');
+    fs.writeFileSync(lockPath5, '');
+    try {
+      const stageLockedRes = verifyAndGateWorktree(wt5.worktreePath, {
+        repoRoot: repoDir,
+        branch: wt5.branch,
+        baseBranch: wt5.baseBranch,
+        baseCommit: wt5.baseCommit,
+        maxDiffLines: 250,
+        testCommands: [],
+        preserveOnFailure: true,
+      });
+      assert.equal(stageLockedRes.ok, false);
+      assert.equal(stageLockedRes.outcome, 'needs_attention');
+      assert.equal(stageLockedRes.holdKind, 'git_index_locked');
+      assert.equal(stageLockedRes.flushed, false);
+      assert.equal(fs.existsSync(wt5.worktreePath), true, 'Concurrent index.lock during staging must preserve worktree');
+    } finally {
+      fs.rmSync(lockPath5, { force: true });
     }
   } finally {
     await srv.close();

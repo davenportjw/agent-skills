@@ -2690,6 +2690,19 @@ function finalizeWorktreeAfterTests(worktreePath, ctx, options, testMeta) {
         const addRes = runGitSpawn(worktreePath, ['add', '-A', '--', ...chunk]);
         if (addRes.status !== 0) {
           const errText = `${addRes.stderr || ''}\n${addRes.stdout || ''}`.trim().slice(0, 200);
+          if (preserveOnFailure && /index\.lock/i.test(errText)) {
+            return {
+              ok: false,
+              outcome: 'needs_attention',
+              holdKind: 'git_index_locked',
+              reason: `Worktree git index was locked while staging changes${errText ? ` (${errText})` : ''}; worktree preserved — wait for the active git operation or click Clear lock.`,
+              diffLines,
+              maxDiffLines,
+              testExitCode,
+              testOutput,
+              flushed: false,
+            };
+          }
           return flushWorktreeResult(repoRoot, worktreePath, branch, {
             reason: `Failed to stage speculative changes for clean commit${errText ? ` (${errText})` : ''}; flushed worktree.`,
             diffLines,
@@ -7178,6 +7191,22 @@ function isActiveGitProcessInWorktree(worktreePath, gitDir, options = {}) {
   }
   const pidCsv = gitProcs.pids.slice(0, 64).join(',');
 
+  const argsContainPathOnBoundary = (argsStr, target) => {
+    const hay = String(argsStr || '');
+    const needle = String(target || '');
+    if (!hay || !needle) return false;
+    let idx = hay.indexOf(needle);
+    while (idx !== -1) {
+      const prev = idx === 0 ? '' : hay[idx - 1];
+      const next = idx + needle.length >= hay.length ? '' : hay[idx + needle.length];
+      const leftOk = !prev || /[\s'"=:(\[]/.test(prev);
+      const rightOk = !next || /[\s'"/=:),\]]/.test(next);
+      if (leftOk && rightOk) return true;
+      idx = hay.indexOf(needle, idx + 1);
+    }
+    return false;
+  };
+
   // 1. Check argv of running git processes (catches `git -C <worktreePath>` or `--git-dir=<gitDir>`)
   const psRes = spawnSync('ps', ['-o', 'pid=,args=', '-p', pidCsv], {
     encoding: 'utf8',
@@ -7192,7 +7221,7 @@ function isActiveGitProcessInWorktree(worktreePath, gitDir, options = {}) {
       if (spIdx === -1) continue;
       const pid = Number.parseInt(trimmed.slice(0, spIdx), 10);
       const argsStr = trimmed.slice(spIdx + 1);
-      if (pathTargets.some((t) => argsStr.includes(t))) {
+      if (pathTargets.some((t) => argsContainPathOnBoundary(argsStr, t))) {
         return { checked: true, active: true, pids: Number.isFinite(pid) ? [pid] : gitProcs.pids };
       }
     }
@@ -7200,7 +7229,7 @@ function isActiveGitProcessInWorktree(worktreePath, gitDir, options = {}) {
     for (const pid of gitProcs.pids.slice(0, 64)) {
       try {
         const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-        if (pathTargets.some((t) => cmdline.includes(t))) {
+        if (pathTargets.some((t) => argsContainPathOnBoundary(cmdline, t))) {
           return { checked: true, active: true, pids: [pid] };
         }
       } catch {
@@ -7899,13 +7928,15 @@ export async function reconcileBuildsOnStartup(options = {}) {
       idleSettleMs: options.idleSettleMs ?? 45_000,
       skipGitIndexLock: true,
     });
+    let clearedStaleLockOnStartup = false;
     if (
       options.autoClearStaleLock !== false &&
       isSpeculativeWorktreePath(wtPath) &&
       convStatus?.runState !== 'RUN_STATE_RUNNING' &&
       !nonLockActivity.busy
     ) {
-      clearStaleWorktreeGitIndexLock(wtPath, { ...options, now, forceClearUnheld: false });
+      const lockRes = clearStaleWorktreeGitIndexLock(wtPath, { ...options, now, forceClearUnheld: false });
+      clearedStaleLockOnStartup = Boolean(lockRes.cleared);
     }
     const activity = nonLockActivity.busy
       ? nonLockActivity
@@ -7914,12 +7945,16 @@ export async function reconcileBuildsOnStartup(options = {}) {
           now,
           idleSettleMs: options.idleSettleMs ?? 45_000,
         });
+    const shouldClearLockMarker =
+      build.autoVerifyDeferredReason === 'git_index_locked' &&
+      (clearedStaleLockOnStartup || activity.reason !== 'git_index_locked');
 
     if (convId && convStatus && !convStatus.ok) {
       decisions.set(prop.id, {
         action: 'awaiting_ls',
         headCommit: worktreeInfo.headCommit,
         reconcileSawRestart: Boolean(isRestart || build.reconcileSawRestart),
+        clearGitLockMarker: shouldClearLockMarker,
       });
       awaitingLsCount += 1;
       continue;
@@ -7930,6 +7965,7 @@ export async function reconcileBuildsOnStartup(options = {}) {
         action: 'keep_running',
         runState: convStatus?.runState || build.builderRunState || '',
         headCommit: worktreeInfo.headCommit,
+        clearGitLockMarker: shouldClearLockMarker,
       });
       continue;
     }
@@ -7940,14 +7976,26 @@ export async function reconcileBuildsOnStartup(options = {}) {
           action: 'interrupted_on_restart',
           headCommit: worktreeInfo.headCommit,
           runState: convStatus.runState,
+          clearGitLockMarker: shouldClearLockMarker,
         });
         interruptedCount += 1;
       } else if (worktreeInfo.headCommit && worktreeInfo.headCommit !== build.headCommit) {
         decisions.set(prop.id, {
           action: 'record_head_commit',
           headCommit: worktreeInfo.headCommit,
+          clearGitLockMarker: shouldClearLockMarker,
+        });
+      } else if (shouldClearLockMarker) {
+        decisions.set(prop.id, {
+          action: 'clear_git_lock_marker',
+          clearGitLockMarker: true,
         });
       }
+    } else if (shouldClearLockMarker) {
+      decisions.set(prop.id, {
+        action: 'clear_git_lock_marker',
+        clearGitLockMarker: true,
+      });
     }
   }
 
@@ -8004,6 +8052,7 @@ export async function reconcileBuildsOnStartup(options = {}) {
           build: {
             ...curBuild,
             ...(decision.headCommit ? { headCommit: decision.headCommit } : {}),
+            ...(decision.clearGitLockMarker ? { autoVerifyDeferredReason: '' } : {}),
             recoveryState: 'awaiting_ls',
             reconcileSawRestart: Boolean(decision.reconcileSawRestart),
           },
@@ -8014,13 +8063,17 @@ export async function reconcileBuildsOnStartup(options = {}) {
         const hadRecovery = Boolean(curBuild.recoveryState || curBuild.reconcileSawRestart);
         const runStateChanged = Boolean(decision.runState && decision.runState !== curBuild.builderRunState);
         const headChanged = Boolean(decision.headCommit && decision.headCommit !== curBuild.headCommit);
-        if (hadRecovery || runStateChanged || headChanged) {
+        const lockMarkerCleared = Boolean(
+          decision.clearGitLockMarker && curBuild.autoVerifyDeferredReason === 'git_index_locked',
+        );
+        if (hadRecovery || runStateChanged || headChanged || lockMarkerCleared) {
           nextProposals[idx] = {
             ...curProp,
             build: {
               ...curBuild,
               ...(decision.headCommit ? { headCommit: decision.headCommit } : {}),
               ...(decision.runState ? { builderRunState: decision.runState } : {}),
+              ...(lockMarkerCleared ? { autoVerifyDeferredReason: '' } : {}),
               recoveryState: '',
               reconcileSawRestart: false,
             },
@@ -8036,6 +8089,7 @@ export async function reconcileBuildsOnStartup(options = {}) {
             ...curBuild,
             ...(decision.headCommit ? { headCommit: decision.headCommit } : {}),
             ...(decision.runState ? { builderRunState: decision.runState } : {}),
+            ...(decision.clearGitLockMarker ? { autoVerifyDeferredReason: '' } : {}),
             recoveryState: 'interrupted_on_restart',
             interruptedAt: curBuild.interruptedAt || nowIso,
             autoVerifyStatus: 'needs_attention',
@@ -8051,7 +8105,21 @@ export async function reconcileBuildsOnStartup(options = {}) {
           ...curProp,
           build: {
             ...curBuild,
+            ...(decision.clearGitLockMarker ? { autoVerifyDeferredReason: '' } : {}),
             headCommit: decision.headCommit,
+          },
+        };
+        curState = { ...curState, proposals: nextProposals };
+        changed = true;
+      } else if (
+        decision.action === 'clear_git_lock_marker' &&
+        curBuild.autoVerifyDeferredReason === 'git_index_locked'
+      ) {
+        nextProposals[idx] = {
+          ...curProp,
+          build: {
+            ...curBuild,
+            autoVerifyDeferredReason: '',
           },
         };
         curState = { ...curState, proposals: nextProposals };
@@ -10811,7 +10879,7 @@ function finalizeProposalVerification(state, config, statePath, proposalId, idx,
       build: {
         ...build,
         autoVerifyStatus: 'needs_attention',
-        autoVerifyDeferredReason: '',
+        autoVerifyDeferredReason: resolvedHoldKind === 'git_index_locked' ? 'git_index_locked' : '',
         ...(resolvedHoldKind !== 'restart_interrupted'
           ? { recoveryState: '', reconcileSawRestart: false, interruptedAt: null }
           : {}),
