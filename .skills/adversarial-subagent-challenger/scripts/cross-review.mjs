@@ -880,22 +880,19 @@ export function resolveExplicitRubric(raw = '', repoRoot = process.cwd()) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return null;
   const expanded = trimmed.startsWith('~/') ? path.join(os.homedir(), trimmed.slice(2)) : trimmed;
-  const candidates = path.isAbsolute(expanded)
-    ? [expanded]
-    : [path.resolve(repoRoot, expanded), path.resolve(expanded)];
-  for (const cand of candidates) {
-    try {
-      if (fs.statSync(cand).isFile()) {
-        return { source: 'explicit_file', path: cand, text: '' };
-      }
-    } catch {
-      // not an existing file
-    }
-  }
   const looksLikePath =
     /^(?:~\/|\.\.?\/|\/)/.test(trimmed) ||
-    (!/\s/.test(trimmed) && /\.(?:md|txt|ya?ml|json|rst)$/i.test(trimmed));
+    (!/\s/.test(trimmed) && (trimmed.includes('/') || /\.(?:md|txt|ya?ml|json|rst)$/i.test(trimmed)));
+
   if (looksLikePath) {
+    const candidate = path.isAbsolute(expanded) ? expanded : path.resolve(repoRoot, expanded);
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        return { source: 'explicit_file', path: candidate, text: '' };
+      }
+    } catch {
+      // fall through to missing-file error
+    }
     throw new Error(`Rubric file not found: ${trimmed}`);
   }
   return { source: 'explicit_inline', path: null, text: trimmed };
@@ -1011,17 +1008,27 @@ export function parseRubricSummaryFromMarkdown(text = '') {
       .split('|')[0]
       .split(/\bDistance(?:\s+to|\s*:)/i)[0]
       .trim();
-    const leadingScoreMatch = scoreSegment.match(/^(\d+(?:\.\d+)?)\s*\/\s*10\b/);
-    const leadingScore = leadingScoreMatch ? parseScoreVal(leadingScoreMatch[1]) : null;
-    const dm = parseDeltaExpr(scoreSegment);
-    if (dm && (leadingScore === null || Math.abs(dm.curr - leadingScore) < 0.01)) {
-      previousOverall = dm.prev;
-      overallScore = dm.curr;
-    } else if (leadingScore !== null) {
-      overallScore = leadingScore;
+    const leadingDeltaMatch = scoreSegment.match(
+      /^(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/,
+    );
+    const leadingDeltaPrev = leadingDeltaMatch ? parseScoreVal(leadingDeltaMatch[1]) : null;
+    const leadingDeltaCurr = leadingDeltaMatch ? parseScoreVal(leadingDeltaMatch[2]) : null;
+    if (leadingDeltaPrev !== null && leadingDeltaCurr !== null) {
+      previousOverall = leadingDeltaPrev;
+      overallScore = leadingDeltaCurr;
     } else {
-      const singleMatch = scoreSegment.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
-      if (singleMatch) overallScore = parseScoreVal(singleMatch[1]);
+      const leadingScoreMatch = scoreSegment.match(/^(\d+(?:\.\d+)?)\s*\/\s*10\b/);
+      const leadingScore = leadingScoreMatch ? parseScoreVal(leadingScoreMatch[1]) : null;
+      const dm = parseDeltaExpr(scoreSegment);
+      if (dm && (leadingScore === null || Math.abs(dm.curr - leadingScore) < 0.01)) {
+        previousOverall = dm.prev;
+        overallScore = dm.curr;
+      } else if (leadingScore !== null) {
+        overallScore = leadingScore;
+      } else {
+        const singleMatch = scoreSegment.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
+        if (singleMatch) overallScore = parseScoreVal(singleMatch[1]);
+      }
     }
   } else if (tableOverall) {
     const cells = tableOverall[1]
@@ -1322,9 +1329,15 @@ You are a ruthless, fresh-eyes **Pre-Opus Brutal Critic** catching everything br
   }
 
   const hasPriorReview = Boolean(parentReview && parentReview.reviewText && parentReview.reviewText.trim());
+  const hasPriorRubric =
+    hasPriorReview &&
+    /##\s+(?:Quality Rubric(?:\s*&\s*Distance-to-Bar)?|Quality Bar Ratings)\b/i.test(parentReview.reviewText);
   if (hasPriorReview) {
+    const rubricCarryNote = hasPriorRubric
+      ? ', and **lock/reuse the exact rubric dimensions & target bar from the prior round** to report `prev -> now (delta)` and remaining distance to `READY_FOR_OPUS`'
+      : '';
     sections.push(`# PRIOR CRITIC ROUND (Round ${parentReview.round + 1}, parent: ${parentReview.review_id})
-Re-check every prior P0 below, hunt for regressions, and **lock/reuse the exact rubric dimensions & target bar from the prior round** to report \`prev -> now (delta)\` and remaining distance to \`READY_FOR_OPUS\`:
+Re-check every prior P0 below, hunt for regressions${rubricCarryNote}:
 
 \`\`\`markdown
 ${excerptPriorReviewForPrompt(parentReview.reviewText, 5000)}
@@ -1375,20 +1388,20 @@ ${excerptPriorReviewForPrompt(parentReview.reviewText, 5000)}
         : `1. **Verify real behavior first:** Inspect the live product or run targeted verification commands if applicable before relying on code reading alone.`;
 
   let rubricRule;
-  if (hasPriorReview) {
+  if (hasPriorReview && hasPriorRubric) {
     const explicitNote = explicitRubric ? ' (grounded in the explicit rubric above; default `>= 9.0/10`)' : '';
     rubricRule = `\n4. **Quality Rubric & Distance-to-Bar (Round ${parentReview.round + 1}):** Lock and reuse the exact rubric dimensions & target bar established in the prior round above${explicitNote} (do not move goalposts; flag genuinely new regressions as \`[NEW]\`), reporting \`prev -> now (delta)\` per dimension and remaining distance to \`READY_FOR_OPUS\`. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else if (explicitRubric) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (target bar stated there, default \`>= 9.0/10\`). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (target bar stated there, default \`>= 9.0/10\`). Lock these dimensions on this pass to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else if (qualityBarPath) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visual scope, enforce \`${qualityBarPath}\` (\`/10\` for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`). When that does not fit (non-gameplay UI/CLI/backend), use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visual scope, enforce \`${qualityBarPath}\` (\`/10\` for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`). When that does not fit (non-gameplay UI/CLI/backend), use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`). Lock these dimensions to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else if (allRepoRubrics.length > 0) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above when appropriate; otherwise **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above when appropriate; otherwise **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 objective \`/10\` dimensions with explicit target bar, e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 objective \`/10\` dimensions with explicit target bar, e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   }
 
-  const deltaHint = hasPriorReview ? ' (`prev -> now`, delta)' : '';
+  const deltaHint = hasPriorRubric ? ' (`prev -> now`, delta)' : '';
   sections.push(`# BRUTAL CRITIC MANDATE (KEEP IT REAL)
 ${productStep}
 2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (collision/LOS, hardcoded paths, clipping, mocks, regressions).
@@ -3153,21 +3166,25 @@ export function formatRubricBadge(summary, verdict = '') {
   if (!summary || summary.overall_score === null || summary.overall_score === undefined) return '';
   const scorePart =
     summary.previous_overall !== null && summary.previous_overall !== undefined
-      ? `${summary.previous_overall}->${summary.overall_score}`
-      : `${summary.overall_score}`;
-  const barPart = summary.target_bar !== null && summary.target_bar !== undefined ? `/${summary.target_bar}` : '/10';
+      ? `${summary.previous_overall}->${summary.overall_score}/10`
+      : `${summary.overall_score}/10`;
+  const hasBar = summary.target_bar !== null && summary.target_bar !== undefined;
   const normVerdict = String(verdict || '').toUpperCase();
-  let gapPart = '';
-  if (summary.gap !== null && summary.gap !== undefined) {
-    if (summary.gap < 0) {
-      gapPart = ` (gap ${summary.gap})`;
-    } else if (!normVerdict || normVerdict === 'READY_FOR_OPUS' || normVerdict === 'APPROVED') {
-      gapPart = ' (met)';
-    } else {
-      gapPart = ` (overall>=bar, ${normVerdict})`;
+  let detailPart = '';
+  if (hasBar) {
+    let statusPart = '';
+    if (summary.gap !== null && summary.gap !== undefined) {
+      if (summary.gap < 0) {
+        statusPart = `, gap ${summary.gap}`;
+      } else if (!normVerdict || normVerdict === 'READY_FOR_OPUS' || normVerdict === 'APPROVED') {
+        statusPart = ', met';
+      } else {
+        statusPart = `, overall>=bar, ${normVerdict}`;
+      }
     }
+    detailPart = ` (bar ${summary.target_bar}${statusPart})`;
   }
-  return ` | rubric=${scorePart}${barPart}${gapPart}`;
+  return ` | rubric=${scorePart}${detailPart}`;
 }
 
 function resolveParentReviewRecord({ parentId, repoRoot, repoIndexPath, globalLedger }) {
@@ -3893,11 +3910,6 @@ async function executeBrutalCritic(opts) {
     }
   }
 
-  const reviewId = buildReviewId(round, gitBefore.head || 'critic');
-  const runDir = path.join(repoReviewsDir, 'runs', reviewId);
-  const evidenceDir = path.join(runDir, 'evidence');
-  fs.mkdirSync(evidenceDir, { recursive: true });
-
   const userPrompt = opts.promptFile ? fs.readFileSync(opts.promptFile, 'utf8') : opts.prompt;
   const astGraphCli = resolveAstGraphCli();
   const qualityBarPath = detectQualityBar(repoRoot);
@@ -3935,6 +3947,11 @@ async function executeBrutalCritic(opts) {
     ? explicitRubric.path
     : qualityBarPath || rubricPaths[0] || null;
   const explicitRubricText = explicitRubric?.source === 'explicit_inline' ? explicitRubric.text : null;
+
+  const reviewId = buildReviewId(round, gitBefore.head || 'critic');
+  const runDir = path.join(repoReviewsDir, 'runs', reviewId);
+  const evidenceDir = path.join(runDir, 'evidence');
+  fs.mkdirSync(evidenceDir, { recursive: true });
   const briefPath = path.join(runDir, 'brief.md');
   const diffPath = path.join(runDir, 'diff.patch');
   const rawPath = path.join(runDir, 'raw.json');

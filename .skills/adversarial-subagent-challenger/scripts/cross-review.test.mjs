@@ -975,6 +975,21 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.match(r2Brief, /prev -> now/);
   assert.equal(/Define your own concise/i.test(r2Brief), false);
 
+  // Round 2 chained off a legacy parent without a rubric section falls back cleanly to defining one
+  const legacyR2Brief = buildBrutalCriticPrompt({
+    repoRoot: '/tmp/r',
+    criticFamily: 'gemini',
+    criticModel: 'gemini-4-neon-high',
+    evidenceDir: '/tmp/r/.cross-reviews/runs/r2/evidence',
+    parentReview: {
+      review_id: 'legacy-r1',
+      round: 1,
+      reviewText: 'VERDICT: FIX_FIRST\n\n## Checked\n- ok\n\n## P0 (Fix Before Opus)\n- Fix bug.',
+    },
+  });
+  assert.match(legacyR2Brief, /PRIOR CRITIC ROUND \(Round 2, parent: legacy-r1\)/);
+  assert.match(legacyR2Brief, /Define your own concise/i);
+
   // excerptPriorReviewForPrompt preserves ## Quality Rubric & Distance-to-Bar even past truncation budget
   const longBlindReview =
     'VERDICT: FIX_FIRST\n\n## Literal What-I-See Inventory\n' +
@@ -1059,7 +1074,7 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.equal(tableHeaderlessPass1.overall_score, 7.4);
   assert.equal(tableHeaderlessPass1.target_bar, 9.5);
 
-  // Parenthetical target arrow on Pass 1 bullet does not overwrite leading score; colon table label supported
+  // Parenthetical target arrow on Pass 1 bullet does not overwrite leading score; leading prev/10 -> now/10 arrows parse cleanly
   const parenTargetArrow = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
 
 ## Quality Rubric & Distance-to-Bar
@@ -1069,6 +1084,33 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.equal(parenTargetArrow.previous_overall, null);
   assert.equal(parenTargetArrow.gap, -1.5);
 
+  const subdimParenArrow = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Overall:** 8.0/10 (Visuals 6 -> 7)`);
+  assert.equal(subdimParenArrow.overall_score, 8.0);
+  assert.equal(subdimParenArrow.previous_overall, null);
+
+  const leadingSlashArrow = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Overall:** \`6.5/10 -> 8.0/10\` (+1.5) | **Distance to Ready:** Close — gap -1.0`);
+  assert.equal(leadingSlashArrow.previous_overall, 6.5);
+  assert.equal(leadingSlashArrow.overall_score, 8.0);
+  assert.equal(leadingSlashArrow.delta, 1.5);
+  assert.equal(leadingSlashArrow.gap, -1);
+
+  const leadingUnicodeArrow = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Overall:** 6.5/10 → 9.1/10 (+2.6)`);
+  assert.equal(leadingUnicodeArrow.previous_overall, 6.5);
+  assert.equal(leadingUnicodeArrow.overall_score, 9.1);
+  assert.equal(leadingUnicodeArrow.delta, 2.6);
+
   const colonTable = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
 
 ## Quality Rubric & Distance-to-Bar
@@ -1076,10 +1118,11 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
 | **Overall:** | 9.3/10 |`);
   assert.equal(colonTable.overall_score, 9.3);
 
-  // formatRubricBadge never stamps (met) on FIX_FIRST even when overall >= bar
-  assert.equal(formatRubricBadge(p2Sum, 'READY_FOR_OPUS'), ' | rubric=7.4->9.2/9 (met)');
-  assert.equal(formatRubricBadge(p2Sum, 'FIX_FIRST'), ' | rubric=7.4->9.2/9 (overall>=bar, FIX_FIRST)');
-  assert.equal(formatRubricBadge(p1Sum, 'FIX_FIRST'), ' | rubric=7.4/9.5 (gap -2.1)');
+  // formatRubricBadge clarifies /10 vs bar and never stamps (met) on FIX_FIRST even when overall >= bar
+  assert.equal(formatRubricBadge(p2Sum, 'READY_FOR_OPUS'), ' | rubric=7.4->9.2/10 (bar 9, met)');
+  assert.equal(formatRubricBadge(p2Sum, 'FIX_FIRST'), ' | rubric=7.4->9.2/10 (bar 9, overall>=bar, FIX_FIRST)');
+  assert.equal(formatRubricBadge(p1Sum, 'FIX_FIRST'), ' | rubric=7.4/10 (bar 9.5, gap -2.1)');
+  assert.equal(formatRubricBadge(leadingSlashArrow, 'FIX_FIRST'), ' | rubric=6.5->8/10 (bar 9, gap -1)');
   assert.equal(parseRubricSummaryFromMarkdown('VERDICT: READY_FOR_OPUS\n\n## Checked\n- ok'), null);
 
   // detectQualityBar & detectQualityRubrics handle null/empty, dirs, broken/dir symlinks, file symlinks, and precedence
@@ -1117,6 +1160,13 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     });
     assert.throws(() => resolveExplicitRubric('./missing-rubric.md', qbTmp), /Rubric file not found/);
     assert.throws(() => resolveExplicitRubric('missing.md', qbTmp), /Rubric file not found/);
+    // Single-word inline criterion without slash or rubric extension must NOT accidentally resolve to a bare file
+    fs.writeFileSync(path.join(qbTmp, 'clarity'), 'not a rubric file\n');
+    assert.deepEqual(resolveExplicitRubric('clarity', qbTmp), {
+      source: 'explicit_inline',
+      path: null,
+      text: 'clarity',
+    });
     // Broken symlink and symlink-to-directory must NOT match
     fs.rmSync(path.join(qbTmp, 'docs', 'QUALITY_BAR.md'), { recursive: true, force: true });
     fs.symlinkSync(path.join(qbTmp, 'does-not-exist.md'), path.join(qbTmp, 'docs', 'QUALITY_BAR.md'));
@@ -1295,6 +1345,9 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
       (err) => err.status === 2 && /Missing or invalid value for --rubric/.test(String(err.stderr)),
     );
 
+    const runsBeforeBadRubric = fs.existsSync(path.join(tmp, '.cross-reviews', 'runs'))
+      ? fs.readdirSync(path.join(tmp, '.cross-reviews', 'runs'))
+      : [];
     assert.throws(
       () =>
         execFileSync(
@@ -1304,6 +1357,11 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
         ),
       (err) => err.status === 2 && /Rubric file not found/.test(String(err.stderr)),
     );
+    // Failing --rubric validation must NOT leave behind an orphan empty run directory
+    const runsAfterBadRubric = fs.existsSync(path.join(tmp, '.cross-reviews', 'runs'))
+      ? fs.readdirSync(path.join(tmp, '.cross-reviews', 'runs'))
+      : [];
+    assert.deepEqual(runsAfterBadRubric, runsBeforeBadRubric);
     assert.throws(
       () =>
         execFileSync(
@@ -2026,7 +2084,7 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
       { encoding: 'utf8', env: stubEnv },
     );
     assert.match(criticR1Out, /VERDICT:\s*FIX_FIRST/);
-    assert.match(criticR1Out, /Rubric:\s*7\.2\/9\.5 \(gap -2\.3\)/);
+    assert.match(criticR1Out, /Rubric:\s*7\.2\/10 \(bar 9\.5, gap -2\.3\)/);
     const repoIndexPath = path.join(repoDir, '.cross-reviews', 'index.jsonl');
     const r1Rows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(r1Rows.length, 1);
@@ -2054,11 +2112,11 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
       { encoding: 'utf8', env: stubEnv },
     );
     assert.match(criticR2Out, /VERDICT:\s*READY_FOR_OPUS/);
-    assert.match(criticR2Out, /Rubric:\s*7\.2->9\.6\/9\.5 \(met\)/);
+    assert.match(criticR2Out, /Rubric:\s*7\.2->9\.6\/10 \(bar 9\.5, met\)/);
 
     const histOut = execFileSync('node', [script, 'history', '--repo', repoDir], { encoding: 'utf8' });
-    assert.match(histOut, /rubric=7\.2->9\.6\/9\.5 \(met\)/);
-    assert.match(histOut, /rubric=7\.2\/9\.5 \(gap -2\.3\)/);
+    assert.match(histOut, /rubric=7\.2->9\.6\/10 \(bar 9\.5, met\)/);
+    assert.match(histOut, /rubric=7\.2\/10 \(bar 9\.5, gap -2\.3\)/);
 
     // 1b. Non-dry-run `blind --same-family` Round 1 -> Round 2 chains prior blind rubric, while rejecting non-blind --parent
     const fakeFrame = path.join(tmp, 'scene.png');
@@ -2099,7 +2157,7 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
       ],
       { encoding: 'utf8', env: stubEnv },
     );
-    assert.match(blindR1Out, /Rubric:\s*7\.5\/9\.5 \(gap -2\)/);
+    assert.match(blindR1Out, /Rubric:\s*7\.5\/10 \(bar 9\.5, gap -2\)/);
     const afterBlindR1Rows = fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     const blindR1Row = afterBlindR1Rows[afterBlindR1Rows.length - 1];
     const blindR2Out = execFileSync(
@@ -2120,7 +2178,7 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
       { encoding: 'utf8', env: stubEnv },
     );
     assert.match(blindR2Out, /round 2\)/);
-    assert.match(blindR2Out, /Rubric:\s*7\.5->9\.5\/9\.5 \(met\)/);
+    assert.match(blindR2Out, /Rubric:\s*7\.5->9\.5\/10 \(bar 9\.5, met\)/);
 
     // 1c. Round 1 explicit `--rubric` (both file and inline) is automatically inherited by Round 2 `--parent`
     const customRubricFile = path.join(repoDir, 'custom-rubric.md');
