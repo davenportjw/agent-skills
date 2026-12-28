@@ -13,7 +13,7 @@ Deploy an isolated **opposite-family frontier challenger** (Claude Opus challeng
 
 ## 0. Pre-Opus Brutal Critic (Run First — Same-Family Frontier)
 
-Before spending opposite-family Claude Opus quota on a substantive UI, game, or feature milestone, run **1–2 fast Pre-Opus Brutal Critic rounds** on your own family's frontier model (`gemini-4-neon`/`carbon` for Gemini authors; `claude-opus` for Claude authors) with fresh eyes and **minimal instructions (zero rubric bloat)**:
+Before spending opposite-family Claude Opus quota on a substantive UI, game, or feature milestone, run **Pre-Opus Brutal Critic rounds** on your own family's frontier model (`gemini-4-neon`/`carbon` for Gemini authors; `claude-opus` for Claude authors) with fresh eyes, zero developer charity, and a concise **Quality Rubric & Distance-to-Bar** scorecard:
 
 - **Inline fresh-eyes subagent (fastest):** `invoke_subagent(TypeName="critic", Model="inherit")` (read-only `agent-guardrails` agent; inspects live frames/video via `read_file` + `VideoOptions` AND the touched code/diff with zero developer charity).
 - **Durable CLI runner (persisted in `.cross-reviews/`):**
@@ -23,11 +23,13 @@ Before spending opposite-family Claude Opus quota on a substantive UI, game, or 
     --author-family gemini \
     --images "/tmp/frame_01.png,/tmp/playthrough.mp4" \
     --launch "<cmd or URL>" \
-    --test-cmd "<cmd>"
+    --test-cmd "<cmd>" \
+    [--rubric "<path-or-criteria>"] \
+    [--parent "<prev_review_id>"]
   ```
-- **Iterative visual polish loops (zero Opus burn):** pass `--same-family` to `cross-review.mjs blind` (`cross-review.mjs blind --same-family --author-family gemini --premise "..." --images "..."`) during multi-wave lookdev polish, reserving default opposite-family `blind` / `run` for final sign-off once `VERDICT: READY_FOR_OPUS`.
+- **Iterative visual polish loops (zero Opus burn):** pass `--same-family` to `cross-review.mjs blind` (`cross-review.mjs blind --same-family --author-family gemini --premise "..." --images "..." [--parent "<prev_blind_id>"]`) during multi-wave lookdev polish—emitting a self-defined commercial rubric + Pass `N-1 -> N` distance-to-bar while keeping the blind sandbox 100% isolated from repo code/docs—and reserve default opposite-family `blind` / `run` for final binary sign-off once `VERDICT: READY_FOR_OPUS`.
 - **Hard separation:** Pre-Opus `critic` and `blind --same-family` emit `READY_FOR_OPUS` / `FIX_FIRST` (never `APPROVED`) and are strictly a pre-gate—never a substitute for final opposite-family verification via `cross-review.mjs run`.
-- **Repo Quality Bar auto-detection (`critic`):** If `<repo>/docs/QUALITY_BAR.md` or `<repo>/QUALITY_BAR.md` exists as a regular file, `cross-review.mjs critic` automatically wires it into the critic brief (enforcing `## Quality Bar Ratings` `/10` >= `9.5/10` for gameplay/visual changes, omitted for pure backend/infra/tooling changes) and records `quality_bar_path` in `manifest.json`.
+- **Quality Rubric Auto-Selection, Self-Definition & Multi-Pass Distance-to-Bar (`critic`):** `cross-review.mjs critic` auto-detects repo quality/design rubrics (`docs/QUALITY_BAR.md`, `QUALITY_BAR.md`, `docs/RUBRIC.md`, `RUBRIC.md`, `RATERS.md`, `DESIGN.md`, `docs/DESIGN.md`, `docs/UI_DESIGN_SYSTEM.md`) or accepts an explicit `--rubric <path-or-criteria>`. When a repo rubric fits the change scope (e.g., `docs/QUALITY_BAR.md` `>= 9.5/10` for gameplay/visuals), the critic grades against it; when no repo rubric exists or fits (e.g., backend/CLI/tooling), the critic **defines its own concise 3–5 dimension rubric (`/10`, clear target bar) on Round 1**. On subsequent passes (`--parent <review_id>`), the critic locks and reuses Round 1's exact dimensions & bar to report `prev -> now (delta)` and remaining distance to `READY_FOR_OPUS`. Parsed rubric metadata (`quality_bar_path`, `rubric_source`, `rubric_path`, `repo_rubric_paths`, `rubric_summary`) is stored in `manifest.json` and surfaced in CLI output and `cross-review.mjs history`.
 - **Automatic Post-Critic Worktree Compression & Media Retention:** After every `critic` run (or `blind --same-family` when `--repo` is explicitly passed), `cross-review.mjs` automatically keeps disk usage bounded across multi-round feedback loops (and `run` / opposite-family `blind` also prune `.cross-reviews/runs/` evidence older than `--keep-media` without mutating git or worktree caches):
   1. Prunes heavy media, frame dumps, capture dirs, and probe scratch subdirs inside `<repo>/.cross-reviews/runs/*/evidence/` older than the most recent **3 rounds** (`--keep-media <N>` or `CROSS_REVIEW_KEEP_MEDIA_ROUNDS`, default `3`), preserving `manifest.json`, `review.md`, `brief.md`, `index.jsonl`, and small text logs for full lineage.
   2. Invokes `<repo>/tools/worktree-gc.mjs --compact-current` when present to purge orphaned build/import caches in the active worktree.
