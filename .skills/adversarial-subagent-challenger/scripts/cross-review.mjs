@@ -845,7 +845,7 @@ export function detectQualityRubrics(repoRoot) {
   const groups = [
     ['docs/QUALITY_BAR.md', 'QUALITY_BAR.md'],
     ['docs/RUBRIC.md', 'RUBRIC.md'],
-    ['RATERS.md'],
+    ['RATERS.md', 'docs/RATERS.md'],
     ['DESIGN.md', 'docs/DESIGN.md'],
     ['docs/UI_DESIGN_SYSTEM.md'],
   ];
@@ -902,6 +902,47 @@ export function resolveExplicitRubric(raw = '', repoRoot = process.cwd()) {
 }
 
 /**
+ * Extracts a bounded excerpt of a prior critic review for Round 2+ prompts while guaranteeing
+ * that `## Quality Rubric & Distance-to-Bar` (or `## Quality Bar Ratings`) is never truncated away.
+ */
+export function excerptPriorReviewForPrompt(reviewText = '', maxChars = 5000) {
+  const text = String(reviewText || '').trim();
+  if (!text || text.length <= maxChars) return text;
+
+  const rubricMatch = text.match(
+    /(^|\n)(##\s+(?:Quality Rubric(?:\s*&\s*Distance-to-Bar)?|Quality Bar Ratings)[^\n]*\n[\s\S]*?)(?=\n##\s+|$)/i,
+  );
+  if (!rubricMatch) return text.slice(0, maxChars);
+
+  const rubricSection = rubricMatch[2].trim();
+  const rubricStart = (rubricMatch.index || 0) + rubricMatch[1].length;
+  const rubricEnd = rubricStart + rubricSection.length;
+  if (rubricEnd <= maxChars) return text.slice(0, maxChars);
+
+  const blockingMatch = text.match(
+    /(^|\n)(##\s+(?:P0\b[^\n]*|Blocking Findings[^\n]*)\n[\s\S]*?)(?=\n##\s+|$)/i,
+  );
+  const blockingSection = blockingMatch ? blockingMatch[2].trim() : '';
+
+  const sep = '\n\n...[truncated]...\n\n';
+  const rubricCap = Math.min(rubricSection.length, Math.max(800, Math.floor(maxChars * 0.45)));
+  const keptRubric = rubricSection.slice(0, rubricCap);
+  const remainingAfterRubric = maxChars - keptRubric.length - sep.length;
+  if (remainingAfterRubric <= 200) return keptRubric.slice(0, maxChars);
+
+  const keptBlocking =
+    blockingSection && remainingAfterRubric > 600
+      ? blockingSection.slice(0, Math.floor(remainingAfterRubric * 0.55))
+      : '';
+  const leadBudget =
+    remainingAfterRubric - (keptBlocking ? keptBlocking.length + 2 : 0);
+  const lead = leadBudget > 120 ? text.slice(0, leadBudget).trimEnd() : '';
+
+  const parts = [lead, keptRubric, keptBlocking].filter(Boolean);
+  return parts.join(sep).slice(0, maxChars);
+}
+
+/**
  * Extracts a compact rubric & distance-to-bar summary from a Pre-Opus Brutal Critic report
  * so manifest.json, index.jsonl, and `history` display Pass 1 -> Pass N convergence at a glance.
  */
@@ -914,46 +955,163 @@ export function parseRubricSummaryFromMarkdown(text = '') {
   const body = sectionMatch[1];
 
   let rubricSource = null;
-  const srcMatch = body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Rubric(?:\s+Source)?(?:\*\*)?:\s*(.+)$/im);
-  if (srcMatch) {
-    rubricSource = srcMatch[1]
-      .replace(/[`*]/g, '')
-      .replace(/\s*\((?:target|bar)[^)]*\)\s*$/i, '')
-      .trim() || null;
+  const srcLineMatch = body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Rubric(?:\s+Source)?(?:\*\*)?:\s*(.+)$/im);
+  if (srcLineMatch) {
+    rubricSource =
+      srcLineMatch[1]
+        .replace(/[`*]/g, '')
+        .replace(/\s*\((?:target|bar)[^)]*\)\s*$/i, '')
+        .trim() || null;
   }
 
   let targetBar = null;
+  const parseScoreVal = (raw) => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 && n <= 10 ? n : null;
+  };
+  const headerBarLines = [];
+  if (srcLineMatch) headerBarLines.push(srcLineMatch[0]);
+  const explicitTargetLine = body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?(?:Target(?:\s+Bar)?|Bar)(?:\*\*)?:\s*(.+)$/im);
+  if (explicitTargetLine) headerBarLines.push(explicitTargetLine[0]);
+  const cleanHeader = headerBarLines.join('\n').replace(/[`*]/g, '');
   const cleanBody = body.replace(/[`*]/g, '');
-  const barMatch =
-    cleanBody.match(/(?:target|bar)\s*(?:>=|≥|of|:)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i) ||
+  const headerBarMatch =
+    cleanHeader.match(/(?:target|bar)\s*(?::\s*)?(?:>=|≥|of\s+)?\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i) ||
+    cleanHeader.match(/(?:>=|≥)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
+  const bodyBarMatch =
+    headerBarMatch ||
+    cleanBody.match(/(?:target|bar)\s*(?::\s*)?(?:>=|≥)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i) ||
     cleanBody.match(/vs\.?\s*(\d+(?:\.\d+)?)\s*\/\s*10/i) ||
     cleanBody.match(/(?:>=|≥)\s*(\d+(?:\.\d+)?)\s*\/\s*10/i);
-  if (barMatch) {
-    const n = Number(barMatch[1]);
-    if (Number.isFinite(n) && n > 0 && n <= 10) targetBar = n;
+  if (bodyBarMatch) {
+    const n = parseScoreVal(bodyBarMatch[1]);
+    if (n !== null && n > 0) targetBar = n;
   }
+
+  const parseDeltaExpr = (raw) => {
+    const m = raw.match(/(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
+    if (!m) return null;
+    const prev = parseScoreVal(m[1]);
+    const curr = parseScoreVal(m[2]);
+    return prev !== null && curr !== null ? { prev, curr } : null;
+  };
 
   let overallScore = null;
   let previousOverall = null;
-  const overallLine =
-    body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Overall(?:\s*(?:&|\/)\s*Distance[^:]*)?(?:\*\*)?:\s*(.+)$/im) ||
-    body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\*\*)?\s*\|(.+)$/im);
-  if (overallLine) {
-    const val = overallLine[1].replace(/[`*]/g, '');
-    const deltaMatch = val.match(/(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
-    if (deltaMatch) {
-      const prev = Number(deltaMatch[1]);
-      const curr = Number(deltaMatch[2]);
-      if (Number.isFinite(prev) && Number.isFinite(curr) && prev >= 0 && prev <= 10 && curr >= 0 && curr <= 10) {
-        previousOverall = prev;
-        overallScore = curr;
+  const bulletOverall = body.match(
+    /^\s*(?:[-*]\s*)?(?:\*\*)?Overall(?:\s+Score)?(?:\s*(?:&|\/)\s*Distance[^:]*)?(?:\*\*)?:\s*(.+)$/im,
+  );
+  const tableOverall = body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\s+Score)?(?:\*\*)?\s*\|(.+)$/im);
+
+  if (bulletOverall) {
+    // Strip trailing `| Distance to Ready: ...` or `Distance to ...` prose so arrows inside
+    // distance commentary can never overwrite overall_score/previous_overall.
+    const scoreSegment = bulletOverall[1]
+      .replace(/[`*]/g, '')
+      .split('|')[0]
+      .split(/\bDistance(?:\s+to|\s*:)/i)[0];
+    const dm = parseDeltaExpr(scoreSegment);
+    if (dm) {
+      previousOverall = dm.prev;
+      overallScore = dm.curr;
+    } else {
+      const singleMatch = scoreSegment.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
+      if (singleMatch) overallScore = parseScoreVal(singleMatch[1]);
+    }
+  } else if (tableOverall) {
+    const cells = tableOverall[1]
+      .replace(/\|\s*$/, '')
+      .split('|')
+      .map((c) => c.replace(/[`*]/g, '').trim());
+    const headerMatch = body.match(/^\s*\|([^\n]+)\|\s*\n\s*\|(?:\s*:?-{2,}:?\s*\|)+/m);
+    const headers = headerMatch
+      ? headerMatch[1]
+          .split('|')
+          .slice(1)
+          .map((h) => h.replace(/[`*]/g, '').trim().toLowerCase())
+      : [];
+
+    const roundCols = headers
+      .map((h, idx) => {
+        const m = h.match(/\b(?:r|round\s*|pass\s*)(\d+)\b/);
+        return m ? { idx, num: Number(m[1]) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.num - b.num);
+    const explicitPrevCol = headers.findIndex((h) => /\b(?:prev(?:ious)?|prior|before)\b/.test(h));
+    const prevCol =
+      explicitPrevCol >= 0 ? explicitPrevCol : roundCols.length >= 2 ? roundCols[roundCols.length - 2].idx : -1;
+    const nowCol =
+      roundCols.length > 0
+        ? roundCols[roundCols.length - 1].idx
+        : headers.findIndex((h, idx) => idx !== prevCol && /\b(?:now|curr(?:ent)?|score|rating)\b/.test(h));
+    const targetCol = headers.findIndex((h) => /\b(?:target|bar|goal)\b/.test(h));
+
+    if (targetCol >= 0 && cells[targetCol] && targetBar === null) {
+      const tm = cells[targetCol].match(/(\d+(?:\.\d+)?)/);
+      const tv = tm ? parseScoreVal(tm[1]) : null;
+      if (tv !== null && tv > 0) targetBar = tv;
+    }
+
+    if (nowCol >= 0 && cells[nowCol]) {
+      const dm = parseDeltaExpr(cells[nowCol]);
+      if (dm) {
+        previousOverall = dm.prev;
+        overallScore = dm.curr;
+      } else {
+        const sm = cells[nowCol].match(/(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
+        if (sm) overallScore = parseScoreVal(sm[1]);
+        if (prevCol >= 0 && cells[prevCol]) {
+          const pm = cells[prevCol].match(/(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
+          if (pm) previousOverall = parseScoreVal(pm[1]);
+        }
       }
     }
+
     if (overallScore === null) {
-      const singleMatch = val.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
-      if (singleMatch) {
-        const curr = Number(singleMatch[1]);
-        if (Number.isFinite(curr) && curr >= 0 && curr <= 10) overallScore = curr;
+      for (const cell of cells) {
+        const dm = parseDeltaExpr(cell);
+        if (dm) {
+          previousOverall = dm.prev;
+          overallScore = dm.curr;
+          break;
+        }
+      }
+    }
+
+    if (overallScore === null) {
+      const scoreCells = [];
+      let signedVal = null;
+      for (let i = 0; i < cells.length; i++) {
+        if (i === targetCol) continue;
+        const c = cells[i];
+        const sm = c.match(/^(?:>=|≥)?\s*(\d+(?:\.\d+)?)\s*\/\s*10$/);
+        if (sm && !/^(?:>=|≥)/.test(c)) {
+          const v = parseScoreVal(sm[1]);
+          if (v !== null) scoreCells.push(v);
+        } else if (signedVal === null && /^[+-]\d+(?:\.\d+)?$/.test(c)) {
+          signedVal = Number(c);
+        }
+      }
+      if (scoreCells.length >= 2) {
+        const [a, b] = scoreCells;
+        const looksLikeDelta = signedVal !== null && Math.abs(b - a - signedVal) < 0.05;
+        const looksLikeGap =
+          (signedVal !== null && Math.abs(a - b - signedVal) < 0.05) ||
+          (targetBar !== null && Math.abs(b - targetBar) < 0.01);
+        if (looksLikeDelta && !looksLikeGap) {
+          previousOverall = a;
+          overallScore = b;
+        } else if (looksLikeGap) {
+          overallScore = a;
+          if (targetBar === null && b > 0) targetBar = b;
+        } else {
+          // Ambiguous two-score row without headers/delta: prefer the latest score cell
+          previousOverall = a;
+          overallScore = b;
+        }
+      } else if (scoreCells.length === 1) {
+        overallScore = scoreCells[0];
       }
     }
   }
@@ -1052,12 +1210,12 @@ export function buildBlindIgnorantPrompt({
     : `Blind Ignorant Critic: ${verifierFamily} (${verifierModel})`;
 
   const sameFamilyParentBlock =
-    sameFamily && parentReview
+    sameFamily && parentReview && parentReview.reviewText && parentReview.reviewText.trim()
       ? `\n\n---\n\n# PRIOR BLIND CRITIC ROUND (Round ${parentReview.round + 1}, parent: ${parentReview.review_id})
 Re-check every prior WTF/immersion breaker below and **reuse the exact commercial rubric dimensions & target bar from the prior blind round** so you report \`prev -> now (delta)\` progress and remaining distance to \`READY_FOR_OPUS\`:
 
 \`\`\`markdown
-${parentReview.reviewText.slice(0, 4000)}
+${excerptPriorReviewForPrompt(parentReview.reviewText, 4000)}
 \`\`\``
       : '';
 
@@ -1158,12 +1316,13 @@ You are a ruthless, fresh-eyes **Pre-Opus Brutal Critic** catching everything br
     sections.push(`# GOAL\n${userPrompt.trim()}`);
   }
 
-  if (parentReview) {
+  const hasPriorReview = Boolean(parentReview && parentReview.reviewText && parentReview.reviewText.trim());
+  if (hasPriorReview) {
     sections.push(`# PRIOR CRITIC ROUND (Round ${parentReview.round + 1}, parent: ${parentReview.review_id})
 Re-check every prior P0 below, hunt for regressions, and **lock/reuse the exact rubric dimensions & target bar from the prior round** to report \`prev -> now (delta)\` and remaining distance to \`READY_FOR_OPUS\`:
 
 \`\`\`markdown
-${parentReview.reviewText.slice(0, 5000)}
+${excerptPriorReviewForPrompt(parentReview.reviewText, 5000)}
 \`\`\``);
   }
 
@@ -1210,22 +1369,21 @@ ${parentReview.reviewText.slice(0, 5000)}
         ? `1. **Use the real product first:** Run the launch/test command above yourself to observe live behavior before judging from code alone.`
         : `1. **Verify real behavior first:** Inspect the live product or run targeted verification commands if applicable before relying on code reading alone.`;
 
-  const roundLockClause = parentReview
-    ? ' Reuse prior dimensions & bar with `prev -> now` deltas.'
-    : ' Lock these dimensions on Round 1 to track progress across passes.';
-
   let rubricRule;
-  if (explicitRubric) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (target bar stated there, default \`>= 9.0/10\`).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+  if (hasPriorReview) {
+    const explicitNote = explicitRubric ? ' (grounded in the explicit rubric above; default `>= 9.0/10`)' : '';
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar (Round ${parentReview.round + 1}):** Lock and reuse the exact rubric dimensions & target bar established in the prior round above${explicitNote} (do not move goalposts; flag genuinely new regressions as \`[NEW]\`), reporting \`prev -> now (delta)\` per dimension and remaining distance to \`READY_FOR_OPUS\`. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+  } else if (explicitRubric) {
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (target bar stated there, default \`>= 9.0/10\`). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else if (qualityBarPath) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visual scope, enforce \`${qualityBarPath}\` (\`/10\` for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`). When that does not fit (non-gameplay UI/CLI/backend), use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visual scope, enforce \`${qualityBarPath}\` (\`/10\` for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`). When that does not fit (non-gameplay UI/CLI/backend), use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else if (allRepoRubrics.length > 0) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above when appropriate; otherwise **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above when appropriate; otherwise **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   } else {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 objective \`/10\` dimensions with explicit target bar, e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft).${roundLockClause} Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 objective \`/10\` dimensions with explicit target bar, e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions on Round 1 to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
   }
 
-  const deltaHint = parentReview ? ' (`prev -> now`, delta)' : '';
+  const deltaHint = hasPriorReview ? ' (`prev -> now`, delta)' : '';
   sections.push(`# BRUTAL CRITIC MANDATE (KEEP IT REAL)
 ${productStep}
 2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (collision/LOS, hardcoded paths, clipping, mocks, regressions).
@@ -1572,7 +1730,7 @@ export function parseCliArgs(argv) {
     '--help',
     '-h',
   ]);
-  const FREE_TEXT_FLAGS = new Set(['--prompt', '-p', '--premise', '--launch', '--test-cmd']);
+  const FREE_TEXT_FLAGS = new Set(['--prompt', '-p', '--premise', '--launch', '--test-cmd', '--rubric']);
 
   for (let i = 0; i < args.length; i++) {
     const raw = args[i];
@@ -1611,7 +1769,13 @@ export function parseCliArgs(argv) {
     else if (a === '--premise') opts.premise = next();
     else if (a === '--launch') opts.launch = next();
     else if (a === '--test-cmd') opts.testCmd = next();
-    else if (a === '--rubric') opts.rubric = next();
+    else if (a === '--rubric') {
+      const rawRubric = next();
+      if (!rawRubric.trim() || /^\s*--[a-z][a-z0-9-]*(?:=|$)/i.test(rawRubric)) {
+        throw new Error(`Missing or invalid value for --rubric: "${rawRubric}"`);
+      }
+      opts.rubric = rawRubric;
+    }
     else if (a === '--parent') opts.parent = next();
     else if (a === '--diff-base') opts.diffBase = next();
     else if (a === '--model') opts.model = next();
@@ -2979,20 +3143,73 @@ function runPrune(opts) {
   return 0;
 }
 
-function formatRubricBadge(summary) {
+export function formatRubricBadge(summary, verdict = '') {
   if (!summary || summary.overall_score === null || summary.overall_score === undefined) return '';
   const scorePart =
     summary.previous_overall !== null && summary.previous_overall !== undefined
       ? `${summary.previous_overall}->${summary.overall_score}`
       : `${summary.overall_score}`;
   const barPart = summary.target_bar !== null && summary.target_bar !== undefined ? `/${summary.target_bar}` : '/10';
-  const gapPart =
-    summary.gap !== null && summary.gap !== undefined
-      ? summary.gap >= 0
-        ? ' (met)'
-        : ` (gap ${summary.gap})`
-      : '';
+  const normVerdict = String(verdict || '').toUpperCase();
+  let gapPart = '';
+  if (summary.gap !== null && summary.gap !== undefined) {
+    if (summary.gap < 0) {
+      gapPart = ` (gap ${summary.gap})`;
+    } else if (!normVerdict || normVerdict === 'READY_FOR_OPUS' || normVerdict === 'APPROVED') {
+      gapPart = ' (met)';
+    } else {
+      gapPart = ` (overall>=bar, ${normVerdict})`;
+    }
+  }
   return ` | rubric=${scorePart}${barPart}${gapPart}`;
+}
+
+function resolveParentReviewRecord({ parentId, repoRoot, repoIndexPath, globalLedger }) {
+  const repoRows = repoIndexPath && fs.existsSync(repoIndexPath) ? readJsonl(repoIndexPath) : [];
+  const globalRows = globalLedger && fs.existsSync(globalLedger) ? readJsonl(globalLedger) : [];
+  let row =
+    repoRows.find((r) => r.review_id === parentId) ||
+    globalRows.find((r) => r.review_id === parentId) ||
+    null;
+
+  let runDir = row?.run_dir || '';
+  if (!runDir && repoRoot) {
+    const candRunDir = path.join(repoRoot, '.cross-reviews', 'runs', parentId);
+    if (fs.existsSync(candRunDir)) runDir = candRunDir;
+  }
+
+  let manifest = null;
+  if (runDir) {
+    const mp = path.join(runDir, 'manifest.json');
+    if (fs.existsSync(mp)) {
+      try {
+        manifest = JSON.parse(fs.readFileSync(mp, 'utf8'));
+      } catch {
+        // ignore malformed manifest
+      }
+    }
+  }
+
+  if (!row && manifest) {
+    row = {
+      review_id: manifest.review_id || parentId,
+      root_review_id: manifest.root_review_id || manifest.review_id || parentId,
+      round: manifest.round || 1,
+      dry_run: Boolean(manifest.dry_run),
+      blind_isolated: Boolean(manifest.blind_isolated),
+      tier: manifest.tier || null,
+      run_dir: runDir,
+      review_md: manifest.review_md || path.join(runDir, 'review.md'),
+    };
+  }
+
+  const found = Boolean(row || manifest);
+  const reviewPath = row?.review_md || manifest?.review_md || (runDir ? path.join(runDir, 'review.md') : '');
+  const reviewText =
+    reviewPath && fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, 'utf8') : '';
+  const isDryRun = Boolean(row?.dry_run || manifest?.dry_run);
+
+  return { found, row, manifest, reviewText, isDryRun };
 }
 
 function runHistory(opts) {
@@ -3009,7 +3226,7 @@ function runHistory(opts) {
     const preTag = r.same_family || r.pre_opus_critic || r.tier === 'critic' ? ' [PRE-OPUS]' : '';
     const proof = r.product_used ? `prod=YES(${r.evidence_count || 0})` : `prod=NO`;
     const warn = r.product_proof_warning ? ' [MISSING_PRODUCT_PROOF]' : '';
-    const rubricTag = formatRubricBadge(r.rubric_summary);
+    const rubricTag = formatRubricBadge(r.rubric_summary, r.verdict);
     console.log(
       `${r.review_id}${parentTag}${preTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict}${rubricTag} | ${proof}${warn} | ${r.review_md}`,
     );
@@ -3113,33 +3330,40 @@ async function executeBlindReview(opts) {
   let rootReviewId = null;
   let parentReview = null;
   if (opts.parent) {
-    const repoRows =
-      repoRoot && gitBefore.isRepo ? readJsonl(path.join(repoRoot, '.cross-reviews', 'index.jsonl')) : [];
-    const globalRows = readJsonl(opts.globalLedger);
-    const parentRow =
-      repoRows.find((r) => r.review_id === opts.parent) ||
-      globalRows.find((r) => r.review_id === opts.parent);
-    if (parentRow) {
+    const repoIdx = repoRoot && gitBefore.isRepo ? path.join(repoRoot, '.cross-reviews', 'index.jsonl') : '';
+    const resolvedParent = resolveParentReviewRecord({
+      parentId: opts.parent,
+      repoRoot: repoRoot && gitBefore.isRepo ? repoRoot : null,
+      repoIndexPath: repoIdx,
+      globalLedger: opts.globalLedger,
+    });
+    if (resolvedParent.found) {
+      const parentRow = resolvedParent.row;
       if (!parentRow.blind_isolated && parentRow.tier !== 'blind') {
         console.error(
           `Error: --parent "${opts.parent}" is not a blind review; refusing to chain non-blind context into an isolated blind sandbox.`,
         );
         return 2;
       }
+      if (sameFamily && (resolvedParent.isDryRun || !resolvedParent.reviewText.trim())) {
+        console.error(
+          `Error: --parent "${opts.parent}" has no completed blind review.md (cannot chain off a dry-run or empty review).`,
+        );
+        return 2;
+      }
       round = (Number(parentRow.round) || 1) + 1;
       rootReviewId = parentRow.root_review_id || parentRow.review_id;
       if (sameFamily) {
-        const prevMd =
-          parentRow.review_md && fs.existsSync(parentRow.review_md)
-            ? fs.readFileSync(parentRow.review_md, 'utf8')
-            : '';
         parentReview = {
           review_id: parentRow.review_id,
           round: Number(parentRow.round) || 1,
-          reviewText: prevMd,
+          reviewText: resolvedParent.reviewText,
         };
       }
     } else {
+      console.error(
+        `Warning: --parent "${opts.parent}" not found in repo or global ledger; running Round 2 without prior blind context.`,
+      );
       round = 2;
       rootReviewId = opts.parent;
     }
@@ -3307,7 +3531,7 @@ async function executeBlindReview(opts) {
     console.log(`Verdict:     ${manifest.verdict}`);
     if (sameFamily && manifest.rubric_summary) {
       const rs = manifest.rubric_summary;
-      const badge = formatRubricBadge(rs).replace(/^ \| rubric=/, '');
+      const badge = formatRubricBadge(rs, manifest.verdict).replace(/^ \| rubric=/, '');
       const dist = rs.distance ? ` — ${rs.distance}` : '';
       const src = rs.rubric_source ? ` [${rs.rubric_source}]` : '';
       console.log(`Rubric:      ${badge || 'reported'}${dist}${src}`);
@@ -3630,18 +3854,34 @@ async function executeBrutalCritic(opts) {
   let round = 1;
   let rootReviewId = null;
   let parentReview = null;
+  let parentManifest = null;
   if (opts.parent) {
-    const existingRows = readJsonl(repoIndexPath);
-    const parentRow = existingRows.find((r) => r.review_id === opts.parent);
-    if (parentRow) {
+    const resolvedParent = resolveParentReviewRecord({
+      parentId: opts.parent,
+      repoRoot,
+      repoIndexPath,
+      globalLedger: opts.globalLedger,
+    });
+    if (resolvedParent.found) {
+      if (resolvedParent.isDryRun || !resolvedParent.reviewText.trim()) {
+        console.error(
+          `Error: --parent "${opts.parent}" has no completed review.md (cannot chain off a dry-run or empty review).`,
+        );
+        return 2;
+      }
+      const parentRow = resolvedParent.row;
+      parentManifest = resolvedParent.manifest;
       round = (Number(parentRow.round) || 1) + 1;
       rootReviewId = parentRow.root_review_id || parentRow.review_id;
-      const prevMd =
-        parentRow.review_md && fs.existsSync(parentRow.review_md)
-          ? fs.readFileSync(parentRow.review_md, 'utf8')
-          : '';
-      parentReview = { review_id: parentRow.review_id, round: Number(parentRow.round) || 1, reviewText: prevMd };
+      parentReview = {
+        review_id: parentRow.review_id,
+        round: Number(parentRow.round) || 1,
+        reviewText: resolvedParent.reviewText,
+      };
     } else {
+      console.error(
+        `Warning: --parent "${opts.parent}" not found in repo or global ledger; running Round 2 without prior review/rubric context.`,
+      );
       round = 2;
       rootReviewId = opts.parent;
     }
@@ -3664,6 +3904,19 @@ async function executeBrutalCritic(opts) {
       console.error(`Error: ${err.message}`);
       return 2;
     }
+  } else if (parentManifest) {
+    // Inherit Round 1's explicit rubric across Round 2+ when `--rubric` is not re-specified
+    if (parentManifest.rubric_source === 'explicit_file' && parentManifest.rubric_path) {
+      try {
+        if (fs.statSync(parentManifest.rubric_path).isFile()) {
+          explicitRubric = { source: 'explicit_file', path: parentManifest.rubric_path, text: '' };
+        }
+      } catch {
+        // parent rubric file no longer exists; fall back to repo/self-defined
+      }
+    } else if (parentManifest.rubric_source === 'explicit_inline' && parentManifest.rubric_text) {
+      explicitRubric = { source: 'explicit_inline', path: null, text: String(parentManifest.rubric_text) };
+    }
   }
   const rubricSourceMode = explicitRubric
     ? explicitRubric.source
@@ -3675,6 +3928,7 @@ async function executeBrutalCritic(opts) {
   const primaryRubricPath = explicitRubric
     ? explicitRubric.path
     : qualityBarPath || rubricPaths[0] || null;
+  const explicitRubricText = explicitRubric?.source === 'explicit_inline' ? explicitRubric.text : null;
   const briefPath = path.join(runDir, 'brief.md');
   const diffPath = path.join(runDir, 'diff.patch');
   const rawPath = path.join(runDir, 'raw.json');
@@ -3739,6 +3993,7 @@ async function executeBrutalCritic(opts) {
       quality_bar_path: qualityBarPath,
       rubric_source: rubricSourceMode,
       rubric_path: primaryRubricPath,
+      rubric_text: explicitRubricText,
       repo_rubric_paths: rubricPaths,
       images: resolvedImages,
       run_dir: runDir,
@@ -3801,6 +4056,7 @@ async function executeBrutalCritic(opts) {
     quality_bar_path: qualityBarPath,
     rubric_source: rubricSourceMode,
     rubric_path: primaryRubricPath,
+    rubric_text: explicitRubricText,
     repo_rubric_paths: rubricPaths,
     rubric_summary: rubricSummary,
     repo_mutated_by_verifier: mutatedEntries.length > 0,
@@ -3878,7 +4134,7 @@ async function executeBrutalCritic(opts) {
   console.log(`Verdict:     ${manifest.verdict} (fix P0s, then run \`cross-review.mjs run\` for final opposite-family sign-off)`);
   if (manifest.rubric_summary) {
     const rs = manifest.rubric_summary;
-    const badge = formatRubricBadge(rs).replace(/^ \| rubric=/, '');
+    const badge = formatRubricBadge(rs, manifest.verdict).replace(/^ \| rubric=/, '');
     const dist = rs.distance ? ` — ${rs.distance}` : '';
     const src = rs.rubric_source ? ` [${rs.rubric_source}]` : '';
     console.log(`Rubric:      ${badge || 'reported'}${dist}${src}`);
