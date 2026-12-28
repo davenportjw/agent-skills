@@ -1263,6 +1263,21 @@ test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unhel
       const symlinkClear = clearStaleWorktreeGitIndexLock(symlinkWt, { forceClearUnheld: true });
       assert.equal(symlinkClear.cleared, false);
       assert.equal(fs.existsSync(primaryLock), true, 'Symlinked worktree must never unlink primary .git/index.lock');
+
+      // Crafted .git pointing to a sibling worktree's metadata dir must fail backlink verification
+      const siblingTamperWt = path.join(repoDir, '.worktrees', 'spec-sibling-tamper');
+      fs.mkdirSync(siblingTamperWt, { recursive: true });
+      fs.writeFileSync(path.join(siblingTamperWt, '.git'), `gitdir: ${gitDir}\n`);
+      fs.writeFileSync(lockPath, '');
+      try {
+        assert.equal(inspectWorktreeGitIndexLock(siblingTamperWt).exists, false, 'Crafted sibling .git pointer must fail backlink check');
+        const sibClear = clearStaleWorktreeGitIndexLock(siblingTamperWt, { forceClearUnheld: true });
+        assert.equal(sibClear.cleared, false);
+        assert.equal(fs.existsSync(lockPath), true, 'Crafted sibling .git pointer must never unlink sibling worktree index.lock');
+      } finally {
+        fs.rmSync(lockPath, { force: true });
+        fs.rmSync(siblingTamperWt, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(primaryLock, { force: true });
       fs.rmSync(brokenWt, { recursive: true, force: true });

@@ -7155,7 +7155,7 @@ function isFileHeldByLiveProcess(filePath, options = {}) {
               .split(/\s+/)
               .map((tok) => Number.parseInt(tok.replace(/\D/g, ''), 10))
               .filter((pid) => Number.isFinite(pid) && pid > 0);
-            return { checked: true, held: pids.length > 0, pids };
+            return { checked: true, held: true, pids };
           }
           if (fuser.status === 1) {
             return { checked: true, held: false, pids: [] };
@@ -7246,6 +7246,28 @@ function resolveConfinedLinkedWorktreeGitDir(worktreePath) {
       gitDir: '',
       reason: 'Refused: resolved gitdir escapes <git-common-dir>/worktrees/.',
     };
+  }
+  // Defense-in-depth: confirm `<realGitDir>/gitdir` points back to this exact worktree's `.git` file
+  // so a crafted `.git` pointer cannot target a sibling worktree's metadata directory.
+  try {
+    const backlinkRaw = fs.readFileSync(path.join(realGitDir, 'gitdir'), 'utf8').trim();
+    if (!backlinkRaw) {
+      return { ok: false, gitDir: '', reason: 'Linked worktree metadata is missing gitdir backlink.' };
+    }
+    const backlinkAbs = path.isAbsolute(backlinkRaw)
+      ? backlinkRaw
+      : path.resolve(realGitDir, backlinkRaw);
+    const realBacklink = fs.realpathSync(backlinkAbs);
+    const expectedDotGit = path.join(fs.realpathSync(worktreePath), '.git');
+    if (realBacklink !== expectedDotGit) {
+      return {
+        ok: false,
+        gitDir: '',
+        reason: 'Refused: linked worktree gitdir backlink does not match this worktree.',
+      };
+    }
+  } catch {
+    return { ok: false, gitDir: '', reason: 'Unable to verify linked worktree gitdir backlink.' };
   }
   return { ok: true, gitDir: realGitDir, reason: '' };
 }
