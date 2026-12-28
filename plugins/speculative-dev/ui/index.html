@@ -8517,7 +8517,8 @@
       if (b.lastVerifyOutcome && b.lastVerifyOutcome !== 'needs_attention') return false;
       return (
         b.holdKind === 'sensitive' ||
-        (Array.isArray(b.mergeReadiness?.sensitiveFiles) && b.mergeReadiness.sensitiveFiles.length > 0)
+        (Array.isArray(b.mergeReadiness?.sensitiveFiles) && b.mergeReadiness.sensitiveFiles.length > 0) ||
+        (Array.isArray(b.sensitiveFiles) && b.sensitiveFiles.length > 0)
       );
     }
 
@@ -8560,6 +8561,9 @@
         }
         if (isProposalVerifying(proposal.id, view)) {
           return { label: 'Checking', cls: 'pill verifying' };
+        }
+        if (isGitIndexLockedNeedsAttention(proposal)) {
+          return { label: 'Git locked', cls: 'pill building' };
         }
         if (isCrossReviewNeedsAttention(proposal)) {
           return { label: 'Cross-review needed', cls: 'pill building' };
@@ -11087,9 +11091,14 @@
           btnRecheck.addEventListener('click', () => runProposalAction(proposal.id, 'verify', btnRecheck));
           primaryButtons.push(btnRecheck);
 
-          const flaggedFiles = Array.isArray(proposal.build?.mergeReadiness?.sensitiveFiles)
-            ? proposal.build.mergeReadiness.sensitiveFiles.filter(Boolean)
-            : [];
+          const flaggedFiles = Array.from(
+            new Set([
+              ...(Array.isArray(proposal.build?.mergeReadiness?.sensitiveFiles)
+                ? proposal.build.mergeReadiness.sensitiveFiles
+                : []),
+              ...(Array.isArray(proposal.build?.sensitiveFiles) ? proposal.build.sensitiveFiles : []),
+            ].filter(Boolean)),
+          );
           const sensitiveFixPrompt = [
             'Resolve the sensitive-file / inline-secret verification hold in this preserved worktree:',
             flaggedFiles.length > 0

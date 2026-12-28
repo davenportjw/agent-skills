@@ -1543,6 +1543,140 @@ test('Stale index.lock auto-recovers past threshold, clearStaleLock clears unhel
     assert.equal(cliParsed.ok, true);
     assert.equal(cliParsed.outcome, 'ready_branch');
     assert.equal(cliParsed.clearedStaleLock, true);
+
+    // 7. Repro A (Running builder): clearStaleLock: true MUST check builder activity FIRST and
+    //    preserve index.lock when the builder conversation is RUN_STATE_RUNNING.
+    const wt4 = createSpeculativeWorktree(repoDir, 'running-builder-lock');
+    fs.writeFileSync(path.join(wt4.worktreePath, 'src', 'app.js'), 'export function run() { return 99; }\n');
+    const gitDir4 = path.resolve(wt4.worktreePath, git(wt4.worktreePath, ['rev-parse', '--git-dir']));
+    const lockPath4 = path.join(gitDir4, 'index.lock');
+    fs.writeFileSync(lockPath4, '');
+
+    const st4 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    st4.proposals.push({
+      id: 'spec_lockrec4',
+      slug: 'running-builder-lock',
+      fingerprint: 'fp-stale-lock-4',
+      title: 'Running builder must keep its index.lock intact on clearStaleLock',
+      category: 'reliability',
+      repoPath: repoDir,
+      repoName: path.basename(repoDir),
+      files: ['src/app.js'],
+      testHint: 'npm test',
+      status: 'building',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      build: {
+        repoRoot: repoDir,
+        worktreePath: wt4.worktreePath,
+        branch: wt4.branch,
+        baseBranch: wt4.baseBranch,
+        baseCommit: wt4.baseCommit,
+        conversationId: 'conv-running-lock-guard-123',
+        dispatchStatus: 'dispatched',
+        autoVerifyDeferredReason: 'git_index_locked',
+        launchedAt: nowIso,
+      },
+    });
+    writeState(st4, statePath);
+
+    const fakeRunningLsFetch = async () => ({
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          conversation: {
+            state: { runState: 'RUN_STATE_RUNNING', updateTime: new Date().toISOString() },
+          },
+        });
+      },
+    });
+    const fakeLsEnv = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41998',
+      ANTIGRAVITY_CSRF_TOKEN: 'test-ls-token',
+    };
+    const runningClearRes = await flushWorktreeForProposalAsync('spec_lockrec4', {
+      statePath,
+      userConfigPath,
+      guardActiveBuilder: true,
+      clearStaleLock: true,
+      fetchImpl: fakeRunningLsFetch,
+      env: fakeLsEnv,
+    });
+    assert.equal(runningClearRes.ok, false);
+    assert.equal(runningClearRes.code, 'BUILDER_ACTIVE');
+    assert.equal(runningClearRes.reason, 'builder_running');
+    assert.equal(
+      fs.existsSync(lockPath4),
+      true,
+      'clearStaleLock: true MUST NOT delete index.lock while builder is RUN_STATE_RUNNING',
+    );
+
+    // Stale 10m+ lock ALSO must survive pollActiveBuildsAndDrain when builder is RUN_STATE_RUNNING
+    fs.utimesSync(lockPath4, oldTime, oldTime);
+    await pollActiveBuildsAndDrain({
+      statePath,
+      userConfigPath,
+      drain: false,
+      promoteDeferred: false,
+      forceRotSweep: false,
+      fetchImpl: fakeRunningLsFetch,
+      env: fakeLsEnv,
+    });
+    assert.equal(
+      fs.existsSync(lockPath4),
+      true,
+      'pollActiveBuildsAndDrain must NOT auto-clear stale index.lock while builder is RUN_STATE_RUNNING',
+    );
+    fs.rmSync(lockPath4, { force: true });
+
+    // 8. Repro B (Real git commit -a running a pre-commit hook where git closes index.lock fd):
+    //    isActiveGitProcessInWorktree detects the live git process and refuses clearStaleLock,
+    //    allowing git commit -a to finish cleanly with exit 0 and an uncorrupted index.
+    if (process.platform !== 'win32') {
+      const hooksDir = path.join(repoDir, '.git', 'hooks');
+      const hookMarker = path.join(tmpDir, 'pre-commit-started');
+      const hookRelease = path.join(tmpDir, 'pre-commit-release');
+      const hookPath = path.join(hooksDir, 'pre-commit');
+      fs.mkdirSync(hooksDir, { recursive: true });
+      fs.writeFileSync(
+        hookPath,
+        `#!/bin/sh\ntouch "${hookMarker}"\nwhile [ ! -f "${hookRelease}" ]; do sleep 0.05; done\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const gitCommitProc = spawn('git', ['commit', '-a', '-m', 'hook-active commit'], {
+        cwd: wt4.worktreePath,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      try {
+        // Wait until the pre-commit hook is running (git has closed index.lock fd while waiting on hook)
+        const hookDeadline = Date.now() + 5000;
+        while (!fs.existsSync(hookMarker) && Date.now() < hookDeadline) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.equal(fs.existsSync(hookMarker), true, 'pre-commit hook must have started');
+        assert.equal(fs.existsSync(lockPath4), true, 'git commit -a must hold index.lock during pre-commit hook');
+
+        const midHookClear = clearStaleWorktreeGitIndexLock(wt4.worktreePath, {
+          forceClearUnheld: true,
+        });
+        assert.equal(midHookClear.cleared, false, 'Must refuse to clear index.lock while git commit -a pre-commit hook is running');
+        assert.equal(midHookClear.heldByProcess, true);
+        assert.equal(fs.existsSync(lockPath4), true, 'index.lock must survive mid-hook clear attempt');
+
+        // Release pre-commit hook and confirm git commit -a finishes cleanly with intact index
+        fs.writeFileSync(hookRelease, 'go');
+        const exitCode = await new Promise((resolve) => gitCommitProc.once('close', resolve));
+        assert.equal(exitCode, 0, 'git commit -a must exit 0 with uncorrupted index');
+        const postStatus = git(wt4.worktreePath, ['status', '--porcelain']);
+        assert.equal(postStatus, '', 'worktree index must stay clean and aligned with HEAD after commit');
+      } finally {
+        fs.writeFileSync(hookRelease, 'go');
+        if (gitCommitProc.exitCode === null) gitCommitProc.kill('SIGKILL');
+        fs.rmSync(hookPath, { force: true });
+      }
+    }
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

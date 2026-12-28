@@ -7077,6 +7077,186 @@ function findConversationTranscriptPaths(conversationId, options = {}) {
 
 export const DEFAULT_STALE_GIT_INDEX_LOCK_MS = 10 * 60_000;
 
+function findActiveGitProcessPids() {
+  if (process.platform === 'win32') {
+    return { checked: false, pids: [] };
+  }
+  const res = spawnSync('pgrep', ['-x', 'git'], {
+    encoding: 'utf8',
+    timeout: 2000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (!res.error) {
+    if (res.status === 0) {
+      const pids = String(res.stdout || '')
+        .split(/\r?\n/)
+        .map((l) => Number.parseInt(l.trim(), 10))
+        .filter((pid) => Number.isFinite(pid) && pid > 0 && pid !== process.pid);
+      return { checked: true, pids };
+    }
+    if (res.status === 1) {
+      return { checked: true, pids: [] };
+    }
+    return { checked: false, pids: [] };
+  }
+  if (res.error.code === 'ENOENT' && process.platform === 'linux') {
+    try {
+      const entries = fs.readdirSync('/proc');
+      const pids = [];
+      for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number.parseInt(name, 10);
+        if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) continue;
+        try {
+          const comm = fs.readFileSync(`/proc/${name}/comm`, 'utf8').trim();
+          if (comm === 'git' || comm.startsWith('git-')) pids.push(pid);
+        } catch {
+          // ignore exited/unreadable proc entries
+        }
+      }
+      return { checked: true, pids };
+    } catch {
+      return { checked: false, pids: [] };
+    }
+  }
+  return { checked: false, pids: [] };
+}
+
+/**
+ * Checks whether any live `git` process is currently executing inside `worktreePath` or
+ * targeting `gitDir` (e.g. `git commit -a` running a pre-commit hook after closing `index.lock`).
+ */
+function isActiveGitProcessInWorktree(worktreePath, gitDir, options = {}) {
+  if (typeof options.isGitProcessActiveImpl === 'function') {
+    try {
+      const active = Boolean(options.isGitProcessActiveImpl(worktreePath, gitDir));
+      return { checked: true, active, pids: active ? [process.pid] : [] };
+    } catch {
+      return { checked: false, active: true, pids: [] };
+    }
+  }
+  if (process.platform === 'win32') {
+    return { checked: false, active: false, pids: [] };
+  }
+  let realWorktree = '';
+  let realGitDir = '';
+  try {
+    realWorktree = fs.realpathSync(worktreePath);
+  } catch {
+    realWorktree = path.resolve(worktreePath);
+  }
+  try {
+    realGitDir = gitDir ? fs.realpathSync(gitDir) : '';
+  } catch {
+    realGitDir = gitDir ? path.resolve(gitDir) : '';
+  }
+  const pathTargets = Array.from(
+    new Set([worktreePath, path.resolve(worktreePath), realWorktree, gitDir, realGitDir].filter(Boolean)),
+  );
+  const isPathInsideTarget = (candidate) => {
+    const clean = String(candidate || '').trim();
+    if (!clean) return false;
+    let realCand = clean;
+    try {
+      realCand = fs.realpathSync(clean);
+    } catch {
+      // keep raw path if transient
+    }
+    return (
+      realCand === realWorktree ||
+      realCand.startsWith(`${realWorktree}${path.sep}`) ||
+      (Boolean(realGitDir) && (realCand === realGitDir || realCand.startsWith(`${realGitDir}${path.sep}`)))
+    );
+  };
+
+  const gitProcs = findActiveGitProcessPids();
+  if (!gitProcs.checked) {
+    return { checked: false, active: true, pids: [] };
+  }
+  if (gitProcs.pids.length === 0) {
+    return { checked: true, active: false, pids: [] };
+  }
+  const pidCsv = gitProcs.pids.slice(0, 64).join(',');
+
+  // 1. Check argv of running git processes (catches `git -C <worktreePath>` or `--git-dir=<gitDir>`)
+  const psRes = spawnSync('ps', ['-o', 'pid=,args=', '-p', pidCsv], {
+    encoding: 'utf8',
+    timeout: 2000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (!psRes.error && psRes.status === 0) {
+    for (const line of String(psRes.stdout || '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const spIdx = trimmed.search(/\s/);
+      if (spIdx === -1) continue;
+      const pid = Number.parseInt(trimmed.slice(0, spIdx), 10);
+      const argsStr = trimmed.slice(spIdx + 1);
+      if (pathTargets.some((t) => argsStr.includes(t))) {
+        return { checked: true, active: true, pids: Number.isFinite(pid) ? [pid] : gitProcs.pids };
+      }
+    }
+  } else if (process.platform === 'linux') {
+    for (const pid of gitProcs.pids.slice(0, 64)) {
+      try {
+        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+        if (pathTargets.some((t) => cmdline.includes(t))) {
+          return { checked: true, active: true, pids: [pid] };
+        }
+      } catch {
+        // ignore exited process
+      }
+    }
+  }
+
+  // 2. Check cwd of running git processes (catches `git commit -a` running pre-commit hooks in worktreePath)
+  if (process.platform === 'linux') {
+    let anyChecked = false;
+    for (const pid of gitProcs.pids.slice(0, 64)) {
+      try {
+        const cwdTarget = fs.readlinkSync(`/proc/${pid}/cwd`);
+        anyChecked = true;
+        if (isPathInsideTarget(cwdTarget)) {
+          return { checked: true, active: true, pids: [pid] };
+        }
+      } catch {
+        // ignore exited/permission-denied process
+      }
+    }
+    return { checked: anyChecked || gitProcs.pids.length === 0, active: false, pids: [] };
+  }
+
+  const lsofCwd = spawnSync('lsof', ['-a', '-p', pidCsv, '-d', 'cwd', '-Fn'], {
+    encoding: 'utf8',
+    timeout: 2500,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (lsofCwd.error) {
+    if (lsofCwd.error.code === 'ENOENT') {
+      return { checked: false, active: false, pids: [] };
+    }
+    return { checked: false, active: true, pids: [] };
+  }
+  if (lsofCwd.status === 0) {
+    let curPid = 0;
+    for (const line of String(lsofCwd.stdout || '').split(/\r?\n/)) {
+      if (line.startsWith('p')) {
+        curPid = Number.parseInt(line.slice(1), 10) || 0;
+      } else if (line.startsWith('n')) {
+        const cwdPath = line.slice(1);
+        if (isPathInsideTarget(cwdPath)) {
+          return { checked: true, active: true, pids: curPid ? [curPid] : gitProcs.pids };
+        }
+      }
+    }
+    return { checked: true, active: false, pids: [] };
+  }
+  if (lsofCwd.status === 1) {
+    return { checked: true, active: false, pids: [] };
+  }
+  return { checked: false, active: true, pids: [] };
+}
+
 function scanLinuxProcFdHolders(filePath) {
   if (process.platform !== 'linux') {
     return { checked: false, held: false, pids: [] };
@@ -7341,8 +7521,14 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
   let holderChecked = false;
   if (options.checkProcess === true || pastThreshold) {
     const procRes = isFileHeldByLiveProcess(lockPath, options);
-    heldByProcess = procRes.held;
-    holderChecked = procRes.checked;
+    const shouldCheckGitProc =
+      typeof options.isGitProcessActiveImpl === 'function' ||
+      typeof options.isLockHeldImpl !== 'function';
+    const gitProcRes = shouldCheckGitProc
+      ? isActiveGitProcessInWorktree(worktreePath, gitDir, options)
+      : { checked: true, active: false, pids: [] };
+    heldByProcess = procRes.held || gitProcRes.active;
+    holderChecked = procRes.checked && gitProcRes.checked;
   }
   return {
     exists: true,
@@ -7360,12 +7546,13 @@ export function inspectWorktreeGitIndexLock(worktreePath, options = {}) {
 
 /**
  * Safely removes an orphaned `<gitdir>/index.lock` inside an isolated `.worktrees/spec-*`
- * worktree when no live process holds it open.
+ * worktree when no live process holds it open and no live `git` process is executing inside
+ * the worktree (covering pre-commit hooks where `git` closes `index.lock` before invoking hooks).
  * - Never touches paths outside `.worktrees/spec-*` or primary `<repo>/.git/index.lock`.
  * - Requires `<worktree>/.git` to be a regular linked-worktree file whose real gitdir is
- *   directly under `<git-common-dir>/worktrees/`.
+ *   directly under `<git-common-dir>/worktrees/` with a verified `gitdir` backlink.
  * - Never follows or removes symlinks / non-regular files.
- * - Never removes a lock held open by an active process (even with `forceClearUnheld: true`).
+ * - Never removes a lock held by an active fd holder or active worktree `git` process.
  * - By default (`forceClearUnheld: false`), only removes locks older than `staleGitIndexLockMs`.
  */
 export function clearStaleWorktreeGitIndexLock(worktreePath, options = {}) {
@@ -7499,7 +7686,7 @@ export function clearStaleWorktreeGitIndexLock(worktreePath, options = {}) {
  * triggers Silent Flush.
  */
 export function inspectBuilderTranscriptActivity(conversationId, worktreePath, options = {}) {
-  if (worktreePath && fs.existsSync(worktreePath)) {
+  if (options.skipGitIndexLock !== true && worktreePath && fs.existsSync(worktreePath)) {
     const lockInfo = inspectWorktreeGitIndexLock(worktreePath, options);
     if (lockInfo.locked) {
       return {
@@ -7704,16 +7891,29 @@ export async function reconcileBuildsOnStartup(options = {}) {
       ...options,
       now,
     });
-    if (options.autoClearStaleLock !== false && isSpeculativeWorktreePath(wtPath)) {
-      clearStaleWorktreeGitIndexLock(wtPath, { ...options, now, forceClearUnheld: false });
-    }
     const convId = String(build.conversationId || '').trim();
-    const activity = inspectBuilderTranscriptActivity(convId, wtPath, {
+    const convStatus = convId ? await checkConversationRunState(convId, options) : null;
+    const nonLockActivity = inspectBuilderTranscriptActivity(convId, wtPath, {
       ...options,
       now,
       idleSettleMs: options.idleSettleMs ?? 45_000,
+      skipGitIndexLock: true,
     });
-    const convStatus = convId ? await checkConversationRunState(convId, options) : null;
+    if (
+      options.autoClearStaleLock !== false &&
+      isSpeculativeWorktreePath(wtPath) &&
+      convStatus?.runState !== 'RUN_STATE_RUNNING' &&
+      !nonLockActivity.busy
+    ) {
+      clearStaleWorktreeGitIndexLock(wtPath, { ...options, now, forceClearUnheld: false });
+    }
+    const activity = nonLockActivity.busy
+      ? nonLockActivity
+      : inspectBuilderTranscriptActivity(convId, wtPath, {
+          ...options,
+          now,
+          idleSettleMs: options.idleSettleMs ?? 45_000,
+        });
 
     if (convId && convStatus && !convStatus.ok) {
       decisions.set(prop.id, {
@@ -8093,6 +8293,34 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
       );
     });
 
+  // 1. Check non-lock builder/fleet/task activity FIRST so `clearStaleLock: true` can never
+  //    unlink `index.lock` while the builder conversation, background task, or fleet job is running.
+  if (options.force !== true && proposal.status === 'building') {
+    if (build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt) {
+      const fleetSync = checkBuilderActiveForVerifySync(proposal, {
+        ...options,
+        skipGitIndexLock: true,
+      });
+      if (fleetSync.active) {
+        return persistResumeActiveGuard({
+          ...fleetSync,
+          message: fleetSync.message || 'Remote fleet build is still running.',
+        });
+      }
+    }
+    const nonLockActiveCheck = await checkBuilderActiveForVerifyAsync(proposal, {
+      ...options,
+      skipGitIndexLock: true,
+    });
+    if (nonLockActiveCheck.active) {
+      return persistResumeActiveGuard({
+        ...nonLockActiveCheck,
+        message: nonLockActiveCheck.message || 'Builder conversation is still actively running.',
+      });
+    }
+  }
+
+  // 2. Now safely attempt stale/explicit lock recovery (still refuses live fd holders & active git processes).
   if (proposal.status === 'building' && isSpeculativeWorktreePath(worktreePath)) {
     const wantForceLockClear = options.clearStaleLock === true || options.force === true;
     if (wantForceLockClear || options.autoClearStaleLock !== false) {
@@ -8119,16 +8347,8 @@ export async function resumeSpeculativeBuild(proposalId, options = {}) {
     }
   }
 
+  // 3. Re-check remaining recent/held `index.lock` when not forced.
   if (options.force !== true && proposal.status === 'building') {
-    if (build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt) {
-      const fleetSync = checkBuilderActiveForVerifySync(proposal, options);
-      if (fleetSync.active) {
-        return persistResumeActiveGuard({
-          ...fleetSync,
-          message: fleetSync.message || 'Remote fleet build is still running.',
-        });
-      }
-    }
     const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
     if (activeCheck.active) {
       return persistResumeActiveGuard({
@@ -9488,6 +9708,7 @@ export async function pollActiveBuildsAndDrain(options = {}) {
 
   // 1b. Self-heal stale or already-cleared `git_index_locked` markers on all building proposals
   // (including fleet and `needs_attention` builds) so cards never stay stuck after a dead lock clears.
+  // Never clear a stale lock while its builder conversation, background task, or fleet job is actively running.
   const lockedMarkerProps = (Array.isArray(state.proposals) ? state.proposals : []).filter(
     (p) =>
       p &&
@@ -9500,18 +9721,36 @@ export async function pollActiveBuildsAndDrain(options = {}) {
     const wtPath = prop.build.worktreePath;
     let shouldClearMarker = !fs.existsSync(wtPath);
     if (!shouldClearMarker) {
-      if (options.autoClearStaleLock !== false && isSpeculativeWorktreePath(wtPath)) {
-        const cleared = clearStaleWorktreeGitIndexLock(wtPath, {
+      const info = inspectWorktreeGitIndexLock(wtPath, { ...options, now });
+      if (!info.exists) {
+        shouldClearMarker = true;
+      } else if (info.stale && options.autoClearStaleLock !== false && isSpeculativeWorktreePath(wtPath)) {
+        const isUncollectedFleet = Boolean(
+          prop.build.executor === 'fleet' && prop.build.fleetJobId && !prop.build.fleetCollectedAt,
+        );
+        const nonLockAct = inspectBuilderTranscriptActivity(prop.build.conversationId || '', wtPath, {
           ...options,
           now,
-          forceClearUnheld: false,
+          idleSettleMs,
+          skipGitIndexLock: true,
         });
-        if (!cleared.existed || cleared.cleared) {
-          shouldClearMarker = true;
+        let builderStillRunning = isUncollectedFleet || nonLockAct.busy;
+        if (!builderStillRunning && prop.build.executor !== 'fleet' && prop.build.conversationId) {
+          const convSt = await checkConversationRunState(prop.build.conversationId, options);
+          if (convSt.ok && convSt.runState && convSt.runState !== 'RUN_STATE_IDLE') {
+            builderStillRunning = true;
+          }
         }
-      } else {
-        const info = inspectWorktreeGitIndexLock(wtPath, { ...options, now });
-        if (!info.exists) shouldClearMarker = true;
+        if (!builderStillRunning) {
+          const cleared = clearStaleWorktreeGitIndexLock(wtPath, {
+            ...options,
+            now,
+            forceClearUnheld: false,
+          });
+          if (!cleared.existed || cleared.cleared) {
+            shouldClearMarker = true;
+          }
+        }
       }
     }
     if (shouldClearMarker) {
@@ -9646,18 +9885,29 @@ export async function pollActiveBuildsAndDrain(options = {}) {
           }
           continue;
         }
-        if (options.autoClearStaleLock !== false && isSpeculativeWorktreePath(prop.build.worktreePath)) {
+        const nonLockWtActivity = inspectBuilderTranscriptActivity(
+          prop.build.conversationId,
+          prop.build.worktreePath,
+          { ...options, now, idleSettleMs, skipGitIndexLock: true },
+        );
+        if (
+          !nonLockWtActivity.busy &&
+          options.autoClearStaleLock !== false &&
+          isSpeculativeWorktreePath(prop.build.worktreePath)
+        ) {
           clearStaleWorktreeGitIndexLock(prop.build.worktreePath, {
             ...options,
             now,
             forceClearUnheld: false,
           });
         }
-        const wtActivity = inspectBuilderTranscriptActivity(
-          prop.build.conversationId,
-          prop.build.worktreePath,
-          { ...options, now, idleSettleMs },
-        );
+        const wtActivity = nonLockWtActivity.busy
+          ? nonLockWtActivity
+          : inspectBuilderTranscriptActivity(
+              prop.build.conversationId,
+              prop.build.worktreePath,
+              { ...options, now, idleSettleMs },
+            );
         if (wtActivity.busy) {
           const fresh = loadSyncedStateAndConfig({ statePath, userConfigPath, defaultsPath, now });
           const idx = fresh.state.proposals.findIndex((p) => p.id === prop.id && p.status === 'building');
@@ -9737,18 +9987,29 @@ export async function pollActiveBuildsAndDrain(options = {}) {
       (Number.isFinite(updateMs) && updateMs - launchedMs >= 2000);
 
     if (convStatus.runState === 'RUN_STATE_IDLE' && pastGrace) {
-      if (options.autoClearStaleLock !== false && isSpeculativeWorktreePath(prop.build.worktreePath)) {
+      const nonLockActivity = inspectBuilderTranscriptActivity(
+        prop.build.conversationId,
+        prop.build.worktreePath,
+        { ...options, now, idleSettleMs, skipGitIndexLock: true },
+      );
+      if (
+        !nonLockActivity.busy &&
+        options.autoClearStaleLock !== false &&
+        isSpeculativeWorktreePath(prop.build.worktreePath)
+      ) {
         clearStaleWorktreeGitIndexLock(prop.build.worktreePath, {
           ...options,
           now,
           forceClearUnheld: false,
         });
       }
-      const activity = inspectBuilderTranscriptActivity(
-        prop.build.conversationId,
-        prop.build.worktreePath,
-        { ...options, now, idleSettleMs },
-      );
+      const activity = nonLockActivity.busy
+        ? nonLockActivity
+        : inspectBuilderTranscriptActivity(
+            prop.build.conversationId,
+            prop.build.worktreePath,
+            { ...options, now, idleSettleMs },
+          );
       if (activity.busy) {
         persistBuilderDeferredState(prop.id, convStatus.runState, activity.reason);
         continue;
@@ -10749,8 +11010,9 @@ export function checkBuilderActiveForVerifySync(proposal, options = {}) {
   }
   const build = proposal.build;
 
-  // Always check worktree git index.lock first (covers both local builders and cross-process fleet collect).
-  if (build.worktreePath && fs.existsSync(build.worktreePath)) {
+  // Always check worktree git index.lock first (covers both local builders and cross-process fleet collect),
+  // unless caller explicitly passed `skipGitIndexLock: true` to verify non-lock builder activity first.
+  if (options.skipGitIndexLock !== true && build.worktreePath && fs.existsSync(build.worktreePath)) {
     const lockCheck = inspectBuilderTranscriptActivity('', build.worktreePath, {
       ...options,
       idleSettleMs: 0,
@@ -10822,8 +11084,9 @@ export async function checkBuilderActiveForVerifyAsync(proposal, options = {}) {
     return { active: false, reason: '', activeTaskIds: [], message: '' };
   }
 
-  // Always check git index.lock first (covers both local and fleet worktrees).
-  if (build.worktreePath && fs.existsSync(build.worktreePath)) {
+  // Always check git index.lock first (covers both local and fleet worktrees),
+  // unless caller explicitly passed `skipGitIndexLock: true` to verify non-lock builder activity first.
+  if (options.skipGitIndexLock !== true && build.worktreePath && fs.existsSync(build.worktreePath)) {
     const lockCheck = inspectBuilderTranscriptActivity('', build.worktreePath, {
       ...options,
       idleSettleMs: 0,
@@ -11200,6 +11463,18 @@ export function flushWorktreeForProposal(proposalId, options = {}) {
     };
   }
 
+  // Check non-lock builder/task/fleet activity FIRST so `clearStaleLock` can never unlink
+  // `index.lock` while a builder or background task is actively running.
+  if (options.guardActiveBuilder === true && options.force !== true) {
+    const nonLockCheck = checkBuilderActiveForVerifySync(proposal, {
+      ...options,
+      skipGitIndexLock: true,
+    });
+    if (nonLockCheck.active) {
+      return buildActiveBuilderGuardResponse(state, config, statePath, proposalId, nonLockCheck, options);
+    }
+  }
+
   const lockAttempt = maybeClearWorktreeIndexLockBeforeVerify(build, options);
   if (lockAttempt.blocked) {
     return buildActiveBuilderGuardResponse(
@@ -11354,26 +11629,15 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
     };
   }
 
-  const lockAttempt = maybeClearWorktreeIndexLockBeforeVerify(build, options);
-  if (lockAttempt.blocked) {
-    return withStateMutationLock(statePath, () => {
-      const fresh = loadSyncedStateAndConfig(options);
-      return buildActiveBuilderGuardResponse(
-        fresh.state,
-        fresh.config,
-        fresh.statePath,
-        proposalId,
-        lockAttempt.activeCheck,
-        options,
-      );
-    });
-  }
-  const clearedStaleLock = lockAttempt.clearedStaleLock;
-
   const guardActive = options.guardActiveBuilder === true && options.force !== true;
+  // 1. Check non-lock builder/task activity FIRST so `clearStaleLock` never unlinks `index.lock`
+  //    while a local builder conversation or background task is actively running.
   if (guardActive) {
-    const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
-    if (activeCheck.active) {
+    const nonLockCheck = await checkBuilderActiveForVerifyAsync(proposal, {
+      ...options,
+      skipGitIndexLock: true,
+    });
+    if (nonLockCheck.active) {
       return withStateMutationLock(statePath, () => {
         const fresh = loadSyncedStateAndConfig(options);
         return buildActiveBuilderGuardResponse(
@@ -11381,10 +11645,49 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
           fresh.config,
           fresh.statePath,
           proposalId,
-          activeCheck,
+          nonLockCheck,
           options,
         );
       });
+    }
+  }
+
+  const isUncollectedFleet = Boolean(
+    build.executor === 'fleet' && build.fleetJobId && !build.fleetCollectedAt,
+  );
+  let clearedStaleLock = false;
+  if (!isUncollectedFleet) {
+    const lockAttempt = maybeClearWorktreeIndexLockBeforeVerify(build, options);
+    if (lockAttempt.blocked) {
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        return buildActiveBuilderGuardResponse(
+          fresh.state,
+          fresh.config,
+          fresh.statePath,
+          proposalId,
+          lockAttempt.activeCheck,
+          options,
+        );
+      });
+    }
+    clearedStaleLock = lockAttempt.clearedStaleLock;
+
+    if (guardActive) {
+      const activeCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
+      if (activeCheck.active) {
+        return withStateMutationLock(statePath, () => {
+          const fresh = loadSyncedStateAndConfig(options);
+          return buildActiveBuilderGuardResponse(
+            fresh.state,
+            fresh.config,
+            fresh.statePath,
+            proposalId,
+            activeCheck,
+            options,
+          );
+        });
+      }
     }
   }
 
@@ -11536,6 +11839,38 @@ export async function flushWorktreeForProposalAsync(proposalId, options = {}) {
         state,
         view: buildViewPayload(state, config, options.env, authOpts(options)),
       };
+    }
+    // Fleet job is now `done`; run lock guard/recovery before collecting into the local worktree.
+    const fleetLockAttempt = maybeClearWorktreeIndexLockBeforeVerify(activeBuild, options);
+    if (fleetLockAttempt.blocked) {
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        return buildActiveBuilderGuardResponse(
+          fresh.state,
+          fresh.config,
+          fresh.statePath,
+          proposalId,
+          fleetLockAttempt.activeCheck,
+          options,
+        );
+      });
+    }
+    if (fleetLockAttempt.clearedStaleLock) clearedStaleLock = true;
+    if (guardActive) {
+      const fleetPostLockCheck = await checkBuilderActiveForVerifyAsync(proposal, options);
+      if (fleetPostLockCheck.active) {
+        return withStateMutationLock(statePath, () => {
+          const fresh = loadSyncedStateAndConfig(options);
+          return buildActiveBuilderGuardResponse(
+            fresh.state,
+            fresh.config,
+            fresh.statePath,
+            proposalId,
+            fleetPostLockCheck,
+            options,
+          );
+        });
+      }
     }
     const colRes = await collectFleetBuildIntoWorktree(activeBuild, config.executor, options);
     if (!colRes.ok) {
@@ -11934,6 +12269,26 @@ export async function runCrossReviewForProposal(proposalId, options = {}) {
         ? { ignoreUncoveredTests: true }
         : {}),
     });
+  }
+
+  if (options.guardActiveBuilder === true && options.force !== true) {
+    const nonLockReviewCheck = await checkBuilderActiveForVerifyAsync(proposal, {
+      ...options,
+      skipGitIndexLock: true,
+    });
+    if (nonLockReviewCheck.active) {
+      return withStateMutationLock(statePath, () => {
+        const fresh = loadSyncedStateAndConfig(options);
+        return buildActiveBuilderGuardResponse(
+          fresh.state,
+          fresh.config,
+          fresh.statePath,
+          proposalId,
+          nonLockReviewCheck,
+          options,
+        );
+      });
+    }
   }
 
   const reviewLockAttempt = maybeClearWorktreeIndexLockBeforeVerify(build, options);

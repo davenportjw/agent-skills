@@ -902,7 +902,7 @@ export function buildMonitorSnapshot({
           : 'Paused after restart · ready to resume';
     } else if (p.build?.autoVerifyDeferredReason === 'git_index_locked') {
       phase = 'needs_you';
-      needsYouReason = 'Worktree git index is locked · click Clear lock to recover';
+      needsYouReason = 'Worktree git index is locked · click Inspect to clear lock';
     } else if (p.build?.autoVerifyStatus === 'needs_attention') {
       phase = 'needs_you';
       needsYouReason = p.build?.verifyReason || 'Needs review before merging';

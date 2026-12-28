@@ -1525,8 +1525,26 @@ test('Cap-held cards & Detail Drawer promote Verify anyway to primary, surface s
   assert.equal(drawerFooter.children[0].textContent, 'Clear lock');
   assert.equal(drawerFooter.children[0].classList.contains('primary'), true);
   assert.equal(drawerFooter.children[0].getAttribute('data-action'), 'clear-git-lock');
+  assert.match(drawerHeaderMeta.textContent, /Git locked/);
+  assert.equal(drawerHeaderMeta.textContent.includes('Worktree ready'), false);
   assert.match(drawerBody.textContent, /Worktree git index is locked/);
   assert.match(drawerBody.textContent, /Previous check:.*hook-replay\.test\.mjs/);
+
+  // 4c. Sensitive hold falls back to build.sensitiveFiles when mergeReadiness is absent
+  const buildSensOnly = {
+    ...sensHeldProposal,
+    id: 'spec_sens_build_only',
+    build: {
+      ...sensHeldProposal.build,
+      mergeReadiness: null,
+      sensitiveFiles: ['config/secret-fixture.test.mjs'],
+    },
+  };
+  const buildSensCard = sandbox.renderProposalCard(buildSensOnly);
+  const buildSensFixBtn = buildSensCard.querySelector('[data-action="fix-sensitive-hold"]');
+  assert.ok(buildSensFixBtn, 'Must render Fix secrets when only build.sensitiveFiles is populated');
+  buildSensFixBtn.listeners.get('click')[0]();
+  assert.match(actionCalls.at(-1).payload.instructions, /config\/secret-fixture\.test\.mjs/);
 
   // 5. showFeedback routes announcements into #drawer-feedback when modal is open (never inert #feedback-banner)
   proposalDrawer.open = true;
