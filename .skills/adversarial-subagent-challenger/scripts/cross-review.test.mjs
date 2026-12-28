@@ -985,6 +985,7 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.ok(excerpted.length <= 4000);
   assert.match(excerpted, /## Quality Rubric & Distance-to-Bar/);
   assert.match(excerpted, /\*\*Visual Craft:\*\* 7\.0\/10/);
+  assert.match(excerpted, /Clipped wall\.$/);
 
   // parseRubricSummaryFromMarkdown parses Pass 1, Pass 2/3 tables, bulleted arrows in Distance prose, and non->= header formats
   const p1Sum = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
@@ -1057,6 +1058,23 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
   assert.equal(tableHeaderlessPass1.previous_overall, null);
   assert.equal(tableHeaderlessPass1.overall_score, 7.4);
   assert.equal(tableHeaderlessPass1.target_bar, 9.5);
+
+  // Parenthetical target arrow on Pass 1 bullet does not overwrite leading score; colon table label supported
+  const parenTargetArrow = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Overall:** 7.5/10 (needs 7.5 -> 9.0 to pass) | **Distance to Ready:** Moderate`);
+  assert.equal(parenTargetArrow.overall_score, 7.5);
+  assert.equal(parenTargetArrow.previous_overall, null);
+  assert.equal(parenTargetArrow.gap, -1.5);
+
+  const colonTable = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+| **Overall:** | 9.3/10 |`);
+  assert.equal(colonTable.overall_score, 9.3);
 
   // formatRubricBadge never stamps (met) on FIX_FIRST even when overall >= bar
   assert.equal(formatRubricBadge(p2Sum, 'READY_FOR_OPUS'), ' | rubric=7.4->9.2/9 (met)');

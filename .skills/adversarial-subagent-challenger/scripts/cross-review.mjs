@@ -935,7 +935,7 @@ export function excerptPriorReviewForPrompt(reviewText = '', maxChars = 5000) {
       ? blockingSection.slice(0, Math.floor(remainingAfterRubric * 0.55))
       : '';
   const leadBudget =
-    remainingAfterRubric - (keptBlocking ? keptBlocking.length + 2 : 0);
+    remainingAfterRubric - (keptBlocking ? keptBlocking.length + sep.length : 0);
   const lead = leadBudget > 120 ? text.slice(0, leadBudget).trimEnd() : '';
 
   const parts = [lead, keptRubric, keptBlocking].filter(Boolean);
@@ -1001,7 +1001,7 @@ export function parseRubricSummaryFromMarkdown(text = '') {
   const bulletOverall = body.match(
     /^\s*(?:[-*]\s*)?(?:\*\*)?Overall(?:\s+Score)?(?:\s*(?:&|\/)\s*Distance[^:]*)?(?:\*\*)?:\s*(.+)$/im,
   );
-  const tableOverall = body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\s+Score)?(?:\*\*)?\s*\|(.+)$/im);
+  const tableOverall = body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\s+Score)?:?(?:\*\*)?\s*\|(.+)$/im);
 
   if (bulletOverall) {
     // Strip trailing `| Distance to Ready: ...` or `Distance to ...` prose so arrows inside
@@ -1009,11 +1009,16 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     const scoreSegment = bulletOverall[1]
       .replace(/[`*]/g, '')
       .split('|')[0]
-      .split(/\bDistance(?:\s+to|\s*:)/i)[0];
+      .split(/\bDistance(?:\s+to|\s*:)/i)[0]
+      .trim();
+    const leadingScoreMatch = scoreSegment.match(/^(\d+(?:\.\d+)?)\s*\/\s*10\b/);
+    const leadingScore = leadingScoreMatch ? parseScoreVal(leadingScoreMatch[1]) : null;
     const dm = parseDeltaExpr(scoreSegment);
-    if (dm) {
+    if (dm && (leadingScore === null || Math.abs(dm.curr - leadingScore) < 0.01)) {
       previousOverall = dm.prev;
       overallScore = dm.curr;
+    } else if (leadingScore !== null) {
+      overallScore = leadingScore;
     } else {
       const singleMatch = scoreSegment.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
       if (singleMatch) overallScore = parseScoreVal(singleMatch[1]);
@@ -1771,7 +1776,8 @@ export function parseCliArgs(argv) {
     else if (a === '--test-cmd') opts.testCmd = next();
     else if (a === '--rubric') {
       const rawRubric = next();
-      if (!rawRubric.trim() || /^\s*--[a-z][a-z0-9-]*(?:=|$)/i.test(rawRubric)) {
+      const trimmedRubric = rawRubric.trim();
+      if (!trimmedRubric || /^--[a-z][a-z0-9-]*(?:=|$)/i.test(trimmedRubric)) {
         throw new Error(`Missing or invalid value for --rubric: "${rawRubric}"`);
       }
       opts.rubric = rawRubric;
