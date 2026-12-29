@@ -29,6 +29,7 @@ import {
   resolveExplicitRubric,
   excerptPriorReviewForPrompt,
   parseRubricSummaryFromMarkdown,
+  extractConcreteP0Findings,
   applyFloorGateDowngradeToMarkdown,
   enforceMinimumCriticBar,
   evaluateDeltaFloorStall,
@@ -3338,6 +3339,62 @@ ${rubricHeading}
   assert.equal(probeD4Plain.verdict, 'FIX_FIRST');
   assert.equal(probeD4Plain.bar_floor_enforced, true);
   assert.match(probeD4Plain.bar_floor_reason, /non-empty ## P0 section contains 1 blocking finding/);
+
+  // Opus R1 note 1a: trailing reviewer signature footers inside `## P0` when `## P1` is omitted must NOT false-flag
+  for (const sigFooter of [
+    'Pre-Opus Brutal Critic: gemini (gemini-4-neon-high) [same-family pre-gate]',
+    '`Pre-Opus Brutal Critic: gemini (gemini-4-neon-high) [same-family pre-gate]`',
+    'Pre-Opus Blind Critic: gemini (gemini-4-neon-high) [same-family pre-gate]',
+    'Blind Reviewer: claude (claude-opus-4-6)',
+    'Cross-Family Verifier: claude (claude-opus-4-6)',
+    'Author -> Verifier: gemini -> claude (claude-opus-4-6)',
+  ]) {
+    const mdNoP1 = `VERDICT: READY_FOR_OPUS\n\n## P0\nNone.\n\n${sigFooter}\n`;
+    assert.deepEqual(extractConcreteP0Findings(mdNoP1), [], `unexpected P0 match for footer: ${sigFooter}`);
+    const sigGate = enforceMinimumCriticBar({
+      verdict: 'READY_FOR_OPUS',
+      rubricSummary: { overall_score: 9.5, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.5 }] },
+      reviewText: mdNoP1,
+    });
+    assert.equal(sigGate.verdict, 'READY_FOR_OPUS', `unexpected downgrade for footer: ${sigFooter}`);
+    assert.equal(sigGate.bar_floor_enforced, false);
+  }
+
+  // Opus R1 note 1b: non-template P0 findings (when no level-2 `## P0...` heading exists) via `### P0...` subheadings
+  // or inline `- **[P0]** ...` / `- [P0] ...` / `- P0: ...` bullets under `## Findings` / `## Blocking Findings`
+  for (const nonTemplateBlockingMd of [
+    'VERDICT: READY_FOR_OPUS\n\n## Findings\n### P0 (Fix Before Opus)\n- Crash on empty project load.\n\n### P1\n- Minor spacing.\n',
+    'VERDICT: READY_FOR_OPUS\n\n## Blocking Findings\n### P0-1: HUD overlaps minimap at 4:3\nBoost meter clips into minimap in `frame_02.png`.\n\n### P1-1: Skybox seam\n',
+    'VERDICT: READY_FOR_OPUS\n\n## Findings\n### [P0] Missing bridge collision mesh\n',
+    'VERDICT: READY_FOR_OPUS\n\n## Findings\n- **[P0]** Unhandled rejection when saving empty workspace.\n- [P1] Button hover polish.\n',
+    'VERDICT: READY_FOR_OPUS\n\n## Blocking Findings\n### Immediate WTF & Immersion Breakers\n- [P0] Foreground tree blocks 60% of player car in `frame_01.png`.\n',
+    'VERDICT: READY_FOR_OPUS\n\n## Findings\n### Technical & Security\n- P0: Path traversal in export route.\n',
+  ]) {
+    const extracted = extractConcreteP0Findings(nonTemplateBlockingMd);
+    assert.equal(extracted.length, 1, `expected 1 non-template P0 finding for:\n${nonTemplateBlockingMd}`);
+    const nonTemplateGate = enforceMinimumCriticBar({
+      verdict: 'READY_FOR_OPUS',
+      rubricSummary: { overall_score: 9.5, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.5 }] },
+      reviewText: nonTemplateBlockingMd,
+    });
+    assert.equal(nonTemplateGate.verdict, 'FIX_FIRST', `expected FIX_FIRST for:\n${nonTemplateBlockingMd}`);
+    assert.equal(nonTemplateGate.bar_floor_enforced, true);
+    assert.match(nonTemplateGate.bar_floor_reason, /non-empty ## P0 section contains 1 blocking finding/);
+  }
+
+  for (const nonTemplateCleanMd of [
+    'VERDICT: READY_FOR_OPUS\n\n## Findings\n### P0\nNone.\n\nPre-Opus Brutal Critic: gemini (gemini-4-neon-high) [same-family pre-gate]\n',
+    'VERDICT: READY_FOR_OPUS\n\n## Blocking Findings\n### Immediate WTF & Immersion Breakers\n- **[P0]** None.\n- [P1] Not a P0: minor spacing.\n',
+  ]) {
+    assert.deepEqual(extractConcreteP0Findings(nonTemplateCleanMd), []);
+    const cleanNonTemplateGate = enforceMinimumCriticBar({
+      verdict: 'READY_FOR_OPUS',
+      rubricSummary: { overall_score: 9.5, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.5 }] },
+      reviewText: nonTemplateCleanMd,
+    });
+    assert.equal(cleanNonTemplateGate.verdict, 'READY_FOR_OPUS');
+    assert.equal(cleanNonTemplateGate.bar_floor_enforced, false);
+  }
 
   // applyFloorGateDowngradeToMarkdown unit check + PROBE_E_APPROVED_REWRITE
   const rewrittenMd = applyFloorGateDowngradeToMarkdown(

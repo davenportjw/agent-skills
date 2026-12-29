@@ -1629,14 +1629,77 @@ export function parseRubricSummaryFromMarkdown(text = '') {
 const NONE_P0_ITEM_RE =
   /^(?:none|n\/a|nil|(?:0|zero)\s+p0s?(?:\s+(?:remaining|remain|found|open|left|detected|identified))?|no\s+(?:remaining\s+|open\s+|blocking\s+)?p0(?:\s+(?:findings|issues|items|blockers|bugs|defects)|s)?(?:\s+(?:remaining|remain|found|open|left|detected|identified))?)(?:\s*[.!])?(?:\s*(?:[—–-]|[:;(]).*)?$/i;
 
-function extractConcreteP0Findings(reviewText = '') {
+const REVIEWER_SIGNATURE_FOOTER_RE =
+  /^(?:Pre-Opus\s+(?:Brutal|Blind)\s+Critic|Blind\s+(?:Reviewer|Ignorant\s+Critic|Critic)|Cross-Family\s+Verifier|Author\s*(?:->|→)\s*Verifier)\s*:/i;
+
+const FINDINGS_H2_RE =
+  /^(?:(?:Blocking|Critical|Key|Review|Critic|Audit|Open)\s+)?(?:Findings|Issues|Blockers|Defects)\b/i;
+
+const P0_SUBHEADING_PREFIX_RE =
+  /^(?:\[\s*P0(?:s|[-.#]?\d+)?\s*\]|\(\s*P0(?:s|[-.#]?\d+)?\s*\)|P0(?:s|\b))/i;
+
+const GENERIC_P0_HEADING_RE =
+  /^(?:\[\s*P0s?\s*\]|\(\s*P0s?\s*\)|P0s?)(?:\s*(?:\([^()]*\)|[—–:-]\s*(?:fix\s+before\s+opus|blocking(?:\s+(?:findings|issues|items|defects|blockers))?|blockers?|findings|issues|defects|items|critical|must[- ]fix)|\b(?:findings|blockers?|issues|defects|items)\b))?\s*:?\s*$/i;
+
+const INLINE_P0_BULLET_RE =
+  /^(?:\[(?:SPINE\/GENERATOR|SHARED_KIT|PACK_LOCAL)\]\s*)?(?:\[\s*P0(?:s|[-.#]?\d+)?\s*\]\s*[:—–-]?|\(\s*P0(?:s|[-.#]?\d+)?\s*\)\s*[:—–-]?|P0(?:s|[-.#]?\d+)?(?:\s*\([^()]*\))?\s*[:—–-])\s*(.+)$/i;
+
+function cleanP0CandidateLine(rawLine) {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return null;
+  if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) return null;
+  if (/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(trimmed)) return null;
+
+  let candidate = trimmed;
+  let prev = '';
+  while (candidate && candidate !== prev) {
+    prev = candidate;
+    candidate = candidate
+      .replace(/^(?:>\s*)+/, '')
+      .replace(/^#{3,6}\s+/, '')
+      .replace(/^(?:[-*+•]|\d+[.)])\s+/, '')
+      .replace(/^\[[ xX]\]\s+/, '')
+      .trim();
+  }
+  let cleaned = candidate.replace(/[`*_~]/g, '').trim();
+  const wrappedParen = cleaned.match(/^\(([^()]+)\)$/);
+  if (wrappedParen) cleaned = wrappedParen[1].trim();
+  if (!cleaned) return null;
+  if (REVIEWER_SIGNATURE_FOOTER_RE.test(cleaned)) return null;
+  if (NONE_P0_ITEM_RE.test(cleaned)) return null;
+  return cleaned;
+}
+
+function extractInlineP0Bullet(rawLine) {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return null;
+  const listMatch = trimmed.match(/^(?:>\s*)*(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.+)$/);
+  if (!listMatch) return null;
+  const cleanItem = listMatch[1].replace(/[`*_~]/g, '').trim();
+  const p0Match = cleanItem.match(INLINE_P0_BULLET_RE);
+  if (!p0Match) return null;
+  let payload = p0Match[1].trim();
+  const wrappedParen = payload.match(/^\(([^()]+)\)$/);
+  if (wrappedParen) payload = wrappedParen[1].trim();
+  if (!payload) return null;
+  if (REVIEWER_SIGNATURE_FOOTER_RE.test(payload)) return null;
+  if (NONE_P0_ITEM_RE.test(payload)) return null;
+  return cleanItem;
+}
+
+export function extractConcreteP0Findings(reviewText = '') {
   const s = String(reviewText || '').replace(/<!--[\s\S]*?-->/g, '');
   if (!s.trim()) return [];
-  const findings = [];
+  const h2P0Findings = [];
+  const fallbackP0Findings = [];
   let inFence = false;
   let fenceChar = '';
   let fenceLen = 0;
+  let sawH2P0Section = false;
   let inP0Section = false;
+  let inFindingsSection = false;
+  let inFindingsP0Subsection = false;
+  let findingsP0SubLevel = 0;
 
   for (const rawLine of s.split(/\r?\n/)) {
     const fenceMatch = rawLine.match(/^\s*(`{3,}|~{3,})(.*)$/);
@@ -1661,35 +1724,65 @@ function extractConcreteP0Findings(reviewText = '') {
     if (h12Match) {
       const level = h12Match[1].length;
       const headingText = h12Match[2].replace(/[`*_~]/g, '').trim();
-      inP0Section = level === 2 && /^P0(?:s|\b)/i.test(headingText);
+      const isP0H2 = level === 2 && /^P0(?:s|\b)/i.test(headingText);
+      if (isP0H2) sawH2P0Section = true;
+      inP0Section = isP0H2;
+      inFindingsSection = !isP0H2 && level === 2 && FINDINGS_H2_RE.test(headingText);
+      inFindingsP0Subsection = false;
+      findingsP0SubLevel = 0;
       continue;
     }
-    if (!inP0Section) continue;
 
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) continue;
-    if (/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(trimmed)) continue;
-
-    let candidate = trimmed;
-    let prev = '';
-    while (candidate && candidate !== prev) {
-      prev = candidate;
-      candidate = candidate
-        .replace(/^(?:>\s*)+/, '')
-        .replace(/^#{3,6}\s+/, '')
-        .replace(/^(?:[-*+•]|\d+[.)])\s+/, '')
-        .replace(/^\[[ xX]\]\s+/, '')
-        .trim();
+    if (inP0Section) {
+      const cleaned = cleanP0CandidateLine(rawLine);
+      if (cleaned) h2P0Findings.push(cleaned);
+      continue;
     }
-    let cleaned = candidate.replace(/[`*_~]/g, '').trim();
-    const wrappedParen = cleaned.match(/^\(([^()]+)\)$/);
-    if (wrappedParen) cleaned = wrappedParen[1].trim();
-    if (!cleaned) continue;
-    if (NONE_P0_ITEM_RE.test(cleaned)) continue;
-    findings.push(cleaned);
+
+    if (!inFindingsSection) continue;
+
+    const subHeadingMatch = rawLine.match(/^[ \t]*(#{3,6})(?!#)\s+(.+)$/);
+    if (subHeadingMatch) {
+      const subLevel = subHeadingMatch[1].length;
+      const subText = subHeadingMatch[2].replace(/[`*_~]/g, '').trim();
+      if (P0_SUBHEADING_PREFIX_RE.test(subText)) {
+        if (GENERIC_P0_HEADING_RE.test(subText)) {
+          inFindingsP0Subsection = true;
+          findingsP0SubLevel = subLevel;
+        } else {
+          inFindingsP0Subsection = false;
+          findingsP0SubLevel = 0;
+          const remainder = subText
+            .replace(/^(?:\[\s*P0(?:s|[-.#]?\d+)?\s*\]|\(\s*P0(?:s|[-.#]?\d+)?\s*\)|P0(?:s|[-.#]?\d+)?)\s*[:—–-]?\s*/i, '')
+            .trim();
+          if (
+            remainder &&
+            !REVIEWER_SIGNATURE_FOOTER_RE.test(remainder) &&
+            !NONE_P0_ITEM_RE.test(remainder)
+          ) {
+            fallbackP0Findings.push(subText);
+          }
+        }
+      } else if (inFindingsP0Subsection && subLevel > findingsP0SubLevel) {
+        const cleaned = cleanP0CandidateLine(rawLine);
+        if (cleaned) fallbackP0Findings.push(cleaned);
+      } else {
+        inFindingsP0Subsection = false;
+        findingsP0SubLevel = 0;
+      }
+      continue;
+    }
+
+    if (inFindingsP0Subsection) {
+      const cleaned = cleanP0CandidateLine(rawLine);
+      if (cleaned) fallbackP0Findings.push(cleaned);
+      continue;
+    }
+
+    const inlineP0 = extractInlineP0Bullet(rawLine);
+    if (inlineP0) fallbackP0Findings.push(inlineP0);
   }
-  return findings;
+  return sawH2P0Section ? h2P0Findings : fallbackP0Findings;
 }
 
 /**

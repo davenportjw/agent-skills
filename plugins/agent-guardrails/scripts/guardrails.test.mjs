@@ -3166,6 +3166,11 @@ test("Round 2 Critic PROBE_F_DNT_BLANK_LINE: inline and heading Do-not-touch sec
     stripDoNotTouchSections("Do not touch: shaders/water.gdshader\nVerify: npm test"),
     /shaders\/water\.gdshader/
   );
+  const unseparatedFenceStripped = stripDoNotTouchSections(
+    "Do not touch: ui/hud.tsx\n```gdshader\n// shaders/water.gdshader\nshader_type spatial;\n```\nVerify: npm test"
+  );
+  assert.doesNotMatch(unseparatedFenceStripped, /ui\/hud\.tsx/);
+  assert.match(unseparatedFenceStripped, /shaders\/water\.gdshader/);
 
   // 1. Prompts where real spatial prose follows inline or heading Do-not-touch without a `Scope:` header
   for (const spatialPrompt of [
@@ -3179,6 +3184,8 @@ test("Round 2 Critic PROBE_F_DNT_BLANK_LINE: inline and heading Do-not-touch sec
     "### Do not touch\n- foo.ts\n- bar.ts\n\nUpdate shaders/water.gdshader to add caustics. Verify: npm test",
     "### Do not touch\n\n- foo.ts\n\n**Update** `shaders/water.gdshader` to add caustics.\nVerify: npm test",
     "### Do not touch: ui/hud.tsx\n\nUpdate shaders/water.gdshader to add caustics.\nVerify: npm test",
+    "Do not touch: ui/hud.tsx\n```gdshader\n// shaders/water.gdshader\nshader_type spatial;\n```\nVerify: npm test",
+    "### Do not touch: ui/hud.tsx\n```python\nimport bmesh\n```\nVerify: npm test",
   ]) {
     const subRes = handlePreSwarm(
       {
@@ -3224,6 +3231,7 @@ test("Round 2 Critic PROBE_F_DNT_BLANK_LINE: inline and heading Do-not-touch sec
     "Do not touch: foo.ts\n  - shaders/water.gdshader\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
     "### Do not touch\n\n- shaders/water.gdshader\n\n- scripts/prop.py (bmesh)\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
     "### Do not touch\n```text\nshaders/water.gdshader\n\nscripts/prop.py (bmesh)\n```\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
+    "- **Do not touch:** legacy files:\n  ```text\n  shaders/water.gdshader\n  ```\nUpdate ui/hud.tsx layout.\nVerify: npm test",
   ]) {
     const plainRes = handlePreSwarm(
       {

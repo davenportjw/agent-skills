@@ -1474,7 +1474,10 @@ export function stripDoNotTouchSections(raw) {
         dntSawBody = true;
         continue;
       }
-      if (lines.slice(i + 1).some((l) => CODE_FENCE_LINE_RE.test(l.trim()))) {
+      const isIndented = getLineIndentWidth(rawLine) > dntBaseIndent;
+      if (dntInline && dntSawBody && !isIndented) {
+        resetDnt();
+      } else if (lines.slice(i + 1).some((l) => CODE_FENCE_LINE_RE.test(l.trim()))) {
         dntInFence = true;
         dntSawBody = true;
         continue;
