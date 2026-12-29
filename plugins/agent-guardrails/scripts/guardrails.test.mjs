@@ -744,6 +744,8 @@ test("pre-swarm rewrites invoke_subagent Model: 'pro' to 'inherit', injects [SUB
   assert.equal(rewritten.overwrite?.Model, "inherit");
   assert.match(rewritten.overwrite?.Prompt || "", /\[SUBAGENT HYGIENE\]/);
   assert.match(rewritten.overwrite?.Prompt || "", /<=800 contiguous lines|800 contiguous lines/);
+  assert.match(rewritten.overwrite?.Prompt || "", /worktree-bootstrap\.mjs/);
+  assert.match(rewritten.overwrite?.Prompt || "", /--workspace "\$PWD"/);
 
   // Idempotent when [SUBAGENT HYGIENE] already present
   const idempotent = handlePreSwarm({
@@ -1364,10 +1366,87 @@ test("pre-swarm enforces strict Verify: field, CLI alias mode, and final-decisio
   assert.equal(deniedSwarm.decision, "deny");
 });
 
-test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/executors and triggers past budget", () => {
+test("pre-edit root-edit latch defaults to 3 files / 8 calls, allows subagents/artifacts/non-code/direct/executors, and honors explicit 1-file overrides", () => {
+  const defaultCfg = loadConfig();
+  assert.equal(defaultCfg.rootEditBudget, 3);
+  assert.equal(defaultCfg.rootEditCallBudget, 8);
+  assert.equal(defaultCfg.defaultSubagentSpatialBuilderModel, "Gemini Helium (High)");
+  assert.equal(defaultCfg.defaultSwarmSpatialBuilderModel, "gemini-helium-high");
+
+  // Default 3-file / 8-call root latch allows atomic 1-3 file cuts and denies 4th distinct file or 9th edit call
+  const defaultCid = "conv-root-latch-default-3x8";
+  const now = 1_700_000_000_000;
+  for (const [idx, fp] of ["/repo/spine.ts", "/repo/water.gdshader", "/repo/contract.ts"].entries()) {
+    assert.equal(
+      handlePreEdit(
+        {
+          conversationId: defaultCid,
+          rootConversationId: defaultCid,
+          modelName: "gemini-4-neon-high",
+          lastUserInput: "Atomic 3-file cut",
+          toolCall: { id: `d-${idx}`, args: { Path: fp } },
+        },
+        { nowMs: now + idx * 10 }
+      ).decision,
+      "allow"
+    );
+    handlePostEdit({
+      conversationId: defaultCid,
+      rootConversationId: defaultCid,
+      toolCall: { id: `d-${idx}`, args: { Path: fp } },
+    });
+  }
+  const fourthDistinctFile = handlePreEdit(
+    {
+      conversationId: defaultCid,
+      rootConversationId: defaultCid,
+      modelName: "gemini-4-neon-high",
+      lastUserInput: "Atomic 3-file cut",
+      toolCall: { id: "d-4th-file", args: { Path: "/repo/fourth.ts" } },
+    },
+    { nowMs: now + 50 }
+  );
+  assert.equal(fourthDistinctFile.decision, "deny");
+  assert.match(fourthDistinctFile.reason, /Root edit budget \(3 code files\/turn\) reached\./);
+
+  // Additional edits on the already-opened 3 files are allowed up to 8 total calls, then 9th is denied
+  for (let callNum = 4; callNum <= 8; callNum++) {
+    const cidCall = `d-call-${callNum}`;
+    assert.equal(
+      handlePreEdit(
+        {
+          conversationId: defaultCid,
+          rootConversationId: defaultCid,
+          modelName: "gemini-4-neon-high",
+          lastUserInput: "Atomic 3-file cut",
+          toolCall: { id: cidCall, args: { Path: "/repo/spine.ts" } },
+        },
+        { nowMs: now + 50 + callNum }
+      ).decision,
+      "allow"
+    );
+    handlePostEdit({
+      conversationId: defaultCid,
+      rootConversationId: defaultCid,
+      toolCall: { id: cidCall, args: { Path: "/repo/spine.ts" } },
+    });
+  }
+  const ninthCall = handlePreEdit(
+    {
+      conversationId: defaultCid,
+      rootConversationId: defaultCid,
+      modelName: "gemini-4-neon-high",
+      lastUserInput: "Atomic 3-file cut",
+      toolCall: { id: "d-call-9", args: { Path: "/repo/spine.ts" } },
+    },
+    { nowMs: now + 90 }
+  );
+  assert.equal(ninthCall.decision, "deny");
+  assert.match(ninthCall.reason, /Root edit budget \(8 code edits\/turn\) reached\./);
+
   const cid = "conv-root-latch";
   const artDir = path.join(tmpRoot, "artifacts");
-  const now = 1_700_000_000_000;
+  const singleFileCfg = { ...defaultCfg, rootEditBudget: 1, rootEditCallBudget: 3 };
 
   // Subagent always allowed
   assert.equal(
@@ -1422,7 +1501,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Update handlers",
         toolCall: { id: "t1", args: { Path: "/repo/a.ts" } },
       },
-      { nowMs: now }
+      { config: singleFileCfg, nowMs: now }
     ).decision,
     "allow"
   );
@@ -1437,12 +1516,12 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Update handlers",
         toolCall: { id: "t1b", args: { Path: "/repo/a.ts" } },
       },
-      { nowMs: now + 100 }
+      { config: singleFileCfg, nowMs: now + 100 }
     ).decision,
     "allow"
   );
 
-  // Second distinct code file in parallel triggers deny by default (and does not consume budget)
+  // Second distinct code file in parallel triggers deny when rootEditBudget=1 (and does not consume budget)
   const second = handlePreEdit(
     {
       conversationId: cid,
@@ -1451,7 +1530,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       lastUserInput: "Update handlers",
       toolCall: { id: "t2", args: { Path: "/repo/b.ts" } },
     },
-    { nowMs: now + 200 }
+    { config: singleFileCfg, nowMs: now + 200 }
   );
   assert.equal(second.decision, "deny");
   assert.match(second.reason, /Root edit budget \(1 code file\/turn\)/);
@@ -1472,7 +1551,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Update handlers",
         toolCall: { id: "t2b", args: { Path: "/repo/b.ts" } },
       },
-      { nowMs: now + 250 }
+      { config: singleFileCfg, nowMs: now + 250 }
     ).decision,
     "deny"
   );
@@ -1493,7 +1572,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Update handlers",
         toolCall: { id: "t3", args: { Path: "/repo/b.ts" } },
       },
-      { nowMs: now + 300 }
+      { config: singleFileCfg, nowMs: now + 300 }
     ).decision,
     "allow"
   );
@@ -1514,7 +1593,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
           lastUserInput: "Update handlers",
           toolCall: { id, args: { Path: "/repo/b.ts" } },
         },
-        { nowMs: now + 310 }
+        { config: singleFileCfg, nowMs: now + 310 }
       ).decision,
       "allow"
     );
@@ -1532,7 +1611,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       lastUserInput: "Update handlers",
       toolCall: { id: "t3d", args: { Path: "/repo/b.ts" } },
     },
-    { nowMs: now + 320 }
+    { config: singleFileCfg, nowMs: now + 320 }
   );
   assert.equal(fourthSameFile.decision, "deny");
   assert.match(fourthSameFile.reason, /Root edit budget \(3 code edits\/turn on b\.ts\)/);
@@ -1546,7 +1625,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
       lastUserInput: "Update handlers",
       toolCall: { id: "t4", args: { Path: "/repo/c.ts" } },
     },
-    { config: { ...loadConfig(), rootEditAction: "deny" }, nowMs: now + 400 }
+    { config: { ...singleFileCfg, rootEditAction: "deny" }, nowMs: now + 400 }
   );
   assert.equal(orch.decision, "ask");
 
@@ -1560,7 +1639,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "direct: fix both files",
         toolCall: { id: "t5", args: { Path: "/repo/c.ts" } },
       },
-      { config: { ...loadConfig(), rootEditAction: "deny" }, nowMs: now + 500 }
+      { config: { ...singleFileCfg, rootEditAction: "deny" }, nowMs: now + 500 }
     ).decision,
     "allow"
   );
@@ -1575,7 +1654,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Now refactor another file",
         toolCall: { id: "t6", args: { Path: "/repo/d.ts" } },
       },
-      { nowMs: now + 600 }
+      { config: singleFileCfg, nowMs: now + 600 }
     ).decision,
     "allow"
   );
@@ -1589,7 +1668,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Third turn",
         toolCall: { id: "t7", args: { Path: "/repo/e.ts" } },
       },
-      { nowMs: now + 700 }
+      { config: singleFileCfg, nowMs: now + 700 }
     ).decision,
     "allow"
   );
@@ -1605,7 +1684,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Third turn",
         toolCall: { id: "t8", args: { Path: "/repo/f.ts" } },
       },
-      { nowMs: now + 800 }
+      { config: singleFileCfg, nowMs: now + 800 }
     ).decision,
     "allow"
   );
@@ -1629,7 +1708,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Third turn",
         toolCall: { id: "t9", args: { Path: symInArt } },
       },
-      { nowMs: now + 900 }
+      { config: singleFileCfg, nowMs: now + 900 }
     ).decision,
     "deny"
   );
@@ -1647,7 +1726,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Third turn",
         toolCall: { id: "t10", args: { Path: danglingInArt } },
       },
-      { nowMs: now + 950 }
+      { config: singleFileCfg, nowMs: now + 950 }
     ).decision,
     "deny"
   );
@@ -1667,7 +1746,7 @@ test("pre-edit root-edit latch allows subagents/artifacts/non-code/direct/execut
         lastUserInput: "Third turn",
         toolCall: { id: "t10b", args: { Path: `${linkDir}/../missing.ts` } },
       },
-      { nowMs: now + 960 }
+      { config: singleFileCfg, nowMs: now + 960 }
     ).decision,
     "deny"
   );
@@ -2492,4 +2571,549 @@ test("ctxFanoutLimit < 100K does not reset rootEditCalls or infinitely re-fire a
   handlePreInvocation({ conversationId: inv0Cid, invocationNum: 0 });
   const afterInv0 = JSON.parse(fs.readFileSync(path.join(process.env.AGY_GUARDRAILS_STATE_DIR, `${inv0Cid}.json`), "utf8"));
   assert.equal(afterInv0.rootEditCalls, 0);
+});
+
+test("domain-tiered spatial/3D/Blender/shader builder routing upgrades omitted Model/model to Helium High in GREEN and falls back in AMBER or alias mode", () => {
+  const now = Date.parse("2026-12-28T10:00:00Z");
+  const appTx = "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl";
+  const cliTx = "/Users/example/.gemini/antigravity-cli/brain/abc/transcript.jsonl";
+  const makeSpatialSnap = (geminiRem) => ({
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-high", display: "Gemini Helium (High)" },
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+      { slug: "gemini-4-neon-high", display: "Gemini 4 Neon (High)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: [
+          "Gemini Helium (High)",
+          "Gemini Helium (Medium)",
+          "Gemini Helium (Low)",
+          "Gemini 4 Neon (High)",
+        ],
+        buckets: [
+          {
+            id: "g-20h",
+            key: "Gemini Models::g-20h",
+            window: "20h",
+            windowSec: 72000,
+            remainingFraction: geminiRem,
+            resetTime: "2026-12-29T02:00:00Z",
+          },
+        ],
+      },
+    ],
+  });
+
+  // 1. All spatial/3D/Blender/shader keywords route omitted builder subagent to Gemini Helium (High) in GREEN
+  for (const [role, prompt] of [
+    ["Blender Prop Artist", "Scope: scripts/prop.py\nDo not touch: ui/\nVerify: pytest"],
+    ["Shader Author", "Scope: shaders/water.gdshader\nDo not touch: src/\nVerify: npm test"],
+    ["Builder", "Scope: shaders/common.gdshaderinc\nDo not touch: src/\nVerify: npm test"],
+    ["Builder", "Scope: scripts/bevel.py using bmesh and bpy\nDo not touch: ui/\nVerify: pytest"],
+    ["Builder", "Scope: physics/collision.ts swept-obb and quaternion slerp\nDo not touch: ui/\nVerify: npm test"],
+    ["Builder", "Scope: anim/ik.ts rig_kinematics & 3d-kinematic solver\nDo not touch: ui/\nVerify: npm test"],
+    ["Builder", "Scope: baking/bake.ts uv2 lightmap unwrap\nDo not touch: ui/\nVerify: npm test"],
+  ]) {
+    const res = handlePreSwarm(
+      {
+        conversationId: "conv-spatial-sub-green",
+        transcriptPath: appTx,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "builder", Role: role, Prompt: prompt },
+        },
+      },
+      { quotaSnapshot: makeSpatialSnap(0.9), nowMs: now }
+    );
+    assert.equal(res.decision, "allow", `expected allow for ${role} / ${prompt}`);
+    assert.deepEqual(res.overwrite, { Model: "Gemini Helium (High)" });
+  }
+
+  // 2. Swarm add worker with omitted model & spatial brief routes to gemini-helium-high in GREEN
+  const swarmGreen = handlePreSwarm(
+    {
+      conversationId: "conv-spatial-swarm-green",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "shader-worker",
+          brief: "Tune water.gdshader and uv2 lightmap reflections.",
+        },
+      },
+    },
+    { quotaSnapshot: makeSpatialSnap(0.9), nowMs: now }
+  );
+  assert.equal(swarmGreen.decision, "allow");
+  assert.equal(swarmGreen.overwrite?.model, "gemini-helium-high");
+
+  // 3. AMBER quota falls back cleanly to Low (or Medium when High alone is AMBER / absent from catalog)
+  const subAmber = handlePreSwarm(
+    {
+      conversationId: "conv-spatial-sub-amber",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: {
+          TypeName: "builder",
+          Role: "Blender Rigging Builder",
+          Prompt: "Scope: rig.py bpy quaternion\nDo not touch: app/\nVerify: pytest",
+        },
+      },
+    },
+    { quotaSnapshot: makeSpatialSnap(0.25), nowMs: now }
+  );
+  assert.equal(subAmber.decision, "allow");
+  assert.deepEqual(subAmber.overwrite, { Model: "Gemini Helium (Low)" });
+
+  const swarmAmber = handlePreSwarm(
+    {
+      conversationId: "conv-spatial-swarm-amber",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "blender-worker",
+          brief: "Generate bmesh hull with swept_obb bounds.",
+        },
+      },
+    },
+    { quotaSnapshot: makeSpatialSnap(0.25), nowMs: now }
+  );
+  assert.equal(swarmAmber.decision, "allow");
+  assert.equal(swarmAmber.overwrite?.model, "gemini-helium-low");
+
+  // Split-effort pools where Helium High is AMBER while Helium Medium is GREEN fall back cleanly to Medium
+  const splitEffortSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-high", display: "Gemini Helium (High)" },
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+    ],
+    groups: [
+      {
+        name: "Helium High Pool",
+        models: ["Gemini Helium (High)"],
+        buckets: [
+          { id: "hh", key: "Helium High Pool::hh", window: "20h", windowSec: 72000, remainingFraction: 0.25, resetTime: "2026-12-29T02:00:00Z" },
+        ],
+      },
+      {
+        name: "Helium Standard Pool",
+        models: ["Gemini Helium (Medium)", "Gemini Helium (Low)"],
+        buckets: [
+          { id: "hs", key: "Helium Standard Pool::hs", window: "20h", windowSec: 72000, remainingFraction: 0.9, resetTime: "2026-12-29T02:00:00Z" },
+        ],
+      },
+    ],
+  };
+  const splitFallback = handlePreSwarm(
+    {
+      conversationId: "conv-spatial-split",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: {
+          TypeName: "builder",
+          Prompt: "Scope: shaders/sky.gdshader\nDo not touch: src/\nVerify: npm test",
+        },
+      },
+    },
+    { quotaSnapshot: splitEffortSnap, nowMs: now }
+  );
+  assert.equal(splitFallback.decision, "allow");
+  assert.deepEqual(splitFallback.overwrite, { Model: "Gemini Helium (Medium)" });
+
+  // 4. Alias-only CLI/IDE surface or subagentModelMode: "alias" falls back cleanly to "inherit"
+  const aliasCli = handlePreSwarm(
+    {
+      conversationId: "conv-spatial-cli",
+      transcriptPath: cliTx,
+      modelName: "gemini-4-neon-high",
+      toolCall: {
+        name: "invoke_subagent",
+        args: {
+          TypeName: "builder",
+          Prompt: "Scope: shaders/sky.gdshader\nDo not touch: src/\nVerify: npm test",
+        },
+      },
+    },
+    { quotaSnapshot: makeSpatialSnap(0.9), nowMs: now }
+  );
+  assert.equal(aliasCli.decision, "allow");
+  assert.deepEqual(aliasCli.overwrite, { Model: "inherit" });
+
+  // 5. Explicit Model on spatial builder work is preserved untouched
+  const explicitKept = handlePreSwarm(
+    {
+      conversationId: "conv-spatial-explicit",
+      transcriptPath: appTx,
+      modelName: "gemini-4-neon-high",
+      toolCall: {
+        name: "invoke_subagent",
+        args: {
+          TypeName: "builder",
+          Model: "Gemini 4 Neon (High)",
+          Prompt: "Scope: shaders/sky.gdshader\nDo not touch: src/\nVerify: npm test",
+        },
+      },
+    },
+    { quotaSnapshot: makeSpatialSnap(0.9), nowMs: now }
+  );
+  assert.equal(explicitKept.decision, "allow");
+  assert.equal(explicitKept.overwrite, undefined);
+});
+
+test("Round 1 Critic probes: swarm isolated-worktree $PWD hygiene, tasks-aware isSpatialSwarm (3A), Do-not-touch spatial stripping (3B), and High-absent fallback status accuracy (3C)", () => {
+  const now = Date.parse("2026-12-29T10:00:00Z");
+  const appTx = "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl";
+
+  const fullSpatialSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-high", display: "Gemini Helium (High)" },
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (High)", "Gemini Helium (Medium)", "Gemini Helium (Low)"],
+        buckets: [
+          {
+            id: "g-20h",
+            key: "Gemini Models::g-20h",
+            window: "20h",
+            windowSec: 72000,
+            remainingFraction: 0.9,
+            resetTime: "2026-12-30T02:00:00Z",
+          },
+        ],
+      },
+    ],
+  };
+
+  // 1. Swarm worker hygiene block includes the $PWD isolated-worktree rule matching self subagents
+  for (const brief of [
+    "Implement UI widget.",
+    "Use node ~/.gemini/config/plugins/ast-graph/dist/cli.js outline src/a.ts --workspace \"$PWD\".",
+  ]) {
+    const hygieneRes = handlePreSwarm(
+      {
+        conversationId: "conv-r1-swarm-hygiene",
+        toolCall: {
+          name: "swarm",
+          args: { action: "add", name: "ui-worker", model: "gemini-helium-medium", brief },
+        },
+      },
+      { quotaSnapshot: fullSpatialSnap, nowMs: now }
+    );
+    assert.equal(hygieneRes.decision, "allow");
+    const injectedBrief = hygieneRes.overwrite?.brief || "";
+    assert.match(injectedBrief, /\[SWARM WORKER HYGIENE\]/);
+    assert.match(injectedBrief, /isolated share\/branch workspace/i);
+    assert.match(injectedBrief, /\$PWD/);
+    assert.match(injectedBrief, /node tools\/worktree-bootstrap\.mjs/);
+    assert.match(injectedBrief, /--workspace "\$PWD"/);
+    assert.match(injectedBrief, /\.worktrees\/<slug>/);
+  }
+
+  // 2. Probe 3A: sharded `swarm add` with spatial targets in `args.tasks` routes to gemini-helium-high,
+  // while nonexistent `args.role` is ignored
+  const shardedShaderSwarm = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3a-shader",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "shard-worker",
+          tasks: [null, "shaders/water.gdshader", "shaders/foam.gdshader"],
+          brief: "Implement assigned shard cleanly and run tests.",
+        },
+      },
+    },
+    { quotaSnapshot: fullSpatialSnap, nowMs: now }
+  );
+  assert.equal(shardedShaderSwarm.decision, "allow");
+  assert.equal(shardedShaderSwarm.overwrite?.model, "gemini-helium-high");
+  assert.match(
+    shardedShaderSwarm.reason || "",
+    /Pinned omitted spatial\/3D\/shader swarm worker model to "gemini-helium-high" \(GREEN\)\./
+  );
+
+  const shardedBlenderSwarm = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3a-blender",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "prop-shard",
+          tasks: ["tools/prop_a.py (bpy + bmesh)", "tools/prop_b.py (uv2 lightmap)"],
+          brief: "Complete your assigned asset script.",
+        },
+      },
+    },
+    { quotaSnapshot: fullSpatialSnap, nowMs: now }
+  );
+  assert.equal(shardedBlenderSwarm.decision, "allow");
+  assert.equal(shardedBlenderSwarm.overwrite?.model, "gemini-helium-high");
+
+  const bogusRoleSwarm = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3a-bogus-role",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          role: "Blender Shader Author",
+          name: "docs-worker",
+          tasks: ["docs/README.md", "src/ui/button.tsx"],
+          brief: "Update button docs.",
+        },
+      },
+    },
+    { quotaSnapshot: fullSpatialSnap, nowMs: now }
+  );
+  assert.equal(bogusRoleSwarm.decision, "allow");
+  assert.equal(bogusRoleSwarm.overwrite?.model, "gemini-helium-medium");
+  assert.doesNotMatch(bogusRoleSwarm.reason || "", /spatial\/3D\/shader/i);
+
+  // 3. Probe 3B: `Do not touch:` / `### Do not touch` spatial mentions do NOT false-upgrade plain UI/docs builders
+  for (const plainPrompt of [
+    "### Scope\nUpdate `src/ui/hud.ts` and `docs/guide.md`.\n\n### Do not touch\n- `shaders/water.gdshader`\n- `shaders/common.gdshaderinc`\n- `scripts/blender_export.py` (bmesh, bpy, uv2, lightmap)\n\n### Verify\n`npm test`\n\n### Stop rule\nStop after 2 identical failures.",
+    "Scope: docs/README.md\nDo not touch: shaders/water.gdshader, physics/swept-obb.ts, quaternion.ts\nVerify: npm test\nStop rule: stop after 2 identical failures",
+    "Scope: src/theme.css\nDo not touch:\n- shaders/water.gdshader\n- anim/rig_kinematics.ts (3d-kinematic)\n\nVerify: npm test",
+    "1. **Scope:** Edit `src/panel.tsx`\n2. **Do not touch:**\n   - `shaders/water.gdshader`\n   - `tools/blender_rig.py`\n3. **Verify:** `npm test`\n4. **Stop rule:** Stop after 2 identical failures.",
+    "Scope: src/ui.ts. Do not touch: shaders/water.gdshader. Verify: npm test.",
+    "Scope: src/ui.ts\nVerify: npm test\n### Do not touch\n- shaders/water.gdshader",
+  ]) {
+    const plainSub = handlePreSwarm(
+      {
+        conversationId: "conv-r1-3b-sub",
+        transcriptPath: appTx,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "builder", Role: "UI Docs Builder", Prompt: plainPrompt },
+        },
+      },
+      { quotaSnapshot: fullSpatialSnap, nowMs: now }
+    );
+    assert.equal(plainSub.decision, "allow");
+    assert.deepEqual(plainSub.overwrite, { Model: "Gemini Helium (Medium)" });
+    assert.doesNotMatch(plainSub.reason || "", /spatial\/3D\/shader/i);
+  }
+
+  // Sharded swarm tasks: task 1 mentions .gdshader only under Do not touch while task 2 is plain UI -> Medium;
+  // when task 2 has real spatial Scope -> High
+  const dntTasksPlain = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3b-tasks-plain",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "ui-shards",
+          tasks: [
+            "Scope: src/a.ts\n### Do not touch\n- shaders/water.gdshader",
+            "Scope: src/b.ts",
+          ],
+          brief: "Update UI components.\nDo not touch: shaders/sky.gdshader",
+        },
+      },
+    },
+    { quotaSnapshot: fullSpatialSnap, nowMs: now }
+  );
+  assert.equal(dntTasksPlain.overwrite?.model, "gemini-helium-medium");
+  assert.doesNotMatch(dntTasksPlain.reason || "", /spatial\/3D\/shader/i);
+
+  const dntTasksMixedSpatial = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3b-tasks-spatial",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "mixed-shards",
+          tasks: [
+            "Scope: src/a.ts\n### Do not touch\n- shaders/water.gdshader",
+            "Scope: shaders/sky.gdshader",
+          ],
+          brief: "Complete your shard.",
+        },
+      },
+    },
+    { quotaSnapshot: fullSpatialSnap, nowMs: now }
+  );
+  assert.equal(dntTasksMixedSpatial.overwrite?.model, "gemini-helium-high");
+
+  // Real spatial Scope placed AFTER a Do not touch section still upgrades to Helium High
+  for (const spatialAfterDntPrompt of [
+    "Do not touch: src/ui.ts\nScope: shaders/water.gdshader\nVerify: npm test",
+    "### Do not touch\n- `shaders/water.gdshader`\n\n### Scope\nUpdate `shaders/sky.gdshader`.\n\n### Verify\n`npm test`",
+  ]) {
+    const spatialSub = handlePreSwarm(
+      {
+        conversationId: "conv-r1-3b-after-dnt",
+        transcriptPath: appTx,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "builder", Role: "Builder", Prompt: spatialAfterDntPrompt },
+        },
+      },
+      { quotaSnapshot: fullSpatialSnap, nowMs: now }
+    );
+    assert.equal(spatialSub.decision, "allow");
+    assert.deepEqual(spatialSub.overwrite, { Model: "Gemini Helium (High)" });
+    assert.match(
+      spatialSub.reason || "",
+      /Pinned spatial\/3D\/shader builder subagent model to "Gemini Helium \(High\)" \(GREEN\)\./
+    );
+  }
+
+  // 4. Probe 3C: When Helium High is absent from catalog, fallback to Medium/Low uses accurate standard builder status message
+  const noHighCatalogSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Medium)", "Gemini Helium (Low)"],
+        buckets: [
+          {
+            id: "g-20h",
+            key: "Gemini Models::g-20h",
+            window: "20h",
+            windowSec: 72000,
+            remainingFraction: 0.9,
+            resetTime: "2026-12-30T02:00:00Z",
+          },
+        ],
+      },
+    ],
+  };
+
+  const fallbackSubMedium = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3c-sub-med",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: {
+          TypeName: "builder",
+          Role: "Shader Builder",
+          Prompt: "Scope: shaders/water.gdshader\nDo not touch: src/ui.ts\nVerify: npm test",
+        },
+      },
+    },
+    { quotaSnapshot: noHighCatalogSnap, nowMs: now }
+  );
+  assert.equal(fallbackSubMedium.decision, "allow");
+  assert.deepEqual(fallbackSubMedium.overwrite, { Model: "Gemini Helium (Medium)" });
+  assert.match(
+    fallbackSubMedium.reason || "",
+    /Pinned builder subagent model to "Gemini Helium \(Medium\)" \(GREEN\)\./
+  );
+  assert.doesNotMatch(fallbackSubMedium.reason || "", /spatial\/3D\/shader/i);
+
+  const fallbackSwarmMedium = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3c-swarm-med",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "shader-worker",
+          brief: "Tune shaders/water.gdshader reflections.",
+        },
+      },
+    },
+    { quotaSnapshot: noHighCatalogSnap, nowMs: now }
+  );
+  assert.equal(fallbackSwarmMedium.decision, "allow");
+  assert.equal(fallbackSwarmMedium.overwrite?.model, "gemini-helium-medium");
+  assert.match(
+    fallbackSwarmMedium.reason || "",
+    /Pinned omitted swarm worker model to "gemini-helium-medium" \(GREEN\)\./
+  );
+  assert.doesNotMatch(fallbackSwarmMedium.reason || "", /spatial\/3D\/shader/i);
+
+  // Catalog with ONLY Helium Low (both High and Medium absent) also labels Low accurately without spatial claim
+  const onlyLowCatalogSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [{ slug: "gemini-helium-low", display: "Gemini Helium (Low)" }],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (Low)"],
+        buckets: [
+          {
+            id: "g-20h",
+            key: "Gemini Models::g-20h",
+            window: "20h",
+            windowSec: 72000,
+            remainingFraction: 0.9,
+            resetTime: "2026-12-30T02:00:00Z",
+          },
+        ],
+      },
+    ],
+  };
+
+  const fallbackSubLow = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3c-sub-low",
+      transcriptPath: appTx,
+      toolCall: {
+        name: "invoke_subagent",
+        args: {
+          TypeName: "builder",
+          Prompt: "Scope: shaders/water.gdshader\nVerify: npm test",
+        },
+      },
+    },
+    { quotaSnapshot: onlyLowCatalogSnap, nowMs: now }
+  );
+  assert.deepEqual(fallbackSubLow.overwrite, { Model: "Gemini Helium (Low)" });
+  assert.match(
+    fallbackSubLow.reason || "",
+    /Pinned builder subagent model to "Gemini Helium \(Low\)" \(GREEN\)\./
+  );
+  assert.doesNotMatch(fallbackSubLow.reason || "", /spatial\/3D\/shader/i);
+
+  const fallbackSwarmLow = handlePreSwarm(
+    {
+      conversationId: "conv-r1-3c-swarm-low",
+      toolCall: {
+        name: "swarm",
+        args: {
+          action: "add",
+          name: "blender-worker",
+          tasks: ["scripts/prop.py (bmesh)"],
+          brief: "Build prop.",
+        },
+      },
+    },
+    { quotaSnapshot: onlyLowCatalogSnap, nowMs: now }
+  );
+  assert.equal(fallbackSwarmLow.overwrite?.model, "gemini-helium-low");
+  assert.match(
+    fallbackSwarmLow.reason || "",
+    /Pinned omitted swarm worker model to "gemini-helium-low" \(GREEN\)\./
+  );
+  assert.doesNotMatch(fallbackSwarmLow.reason || "", /spatial\/3D\/shader/i);
 });

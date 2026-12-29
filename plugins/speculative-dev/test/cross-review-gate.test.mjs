@@ -1141,3 +1141,175 @@ test('Regression: Pre-Opus same-family critic and blind --same-family runs are i
   assert.equal(auditAfterApproved.verdict, 'APPROVED');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('Probe 2A & 2C regression: inspectWorktreeCrossReview and readWorktreeAuditStatus isolate concurrent worktrees even under shared symlink or read-only info/exclude durable storage', async () => {
+  const { readWorktreeAuditStatus } = await import('../scripts/audit-state.mjs');
+  const { resolveDurableReviewsRoot } = await import(
+    '../../../.skills/adversarial-subagent-challenger/scripts/cross-review.mjs'
+  );
+  const tmpDir = makeTempDir('spec-cr-multiwt-');
+  let roExcludePath = '';
+  try {
+    const repoDir = initTempGitRepo(tmpDir);
+    const sharedLedger = path.join(tmpDir, 'shared-global-ledger.jsonl');
+    const wtA = path.join(tmpDir, 'wt-A');
+    const wtB = path.join(tmpDir, 'wt-B');
+    const wtRo = path.join(tmpDir, 'wt-readonly');
+    execFileSync('git', ['-C', repoDir, 'worktree', 'add', '-q', '-b', 'spec/wt-a', wtA], { stdio: 'pipe' });
+    execFileSync('git', ['-C', repoDir, 'worktree', 'add', '-q', '-b', 'spec/wt-b', wtB], { stdio: 'pipe' });
+
+    fs.appendFileSync(path.join(wtA, 'math.mjs'), 'export function doubleA(x) { return x * 2; }\n');
+    execFileSync('git', ['-C', wtA, 'add', 'math.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wtA, 'commit', '-qm', 'feat A'], { stdio: 'pipe' });
+    const headA = execFileSync('git', ['-C', wtA, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    fs.appendFileSync(path.join(wtB, 'math.mjs'), 'export function tripleB(x) { return x * 3; }\n');
+    execFileSync('git', ['-C', wtB, 'add', 'math.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wtB, 'commit', '-qm', 'feat B'], { stdio: 'pipe' });
+    const headB = execFileSync('git', ['-C', wtB, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // 1. Simulate legacy shared `<gitCommonDir>/cross-reviews` symlinked into BOTH wtA and wtB (Probe 2A)
+    const legacySharedPool = path.join(repoDir, '.git', 'cross-reviews');
+    fs.mkdirSync(path.join(legacySharedPool, 'runs'), { recursive: true });
+    fs.symlinkSync(legacySharedPool, path.join(wtA, '.cross-reviews'), 'dir');
+    fs.symlinkSync(legacySharedPool, path.join(wtB, '.cross-reviews'), 'dir');
+
+    // wtA gets APPROVED first
+    writeCrossReviewBundle(wtA, {
+      review_id: '20261229T100000Z-r1-wtaok00-11111111',
+      git_head: headA,
+      verdict: 'APPROVED',
+      created_at: '2026-12-29T10:00:00Z',
+      globalLedgerPath: sharedLedger,
+    });
+    const beforeB = inspectWorktreeCrossReview(wtA, {
+      headCommit: headA,
+      authorFamily: 'gemini',
+      globalLedgerPath: sharedLedger,
+    });
+    assert.equal(beforeB.ok, true, beforeB.reason);
+    assert.equal(beforeB.status, 'approved');
+
+    // wtB subsequently writes a newer REWORK_REQUESTED into the SAME shared index.jsonl & runs/
+    writeCrossReviewBundle(wtB, {
+      review_id: '20261229T100500Z-r1-wtbrwk0-22222222',
+      git_head: headB,
+      verdict: 'REWORK_REQUESTED',
+      reviewMdText:
+        'VERDICT: REWORK_REQUESTED\n\n## Live Product Verification\n- tested\n\n## Blocking Findings\n- Bug in tripleB.\n',
+      created_at: '2026-12-29T10:05:00Z',
+      globalLedgerPath: sharedLedger,
+    });
+
+    // wtA MUST remain APPROVED (zero cross-worktree contamination!), while wtB is REWORK_REQUESTED
+    const afterBRework = inspectWorktreeCrossReview(wtA, {
+      headCommit: headA,
+      authorFamily: 'gemini',
+      globalLedgerPath: sharedLedger,
+    });
+    assert.equal(afterBRework.ok, true, afterBRework.reason);
+    assert.equal(afterBRework.status, 'approved');
+    assert.equal(afterBRework.reviewId, '20261229T100000Z-r1-wtaok00-11111111');
+    assert.equal(readWorktreeAuditStatus(wtA, { expectedCommit: headA }).status, 'approved');
+
+    const inspectB = inspectWorktreeCrossReview(wtB, {
+      headCommit: headB,
+      authorFamily: 'gemini',
+      globalLedgerPath: sharedLedger,
+    });
+    assert.equal(inspectB.ok, false);
+    assert.equal(inspectB.status, 'rework_requested');
+    assert.equal(inspectB.reviewId, '20261229T100500Z-r1-wtbrwk0-22222222');
+
+    // Even if someone appends a forged shared index row omitting repo_root, manifest.repo_root mismatch blocks contamination
+    fs.appendFileSync(
+      path.join(legacySharedPool, 'index.jsonl'),
+      JSON.stringify({
+        review_id: '20261229T100500Z-r1-wtbrwk0-22222222',
+        created_at: '2026-12-29T10:06:00Z',
+        git_head: headB,
+        tier: 'lib',
+        author_family: 'gemini',
+        verifier_family: 'claude',
+        verifier_model: 'claude-opus-5-5-medium',
+        verdict: 'REWORK_REQUESTED',
+      }) + '\n',
+      'utf8',
+    );
+    const afterForgedNoRepoRoot = inspectWorktreeCrossReview(wtA, {
+      headCommit: headA,
+      authorFamily: 'gemini',
+      globalLedgerPath: sharedLedger,
+    });
+    assert.equal(afterForgedNoRepoRoot.ok, true);
+    assert.equal(afterForgedNoRepoRoot.reviewId, '20261229T100000Z-r1-wtaok00-11111111');
+
+    // 2. Read-only `.git/info/exclude` linked worktree (no `<wtRo>/.cross-reviews` symlink on disk) still passes inspectWorktreeCrossReview
+    const repoRo = initTempGitRepo(path.join(tmpDir, 'ro-parent'));
+    execFileSync('git', ['-C', repoRo, 'worktree', 'add', '-q', '-b', 'spec/wt-ro', wtRo], { stdio: 'pipe' });
+    fs.appendFileSync(path.join(wtRo, 'math.mjs'), 'export function quad(x) { return x * 4; }\n');
+    execFileSync('git', ['-C', wtRo, 'add', 'math.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wtRo, 'commit', '-qm', 'feat ro'], { stdio: 'pipe' });
+    const headRo = execFileSync('git', ['-C', wtRo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    roExcludePath = path.join(repoRo, '.git', 'info', 'exclude');
+    fs.mkdirSync(path.dirname(roExcludePath), { recursive: true });
+    fs.writeFileSync(roExcludePath, '# read-only exclude\n', 'utf8');
+    fs.chmodSync(roExcludePath, 0o444);
+
+    const roStorage = resolveDurableReviewsRoot(wtRo, { createSymlink: true });
+    assert.equal(fs.existsSync(path.join(wtRo, '.cross-reviews')), false);
+    const roReviewId = '20261229T101000Z-r1-wtrook0-33333333';
+    const roRunDir = path.join(roStorage.reviewsRoot, 'runs', roReviewId);
+    fs.mkdirSync(path.join(roRunDir, 'evidence'), { recursive: true });
+    const roReviewMd =
+      'VERDICT: APPROVED\n\n## Live Product Verification\n- Ran node --test (exit=0)\n\n## Blocking Findings\n- None.\n';
+    fs.writeFileSync(path.join(roRunDir, 'review.md'), roReviewMd, 'utf8');
+    fs.writeFileSync(
+      path.join(roRunDir, 'raw.json'),
+      JSON.stringify({ exit_code: 0, envelope: { conversation_id: 'c-ro', response: roReviewMd } }),
+      'utf8',
+    );
+    const roManifest = {
+      review_id: roReviewId,
+      root_review_id: roReviewId,
+      round: 1,
+      created_at: '2026-12-29T10:10:00Z',
+      repo: path.basename(wtRo),
+      repo_root: wtRo,
+      git_head: headRo,
+      tier: 'lib',
+      diff_metrics: { files: 1, lines: 2, changed_files: ['math.mjs'] },
+      author_family: 'gemini',
+      verifier_family: 'claude',
+      verifier_model: 'claude-opus-5-5-medium',
+      verdict: 'APPROVED',
+      product_used: true,
+      product_proof_warning: false,
+      evidence_count: 1,
+      run_dir: roRunDir,
+      review_md: path.join(roRunDir, 'review.md'),
+    };
+    fs.writeFileSync(path.join(roRunDir, 'manifest.json'), JSON.stringify(roManifest, null, 2), 'utf8');
+    fs.appendFileSync(path.join(roStorage.reviewsRoot, 'index.jsonl'), JSON.stringify(roManifest) + '\n', 'utf8');
+    fs.appendFileSync(sharedLedger, JSON.stringify(roManifest) + '\n', 'utf8');
+
+    const inspectRo = inspectWorktreeCrossReview(wtRo, {
+      headCommit: headRo,
+      authorFamily: 'gemini',
+      globalLedgerPath: sharedLedger,
+    });
+    assert.equal(inspectRo.ok, true, inspectRo.reason);
+    assert.equal(inspectRo.status, 'approved');
+    assert.equal(execFileSync('git', ['-C', wtRo, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+  } finally {
+    if (roExcludePath) {
+      try {
+        fs.chmodSync(roExcludePath, 0o644);
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -28,8 +28,8 @@ Before spending opposite-family Claude Opus quota on a substantive UI, game, or 
     [--parent "<prev_review_id>"]
   ```
 - **Iterative visual polish loops (zero Opus burn):** pass `--same-family` to `cross-review.mjs blind` (`cross-review.mjs blind --same-family --author-family gemini --premise "..." --images "..." [--parent "<prev_blind_id>"]`) during multi-wave lookdev polish—emitting a self-defined commercial rubric + Pass `N-1 -> N` distance-to-bar while keeping the blind sandbox 100% isolated from repo code/docs—and reserve default opposite-family `blind` / `run` for final binary sign-off once `VERDICT: READY_FOR_OPUS`.
-- **Hard separation:** Pre-Opus `critic` and `blind --same-family` emit `READY_FOR_OPUS` / `FIX_FIRST` (never `APPROVED`) and are strictly a pre-gate—never a substitute for final opposite-family verification via `cross-review.mjs run`.
-- **Quality Rubric Auto-Selection, Self-Definition & Multi-Pass Distance-to-Bar (`critic`):** `cross-review.mjs critic` auto-detects repo quality/design rubrics (`docs/QUALITY_BAR.md`, `QUALITY_BAR.md`, `docs/RUBRIC.md`, `RUBRIC.md`, `RATERS.md`, `DESIGN.md`, `docs/DESIGN.md`, `docs/UI_DESIGN_SYSTEM.md`) or accepts an explicit `--rubric <path-or-criteria>`. When a repo rubric fits the change scope (e.g., `docs/QUALITY_BAR.md` `>= 9.5/10` for gameplay/visuals), the critic grades against it; when no repo rubric exists or fits (e.g., backend/CLI/tooling), the critic **defines its own concise 3–5 dimension rubric (`/10`, clear target bar) on Round 1**. On subsequent passes (`--parent <review_id>`), the critic locks and reuses Round 1's exact dimensions & bar to report `prev -> now (delta)` and remaining distance to `READY_FOR_OPUS`. Parsed rubric metadata (`quality_bar_path`, `rubric_source`, `rubric_path`, `repo_rubric_paths`, `rubric_summary`) is stored in `manifest.json` and surfaced in CLI output and `cross-review.mjs history`.
+- **Hard separation & programmatic `>= 9.0/10` floor (`MIN_READY_FOR_OPUS_SCORE = 9.0`):** Pre-Opus `critic` and `blind --same-family` emit `READY_FOR_OPUS` / `FIX_FIRST` (never `APPROVED`) and are strictly a pre-gate—never a substitute for final opposite-family verification via `cross-review.mjs run`. **Nothing `< 9.0/10` (overall score, target bar, or any dimension), below `target_bar` (e.g. `9.5/10` Stage 3 ship gates), missing a parsed numeric overall score, or with any non-`None.` `## P0` finding ever clears `READY_FOR_OPUS` or goes to cross-model review**: use `>= 9.0/10` + zero P0s for iterative Stage 2 / general feature passes and `>= 9.5/10` + zero P0s for Stage 3 flagship game/visual ship gates (`cross-review.mjs` fails closed and programmatically downgrades any violating `READY_FOR_OPUS` verdict to `FIX_FIRST` with `bar_floor_enforced: true`, rewriting `review.md` on disk and surfacing `[FLOOR_GATE: ...]` in `history`).
+- **Quality Rubric Auto-Selection, Self-Definition & Multi-Pass Distance-to-Bar (`critic`):** `cross-review.mjs critic` auto-detects repo quality/design rubrics (`docs/QUALITY_BAR.md`, `QUALITY_BAR.md`, `docs/RUBRIC.md`, `RUBRIC.md`, `RATERS.md`, `DESIGN.md`, `docs/DESIGN.md`, `docs/UI_DESIGN_SYSTEM.md`) or accepts an explicit `--rubric <path-or-criteria>`. When a repo rubric fits the change scope (e.g., `docs/QUALITY_BAR.md` `>= 9.5/10` for gameplay/visuals), the critic grades against it; when no repo rubric exists or fits (e.g., backend/CLI/tooling), the critic **defines its own concise 3–5 dimension rubric (`/10`, target `>= 9.0/10` minimum; `>= 9.5/10` for Stage 3 ship gates) on Round 1**. On subsequent passes (`--parent <review_id>`), the critic locks and reuses Round 1's exact dimensions & bar to report `prev -> now (delta)` and remaining distance to `READY_FOR_OPUS`. Parsed rubric metadata (`quality_bar_path`, `rubric_source`, `rubric_path`, `repo_rubric_paths`, `rubric_summary`, `bar_floor_enforced`, `bar_floor_reason`) is stored in `manifest.json` and surfaced in CLI output and `cross-review.mjs history`.
 - **Automatic Post-Critic Worktree Compression & Media Retention:** After every `critic` run (or `blind --same-family` when `--repo` is explicitly passed), `cross-review.mjs` automatically keeps disk usage bounded across multi-round feedback loops (and `run` / opposite-family `blind` also prune `.cross-reviews/runs/` evidence older than `--keep-media` without mutating git or worktree caches):
   1. Prunes heavy media, frame dumps, capture dirs, and probe scratch subdirs inside `<repo>/.cross-reviews/runs/*/evidence/` older than the most recent **3 rounds** (`--keep-media <N>` or `CROSS_REVIEW_KEEP_MEDIA_ROUNDS`, default `3`), preserving `manifest.json`, `review.md`, `brief.md`, `index.jsonl`, and small text logs for full lineage.
   2. Invokes `<repo>/tools/worktree-gc.mjs --compact-current` when present to purge orphaned build/import caches in the active worktree.
@@ -50,6 +50,7 @@ node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-revie
   --tier auto \
   --launch "npm run dev -> http://127.0.0.1:3000" \
   --test-cmd "npm test" \
+  [--preverified-media "/abs/capture_01.png,/abs/flyover.mp4"] \
   --prompt "<verbatim user request>"
 ```
 
@@ -67,14 +68,14 @@ node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-revie
   - `lib` (`240s`, `medium`): Pure libraries/algorithms — independent execution/repro script + boundary audit.
   - `recheck` (`360s`, `medium`): Round 2+ rework re-verification — pass `--parent <prev_review_id>` to chain lineage and auto-attach prior blocking findings.
 - **Inspecting lineage & disk hygiene:**
-  - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs history --repo /abs/path/to/repo`
+  - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs history --repo /abs/path/to/repo [--all-worktrees]`
   - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs show <review_id> --repo /abs/path/to/repo`
   - `node ~/.gemini/config/skills/adversarial-subagent-challenger/scripts/cross-review.mjs prune --repo /abs/path/to/repo [--keep-media 3] [--artifact-dir <dir>] [--media-dir <dir>] [--squash-wip] [--dry-run]`
 - *(Inside an active `/swarm` session, you may instead spawn an opposite-family swarm worker with the exact same two-pass brief and dedicated `<repo>/.cross-reviews/runs/<review_id>/evidence/` folder. Outside `/swarm`, never call `swarm{action:"models"}`—`cross-review.mjs` uses `agy models`.)*
 
 ## 2. Artifact Storage & Review Lineage
 
-Every run automatically creates an immutable, git-clean bundle (auto-excluded via `.git/info/exclude`, never dirtying `git status` or `.gitignore`):
+Every run automatically creates an immutable, git-clean bundle (auto-excluded via `.git/info/exclude`, never dirtying `git status` or `.gitignore`). In **linked git worktrees**, `resolveDurableReviewsRoot(repoRoot)` stores runs in an isolated per-worktree durable directory `<git-common-dir>/cross-reviews/worktrees/<wtKey>/` (creating a convenience symlink `<worktree>/.cross-reviews -> <git-common-dir>/cross-reviews/worktrees/<wtKey>` only when `.cross-reviews` is confirmed git-ignored, or reading across both if a legacy local directory already exists) so concurrent worktrees never collide and `git worktree remove` never destroys `review.md` or `manifest.json`; `show <id>`, `--parent <id>`, and `history --all-worktrees` (plus `history` on the primary checkout) search across all worktree roots, while primary checkouts and non-git directories store new runs in `<repo>/.cross-reviews/`:
 
 ```text
 <repo>/.cross-reviews/
@@ -102,7 +103,8 @@ Pass **only**:
 
 ## 4. Two-Pass Verification Protocol
 
-### Pass 1 (Mandatory First): Use the Product Like a Skeptical First-Time User
+### Pass 1 (Mandatory First — `<= 150 s`, `<= 12` Screenshots Budget): Use the Product Like a Skeptical First-Time User
+- **Pass-1 time-budget discipline & `--preverified-media` fast-path:** Cap Pass 1 at `<= 150 s` and `<= 12` screenshots on `ui`/`api`/`cli` tiers so ample budget remains for Pass 2 and emitting `VERDICT:` well before the `480s` timeout. When single-SHA pre-verified captures are supplied via `--preverified-media <csvPaths>`, inspect them via `read_file` / `VideoOptions` and run **ONE fast (`<= 45 s`) live sanity check** instead of spending minutes building capture rigs from scratch.
 - **UI / Web / Games:** Boot the app (or hit staging URL), drive Playwright/Chromium across fresh + populated states and reload persistence, capture desktop (`~1440x900`) and mobile (`~390x844`) screenshots into `evidence/`, inspect every screenshot with `read_file`, and critique first-5-second clarity, IA/links, visual craft, layout clipping, jargon, and interaction feel.
 - **CLIs / Skills / Quickstarts:** Execute documented commands/flags verbatim from a clean shell and log outputs in `evidence/`.
 - **APIs / Services:** Boot the service and send real happy-path, malformed, and cross-tenant HTTP/auth requests.

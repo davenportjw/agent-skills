@@ -9,10 +9,14 @@ import {
   AstMcpServer,
   executeCliCommand,
   extractGitLifecycleActions,
+  getGlobalRegistryPath,
   getRegisteredWorkspaces,
   handleHookInvocation,
+  isTemporaryWorktreeWorkspace,
+  registerWorkspaceInGlobalRegistry,
   resolveGitHeadSignature,
   resolveGitInfo,
+  unregisterWorkspaceFromGlobalRegistry,
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -258,5 +262,244 @@ describe('repository, branch, and worktree lifecycle synchronization', () => {
       git(dir, ['checkout', '--detach', sha]);
       expect(resolveGitHeadSignature(dir)).toBe(`detached:${sha}`);
     }
+  });
+
+  it('prunes dead /.gemini/antigravity/worktrees/ and /.worktrees/ entries on registry load and save while keeping live worktrees and real workspaces untouched', () => {
+    const regPath = getGlobalRegistryPath();
+    const livePrimary = makeRealGitRepo('live-primary');
+    const liveAgyWt = path.join(livePrimary, '.gemini', 'antigravity', 'worktrees', 'conv-1', 'subagent-live');
+    const liveRepoWt = path.join(livePrimary, '.worktrees', 'feat-live');
+    fs.mkdirSync(liveAgyWt, { recursive: true });
+    fs.mkdirSync(liveRepoWt, { recursive: true });
+
+    const deadAgyWt = '/Users/example/.gemini/antigravity/worktrees/conv-dead/subagent-dead';
+    const deadRepoWt = '/Users/example/Github/proj/.worktrees/feat-dead';
+    const offlineRealWorkspace = '/Volumes/OfflineDrive/real-project';
+
+    const makeManifest = (root: string, name: string) => ({
+      schemaVersion: 1 as const,
+      repoId: name,
+      repoName: name,
+      canonicalRoot: root,
+      assessedAt: '2026-12-29T00:00:00.000Z',
+      languages: ['typescript'],
+      manifests: ['package.json'],
+      frameworks: [],
+      activeAdapters: ['ts-compiler'],
+      testRunner: 'npx vitest run',
+      fileCounts: { typescript: 1 },
+    });
+
+    fs.mkdirSync(path.dirname(regPath), { recursive: true });
+    fs.writeFileSync(
+      regPath,
+      JSON.stringify(
+        {
+          workspaces: {
+            [livePrimary]: makeManifest(livePrimary, 'live-primary'),
+            [liveAgyWt]: makeManifest(liveAgyWt, 'subagent-live'),
+            [liveRepoWt]: makeManifest(liveRepoWt, 'feat-live'),
+            [deadAgyWt]: makeManifest(deadAgyWt, 'subagent-dead'),
+            [deadRepoWt]: makeManifest(deadRepoWt, 'feat-dead'),
+            [offlineRealWorkspace]: makeManifest(offlineRealWorkspace, 'real-project'),
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    // 1. Registry load (getRegisteredWorkspaces) prunes dead temporary worktrees from disk while keeping live worktrees & real workspaces
+    const loaded = getRegisteredWorkspaces().map((m) => m.canonicalRoot);
+    expect(loaded).toContain(livePrimary);
+    expect(loaded).toContain(liveAgyWt);
+    expect(loaded).toContain(liveRepoWt);
+    expect(loaded).not.toContain(deadAgyWt);
+    expect(loaded).not.toContain(deadRepoWt);
+
+    const onDiskAfterLoad = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+      workspaces: Record<string, { canonicalRoot: string }>;
+    };
+    expect(Object.keys(onDiskAfterLoad.workspaces)).toContain(livePrimary);
+    expect(Object.keys(onDiskAfterLoad.workspaces)).toContain(liveAgyWt);
+    expect(Object.keys(onDiskAfterLoad.workspaces)).toContain(liveRepoWt);
+    expect(Object.keys(onDiskAfterLoad.workspaces)).toContain(offlineRealWorkspace);
+    expect(Object.keys(onDiskAfterLoad.workspaces)).not.toContain(deadAgyWt);
+    expect(Object.keys(onDiskAfterLoad.workspaces)).not.toContain(deadRepoWt);
+
+    // 2. Delete liveRepoWt and save a new workspace -> dead worktree is pruned on save while real workspaces & liveAgyWt stay intact
+    fs.rmSync(liveRepoWt, { recursive: true, force: true });
+    const secondPrimary = makeRealGitRepo('second-primary');
+    registerWorkspaceInGlobalRegistry(makeManifest(secondPrimary, 'second-primary'));
+
+    const onDiskAfterSave = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+      workspaces: Record<string, { canonicalRoot: string }>;
+    };
+    expect(Object.keys(onDiskAfterSave.workspaces)).toContain(livePrimary);
+    expect(Object.keys(onDiskAfterSave.workspaces)).toContain(secondPrimary);
+    expect(Object.keys(onDiskAfterSave.workspaces)).toContain(liveAgyWt);
+    expect(Object.keys(onDiskAfterSave.workspaces)).toContain(offlineRealWorkspace);
+    expect(Object.keys(onDiskAfterSave.workspaces)).not.toContain(liveRepoWt);
+  });
+
+  it('recognizes and prunes antigravity, antigravity-cli, antigravity-ide, and .worktrees paths across POSIX and Windows separators', () => {
+    expect(isTemporaryWorktreeWorkspace('/Users/alice/.gemini/antigravity/worktrees/conv-1/sub-a')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('/Users/alice/.gemini/antigravity-cli/worktrees/conv-1/sub-b')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('/Users/alice/.gemini/antigravity-ide/worktrees/conv-1/sub-c')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('/Users/alice/Github/repo/.worktrees/feat-1')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('.worktrees/feat-rel')).toBe(true);
+
+    expect(isTemporaryWorktreeWorkspace('C:\\Users\\alice\\.gemini\\antigravity\\worktrees\\conv-1\\sub-a')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('C:\\Users\\alice\\.gemini\\antigravity-cli\\worktrees\\conv-1\\sub-b')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('C:\\Users\\alice\\.gemini\\antigravity-ide\\worktrees\\conv-1\\sub-c')).toBe(true);
+    expect(isTemporaryWorktreeWorkspace('C:\\Users\\alice\\Github\\repo\\.worktrees\\feat-1')).toBe(true);
+
+    expect(isTemporaryWorktreeWorkspace('/Users/alice/.gemini/antigravity-other/worktrees/conv-1')).toBe(false);
+    expect(isTemporaryWorktreeWorkspace('/Users/alice/my.worktrees/feat-1')).toBe(false);
+    expect(isTemporaryWorktreeWorkspace('/Volumes/OfflineDrive/real-project')).toBe(false);
+
+    const regPath = getGlobalRegistryPath();
+    const liveBase = makeRealGitRepo('live-cli-ide');
+    const liveCliWt = path.join(liveBase, '.gemini', 'antigravity-cli', 'worktrees', 'conv-cli', 'sub-live');
+    const liveIdeWt = path.join(liveBase, '.gemini', 'antigravity-ide', 'worktrees', 'conv-ide', 'sub-live');
+    fs.mkdirSync(liveCliWt, { recursive: true });
+    fs.mkdirSync(liveIdeWt, { recursive: true });
+
+    const deadCliWt = '/Users/example/.gemini/antigravity-cli/worktrees/conv-dead/sub-dead';
+    const deadIdeWt = '/Users/example/.gemini/antigravity-ide/worktrees/conv-dead/sub-dead';
+    const deadWinCliWt = 'C:\\Users\\example\\.gemini\\antigravity-cli\\worktrees\\conv-win\\sub-dead';
+
+    const makeManifest = (root: string, name: string) => ({
+      schemaVersion: 1 as const,
+      repoId: name,
+      repoName: name,
+      canonicalRoot: root,
+      assessedAt: '2026-12-29T00:00:00.000Z',
+      languages: ['typescript'],
+      manifests: ['package.json'],
+      frameworks: [],
+      activeAdapters: ['ts-compiler'],
+      testRunner: 'npx vitest run',
+      fileCounts: { typescript: 1 },
+    });
+
+    fs.mkdirSync(path.dirname(regPath), { recursive: true });
+    fs.writeFileSync(
+      regPath,
+      JSON.stringify(
+        {
+          workspaces: {
+            [liveCliWt]: makeManifest(liveCliWt, 'cli-live'),
+            [liveIdeWt]: makeManifest(liveIdeWt, 'ide-live'),
+            [deadCliWt]: makeManifest(deadCliWt, 'cli-dead'),
+            [deadIdeWt]: makeManifest(deadIdeWt, 'ide-dead'),
+            [deadWinCliWt]: makeManifest(deadWinCliWt, 'cli-win-dead'),
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    const loaded = getRegisteredWorkspaces().map((m) => m.canonicalRoot);
+    expect(loaded).toContain(liveCliWt);
+    expect(loaded).toContain(liveIdeWt);
+    expect(loaded).not.toContain(deadCliWt);
+    expect(loaded).not.toContain(deadIdeWt);
+    expect(loaded).not.toContain(deadWinCliWt);
+
+    const onDisk = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+      workspaces: Record<string, { canonicalRoot: string }>;
+    };
+    expect(Object.keys(onDisk.workspaces)).toEqual([liveCliWt, liveIdeWt]);
+  });
+
+  it('returns targetRemoved accurately from unregisterWorkspaceFromGlobalRegistry while still writing opportunistically pruned dead worktrees to disk', () => {
+    const regPath = getGlobalRegistryPath();
+    const liveRepo = makeRealGitRepo('unreg-live');
+    const canonicalLive = fs.realpathSync(liveRepo);
+    const deletedWtRaw = path.join(liveRepo, '.worktrees', 'already-removed');
+    const deletedWtCanonical = path.join(canonicalLive, '.worktrees', 'already-removed');
+    const unrelatedDeadCliWt = '/Users/example/.gemini/antigravity-cli/worktrees/conv-9/orphan-dead';
+    const offlineRealWorkspace = '/Volumes/OfflineDrive/kept-project';
+
+    const makeManifest = (root: string, name: string) => ({
+      schemaVersion: 1 as const,
+      repoId: name,
+      repoName: name,
+      canonicalRoot: root,
+      assessedAt: '2026-12-29T00:00:00.000Z',
+      languages: ['typescript'],
+      manifests: ['package.json'],
+      frameworks: [],
+      activeAdapters: ['ts-compiler'],
+      testRunner: 'npx vitest run',
+      fileCounts: { typescript: 1 },
+    });
+
+    fs.mkdirSync(path.dirname(regPath), { recursive: true });
+    fs.writeFileSync(
+      regPath,
+      JSON.stringify(
+        {
+          workspaces: {
+            [canonicalLive]: makeManifest(canonicalLive, 'unreg-live'),
+            [deletedWtCanonical]: makeManifest(deletedWtCanonical, 'already-removed'),
+            [unrelatedDeadCliWt]: makeManifest(unrelatedDeadCliWt, 'orphan-dead'),
+            [offlineRealWorkspace]: makeManifest(offlineRealWorkspace, 'kept-project'),
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    // 1. Unregistering a never-registered path returns false even when unrelated dead temporary worktrees were pruned
+    expect(unregisterWorkspaceFromGlobalRegistry('/Users/example/never-registered-repo')).toBe(false);
+
+    // Re-seed deletedWtCanonical + unrelatedDeadIdeWt so we can verify both opportunistic pruning and targetRemoved=true on deleted worktree
+    const unrelatedDeadIdeWt = '/Users/example/.gemini/antigravity-ide/worktrees/conv-9/ide-dead';
+    const afterFirstDisk = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+      workspaces: Record<string, { canonicalRoot: string }>;
+    };
+    expect(Object.keys(afterFirstDisk.workspaces)).toContain(canonicalLive);
+    expect(Object.keys(afterFirstDisk.workspaces)).toContain(offlineRealWorkspace);
+    expect(Object.keys(afterFirstDisk.workspaces)).not.toContain(unrelatedDeadCliWt);
+    expect(Object.keys(afterFirstDisk.workspaces)).not.toContain(deletedWtCanonical);
+
+    fs.writeFileSync(
+      regPath,
+      JSON.stringify(
+        {
+          workspaces: {
+            ...afterFirstDisk.workspaces,
+            [deletedWtCanonical]: makeManifest(deletedWtCanonical, 'already-removed'),
+            [unrelatedDeadIdeWt]: makeManifest(unrelatedDeadIdeWt, 'ide-dead'),
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    // 2. Unregistering an already-deleted registered worktree (even via non-realpath symlink parent) returns true
+    expect(unregisterWorkspaceFromGlobalRegistry(deletedWtRaw)).toBe(true);
+    expect(unregisterWorkspaceFromGlobalRegistry(deletedWtRaw)).toBe(false);
+
+    const afterSecondDisk = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+      workspaces: Record<string, { canonicalRoot: string }>;
+    };
+    expect(Object.keys(afterSecondDisk.workspaces)).not.toContain(deletedWtCanonical);
+    expect(Object.keys(afterSecondDisk.workspaces)).not.toContain(unrelatedDeadIdeWt);
+    expect(Object.keys(afterSecondDisk.workspaces)).toContain(canonicalLive);
+    expect(Object.keys(afterSecondDisk.workspaces)).toContain(offlineRealWorkspace);
+
+    // 3. Unregistering a live registered workspace returns true once, then false
+    expect(unregisterWorkspaceFromGlobalRegistry(liveRepo)).toBe(true);
+    expect(unregisterWorkspaceFromGlobalRegistry(liveRepo)).toBe(false);
   });
 });

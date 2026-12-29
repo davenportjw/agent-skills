@@ -86,8 +86,70 @@ function canonicalPath(targetPath) {
   try {
     return fs.realpathSync(resolved);
   } catch {
-    return resolved;
+    const trailing = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      trailing.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realBase = fs.realpathSync(cur);
+        return path.join(realBase, ...trailing);
+      } catch {
+        // continue walking up to nearest existing ancestor
+      }
+    }
   }
+}
+
+function computeWorktreeReviewsKey(toplevelPath) {
+  const canon = canonicalPath(toplevelPath);
+  const rawBase = path.basename(canon) || 'worktree';
+  const slug =
+    rawBase
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'worktree';
+  const sha8 = crypto.createHash('sha256').update(canon, 'utf8').digest('hex').slice(0, 8);
+  return `${slug}-${sha8}`;
+}
+
+function resolveWorktreeReviewsDirs(worktreePath) {
+  if (!worktreePath) return [];
+  const localDir = path.join(worktreePath, '.cross-reviews');
+  if (fs.existsSync(localDir)) return [localDir];
+
+  const dirs = [localDir];
+  if (!fs.existsSync(worktreePath)) return dirs;
+  const topRes = runGitCapture(worktreePath, ['rev-parse', '--show-toplevel'], 5_000);
+  if (!topRes.ok || !topRes.stdout.trim()) return dirs;
+  const toplevel = path.resolve(topRes.stdout.trim());
+  const gitDirRes = runGitCapture(toplevel, ['rev-parse', '--git-dir'], 5_000);
+  const commonDirRes = runGitCapture(toplevel, ['rev-parse', '--git-common-dir'], 5_000);
+  if (!gitDirRes.ok || !commonDirRes.ok || !gitDirRes.stdout.trim() || !commonDirRes.stdout.trim()) {
+    return dirs;
+  }
+  const resolvedGitDir = path.resolve(toplevel, gitDirRes.stdout.trim());
+  const resolvedCommonDir = path.resolve(toplevel, commonDirRes.stdout.trim());
+  const realToplevel = canonicalPath(toplevel);
+  const realGitDir = canonicalPath(resolvedGitDir);
+  const realCommonDir = canonicalPath(resolvedCommonDir);
+  const commonInsideToplevel =
+    realCommonDir === realToplevel || realCommonDir.startsWith(`${realToplevel}${path.sep}`);
+  const isLinkedWorktree = Boolean(
+    !commonInsideToplevel &&
+      realGitDir !== realCommonDir &&
+      fs.existsSync(path.join(resolvedGitDir, 'commondir')),
+  );
+  if (!isLinkedWorktree) return dirs;
+
+  const wtKey = computeWorktreeReviewsKey(realToplevel);
+  const durableWtDir = path.join(resolvedCommonDir, 'cross-reviews', 'worktrees', wtKey);
+  const durableSharedDir = path.join(resolvedCommonDir, 'cross-reviews');
+  if (fs.existsSync(durableWtDir)) dirs.push(durableWtDir);
+  if (fs.existsSync(durableSharedDir)) dirs.push(durableSharedDir);
+  return dirs;
 }
 
 export function normalizeCrossReviewConfig(raw = {}, defaults = DEFAULT_CROSS_REVIEW_CONFIG) {
@@ -239,7 +301,7 @@ export function shouldEnforceCrossReviewGate(config = {}, options = {}, context 
   if (!isRunningInTestHarness()) return true;
   if (config?.crossReviewExplicit === true) return true;
   const worktreePath = String(context.worktreePath || '').trim();
-  if (worktreePath && fs.existsSync(path.join(worktreePath, '.cross-reviews'))) return true;
+  if (worktreePath && resolveWorktreeReviewsDirs(worktreePath).some((d) => fs.existsSync(d))) return true;
   if (context.proposal?.build?.crossReview && typeof context.proposal.build.crossReview === 'object') {
     return true;
   }
@@ -558,7 +620,7 @@ function shaMatchesPrefix(fullSha = '', recordedSha = '') {
   return full.startsWith(rec) || rec.startsWith(full);
 }
 
-function hydrateReviewRecord(row, worktreePath) {
+function hydrateReviewRecord(row, worktreePath, reviewsDirs = []) {
   if (!row || typeof row !== 'object') return null;
   let merged = { ...row };
   const manifestCandidates = [];
@@ -566,9 +628,10 @@ function hydrateReviewRecord(row, worktreePath) {
     manifestCandidates.push(path.join(row.run_dir, 'manifest.json'));
   }
   if (worktreePath && row.review_id && SAFE_REVIEW_ID_RE.test(String(row.review_id))) {
-    manifestCandidates.push(
-      path.join(worktreePath, '.cross-reviews', 'runs', String(row.review_id), 'manifest.json'),
-    );
+    const dirs = reviewsDirs.length > 0 ? reviewsDirs : [path.join(worktreePath, '.cross-reviews')];
+    for (const dir of dirs) {
+      manifestCandidates.push(path.join(dir, 'runs', String(row.review_id), 'manifest.json'));
+    }
   }
   for (const mp of manifestCandidates) {
     const manifest = readJsonSafe(mp);
@@ -582,18 +645,29 @@ function hydrateReviewRecord(row, worktreePath) {
 
 const EXPLICIT_APPROVED_VERDICT_RE = /^\s*(?:\*\*|#*\s*)?VERDICT:\s*APPROVED\b/im;
 
-function verifyApprovedBundleIntegrity(worktreePath, latest, globalRowsById, requireGlobalLedger) {
+function verifyApprovedBundleIntegrity(
+  worktreePath,
+  latest,
+  globalRowsById,
+  requireGlobalLedger,
+  reviewsDirs = [],
+) {
   const reviewId = String(latest?.review_id || '').trim();
   if (!reviewId || !SAFE_REVIEW_ID_RE.test(reviewId)) {
     return { ok: false, reason: 'invalid or missing review_id' };
   }
-  const expectedRunDir = path.join(worktreePath, '.cross-reviews', 'runs', reviewId);
-  const canonWtRuns = canonicalPath(path.join(worktreePath, '.cross-reviews', 'runs'));
-  const canonRunDir = canonicalPath(expectedRunDir);
-  if (
-    !fs.existsSync(expectedRunDir) ||
-    !canonRunDir.startsWith(canonWtRuns + path.sep)
-  ) {
+  const allowedDirs = reviewsDirs.length > 0 ? reviewsDirs : [path.join(worktreePath, '.cross-reviews')];
+  let expectedRunDir = '';
+  for (const revDir of allowedDirs) {
+    const candRunDir = path.join(revDir, 'runs', reviewId);
+    const canonRuns = canonicalPath(path.join(revDir, 'runs'));
+    const canonRunDir = canonicalPath(candRunDir);
+    if (fs.existsSync(candRunDir) && canonRunDir.startsWith(canonRuns + path.sep)) {
+      expectedRunDir = candRunDir;
+      break;
+    }
+  }
+  if (!expectedRunDir) {
     return { ok: false, reason: `missing run directory (.cross-reviews/runs/${reviewId})` };
   }
 
@@ -601,6 +675,10 @@ function verifyApprovedBundleIntegrity(worktreePath, latest, globalRowsById, req
   const manifest = readJsonSafe(manifestPath);
   if (!manifest || typeof manifest !== 'object') {
     return { ok: false, reason: 'missing or unreadable manifest.json' };
+  }
+  const canonWt = canonicalPath(worktreePath);
+  if (manifest.repo_root && canonicalPath(manifest.repo_root) !== canonWt) {
+    return { ok: false, reason: 'manifest.json repo_root does not match worktree' };
   }
   if (
     String(manifest.review_id || '').trim() !== reviewId ||
@@ -712,11 +790,20 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
 
   if (!wt) return emptyMissing('Missing worktree path for cross-model review inspection.');
 
-  const repoIndexPath = path.join(wt, '.cross-reviews', 'index.jsonl');
-  const localRows = readJsonlSafe(repoIndexPath);
+  const canonWt = canonicalPath(wt);
+  const reviewsDirs = resolveWorktreeReviewsDirs(wt);
   const byId = new Map();
-  for (const r of localRows) {
-    if (r?.review_id) byId.set(String(r.review_id), { row: r, fromLocal: true });
+  for (const revDir of reviewsDirs) {
+    const repoIndexPath = path.join(revDir, 'index.jsonl');
+    const localRows = readJsonlSafe(repoIndexPath);
+    for (const r of localRows) {
+      if (!r?.review_id) continue;
+      if (r.repo_root && canonicalPath(r.repo_root) !== canonWt) continue;
+      const rid = String(r.review_id);
+      if (!byId.has(rid)) {
+        byId.set(rid, { row: r, fromLocal: true });
+      }
+    }
   }
 
   // Read out-of-worktree global ledger both as fallback and as corroboration against worktree forgery.
@@ -724,7 +811,6 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
     options.globalLedgerPath !== undefined ? options.globalLedgerPath : DEFAULT_GLOBAL_LEDGER_PATH;
   const globalRowsById = new Map();
   if (globalLedgerPath && fs.existsSync(globalLedgerPath)) {
-    const canonWt = canonicalPath(wt);
     for (const r of readJsonlSafe(globalLedgerPath)) {
       if (!r?.review_id) continue;
       if (r.repo_root && canonicalPath(r.repo_root) === canonWt) {
@@ -748,8 +834,9 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
   const allHydrated = [];
   for (const { row, fromLocal } of byId.values()) {
     if (isPreOpusCritic(row)) continue;
-    const rec = hydrateReviewRecord(row, wt);
+    const rec = hydrateReviewRecord(row, wt, reviewsDirs);
     if (!rec || rec.dry_run === true || isPreOpusCritic(rec)) continue;
+    if (rec.repo_root && canonicalPath(rec.repo_root) !== canonWt) continue;
     const createdMs = rec.created_at ? Date.parse(rec.created_at) : NaN;
     if (Number.isFinite(minCreatedMs) && Number.isFinite(createdMs) && createdMs < minCreatedMs) {
       continue;
@@ -877,7 +964,13 @@ export function inspectWorktreeCrossReview(worktreePath, options = {}) {
   }
 
   // 4b. Anti-forgery bundle integrity & global-ledger corroboration check
-  const bundleCheck = verifyApprovedBundleIntegrity(wt, latest, globalRowsById, requireGlobalLedger);
+  const bundleCheck = verifyApprovedBundleIntegrity(
+    wt,
+    latest,
+    globalRowsById,
+    requireGlobalLedger,
+    reviewsDirs,
+  );
   if (!bundleCheck.ok) {
     return {
       ...baseResult,
@@ -1235,8 +1328,11 @@ export async function runWorktreeCrossReviewAsync(worktreePath, proposal = {}, b
   delete childEnv.ANTIGRAVITY_CSRF_TOKEN;
   delete childEnv.ANTIGRAVITY_CONVERSATION_ID;
 
+  const canonWt = canonicalPath(worktreePath);
   const priorReviewIds = new Set(
-    readJsonlSafe(path.join(worktreePath, '.cross-reviews', 'index.jsonl'))
+    resolveWorktreeReviewsDirs(worktreePath)
+      .flatMap((revDir) => readJsonlSafe(path.join(revDir, 'index.jsonl')))
+      .filter((r) => !r?.repo_root || canonicalPath(r.repo_root) === canonWt)
       .map((r) => String(r?.review_id || ''))
       .filter(Boolean),
   );

@@ -22,6 +22,11 @@ export declare function resolveGitInfo(workspaceRoot: string): GitWorkspaceInfo 
 export declare function resolveGitHeadSignature(workspaceRoot: string): string | null;
 export declare function ensureGitExclude(canonicalRoot: string): boolean;
 export declare function getGlobalRegistryPath(): string;
+export declare function isTemporaryWorktreeWorkspace(workspacePath: string): boolean;
+export declare function pruneDeadTemporaryWorktrees(workspaces: Record<string, ProjectAssessmentManifest>): {
+    workspaces: Record<string, ProjectAssessmentManifest>;
+    removed: string[];
+};
 export declare function registerWorkspaceInGlobalRegistry(manifest: ProjectAssessmentManifest): void;
 export declare function unregisterWorkspaceFromGlobalRegistry(workspaceRoot: string): boolean;
 export declare function pruneGlobalRegistry(): {

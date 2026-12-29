@@ -107,8 +107,10 @@ export function loadConfig() {
     quarantineTailLines: 120,
     monitorModel: "gemini-helium-low",
     defaultSwarmBuilderModel: "gemini-helium-medium",
+    defaultSwarmSpatialBuilderModel: "gemini-helium-high",
     amberSwarmBuilderModel: "gemini-helium-low",
     defaultSubagentBuilderModel: "Gemini Helium (Medium)",
+    defaultSubagentSpatialBuilderModel: "Gemini Helium (High)",
     amberSubagentBuilderModel: "Gemini Helium (Low)",
     defaultSubagentScoutModel: "Gemini Helium (Low)",
     defaultSubagentCriticModel: "Gemini Neon (High)",
@@ -116,8 +118,8 @@ export function loadConfig() {
     maxSwarmWorkersGreen: 4,
     maxSwarmWorkersAmber: 2,
     quotaCacheTtlSec: 90,
-    rootEditBudget: 1,
-    rootEditCallBudget: 3,
+    rootEditBudget: 3,
+    rootEditCallBudget: 8,
     rootEditAction: "deny",
     requireBuilderWorkOrder: true,
     disableChecks: [],
@@ -149,8 +151,16 @@ export function loadConfig() {
       quarantineTailLines: Number.isFinite(raw.quarantineTailLines) ? raw.quarantineTailLines : defaults.quarantineTailLines,
       monitorModel: strOr(raw.monitorModel, defaults.monitorModel),
       defaultSwarmBuilderModel: strOr(raw.defaultSwarmBuilderModel, defaults.defaultSwarmBuilderModel),
+      defaultSwarmSpatialBuilderModel: strOr(
+        raw.defaultSwarmSpatialBuilderModel,
+        defaults.defaultSwarmSpatialBuilderModel
+      ),
       amberSwarmBuilderModel: strOr(raw.amberSwarmBuilderModel, defaults.amberSwarmBuilderModel),
       defaultSubagentBuilderModel: strOr(raw.defaultSubagentBuilderModel, defaults.defaultSubagentBuilderModel),
+      defaultSubagentSpatialBuilderModel: strOr(
+        raw.defaultSubagentSpatialBuilderModel,
+        defaults.defaultSubagentSpatialBuilderModel
+      ),
       amberSubagentBuilderModel: strOr(raw.amberSubagentBuilderModel, defaults.amberSubagentBuilderModel),
       defaultSubagentScoutModel: strOr(raw.defaultSubagentScoutModel, defaults.defaultSubagentScoutModel),
       defaultSubagentCriticModel: strOr(raw.defaultSubagentCriticModel, defaults.defaultSubagentCriticModel),
@@ -1338,7 +1348,8 @@ function buildSwarmWorkerHygieneBlock(rawBrief) {
   return (
     "\n\n[SWARM WORKER HYGIENE] (1) Scope budget: <=65 turns (hard ceiling 80) — finish your deliverable, run targeted tests, post a <=15-line summary, and stop.\n" +
     `${line2}\n` +
-    "(3) Command & task hygiene: native swarm workers do not run plugin hooks — prefix git/npm/npx/cargo/vitest/pytest/go commands with `rtk` (e.g., `rtk git status`, `rtk cargo test`), pipe other verbose build/test/Godot logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec), and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops)."
+    "(3) Command & task hygiene: native swarm workers do not run plugin hooks — prefix git/npm/npx/cargo/vitest/pytest/go commands with `rtk` (e.g., `rtk git status`, `rtk cargo test`), pipe other verbose build/test/Godot logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec), and use WaitMsBeforeAsync: 10000 + NotificationTimeoutSeconds with reactive wakeup (no manage_task(status) polling loops).\n" +
+    "(4) Isolated worktree: in an isolated share/branch workspace, work strictly inside your own `$PWD` checkout (running `node tools/worktree-bootstrap.mjs` if present and passing `--workspace \"$PWD\"` to `ast-graph`) rather than editing a parent `.worktrees/<slug>` path directly."
   );
 }
 
@@ -1350,8 +1361,114 @@ function buildSelfSubagentHygieneBlock(rawPrompt) {
   return (
     "\n\n[SUBAGENT HYGIENE] " +
     `${navLine} ` +
-    "(2) Pipe verbose build/test/Godot logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and read exact current lines before multi-edit calls."
+    "(2) Pipe verbose build/test/Godot logs (> /tmp/w.log 2>&1; __ec=$?; tail -n 60 /tmp/w.log; exit $__ec) and read exact current lines before multi-edit calls. " +
+    "(3) Isolated worktree (`Workspace: \"share\"` / `\"branch\"`): operate strictly inside your own `$PWD` checkout (run `node tools/worktree-bootstrap.mjs` if present and pass `--workspace \"$PWD\"` to `ast-graph`) rather than mutating a parent `.worktrees/<slug>` directory via absolute paths."
   );
+}
+
+const VERIFY_LABEL_CORE =
+  "(?:verify(?:[ \\t]+(?:command|cmd|step|check))?|verification(?:[ \\t]+(?:command|cmd|step|check))?|test(?:ing)?[ \\t]+(?:command|cmd|check|step)|check(?:[ \\t]+command)?)";
+const MARKDOWN_HEADING_RE = /^#{1,6}(?:\s|$)/;
+const DO_NOT_TOUCH_LABEL_CORE =
+  "(?:do[ \\t-]+not[ \\t-]+touch|don['’]?t[ \\t-]+touch)(?:[ \\t]+(?:files?|paths?|modules?|dirs?|directories|list))?(?:[ \\t]*\\([^)\\r\\n]*\\))?";
+const DO_NOT_TOUCH_HEADING_PREFIX_RE = new RegExp(
+  `^[ \\t]*#{1,6}[ \\t]+(?:(?:[-*>]|\\d+[.)])[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)?${DO_NOT_TOUCH_LABEL_CORE}\\b(?:\\*{1,2}|_{1,2}|\`|[ \\t:])*`,
+  "i"
+);
+const DO_NOT_TOUCH_STANDALONE_HEADER_RE = new RegExp(
+  `^[ \\t]*(?:(?:[-*>]|\\d+[.)])[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)${DO_NOT_TOUCH_LABEL_CORE}(?:\\*{1,2}|_{1,2}|\`)[ \\t]*:?[ \\t]*$`,
+  "i"
+);
+const DO_NOT_TOUCH_KIND_RE = /^(?:do[ \t-]+not[ \t-]+touch|don['’]?t[ \t-]+touch)\b/i;
+const NEXT_WORK_ORDER_SECTION_CORE = `(?:scope|stop[ \\t-]+rule|goal|objective|tasks?|deliverables?|instructions?|execution(?:[ \\t]+rules)?|steps?|plan|acceptance[ \\t]+criteria|workspace|code[ \\t]+navigation|${VERIFY_LABEL_CORE})`;
+const LINE_NEXT_SECTION_STANDALONE_RE = new RegExp(
+  `^[ \\t]*(?:(?:[-*>]|\\d+[.)])[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)${NEXT_WORK_ORDER_SECTION_CORE}(?:\\*{1,2}|_{1,2}|\`)[ \\t]*$`,
+  "i"
+);
+const LINE_STOP_RULE_SENTENCE_RE =
+  /^[ \t]*(?:(?:[-*>]|\d+[.)])[ \t]+)?(?:\*{1,2}|_{1,2})?stop\s+(?:after|at|on|if)\b/i;
+const INLINE_WORK_ORDER_SECTION_RE = new RegExp(
+  `(?:^[ \\t]*|(?:[.!?;|][ \\t]+|[ \\t]+(?:—|--)[ \\t]+))(?:(?:[-*>]|\\d+[.)])[ \\t]*|#{1,6}[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)?(?<kind>${DO_NOT_TOUCH_LABEL_CORE}|${NEXT_WORK_ORDER_SECTION_CORE})(?:[ \\t]*:(?:\\*{1,2}|_{1,2}|\`)?|(?:\\*{1,2}|_{1,2}|\`)[ \\t]*:)[ \\t]*`,
+  "gi"
+);
+
+function stripDoNotTouchSections(raw) {
+  const text = String(raw || "");
+  if (!text) return "";
+  const lines = text.split(/\r?\n/);
+  const kept = [];
+  let inDoNotTouch = false;
+
+  for (const rawLine of lines) {
+    let line = rawLine;
+    const trimmed = line.trim();
+
+    if (MARKDOWN_HEADING_RE.test(trimmed)) {
+      if (DO_NOT_TOUCH_HEADING_PREFIX_RE.test(line)) {
+        inDoNotTouch = true;
+        line = line.replace(DO_NOT_TOUCH_HEADING_PREFIX_RE, "");
+        if (!line.trim()) continue;
+      } else {
+        inDoNotTouch = false;
+      }
+    } else if (DO_NOT_TOUCH_STANDALONE_HEADER_RE.test(line)) {
+      inDoNotTouch = true;
+      continue;
+    } else if (
+      inDoNotTouch &&
+      (LINE_NEXT_SECTION_STANDALONE_RE.test(line) || LINE_STOP_RULE_SENTENCE_RE.test(line))
+    ) {
+      inDoNotTouch = false;
+    }
+
+    INLINE_WORK_ORDER_SECTION_RE.lastIndex = 0;
+    const matches = Array.from(line.matchAll(INLINE_WORK_ORDER_SECTION_RE));
+    if (matches.length === 0) {
+      if (!inDoNotTouch) {
+        kept.push(line);
+      }
+      continue;
+    }
+
+    let cursor = 0;
+    let out = "";
+    for (const m of matches) {
+      if (!inDoNotTouch && m.index > cursor) {
+        out += line.slice(cursor, m.index);
+      }
+      const kind = m.groups?.kind || "";
+      if (DO_NOT_TOUCH_KIND_RE.test(kind)) {
+        inDoNotTouch = true;
+        cursor = m.index + m[0].length;
+      } else {
+        inDoNotTouch = false;
+        cursor = m.index;
+      }
+    }
+    if (!inDoNotTouch && cursor < line.length) {
+      out += line.slice(cursor);
+    }
+    if (out) {
+      kept.push(out);
+    }
+  }
+
+  return kept.join("\n");
+}
+
+const SPATIAL_BUILDER_DOMAIN_RE =
+  /(?:^|[^a-z0-9_])\.gdshader\b|\b(?:bmesh|blender|bpy|\.gdshader|gdshaderinc|quaternion|swept[-_ ]?obb|rig[-_ ]?kinematics|lightmap|3d[-_ ]?kinematic|uv2)\b/i;
+
+function isSpatialBuilderWork(...parts) {
+  for (const p of parts) {
+    if (typeof p === "string" && p) {
+      const stripped = stripDoNotTouchSections(p);
+      if (stripped && SPATIAL_BUILDER_DOMAIN_RE.test(stripped)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 const FRONTIER_SWARM_MODEL_RE = /(?:^|[-_\s])(?:neon|opus|sonnet|carbon|argon|pro|astra|sol|gpt)(?:$|[-_\s0-9])/i;
@@ -1371,8 +1488,6 @@ function isNonFrontierCriticModel(model) {
     LEGACY_GEMINI_CRITIC_RE.test(s)
   );
 }
-const VERIFY_LABEL_CORE =
-  "(?:verify(?:[ \\t]+(?:command|cmd|step|check))?|verification(?:[ \\t]+(?:command|cmd|step|check))?|test(?:ing)?[ \\t]+(?:command|cmd|check|step)|check(?:[ \\t]+command)?)";
 const INLINE_VERIFY_LABEL_RE = new RegExp(
   `(?:^[ \\t]*|[.!?;][ \\t]+)(?:(?:[-*>]|\\d+[.)])[ \\t]*|#{1,6}[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)?${VERIFY_LABEL_CORE}(?:[ \\t]*:(?:\\*{1,2}|_{1,2}|\`)?|(?:\\*{1,2}|_{1,2}|\`)?[ \\t]*:)[ \\t]*`,
   "gi"
@@ -1388,7 +1503,6 @@ const PLACEHOLDER_VERIFY_RE =
 const STOP_RULE_SENTENCE_RE = /^stop\s+(?:after|at|on|if)\b/i;
 const CODE_FENCE_LINE_RE = /^(?:`{3,}|~{3,})/;
 const OPENING_CODE_FENCE_RE = /^(?:`{3,}|~{3,})[ \t]*[A-Za-z0-9_.+-]*[ \t]*$/;
-const MARKDOWN_HEADING_RE = /^#{1,6}(?:\s|$)/;
 const ULTRA_EXPENSIVE_CRITIC_PARENT_RE = /\b(?:carbon|neon\s+xhigh)\b/i;
 const PENDING_ROOT_EDIT_TTL_MS = 300_000;
 const PENDING_SWARM_ADD_TTL_MS = 120_000;
@@ -1766,6 +1880,42 @@ function isFinalModelUnsafe(modelRef) {
   return isBelowFloorModel(s) || isDisallowedAlias(s);
 }
 
+function isModelAvailableInCatalog(snapshot, modelRef) {
+  const s = String(modelRef || "").trim();
+  if (!s || isBelowFloorModel(s) || isDisallowedAlias(s)) return false;
+  const catalog = Array.isArray(snapshot?.models) ? snapshot.models : [];
+  if (catalog.length === 0) return true;
+  const ck = normalizeModelKey(s);
+  if (!ck) return false;
+  const hit = catalog.find(
+    (m) => normalizeModelKey(m?.slug) === ck || normalizeModelKey(m?.display) === ck
+  );
+  return Boolean(hit && !isBelowFloorModel(hit.slug) && !isBelowFloorModel(hit.display));
+}
+
+function modelRefsMatch(a, b, snapshot) {
+  const ka = normalizeModelKey(a);
+  const kb = normalizeModelKey(b);
+  if (!ka || !kb) return false;
+  if (ka === kb) return true;
+  const catalog = Array.isArray(snapshot?.models) ? snapshot.models : [];
+  return catalog.some((m) => {
+    const ks = normalizeModelKey(m?.slug);
+    const kd = normalizeModelKey(m?.display);
+    return (ks === ka || kd === ka) && (ks === kb || kd === kb);
+  });
+}
+
+function isResolvedSpatialBuilderModel(resolved, spatialTarget, nonSpatialResolved, snapshot) {
+  const s = String(resolved || "").trim();
+  if (!s || s.toLowerCase() === "inherit") return false;
+  if (!modelRefsMatch(s, spatialTarget, snapshot)) return false;
+  const differsFromNonSpatial =
+    !nonSpatialResolved || !modelRefsMatch(s, nonSpatialResolved, snapshot);
+  const isHighTier = /\b(?:high|xhigh)\b/i.test(normalizeModelKey(s));
+  return differsFromNonSpatial || isHighTier;
+}
+
 /**
  * Evaluate PreToolUse for swarm and invoke_subagent.
  */
@@ -1843,18 +1993,55 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
         };
       }
       if (shouldDefaultModel) {
-        const probe = getModelBucketState(snapshot, evaluated, cfg.defaultSubagentBuilderModel);
+        const isSpatialBuilder = !rawLower && isSpatialBuilderWork(args.Role, prompt);
+        const spatialTarget = cfg.defaultSubagentSpatialBuilderModel || "Gemini Helium (High)";
+        const spatialAvailable =
+          isSpatialBuilder && isModelAvailableInCatalog(snapshot, spatialTarget);
+        const spatialProbe = spatialAvailable
+          ? getModelBucketState(snapshot, evaluated, spatialTarget)
+          : null;
+        const stdProbe = getModelBucketState(snapshot, evaluated, cfg.defaultSubagentBuilderModel);
+        const useSpatial =
+          spatialAvailable && (spatialProbe.state === "GREEN" || spatialProbe.state === "UNKNOWN");
+        const activeProbe = useSpatial ? spatialProbe : stdProbe;
+        const effectiveState = activeProbe.state === "UNKNOWN" ? "GREEN" : activeProbe.state;
+        const effectiveCfg = useSpatial
+          ? { ...cfg, defaultSubagentBuilderModel: spatialTarget }
+          : cfg;
         const resolved = resolveRoleModel({
           role: "builder",
           surface: "subagent",
-          state: probe.state === "UNKNOWN" ? "GREEN" : probe.state,
-          cfg,
+          state: effectiveState,
+          cfg: effectiveCfg,
           snapshot,
           explicitSubagentAllowed: explicitAllowed,
         });
         if (resolved && resolved !== args.Model) {
+          const nonSpatialResolved = useSpatial
+            ? resolveRoleModel({
+                role: "builder",
+                surface: "subagent",
+                state: stdProbe.state === "UNKNOWN" ? "GREEN" : stdProbe.state,
+                cfg,
+                snapshot,
+                explicitSubagentAllowed: explicitAllowed,
+              })
+            : resolved;
+          const pinnedSpatial =
+            useSpatial &&
+            isResolvedSpatialBuilderModel(resolved, spatialTarget, nonSpatialResolved, snapshot);
+          const resolvedProbe =
+            resolved.toLowerCase() !== "inherit"
+              ? getModelBucketState(snapshot, evaluated, resolved)
+              : activeProbe;
+          const statusLabel =
+            resolvedProbe.state !== "UNKNOWN" ? resolvedProbe.label : activeProbe.label;
           overwrite.Model = resolved;
-          reasons.push(`Pinned builder subagent model to "${resolved}" (${probe.label}).`);
+          reasons.push(
+            pinnedSpatial
+              ? `Pinned spatial/3D/shader builder subagent model to "${resolved}" (${statusLabel}).`
+              : `Pinned builder subagent model to "${resolved}" (${statusLabel}).`
+          );
         }
       }
     } else if (typeName === "scout" || typeName === "research") {
@@ -2070,20 +2257,65 @@ function handlePreSwarmLocked(payload, opts, cfg, cid) {
     const shouldReplaceFloor =
       effectiveModel && (isBelowFloorModel(effectiveModel) || isDisallowedAlias(effectiveModel));
     if ((action === "add" && !effectiveModel) || shouldReplaceFloor) {
+      const swarmTasks = Array.isArray(args.tasks)
+        ? args.tasks.filter((t) => typeof t === "string")
+        : [];
+      const isSpatialSwarm =
+        action === "add" &&
+        !effectiveModel &&
+        isSpatialBuilderWork(rawName, rawBrief, ...swarmTasks);
+      const spatialSwarmTarget = cfg.defaultSwarmSpatialBuilderModel || "gemini-helium-high";
+      const spatialSwarmAvailable =
+        isSpatialSwarm && isModelAvailableInCatalog(snapshot, spatialSwarmTarget);
+      const spatialSwarmProbe = spatialSwarmAvailable
+        ? getModelBucketState(snapshot, evaluated, spatialSwarmTarget)
+        : null;
+      const useSpatialSwarm =
+        spatialSwarmAvailable &&
+        (spatialSwarmProbe.state === "GREEN" || spatialSwarmProbe.state === "UNKNOWN");
+      const activeSwarmProbe = useSpatialSwarm ? spatialSwarmProbe : probeBuilder;
+      const activeSwarmTier = activeSwarmProbe.state === "UNKNOWN" ? "GREEN" : activeSwarmProbe.state;
+      const effectiveSwarmCfg = useSpatialSwarm
+        ? { ...cfg, defaultSwarmBuilderModel: spatialSwarmTarget }
+        : cfg;
       const resolvedBuilder = resolveRoleModel({
         role: "builder",
         surface: "swarm",
-        state: probeBuilderTier,
-        cfg,
+        state: activeSwarmTier,
+        cfg: effectiveSwarmCfg,
         snapshot,
       });
       if (resolvedBuilder) {
         if (resolvedBuilder !== args.model) {
+          const nonSpatialSwarmResolved = useSpatialSwarm
+            ? resolveRoleModel({
+                role: "builder",
+                surface: "swarm",
+                state: probeBuilderTier,
+                cfg,
+                snapshot,
+              })
+            : resolvedBuilder;
+          const pinnedSpatialSwarm =
+            useSpatialSwarm &&
+            isResolvedSpatialBuilderModel(
+              resolvedBuilder,
+              spatialSwarmTarget,
+              nonSpatialSwarmResolved,
+              snapshot
+            );
+          const resolvedSwarmProbe = getModelBucketState(snapshot, evaluated, resolvedBuilder);
+          const swarmStatusLabel =
+            resolvedSwarmProbe.state !== "UNKNOWN"
+              ? resolvedSwarmProbe.label
+              : activeSwarmProbe.label;
           overwrite.model = resolvedBuilder;
           reasons.push(
             shouldReplaceFloor
               ? `Replaced below-floor/alias swarm model "${effectiveModel}" with "${resolvedBuilder}".`
-              : `Pinned omitted swarm worker model to "${resolvedBuilder}" (${probeBuilder.label}).`
+              : pinnedSpatialSwarm
+                ? `Pinned omitted spatial/3D/shader swarm worker model to "${resolvedBuilder}" (${swarmStatusLabel}).`
+                : `Pinned omitted swarm worker model to "${resolvedBuilder}" (${swarmStatusLabel}).`
           );
         }
         effectiveModel = resolvedBuilder;

@@ -6,6 +6,16 @@ import {
   normalizeMergeTrainConfig,
 } from './ledger.mjs';
 
+function canonicalPath(targetPath) {
+  if (!targetPath) return '';
+  const resolved = path.resolve(String(targetPath));
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 export function commitMatches(a, b) {
   const cleanA = String(a || '').trim().toLowerCase();
   const cleanB = String(b || '').trim().toLowerCase();
@@ -111,6 +121,7 @@ export function readWorktreeAuditStatus(worktreePath, options = {}) {
 
   const candidates = [];
   if (worktreePath && fs.existsSync(worktreePath)) {
+    const canonWt = canonicalPath(worktreePath);
     const runsDir = path.join(worktreePath, '.cross-reviews', 'runs');
     if (fs.existsSync(runsDir)) {
       try {
@@ -127,6 +138,7 @@ export function readWorktreeAuditStatus(worktreePath, options = {}) {
           try {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
             if (!manifest || manifest.dry_run === true || isPreOpusCriticRecord(manifest)) continue;
+            if (manifest.repo_root && canonicalPath(manifest.repo_root) !== canonWt) continue;
             const norm = normalizeAuditRecord(manifest, expectedCommit, 'worktree_manifest');
             if (norm && norm.available) candidates.push(norm);
           } catch {

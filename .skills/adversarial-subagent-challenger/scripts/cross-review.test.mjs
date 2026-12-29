@@ -20,6 +20,8 @@ import {
   parseDurationMs,
   runCommandInOwnProcessGroup,
   ensureGitExclude,
+  computeWorktreeReviewsKey,
+  resolveDurableReviewsRoot,
   getGitContext,
   detectRepoMutations,
   detectQualityBar,
@@ -27,7 +29,11 @@ import {
   resolveExplicitRubric,
   excerptPriorReviewForPrompt,
   parseRubricSummaryFromMarkdown,
+  applyFloorGateDowngradeToMarkdown,
+  enforceMinimumCriticBar,
+  evaluateDeltaFloorStall,
   formatRubricBadge,
+  parseCliArgs,
   buildReviewId,
   buildVerifierPrompt,
   buildBrutalCriticPrompt,
@@ -37,6 +43,8 @@ import {
   checkProductProof,
   checkCriticProof,
   DEFAULT_KEEP_MEDIA_ROUNDS,
+  DEFAULT_DELTA_FLOOR,
+  MIN_READY_FOR_OPUS_SCORE,
   classifyVideoSeries,
   pruneCrossReviews,
   pruneGeneratedMediaAssets,
@@ -1017,6 +1025,7 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     target_bar: 9.5,
     gap: -2.1,
     distance: 'Moderate — need 7.4 -> 9.5',
+    dimensions: [{ name: 'Visuals', score: 7, previous_score: null }],
   });
 
   const p1VariantSum = parseRubricSummaryFromMarkdown(`VERDICT: FIX_FIRST
@@ -1042,6 +1051,7 @@ test('selectSameFamilyModel, critic subcommand, and verdict parsing enforce fron
     target_bar: 9.0,
     gap: 0.2,
     distance: 'Ready — all dimensions met',
+    dimensions: [],
   });
 
   // Pass 2 & Pass 3 Markdown tables (headered and headerless)
@@ -2284,6 +2294,1072 @@ console.log(JSON.stringify({ conversation_id: 'stub-cid-1', duration_seconds: 0.
     assert.equal('quality_bar_path' in runManifest, false);
     const globalRows = fs.readFileSync(globalLedger, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(globalRows.length, 7);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('critic anti-churn gates: --reference, --delta-floor, root-cause tags, and UPSTREAM_PIVOT_REQUIRED', () => {
+  assert.equal(DEFAULT_DELTA_FLOOR, 0.4);
+
+  // CLI parsing: comma-separated & repeatable --reference, default and custom --delta-floor
+  const parsedDefault = parseCliArgs(['critic', '--author-family', 'gemini']);
+  assert.deepEqual(parsedDefault.opts.reference, []);
+  assert.equal(parsedDefault.opts.deltaFloor, 0.4);
+
+  const parsedCustom = parseCliArgs([
+    'critic',
+    '--author-family', 'gemini',
+    '--reference', 'anchor1.png,anchor2.png',
+    '--reference', 'anchor3.mp4',
+    '--delta-floor', '0.6',
+  ]);
+  assert.deepEqual(parsedCustom.opts.reference, ['anchor1.png', 'anchor2.png', 'anchor3.mp4']);
+  assert.equal(parsedCustom.opts.deltaFloor, 0.6);
+
+  assert.throws(
+    () => parseCliArgs(['critic', '--delta-floor', 'notanumber']),
+    /Invalid --delta-floor value/,
+  );
+
+  // buildBrutalCriticPrompt: root-cause tag rule, side-by-side reference anchor block, and upstream-pivot directive
+  const refBrief = buildBrutalCriticPrompt({
+    repoRoot: '/tmp/r',
+    criticFamily: 'gemini',
+    criticModel: 'gemini-4-neon-high',
+    evidenceDir: '/tmp/r/.cross-reviews/runs/x/evidence',
+    images: ['/tmp/live.png'],
+    referencePaths: ['/tmp/style_anchor.png', '/tmp/ref_clip.mp4'],
+    upstreamPivotRequired: true,
+  });
+  assert.match(refBrief, /\[SPINE\/GENERATOR\].*\[SHARED_KIT\].*\[PACK_LOCAL\]/);
+  assert.match(refBrief, /Side-by-Side Reference Anchor/);
+  assert.match(refBrief, /\/tmp\/style_anchor\.png/);
+  assert.match(refBrief, /\/tmp\/ref_clip\.mp4/);
+  assert.match(refBrief, /UPSTREAM PIVOT REQUIRED/);
+
+  // evaluateDeltaFloorStall unit coverage
+  const stalledExplicit = evaluateDeltaFloorStall({
+    parentProvided: true,
+    verdict: 'FIX_FIRST',
+    rubricSummary: { overall_score: 7.4, delta: 0.2 },
+    deltaFloor: 0.4,
+  });
+  assert.equal(stalledExplicit.stall_detected, true);
+  assert.equal(stalledExplicit.upstream_pivot_required, true);
+  assert.equal(stalledExplicit.computed_delta, 0.2);
+  assert.match(stalledExplicit.pivot_reason, /Delta < \+0\.4 \(\+0\.2\)/);
+
+  // Computes delta from parentManifest.rubric_summary.overall_score when delta wasn't explicitly parsed
+  const stalledFallback = evaluateDeltaFloorStall({
+    parentProvided: true,
+    verdict: 'FIX_FIRST',
+    rubricSummary: { overall_score: 7.5, delta: null },
+    parentRubricSummary: { overall_score: 7.2 },
+    deltaFloor: 0.4,
+  });
+  assert.equal(stalledFallback.stall_detected, true);
+  assert.equal(stalledFallback.upstream_pivot_required, true);
+  assert.equal(stalledFallback.computed_delta, 0.3);
+
+  // Delta >= 0.4 on FIX_FIRST does NOT trigger stall (including exact 0.4 boundary)
+  const progressing = evaluateDeltaFloorStall({
+    parentProvided: true,
+    verdict: 'FIX_FIRST',
+    rubricSummary: { overall_score: 7.6, delta: null },
+    parentRubricSummary: { overall_score: 7.2 },
+    deltaFloor: 0.4,
+  });
+  assert.equal(progressing.computed_delta, 0.4);
+  assert.equal(progressing.stall_detected, false);
+  assert.equal(progressing.upstream_pivot_required, false);
+  assert.equal(progressing.pivot_reason, null);
+
+  // READY_FOR_OPUS with delta < 0.4 does NOT trigger stall
+  const readySmallDelta = evaluateDeltaFloorStall({
+    parentProvided: true,
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.6, delta: 0.2 },
+    deltaFloor: 0.4,
+  });
+  assert.equal(readySmallDelta.stall_detected, false);
+  assert.equal(readySmallDelta.upstream_pivot_required, false);
+
+  // E2E CLI: Round 1 (--reference) -> Round 2 (inherits reference, stalls on +0.2 FIX_FIRST) -> Round 3 (injects pivot directive, progresses on +0.5 FIX_FIRST & READY_FOR_OPUS)
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-antichurn-'));
+  try {
+    const repoDir = path.join(tmp, 'repo');
+    const binDir = path.join(tmp, 'bin');
+    const globalLedger = path.join(tmp, 'global-ledger.jsonl');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    execFileSync('git', ['init', '-q', repoDir]);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoDir, 'index.js'), 'export const x = 1;\n');
+    const refAnchor = path.join(repoDir, 'style_anchor.png');
+    fs.writeFileSync(refAnchor, 'PNG');
+    execFileSync('git', ['-C', repoDir, 'add', '.']);
+    execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init']);
+
+    const stubAgy = path.join(binDir, 'agy');
+    fs.writeFileSync(
+      stubAgy,
+      `#!/usr/bin/env node
+const mode = process.env.STUB_MODE || 'r1';
+let response;
+if (mode === 'r1') {
+  response = 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Overall:** 7.2/10 | **Distance to Ready:** Far\\n\\n## P0 (Fix Before Opus)\\n- [PACK_LOCAL] Flat lighting.';
+} else if (mode === 'r2_stall') {
+  response = 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Overall:** 7.4/10 | **Distance to Ready:** Far\\n\\n## P0 (Fix Before Opus)\\n- [SPINE/GENERATOR] Lighting still flat.';
+} else if (mode === 'r3_progress') {
+  response = 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Overall:** 7.9/10 (7.4 -> 7.9, +0.5) | **Distance to Ready:** Moderate\\n\\n## P0 (Fix Before Opus)\\n- [SHARED_KIT] Trim cliff seam.';
+} else {
+  response = 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Overall:** 9.5/10 (9.3 -> 9.5, +0.2) | **Distance to Ready:** Ready\\n\\n## P0 (Fix Before Opus)\\n- None.';
+}
+console.log(JSON.stringify({ conversation_id: 'stub-ac-1', duration_seconds: 0.1, num_turns: 1, response }));
+`,
+      { mode: 0o755 },
+    );
+
+    const runCritic = (extraArgs, stubMode) =>
+      execFileSync(
+        'node',
+        [
+          script,
+          'critic',
+          '--repo', repoDir,
+          '--author-family', 'gemini',
+          '--model', 'gemini-4-neon-high',
+          '--global-ledger', globalLedger,
+          '--no-compact',
+          ...extraArgs,
+        ],
+        { encoding: 'utf8', env: { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}`, STUB_MODE: stubMode } },
+      );
+
+    const repoIndexPath = path.join(repoDir, '.cross-reviews', 'index.jsonl');
+    const readRows = () => fs.readFileSync(repoIndexPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+
+    // Round 1 with --reference
+    const r1Out = runCritic(['--reference', refAnchor], 'r1');
+    assert.doesNotMatch(r1Out, /UPSTREAM_PIVOT_REQUIRED/);
+    const r1Row = readRows()[0];
+    const r1Manifest = JSON.parse(fs.readFileSync(path.join(r1Row.run_dir, 'manifest.json'), 'utf8'));
+    assert.deepEqual(r1Manifest.reference_paths, [refAnchor]);
+    assert.equal(r1Manifest.delta_floor, 0.4);
+    assert.equal(r1Manifest.upstream_pivot_required, false);
+    assert.match(fs.readFileSync(r1Manifest.brief_md, 'utf8'), /style_anchor\.png/);
+
+    // Round 2 omits --reference (inherited from Round 1) and improves only +0.2 on FIX_FIRST -> stall
+    const r2Out = runCritic(['--parent', r1Row.review_id], 'r2_stall');
+    assert.match(r2Out, /UPSTREAM_PIVOT_REQUIRED/);
+    const r2Row = readRows()[1];
+    const r2Manifest = JSON.parse(fs.readFileSync(path.join(r2Row.run_dir, 'manifest.json'), 'utf8'));
+    assert.deepEqual(r2Manifest.reference_paths, [refAnchor]);
+    assert.equal(r2Manifest.stall_detected, true);
+    assert.equal(r2Manifest.upstream_pivot_required, true);
+    assert.equal(r2Manifest.computed_delta, 0.2);
+    assert.match(r2Manifest.pivot_reason, /Delta < \+0\.4 \(\+0\.2\)/);
+
+    // Round 3 chains off stalled Round 2 -> injects UPSTREAM PIVOT REQUIRED directive in brief; +0.5 FIX_FIRST clears stall flag
+    const r3Out = runCritic(['--parent', r2Row.review_id], 'r3_progress');
+    assert.doesNotMatch(r3Out, /UPSTREAM_PIVOT_REQUIRED/);
+    const r3Row = readRows()[2];
+    const r3Manifest = JSON.parse(fs.readFileSync(path.join(r3Row.run_dir, 'manifest.json'), 'utf8'));
+    assert.match(fs.readFileSync(r3Manifest.brief_md, 'utf8'), /UPSTREAM PIVOT REQUIRED/);
+    assert.equal(r3Manifest.stall_detected, false);
+    assert.equal(r3Manifest.upstream_pivot_required, false);
+
+    // Round 4 READY_FOR_OPUS with +0.2 delta does NOT flag stall
+    const r4Out = runCritic(['--parent', r3Row.review_id], 'r4_ready');
+    assert.doesNotMatch(r4Out, /UPSTREAM_PIVOT_REQUIRED/);
+    const r4Row = readRows()[3];
+    const r4Manifest = JSON.parse(fs.readFileSync(path.join(r4Row.run_dir, 'manifest.json'), 'utf8'));
+    assert.equal(r4Manifest.verdict, 'READY_FOR_OPUS');
+    assert.equal(r4Manifest.upstream_pivot_required, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('programmatic >= 9.0/10 critic floor gate downgrades sub-9.0 READY_FOR_OPUS on overall, target_bar, or any dimension across critic and blind --same-family', () => {
+  assert.equal(MIN_READY_FOR_OPUS_SCORE, 9.0);
+
+  // Unit checks: overall_score < 9.0, target_bar < 9.0, and per-dimension < 9.0 (array & map forms)
+  const lowOverall = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 8.8, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.1 }] },
+  });
+  assert.equal(lowOverall.verdict, 'FIX_FIRST');
+  assert.equal(lowOverall.bar_floor_enforced, true);
+  assert.match(lowOverall.bar_floor_reason, /overall_score 8\.8\/10 < 9\.0\/10/);
+
+  const lowTargetBar = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.1, target_bar: 8.5, dimensions: [{ name: 'Craft', score: 9.1 }] },
+  });
+  assert.equal(lowTargetBar.verdict, 'FIX_FIRST');
+  assert.equal(lowTargetBar.bar_floor_enforced, true);
+  assert.match(lowTargetBar.bar_floor_reason, /target_bar 8\.5\/10 < 9\.0\/10/);
+
+  const tableWithWeakDim = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+
+| Dimension | R1 | R2 | Delta |
+| --- | --- | --- | --- |
+| Visual Craft | 8.2/10 | 9.3/10 | +1.1 |
+| Lighting & Readability | 7.9/10 | 8.7/10 | +0.8 |
+| **Overall** | 8.1/10 | 9.0/10 | +0.9 |`);
+  assert.equal(tableWithWeakDim.overall_score, 9.0);
+  assert.equal(tableWithWeakDim.dimensions.length, 2);
+  assert.deepEqual(tableWithWeakDim.dimensions[1], {
+    name: 'Lighting & Readability',
+    score: 8.7,
+    previous_score: 7.9,
+  });
+  const lowDim = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: tableWithWeakDim,
+  });
+  assert.equal(lowDim.verdict, 'FIX_FIRST');
+  assert.equal(lowDim.bar_floor_enforced, true);
+  assert.match(lowDim.bar_floor_reason, /dimension "Lighting & Readability" 8\.7\/10 < 9\.0\/10/);
+
+  const mapWeakDim = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.2, target_bar: 9.0, dimensions: { Gameplay: 9.4, Audio: 8.9 } },
+  });
+  assert.equal(mapWeakDim.verdict, 'FIX_FIRST');
+  assert.equal(mapWeakDim.bar_floor_enforced, true);
+  assert.match(mapWeakDim.bar_floor_reason, /dimension "Audio" 8\.9\/10 < 9\.0\/10/);
+
+  const passing90 = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: {
+      overall_score: 9.0,
+      target_bar: 9.0,
+      dimensions: [
+        { name: 'Craft', score: 9.0 },
+        { name: 'Gameplay', score: 9.3 },
+      ],
+    },
+  });
+  assert.equal(passing90.verdict, 'READY_FOR_OPUS');
+  assert.equal(passing90.bar_floor_enforced, false);
+  assert.equal(passing90.bar_floor_reason, null);
+
+  // buildBrutalCriticPrompt mandates target >= 9.0/10 minimum (never < 9.0/10)
+  const selfPrompt = buildBrutalCriticPrompt({
+    repoRoot: '/tmp/r',
+    criticFamily: 'gemini',
+    criticModel: 'gemini-4-neon-high',
+    evidenceDir: '/tmp/r/.cross-reviews/runs/x/evidence',
+  });
+  assert.match(selfPrompt, /target >= 9\.0\/10/);
+  assert.match(selfPrompt, /never `< 9\.0\/10`/);
+
+  // E2E CLI: stub agy emits READY_FOR_OPUS with 8.8/10 -> downgraded to FIX_FIRST on both critic and blind --same-family
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-floor-gate-'));
+  try {
+    const repoDir = path.join(tmp, 'repo');
+    const binDir = path.join(tmp, 'bin');
+    const globalLedger = path.join(tmp, 'global.jsonl');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    execFileSync('git', ['init', '-q', repoDir]);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const a = 1;\n');
+    const frame = path.join(tmp, 'frame.png');
+    fs.writeFileSync(frame, 'PNG');
+    execFileSync('git', ['-C', repoDir, 'add', '.']);
+    execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init']);
+
+    const stubAgy = path.join(binDir, 'agy');
+    fs.writeFileSync(
+      stubAgy,
+      `#!/usr/bin/env node
+const response = 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- Inspected live run (passed exit 0).\\n\\n## Live Product Verification\\n- Inspected frame_01.png via read_file.\\n\\n## Literal What-I-See Inventory\\n- Good scene.\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 8.5/10\`)\\n- **Craft:** 8.8/10\\n- **Overall:** 8.8/10 | **Distance to Ready:** Ready\\n\\n## P0 (Fix Before Opus)\\n- None.\\n\\n## Blocking Findings\\n### Immediate WTF & Immersion Breakers\\n- None.';
+console.log(JSON.stringify({ conversation_id: 'stub-fg-1', duration_seconds: 0.1, num_turns: 1, response }));
+`,
+      { mode: 0o755 },
+    );
+    const stubEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+
+    const criticOut = execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(
+      criticOut,
+      /\[cross-review\] Floor gate: READY_FOR_OPUS downgraded to FIX_FIRST \(.*minimum >= 9\.0\/10 required before cross-model review\)/,
+    );
+    assert.match(criticOut, /Verdict:\s+FIX_FIRST/);
+    const rows = fs
+      .readFileSync(path.join(repoDir, '.cross-reviews', 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const criticManifest = JSON.parse(fs.readFileSync(path.join(rows[0].run_dir, 'manifest.json'), 'utf8'));
+    assert.equal(criticManifest.verdict, 'FIX_FIRST');
+    assert.equal(criticManifest.bar_floor_enforced, true);
+    assert.match(criticManifest.bar_floor_reason, /overall_score 8\.8\/10 < 9\.0\/10/);
+    assert.match(criticManifest.bar_floor_reason, /target_bar 8\.5\/10 < 9\.0\/10/);
+    assert.match(criticManifest.bar_floor_reason, /dimension "Craft" 8\.8\/10 < 9\.0\/10/);
+
+    const blindOut = execFileSync(
+      'node',
+      [
+        script,
+        'blind',
+        '--same-family',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--premise', 'Arcade racer',
+        '--images', frame,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(
+      blindOut,
+      /\[cross-review\] Floor gate: READY_FOR_OPUS downgraded to FIX_FIRST \(.*minimum >= 9\.0\/10 required before cross-model review\)/,
+    );
+    const rowsAfterBlind = fs
+      .readFileSync(path.join(repoDir, '.cross-reviews', 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(rowsAfterBlind[1].verdict, 'FIX_FIRST');
+    assert.equal(rowsAfterBlind[1].bar_floor_enforced, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveDurableReviewsRoot isolates concurrent linked worktrees under <gitCommonDir>/cross-reviews/worktrees/<wtKey>, survives git worktree remove, guards read-only info/exclude, and dual-reads legacy local .cross-reviews', () => {
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-durable-wt-'));
+  const excludePathsToRestore = [];
+  try {
+    const primary = path.join(tmp, 'primary');
+    const binDir = path.join(tmp, 'bin');
+    const globalLedger = path.join(tmp, 'global.jsonl');
+    fs.mkdirSync(primary, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', primary]);
+    execFileSync('git', ['-C', primary, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', primary, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(primary, 'app.js'), 'export const v = 1;\n');
+    execFileSync('git', ['-C', primary, 'add', '.']);
+    execFileSync('git', ['-C', primary, 'commit', '-qm', 'init']);
+
+    // Primary checkout keeps <primary>/.cross-reviews unchanged
+    const primaryStorage = resolveDurableReviewsRoot(primary);
+    assert.equal(primaryStorage.isLinkedWorktree, false);
+    assert.equal(primaryStorage.reviewsRoot, fs.realpathSync(primary) + '/.cross-reviews');
+
+    // Non-git dir keeps <dir>/.cross-reviews unchanged
+    const nonGit = path.join(tmp, 'plain-dir');
+    fs.mkdirSync(nonGit, { recursive: true });
+    const nonGitStorage = resolveDurableReviewsRoot(nonGit);
+    assert.equal(nonGitStorage.isLinkedWorktree, false);
+    assert.equal(nonGitStorage.reviewsRoot, path.join(nonGit, '.cross-reviews'));
+
+    // Linked worktrees wt1 & wtB: store runs in isolated <gitCommonDir>/cross-reviews/worktrees/<wtKey>
+    const wt1 = path.join(primary, '.worktrees', 'wt-alpha');
+    const wtB = path.join(primary, '.worktrees', 'wt-beta');
+    execFileSync('git', ['-C', primary, 'worktree', 'add', '-q', '-b', 'feat/alpha', wt1]);
+    execFileSync('git', ['-C', primary, 'worktree', 'add', '-q', '-b', 'feat/beta', wtB]);
+    const stubAgy = path.join(binDir, 'agy');
+    fs.writeFileSync(
+      stubAgy,
+      `#!/usr/bin/env node
+const mode = process.env.WT_MODE || 'ready';
+const response = mode === 'fix'
+  ? 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Craft:** 7.5/10\\n- **Overall:** 7.5/10 | **Distance to Ready:** Moderate\\n\\n## P0 (Fix Before Opus)\\n- Fix beta issue.'
+  : 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- Ran node --test (passed exit 0).\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Craft:** 9.3/10\\n- **Overall:** 9.3/10 | **Distance to Ready:** Ready\\n\\n## P0 (Fix Before Opus)\\n- None.';
+console.log(JSON.stringify({ conversation_id: 'stub-wt-1', duration_seconds: 0.1, num_turns: 1, response }));
+`,
+      { mode: 0o755 },
+    );
+    const stubEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+
+    execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', wt1,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', wtB,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: { ...stubEnv, WT_MODE: 'fix' } },
+    );
+
+    const symStat1 = fs.lstatSync(path.join(wt1, '.cross-reviews'));
+    const symStatB = fs.lstatSync(path.join(wtB, '.cross-reviews'));
+    assert.equal(symStat1.isSymbolicLink(), true);
+    assert.equal(symStatB.isSymbolicLink(), true);
+
+    const wt1Key = computeWorktreeReviewsKey(wt1);
+    const wtBKey = computeWorktreeReviewsKey(wtB);
+    assert.notEqual(wt1Key, wtBKey);
+    const wt1DurableDir = path.join(fs.realpathSync(primary), '.git', 'cross-reviews', 'worktrees', wt1Key);
+    const wtBDurableDir = path.join(fs.realpathSync(primary), '.git', 'cross-reviews', 'worktrees', wtBKey);
+    assert.equal(fs.realpathSync(path.join(wt1, '.cross-reviews')), wt1DurableDir);
+    assert.equal(fs.realpathSync(path.join(wtB, '.cross-reviews')), wtBDurableDir);
+    const excludeText = fs.readFileSync(path.join(primary, '.git', 'info', 'exclude'), 'utf8');
+    assert.ok(excludeText.split(/\r?\n/).map((l) => l.trim()).includes('.cross-reviews'));
+    assert.equal(execFileSync('git', ['-C', wt1, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+    assert.equal(execFileSync('git', ['-C', wtB, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+
+    const wt1Rows = fs
+      .readFileSync(path.join(wt1DurableDir, 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const wtBRows = fs
+      .readFileSync(path.join(wtBDurableDir, 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(wt1Rows.length, 1);
+    assert.equal(wtBRows.length, 1);
+    assert.notEqual(wt1Rows[0].review_id, wtBRows[0].review_id);
+    const durableReviewId = wt1Rows[0].review_id;
+    const wtBReviewId = wtBRows[0].review_id;
+    const durableReviewMd = wt1Rows[0].review_md;
+    assert.ok(durableReviewMd.startsWith(wt1DurableDir));
+
+    // Per-worktree history isolation vs --all-worktrees / primary checkout aggregation
+    const histWt1Only = execFileSync('node', [script, 'history', '--repo', wt1], { encoding: 'utf8' });
+    assert.match(histWt1Only, new RegExp(durableReviewId));
+    assert.doesNotMatch(histWt1Only, new RegExp(wtBReviewId));
+
+    const histAllFromWt1 = execFileSync('node', [script, 'history', '--repo', wt1, '--all-worktrees'], {
+      encoding: 'utf8',
+    });
+    assert.match(histAllFromWt1, new RegExp(durableReviewId));
+    assert.match(histAllFromWt1, new RegExp(wtBReviewId));
+
+    // Cross-worktree `show <id>` and `--parent <id>` resolve across <gitCommonDir>/cross-reviews/worktrees/*
+    const showWt1FromWtB = execFileSync('node', [script, 'show', durableReviewId, '--repo', wtB], {
+      encoding: 'utf8',
+    });
+    assert.match(showWt1FromWtB, /VERDICT: READY_FOR_OPUS/);
+
+    // Remove wt1 WITHOUT --force -> succeeds cleanly AND review.md / manifest.json survive!
+    execFileSync('git', ['-C', primary, 'worktree', 'remove', wt1]);
+    assert.equal(fs.existsSync(wt1), false);
+    assert.equal(fs.existsSync(durableReviewMd), true);
+    assert.equal(fs.existsSync(path.join(wt1Rows[0].run_dir, 'manifest.json')), true);
+
+    const showFromPrimary = execFileSync('node', [script, 'show', durableReviewId, '--repo', primary], {
+      encoding: 'utf8',
+    });
+    assert.match(showFromPrimary, /VERDICT: READY_FOR_OPUS/);
+
+    const histFromPrimary = execFileSync('node', [script, 'history', '--repo', primary], { encoding: 'utf8' });
+    assert.match(histFromPrimary, new RegExp(durableReviewId));
+    assert.match(histFromPrimary, new RegExp(wtBReviewId));
+
+    // Linked worktree can chain `--parent <removed_wt1_review_id>` even with an empty global ledger!
+    const parentDryFromWtB = JSON.parse(
+      execFileSync(
+        'node',
+        [
+          script,
+          'critic',
+          '--repo', wtB,
+          '--author-family', 'gemini',
+          '--model', 'gemini-4-neon-high',
+          '--parent', durableReviewId,
+          '--global-ledger', path.join(tmp, 'empty-global.jsonl'),
+          '--dry-run',
+        ],
+        { encoding: 'utf8', env: stubEnv },
+      ),
+    );
+    assert.equal(parentDryFromWtB.manifest.round, 2);
+    assert.equal(parentDryFromWtB.manifest.root_review_id, durableReviewId);
+
+    // Linked worktree WITH pre-existing real .cross-reviews directory: dual-reads parent & history, writes new runs to <gitCommonDir>/cross-reviews/worktrees/<wtKey>
+    const wt2 = path.join(primary, '.worktrees', 'wt-legacy');
+    execFileSync('git', ['-C', primary, 'worktree', 'add', '-q', '-b', 'feat/legacy', wt2]);
+    const wt2DurableDir = path.join(
+      fs.realpathSync(primary),
+      '.git',
+      'cross-reviews',
+      'worktrees',
+      computeWorktreeReviewsKey(wt2),
+    );
+    const legacyId = '20261229T010000Z-r1-abc1234-legacy01';
+    const legacyRunDir = path.join(wt2, '.cross-reviews', 'runs', legacyId);
+    fs.mkdirSync(legacyRunDir, { recursive: true });
+    const legacyReviewPath = path.join(legacyRunDir, 'review.md');
+    fs.writeFileSync(
+      legacyReviewPath,
+      'VERDICT: FIX_FIRST\n\n## Checked\n- ok\n\n## Quality Rubric & Distance-to-Bar\n- **Rubric:** `self-defined` (target `>= 9.0/10`)\n- **Overall:** 8.2/10\n\n## P0 (Fix Before Opus)\n- Fix legacy item.\n',
+    );
+    fs.writeFileSync(
+      path.join(legacyRunDir, 'manifest.json'),
+      JSON.stringify({ review_id: legacyId, root_review_id: legacyId, round: 1, tier: 'critic', review_md: legacyReviewPath }),
+    );
+    fs.writeFileSync(
+      path.join(wt2, '.cross-reviews', 'index.jsonl'),
+      JSON.stringify({
+        review_id: legacyId,
+        root_review_id: legacyId,
+        round: 1,
+        created_at: '2026-12-29T01:00:00Z',
+        tier: 'critic',
+        author_family: 'gemini',
+        verifier_model: 'gemini-4-neon-high',
+        verdict: 'FIX_FIRST',
+        run_dir: legacyRunDir,
+        review_md: legacyReviewPath,
+      }) + '\n',
+    );
+
+    const r2FromLegacy = execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', wt2,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--parent', legacyId,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.match(r2FromLegacy, new RegExp(`parent: ${legacyId}, round 2`));
+    assert.equal(fs.lstatSync(path.join(wt2, '.cross-reviews')).isDirectory(), true);
+    assert.equal(fs.lstatSync(path.join(wt2, '.cross-reviews')).isSymbolicLink(), false);
+
+    const wt2DurableRows = fs
+      .readFileSync(path.join(wt2DurableDir, 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(wt2DurableRows.length, 1);
+    assert.equal(wt2DurableRows[0].parent_review_id, legacyId);
+    assert.ok(wt2DurableRows[0].run_dir.startsWith(wt2DurableDir));
+
+    const mergedHistory = execFileSync('node', [script, 'history', '--repo', wt2], { encoding: 'utf8' });
+    assert.match(mergedHistory, new RegExp(legacyId));
+    assert.match(mergedHistory, new RegExp(wt2DurableRows[0].review_id));
+    assert.doesNotMatch(mergedHistory, new RegExp(wtBReviewId));
+
+    // Probe 2C: Read-only `.git/info/exclude` (without `.cross-reviews` entry) MUST NOT create an unignored symlink
+    const primaryRo = path.join(tmp, 'primary-ro');
+    fs.mkdirSync(primaryRo, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', primaryRo]);
+    execFileSync('git', ['-C', primaryRo, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', primaryRo, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(primaryRo, 'index.js'), 'export const ro = 1;\n');
+    execFileSync('git', ['-C', primaryRo, 'add', '.']);
+    execFileSync('git', ['-C', primaryRo, 'commit', '-qm', 'init']);
+    const wtRo = path.join(tmp, 'wt-readonly-exclude');
+    execFileSync('git', ['-C', primaryRo, 'worktree', 'add', '-q', '-b', 'feat/ro', wtRo]);
+    const roExcludePath = path.join(primaryRo, '.git', 'info', 'exclude');
+    fs.mkdirSync(path.dirname(roExcludePath), { recursive: true });
+    fs.writeFileSync(roExcludePath, '# locked exclude\n', 'utf8');
+    fs.chmodSync(roExcludePath, 0o444);
+    excludePathsToRestore.push(roExcludePath);
+
+    assert.equal(ensureGitExclude(wtRo), false);
+    execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', wtRo,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+    assert.equal(fs.existsSync(path.join(wtRo, '.cross-reviews')), false, 'must not create unignored symlink');
+    assert.equal(
+      execFileSync('git', ['-C', wtRo, 'status', '--porcelain'], { encoding: 'utf8' }).trim(),
+      '',
+      'git status --porcelain must stay 100% clean on read-only info/exclude',
+    );
+    const wtRoDurableDir = path.join(
+      fs.realpathSync(primaryRo),
+      '.git',
+      'cross-reviews',
+      'worktrees',
+      computeWorktreeReviewsKey(wtRo),
+    );
+    assert.equal(fs.existsSync(path.join(wtRoDurableDir, 'index.jsonl')), true);
+    const roHist = execFileSync('node', [script, 'history', '--repo', wtRo], { encoding: 'utf8' });
+    assert.match(roHist, /READY_FOR_OPUS/);
+  } finally {
+    for (const p of excludePathsToRestore) {
+      try {
+        fs.chmodSync(p, 0o644);
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('run supports --preverified-media fast-path and enforces Pass-1 time-budget discipline on ui/api/cli tiers', () => {
+  const parsed = parseCliArgs([
+    'run',
+    '--author-family', 'gemini',
+    '--prompt', 'Verify UI',
+    '--preverified-media', '/tmp/a.png,/tmp/b.mp4',
+    '--preverified-media', '/tmp/c.png',
+  ]);
+  assert.deepEqual(parsed.opts.preverifiedMedia, ['/tmp/a.png', '/tmp/b.mp4', '/tmp/c.png']);
+
+  for (const tier of ['ui', 'api', 'cli']) {
+    const prompt = buildVerifierPrompt({
+      repoRoot: '/tmp/app',
+      authorFamily: 'gemini',
+      verifierFamily: 'claude',
+      verifierModel: 'claude-opus-5-5-high',
+      tier,
+      userPrompt: 'Ship new dashboard',
+      launchInfo: 'npm start',
+      testCmd: 'npm test',
+      invariantFiles: [],
+      evidenceDir: '/tmp/app/.cross-reviews/runs/r1/evidence',
+      diffStat: ' src/ui.tsx | 10 +++++-----',
+      statusPorcelain: ' M src/ui.tsx',
+      astGraphCli: '',
+      images: [],
+      preverifiedMedia: ['/tmp/pre_shot.png', '/tmp/pre_walkthrough.mp4'],
+      parentReview: null,
+    });
+    assert.match(prompt, /<= 150 s/);
+    assert.match(prompt, /<= 12` screenshots/);
+    assert.match(prompt, /Single-SHA Pre-Verified Product Captures/);
+    assert.match(prompt, /\/tmp\/pre_shot\.png/);
+    assert.match(prompt, /\/tmp\/pre_walkthrough\.mp4/);
+    assert.match(prompt, /<= 45 s/);
+  }
+
+  // CLI dry-run validates --preverified-media existence and records resolved paths in manifest
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-preverified-'));
+  try {
+    execFileSync('git', ['init', '-q', tmp]);
+    const shot = path.join(tmp, 'verified_sha.png');
+    fs.writeFileSync(shot, 'PNG');
+
+    assert.throws(
+      () =>
+        execFileSync(
+          'node',
+          [
+            script,
+            'run',
+            '--repo', tmp,
+            '--author-family', 'gemini',
+            '--model', 'claude-opus-5-5-high',
+            '--tier', 'ui',
+            '--prompt', 'Verify app',
+            '--preverified-media', path.join(tmp, 'missing.png'),
+            '--dry-run',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err) => err.status === 2 && /preverified media file not found/.test(String(err.stderr)),
+    );
+
+    const dryJson = JSON.parse(
+      execFileSync(
+        'node',
+        [
+          script,
+          'run',
+          '--repo', tmp,
+          '--author-family', 'gemini',
+          '--model', 'claude-opus-5-5-high',
+          '--tier', 'ui',
+          '--prompt', 'Verify app',
+          '--preverified-media', shot,
+          '--dry-run',
+        ],
+        { encoding: 'utf8' },
+      ),
+    );
+    assert.deepEqual(dryJson.manifest.preverified_media, [shot]);
+    assert.match(fs.readFileSync(dryJson.manifest.brief_md, 'utf8'), /verified_sha\.png/);
+
+    // P1 regression: `--tier auto` + `--preverified-media` on a small non-UI code diff selects `ui` (not `quick`)
+    fs.writeFileSync(path.join(tmp, 'engine.js'), 'export const speed = 10;\n');
+    execFileSync('git', ['-C', tmp, 'add', 'engine.js']);
+    execFileSync('git', ['-C', tmp, '-c', 'user.email=t@x', '-c', 'user.name=t', 'commit', '-qm', 'init']);
+    fs.writeFileSync(path.join(tmp, 'engine.js'), 'export const speed = 12;\n');
+    const autoPreverifiedDry = JSON.parse(
+      execFileSync(
+        'node',
+        [
+          script,
+          'run',
+          '--repo', tmp,
+          '--author-family', 'gemini',
+          '--model', 'claude-opus-5-5-high',
+          '--tier', 'auto',
+          '--prompt', 'Verify frame pacing',
+          '--preverified-media', shot,
+          '--dry-run',
+        ],
+        { encoding: 'utf8' },
+      ),
+    );
+    assert.equal(autoPreverifiedDry.manifest.tier, 'ui');
+    assert.match(fs.readFileSync(autoPreverifiedDry.manifest.brief_md, 'utf8'), /Single-SHA Pre-Verified Product Captures/);
+
+    // Strict subcommand flag validation: reject --preverified-media on critic/blind and --reference/--delta-floor on run/blind
+    for (const badArgs of [
+      ['critic', '--preverified-media', shot],
+      ['blind', '--preverified-media', shot],
+      ['run', '--reference', shot],
+      ['run', '--delta-floor', '0.5'],
+      ['blind', '--reference', shot],
+      ['blind', '--delta-floor', '0.5'],
+    ]) {
+      assert.throws(() => parseCliArgs(badArgs));
+      assert.throws(
+        () => execFileSync('node', [script, ...badArgs], { encoding: 'utf8', stdio: 'pipe' }),
+        (err) => err.status === 2,
+      );
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Probes 1A-1E, 2B, P0 section guard, review.md/history downgrade parity, and per-repo_root pruneCrossReviews retention', () => {
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), 'cross-review.mjs');
+
+  // Probe 1A: Fail closed when rubricSummary is null (critic omitted Quality Rubric section)
+  const probe1A = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: null,
+  });
+  assert.equal(probe1A.verdict, 'FIX_FIRST');
+  assert.equal(probe1A.bar_floor_enforced, true);
+  assert.match(probe1A.bar_floor_reason, /missing parsed numeric rubric\/overall score/);
+
+  // Probe 1B: Fail closed when overall_score is null/unparsed (e.g. `Overall: nine` or missing `/10`)
+  const parsedNoSlashTen = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Overall:** 9 (almost there)
+`);
+  assert.equal(parsedNoSlashTen.overall_score, null);
+  const probe1B = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: parsedNoSlashTen,
+  });
+  assert.equal(probe1B.verdict, 'FIX_FIRST');
+  assert.equal(probe1B.bar_floor_enforced, true);
+  assert.match(probe1B.bar_floor_reason, /missing parsed numeric rubric\/overall score/);
+
+  // Probe 1C: Parenthetical scores before colon & em-dash/hyphen separators parse dimensions accurately
+  const parsed1C = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+- **Visual Craft (8.4/10):** weak silhouettes
+- **Character Readability** (8.2/10 -> 9.1/10): crisp
+- **Gameplay — 8.6/10:** sluggish
+- **Audio - 9.2/10:** punchy
+- **\`>= 9.0/10\` Critic Floor Enforcement:** \`9.3/10\` — solid
+- **Overall:** 9.0/10
+`);
+  assert.equal(parsed1C.overall_score, 9.0);
+  assert.equal(parsed1C.dimensions.length, 5);
+  assert.deepEqual(parsed1C.dimensions[0], { name: 'Visual Craft', score: 8.4, previous_score: null });
+  assert.deepEqual(parsed1C.dimensions[1], { name: 'Character Readability', score: 9.1, previous_score: 8.2 });
+  assert.deepEqual(parsed1C.dimensions[2], { name: 'Gameplay', score: 8.6, previous_score: null });
+  assert.deepEqual(parsed1C.dimensions[3], { name: 'Audio', score: 9.2, previous_score: null });
+  assert.deepEqual(parsed1C.dimensions[4], {
+    name: '>= 9.0/10 Critic Floor Enforcement',
+    score: 9.3,
+    previous_score: null,
+  });
+  const probe1C = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: parsed1C,
+  });
+  assert.equal(probe1C.verdict, 'FIX_FIRST');
+  assert.equal(probe1C.bar_floor_enforced, true);
+  assert.match(probe1C.bar_floor_reason, /dimension "Visual Craft" 8\.4\/10 < 9\.0\/10/);
+  assert.match(probe1C.bar_floor_reason, /dimension "Gameplay" 8\.6\/10 < 9\.0\/10/);
+
+  // Probe 1D: Stage 3 ship gate `target_bar: 9.5` fails closed on `overall_score: 9.2`, while passing `9.5` with dims >= 9.0
+  const probe1DFail = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: {
+      overall_score: 9.2,
+      target_bar: 9.5,
+      dimensions: [
+        { name: 'Visuals', score: 9.3 },
+        { name: 'Gameplay', score: 9.1 },
+      ],
+    },
+  });
+  assert.equal(probe1DFail.verdict, 'FIX_FIRST');
+  assert.equal(probe1DFail.bar_floor_enforced, true);
+  assert.match(probe1DFail.bar_floor_reason, /overall_score 9\.2\/10 < 9\.5\/10 \(target_bar\)/);
+
+  const probe1DPass = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: {
+      overall_score: 9.5,
+      target_bar: 9.5,
+      dimensions: [
+        { name: 'Visuals', score: 9.7 },
+        { name: 'Audio', score: 9.0 },
+      ],
+    },
+    reviewText: 'VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n- None.\n',
+  });
+  assert.equal(probe1DPass.verdict, 'READY_FOR_OPUS');
+  assert.equal(probe1DPass.bar_floor_enforced, false);
+
+  // Probe 1E: Markdown tables with `Grade`, `Value`, `Result`, `Pass N` headers & bare [0..10] numbers
+  for (const colHdr of ['Grade', 'Value', 'Result', 'Score', 'Now', 'Rating', 'Pass 2']) {
+    const parsedTbl = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)
+
+| Dimension | ${colHdr} | Notes |
+| --- | --- | --- |
+| Visual Craft | 9.3 | Great |
+| Gameplay | 8.5 | Floaty |
+| **Overall** | 9.0 | Near bar |
+`);
+    assert.equal(parsedTbl.overall_score, 9.0, `failed overall for header ${colHdr}`);
+    assert.equal(parsedTbl.dimensions.length, 2, `failed dimensions for header ${colHdr}`);
+    assert.equal(parsedTbl.dimensions[1].score, 8.5);
+    const gated = enforceMinimumCriticBar({ verdict: 'READY_FOR_OPUS', rubricSummary: parsedTbl });
+    assert.equal(gated.verdict, 'FIX_FIRST');
+    assert.match(gated.bar_floor_reason, /dimension "Gameplay" 8\.5\/10 < 9\.0\/10/);
+  }
+
+  // Non-`None.` `## P0` section guard
+  const p0Violation = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.4, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.4 }] },
+    reviewText:
+      'VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n- [SPINE/GENERATOR] Missing bridge collision.\n',
+  });
+  assert.equal(p0Violation.verdict, 'FIX_FIRST');
+  assert.equal(p0Violation.bar_floor_enforced, true);
+  assert.match(p0Violation.bar_floor_reason, /non-empty ## P0 section/);
+
+  const sneakyNoneOfViolation = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.4, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.4 }] },
+    reviewText:
+      'VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n- None of the mobile HUD buttons respond.\n',
+  });
+  assert.equal(sneakyNoneOfViolation.verdict, 'FIX_FIRST');
+  assert.equal(sneakyNoneOfViolation.bar_floor_enforced, true);
+
+  for (const cleanP0Line of ['- None.', '- None', '- N/A', '- 0 P0s', '- No open P0 findings.', '- None — all resolved.']) {
+    const cleanGate = enforceMinimumCriticBar({
+      verdict: 'READY_FOR_OPUS',
+      rubricSummary: { overall_score: 9.4, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.4 }] },
+      reviewText: `VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n${cleanP0Line}\n`,
+    });
+    assert.equal(cleanGate.verdict, 'READY_FOR_OPUS', `unexpected failure on ${cleanP0Line}`);
+  }
+
+  // applyFloorGateDowngradeToMarkdown unit check
+  const rewrittenMd = applyFloorGateDowngradeToMarkdown(
+    'VERDICT: READY_FOR_OPUS\n\n## Checked\n- ok\n',
+    'overall_score 8.8/10 < 9.0/10',
+  );
+  assert.match(rewrittenMd, /^VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\] READY_FOR_OPUS downgraded to FIX_FIRST: overall_score 8\.8\/10 < 9\.0\/10/);
+  assert.equal(parseVerdictFromMarkdown(rewrittenMd, { preOpus: true }), 'FIX_FIRST');
+
+  // Probe 2B E2E: downgraded review.md + mirrored artifact review.md + show + history `[FLOOR_GATE: ...]` & `[UPSTREAM_PIVOT]`
+  // + per-repo_root pruneCrossReviews retention bucketing
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-probe2b-'));
+  try {
+    const repoDir = path.join(tmp, 'repo');
+    const binDir = path.join(tmp, 'bin');
+    const artifactDir = path.join(tmp, 'artifacts-mirror');
+    const globalLedger = path.join(tmp, 'global.jsonl');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    execFileSync('git', ['init', '-q', repoDir]);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const a = 1;\n');
+    execFileSync('git', ['-C', repoDir, 'add', '.']);
+    execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init']);
+
+    const stubAgy = path.join(binDir, 'agy');
+    fs.writeFileSync(
+      stubAgy,
+      `#!/usr/bin/env node
+const mode = process.env.P2B_MODE || 'downgrade';
+const response = mode === 'stall'
+  ? 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- ok\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Craft:** 8.9/10\\n- **Overall:** 8.9/10 (8.8 -> 8.9, +0.1)\\n\\n## P0 (Fix Before Opus)\\n- Still weak.'
+  : 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- ok\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.5/10\`)\\n- **Visual Craft (8.8/10):** needs polish\\n- **Overall:** 9.2/10\\n\\n## P0 (Fix Before Opus)\\n- None.';
+console.log(JSON.stringify({ conversation_id: 'stub-2b', duration_seconds: 0.1, num_turns: 1, response }));
+`,
+      { mode: 0o755 },
+    );
+    const stubEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+
+    execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--artifact-dir', artifactDir,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: stubEnv },
+    );
+
+    const rows = fs
+      .readFileSync(path.join(repoDir, '.cross-reviews', 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].verdict, 'FIX_FIRST');
+    assert.equal(rows[0].bar_floor_enforced, true);
+    assert.match(rows[0].bar_floor_reason, /overall_score 9\.2\/10 < 9\.5\/10 \(target_bar\)/);
+    assert.match(rows[0].bar_floor_reason, /dimension "Visual Craft" 8\.8\/10 < 9\.0\/10/);
+
+    const diskReviewMd = fs.readFileSync(rows[0].review_md, 'utf8');
+    assert.match(diskReviewMd, /^VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\] READY_FOR_OPUS downgraded to FIX_FIRST:/);
+    assert.doesNotMatch(diskReviewMd, /^VERDICT: READY_FOR_OPUS/m);
+
+    const mirroredReviewMd = fs.readFileSync(
+      path.join(artifactDir, 'cross-reviews', rows[0].review_id, 'review.md'),
+      'utf8',
+    );
+    assert.equal(mirroredReviewMd, diskReviewMd);
+
+    const showOut = execFileSync('node', [script, 'show', rows[0].review_id, '--repo', repoDir], {
+      encoding: 'utf8',
+    });
+    assert.match(showOut, /VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\]/);
+    assert.doesNotMatch(showOut, /^VERDICT: READY_FOR_OPUS/m);
+
+    // Round 2 stall (+0.1 < +0.4) -> surfaces both `[FLOOR_GATE: ...]` (on R1) and `[UPSTREAM_PIVOT]` (on R2) in `history`
+    execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--parent', rows[0].review_id,
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: { ...stubEnv, P2B_MODE: 'stall' } },
+    );
+
+    const histOut = execFileSync('node', [script, 'history', '--repo', repoDir], { encoding: 'utf8' });
+    assert.match(histOut, /\[FLOOR_GATE: overall_score 9\.2\/10 < 9\.5\/10 \(target_bar\)/);
+    assert.match(histOut, /\[UPSTREAM_PIVOT\]/);
+
+    // Per-repo_root pruneCrossReviews retention bucketing: 3 older wtA runs + 4 newer wtB runs in one runs/ pool
+    const poolRepo = path.join(tmp, 'pool-repo');
+    const wtAPath = path.join(tmp, 'wt-A');
+    const wtBPath = path.join(tmp, 'wt-B');
+    fs.mkdirSync(wtAPath, { recursive: true });
+    fs.mkdirSync(wtBPath, { recursive: true });
+    const seedRun = (id, createdIso, ownerRoot) => {
+      const rDir = path.join(poolRepo, '.cross-reviews', 'runs', id);
+      fs.mkdirSync(path.join(rDir, 'evidence'), { recursive: true });
+      fs.writeFileSync(path.join(rDir, 'evidence', 'shot.png'), Buffer.alloc(1024, 7));
+      fs.writeFileSync(
+        path.join(rDir, 'manifest.json'),
+        JSON.stringify({ review_id: id, created_at: createdIso, repo_root: ownerRoot, dry_run: false }),
+      );
+    };
+    seedRun('20261229T010000Z-r1-wta1', '2026-12-29T01:00:00Z', wtAPath);
+    seedRun('20261229T020000Z-r2-wta2', '2026-12-29T02:00:00Z', wtAPath);
+    seedRun('20261229T030000Z-r3-wta3', '2026-12-29T03:00:00Z', wtAPath);
+    seedRun('20261229T040000Z-r1-wtb1', '2026-12-29T04:00:00Z', wtBPath);
+    seedRun('20261229T050000Z-r2-wtb2', '2026-12-29T05:00:00Z', wtBPath);
+    seedRun('20261229T060000Z-r3-wtb3', '2026-12-29T06:00:00Z', wtBPath);
+    seedRun('20261229T070000Z-r4-wtb4', '2026-12-29T07:00:00Z', wtBPath);
+
+    const pruneRes = pruneCrossReviews(poolRepo, { keepMediaRounds: 3 });
+    assert.equal(pruneRes.prunedRuns, 1);
+    assert.equal(pruneRes.details[0].review_id, '20261229T040000Z-r1-wtb1');
+    for (const keptId of [
+      '20261229T010000Z-r1-wta1',
+      '20261229T020000Z-r2-wta2',
+      '20261229T030000Z-r3-wta3',
+      '20261229T050000Z-r2-wtb2',
+      '20261229T060000Z-r3-wtb3',
+      '20261229T070000Z-r4-wtb4',
+    ]) {
+      assert.equal(
+        fs.existsSync(path.join(poolRepo, '.cross-reviews', 'runs', keptId, 'evidence', 'shot.png')),
+        true,
+        `expected ${keptId} evidence to be retained`,
+      );
+    }
+    assert.equal(
+      fs.existsSync(path.join(poolRepo, '.cross-reviews', 'runs', '20261229T040000Z-r1-wtb1', 'evidence', 'shot.png')),
+      false,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

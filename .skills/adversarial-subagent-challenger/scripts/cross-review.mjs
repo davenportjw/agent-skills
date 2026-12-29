@@ -33,6 +33,8 @@ export const TIER_DEFAULTS = {
 
 export const CRITIC_DEFAULTS = { effort: 'high', timeout: '300s' };
 export const DEFAULT_KEEP_MEDIA_ROUNDS = 3;
+export const DEFAULT_DELTA_FLOOR = 0.4;
+export const MIN_READY_FOR_OPUS_SCORE = 9.0;
 const EVIDENCE_MAX_PRESERVE_BYTES = 2 * 1024 * 1024;
 const RAW_FRAME_DIR_MIN_FILES = 12;
 const MEDIA_EXT_RE =
@@ -403,7 +405,8 @@ export function selectTierForChange({ diffMetrics, parent = '', launch = '', ima
   const changedFiles = Array.isArray(m.changed_files) ? m.changed_files : [];
   const codeFiles = changedFiles.filter((f) => !isDocOrTestFile(f));
 
-  const hasUi = (Array.isArray(images) && images.length > 0) || codeFiles.some((f) => UI_FILE_RE.test(f));
+  const hasExplicitMedia = Array.isArray(images) && images.length > 0;
+  const hasUi = hasExplicitMedia || codeFiles.some((f) => UI_FILE_RE.test(f));
   const hasSecurity = codeFiles.some((f) => SECURITY_FILE_RE.test(f));
   const hasApi = codeFiles.some((f) => API_FILE_RE.test(f) && !/hook-handler/i.test(f));
   const hasCli = codeFiles.some((f) => CLI_FILE_RE.test(f));
@@ -419,14 +422,14 @@ export function selectTierForChange({ diffMetrics, parent = '', launch = '', ima
   }
 
   if (files === 0) {
-    if (excludedGenerated > 0) return { tier: 'quick', reason: 'generated_only' };
-    if (/https?:\/\//i.test(String(launch || '')) || (Array.isArray(images) && images.length > 0)) {
+    if (excludedGenerated > 0 && !hasExplicitMedia) return { tier: 'quick', reason: 'generated_only' };
+    if (/https?:\/\//i.test(String(launch || '')) || hasExplicitMedia) {
       return { tier: 'ui', reason: 'empty_diff_with_url' };
     }
     return { tier: 'quick', reason: 'empty_diff' };
   }
 
-  if (isDocsOrTestsOnly && lines <= MEDIUM_TIER_MAX_LINES) {
+  if (isDocsOrTestsOnly && !hasExplicitMedia && lines <= MEDIUM_TIER_MAX_LINES) {
     return { tier: 'quick', reason: 'docs_or_tests_only' };
   }
 
@@ -445,6 +448,91 @@ export function selectTierForChange({ diffMetrics, parent = '', launch = '', ima
   return { tier: 'lib', reason: 'large_change' };
 }
 
+function safeRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function canonicalizePath(targetPath) {
+  const abs = path.resolve(String(targetPath || ''));
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const trailing = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      trailing.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realBase = fs.realpathSync(cur);
+        return path.join(realBase, ...trailing);
+      } catch {
+        // continue walking up to nearest existing ancestor
+      }
+    }
+  }
+}
+
+function isPathGitIgnored(repoRoot, relPath = '.cross-reviews') {
+  try {
+    const res = spawnSync('git', ['-C', repoRoot, 'check-ignore', '-q', relPath], {
+      stdio: 'ignore',
+      timeout: 5_000,
+    });
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+export function computeWorktreeReviewsKey(toplevelPath) {
+  const canon = canonicalizePath(toplevelPath);
+  const rawBase = path.basename(canon) || 'worktree';
+  const slug =
+    rawBase
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'worktree';
+  const sha8 = crypto.createHash('sha256').update(canon, 'utf8').digest('hex').slice(0, 8);
+  return `${slug}-${sha8}`;
+}
+
+function listWorktreeDurableDirs(durableCommonReviews) {
+  const wtParent = path.join(durableCommonReviews, 'worktrees');
+  if (!fs.existsSync(wtParent)) return [];
+  try {
+    return fs
+      .readdirSync(wtParent, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.isSymbolicLink() && !d.name.startsWith('.'))
+      .map((d) => d.name)
+      .sort()
+      .map((name) => path.join(wtParent, name));
+  } catch {
+    return [];
+  }
+}
+
+function dedupeExistingOrPrimaryRoots(candidates = [], alwaysIncludeSet = new Set()) {
+  const out = [];
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const abs = path.resolve(cand);
+    const exists = fs.existsSync(abs);
+    if (!exists && !alwaysIncludeSet.has(abs)) continue;
+    const key = exists ? safeRealpath(abs) : canonicalizePath(abs);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(abs);
+  }
+  return out;
+}
+
 export function ensureGitExclude(repoRoot) {
   try {
     const excludeRel = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--git-path', 'info/exclude'], {
@@ -456,14 +544,172 @@ export function ensureGitExclude(repoRoot) {
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
     const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
     const lines = existing.split(/\r?\n/).map((l) => l.trim());
-    if (!lines.includes('.cross-reviews/') && !lines.includes('.cross-reviews')) {
+    const additions = [];
+    if (!lines.includes('.cross-reviews/')) additions.push('.cross-reviews/');
+    if (!lines.includes('.cross-reviews')) additions.push('.cross-reviews');
+    if (additions.length > 0) {
       const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-      fs.appendFileSync(excludePath, `${prefix}.cross-reviews/\n`, 'utf8');
+      fs.appendFileSync(excludePath, `${prefix}${additions.join('\n')}\n`, 'utf8');
     }
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * Resolves durable cross-review storage for `repoRoot`.
+ * - Linked git worktrees (`--git-common-dir` resolves to a shared `.git` directory outside `toplevel`
+ *   with `<gitDir>/commondir` present): stores runs in a per-worktree durable directory
+ *   `<gitCommonDir>/cross-reviews/worktrees/<wtKey>` so concurrent worktrees never collide while
+ *   `git worktree remove` never destroys `review.md` or `manifest.json`. Creates/refreshes a
+ *   convenience symlink `<toplevel>/.cross-reviews -> <gitCommonDir>/cross-reviews/worktrees/<wtKey>`
+ *   ONLY when `<toplevel>/.cross-reviews` does not already exist as a real directory AND `.cross-reviews`
+ *   is confirmed git-ignored (`ensureGitExclude(toplevel)` or `git check-ignore`), keeping `git status`
+ *   100% clean even when `.git/info/exclude` is read-only.
+ * - Primary git checkouts, submodules, and non-git directories: keeps `<repoRoot>/.cross-reviews`
+ *   unchanged (while also reading `<gitCommonDir>/cross-reviews` and `<gitCommonDir>/cross-reviews/worktrees/*`
+ *   on primary checkouts / `--all-worktrees` / `show` / `--parent`).
+ */
+export function resolveDurableReviewsRoot(repoRoot, { createSymlink = true } = {}) {
+  const absRepo = path.resolve(repoRoot);
+  const fallbackLocal = path.join(absRepo, '.cross-reviews');
+
+  const runGit = (args, cwd = absRepo) => {
+    try {
+      return execFileSync('git', ['-C', cwd, ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const toplevelRaw = runGit(['rev-parse', '--show-toplevel']);
+  if (!toplevelRaw) {
+    return {
+      reviewsRoot: fallbackLocal,
+      readRoots: [fallbackLocal],
+      allReadRoots: [fallbackLocal],
+      localReviewsPath: fallbackLocal,
+      gitCommonDir: null,
+      worktreeKey: null,
+      isLinkedWorktree: false,
+      hasLegacyLocalDir: false,
+    };
+  }
+
+  const toplevel = path.resolve(toplevelRaw);
+  const topLocalDir = path.join(toplevel, '.cross-reviews');
+  const gitDirRaw = runGit(['rev-parse', '--git-dir'], toplevel);
+  const commonDirRaw = runGit(['rev-parse', '--git-common-dir'], toplevel);
+  if (!gitDirRaw || !commonDirRaw) {
+    return {
+      reviewsRoot: topLocalDir,
+      readRoots: [topLocalDir],
+      allReadRoots: [topLocalDir],
+      localReviewsPath: topLocalDir,
+      gitCommonDir: null,
+      worktreeKey: null,
+      isLinkedWorktree: false,
+      hasLegacyLocalDir: false,
+    };
+  }
+
+  const resolvedGitDir = path.resolve(toplevel, gitDirRaw);
+  const resolvedCommonDir = path.resolve(toplevel, commonDirRaw);
+  const realToplevel = safeRealpath(toplevel);
+  const realGitDir = safeRealpath(resolvedGitDir);
+  const realCommonDir = safeRealpath(resolvedCommonDir);
+
+  const commonInsideToplevel =
+    realCommonDir === realToplevel || realCommonDir.startsWith(`${realToplevel}${path.sep}`);
+  const isLinkedWorktree = Boolean(
+    !commonInsideToplevel &&
+      realGitDir !== realCommonDir &&
+      fs.existsSync(path.join(resolvedGitDir, 'commondir')),
+  );
+
+  const durableCommonReviews = path.join(resolvedCommonDir, 'cross-reviews');
+
+  if (!isLinkedWorktree) {
+    const readRoots = dedupeExistingOrPrimaryRoots(
+      [topLocalDir, durableCommonReviews, ...listWorktreeDurableDirs(durableCommonReviews)],
+      new Set([topLocalDir]),
+    );
+    return {
+      reviewsRoot: topLocalDir,
+      readRoots,
+      allReadRoots: readRoots,
+      localReviewsPath: topLocalDir,
+      gitCommonDir: resolvedCommonDir,
+      worktreeKey: null,
+      isLinkedWorktree: false,
+      hasLegacyLocalDir: false,
+    };
+  }
+
+  const wtKey = computeWorktreeReviewsKey(realToplevel);
+  const durableWorktreeReviews = path.join(durableCommonReviews, 'worktrees', wtKey);
+
+  let localLstat = null;
+  try {
+    localLstat = fs.lstatSync(topLocalDir);
+  } catch {
+    localLstat = null;
+  }
+
+  const hasLegacyLocalDir = Boolean(
+    localLstat && localLstat.isDirectory() && !localLstat.isSymbolicLink(),
+  );
+
+  if (createSymlink && !hasLegacyLocalDir) {
+    const canIgnoreSymlink = ensureGitExclude(toplevel) || isPathGitIgnored(toplevel, '.cross-reviews');
+    if (canIgnoreSymlink) {
+      try {
+        fs.mkdirSync(durableWorktreeReviews, { recursive: true });
+        if (localLstat && localLstat.isSymbolicLink()) {
+          const curTarget = fs.readlinkSync(topLocalDir);
+          const resolvedTarget = path.resolve(path.dirname(topLocalDir), curTarget);
+          if (safeRealpath(resolvedTarget) !== safeRealpath(durableWorktreeReviews)) {
+            fs.unlinkSync(topLocalDir);
+            fs.symlinkSync(durableWorktreeReviews, topLocalDir, 'dir');
+          }
+        } else if (!localLstat) {
+          fs.symlinkSync(durableWorktreeReviews, topLocalDir, 'dir');
+        }
+      } catch {
+        // Best-effort convenience symlink
+      }
+    }
+  }
+
+  const primaryLocalDir =
+    path.basename(realCommonDir) === '.git'
+      ? path.join(path.dirname(realCommonDir), '.cross-reviews')
+      : '';
+  const readRoots = hasLegacyLocalDir ? [durableWorktreeReviews, topLocalDir] : [durableWorktreeReviews];
+  const allReadRoots = dedupeExistingOrPrimaryRoots(
+    [
+      ...readRoots,
+      topLocalDir,
+      durableCommonReviews,
+      ...listWorktreeDurableDirs(durableCommonReviews),
+      primaryLocalDir,
+    ],
+    new Set(readRoots),
+  );
+  return {
+    reviewsRoot: durableWorktreeReviews,
+    readRoots,
+    allReadRoots,
+    localReviewsPath: topLocalDir,
+    gitCommonDir: resolvedCommonDir,
+    worktreeKey: wtKey,
+    isLinkedWorktree: true,
+    hasLegacyLocalDir,
+  };
 }
 
 function hashFileSafe(absPath) {
@@ -993,117 +1239,100 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     return prev !== null && curr !== null ? { prev, curr } : null;
   };
 
-  let overallScore = null;
-  let previousOverall = null;
-  const bulletOverall = body.match(
-    /^\s*(?:[-*]\s*)?(?:\*\*)?Overall(?:\s+Score)?(?:\s*(?:&|\/)\s*Distance[^:]*)?(?:\*\*)?:\s*(.+)$/im,
-  );
-  const tableOverall = body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\s+Score)?:?(?:\*\*)?\s*\|(.+)$/im);
+  const SCORE_COL_HEADER_RE =
+    /\b(?:now|curr(?:ent)?|score|scores|rating|ratings|grade|grades|value|values|result|results)\b/i;
+  const ROUND_COL_HEADER_RE = /\b(?:r|round\s*|pass\s*)(\d+)\b/i;
+  const PREV_COL_HEADER_RE = /\b(?:prev(?:ious)?|prior|before|was|baseline)\b/i;
+  const TARGET_COL_HEADER_RE = /\b(?:target|bar|goal|floor|min(?:imum)?)\b/i;
+  const DELTA_COL_HEADER_RE = /\b(?:delta|change|diff|gap|distance)\b/i;
+  const NOTES_COL_HEADER_RE = /\b(?:notes?|comments?|rationale|evidence|findings|details|remarks)\b/i;
 
-  if (bulletOverall) {
-    // Strip trailing `| Distance to Ready: ...` or `Distance to ...` prose so arrows inside
-    // distance commentary can never overwrite overall_score/previous_overall.
-    const scoreSegment = bulletOverall[1]
-      .replace(/[`*]/g, '')
-      .split('|')[0]
-      .split(/\bDistance(?:\s+to|\s*:)/i)[0]
-      .trim();
-    const leadingDeltaMatch = scoreSegment.match(
-      /^(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/,
-    );
-    const leadingDeltaPrev = leadingDeltaMatch ? parseScoreVal(leadingDeltaMatch[1]) : null;
-    const leadingDeltaCurr = leadingDeltaMatch ? parseScoreVal(leadingDeltaMatch[2]) : null;
-    if (leadingDeltaPrev !== null && leadingDeltaCurr !== null) {
-      previousOverall = leadingDeltaPrev;
-      overallScore = leadingDeltaCurr;
-    } else {
-      const leadingScoreMatch = scoreSegment.match(/^(\d+(?:\.\d+)?)\s*\/\s*10\b/);
-      const leadingScore = leadingScoreMatch ? parseScoreVal(leadingScoreMatch[1]) : null;
-      const dm = parseDeltaExpr(scoreSegment);
-      if (dm && (leadingScore === null || Math.abs(dm.curr - leadingScore) < 0.01)) {
-        previousOverall = dm.prev;
-        overallScore = dm.curr;
-      } else if (leadingScore !== null) {
-        overallScore = leadingScore;
-      } else {
-        const singleMatch = scoreSegment.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
-        if (singleMatch) overallScore = parseScoreVal(singleMatch[1]);
-      }
-    }
-  } else if (tableOverall) {
-    const cells = tableOverall[1]
-      .replace(/\|\s*$/, '')
-      .split('|')
-      .map((c) => c.replace(/[`*]/g, '').trim());
-    const headerMatch = body.match(/^\s*\|([^\n]+)\|\s*\n\s*\|(?:\s*:?-{2,}:?\s*\|)+/m);
-    const headers = headerMatch
-      ? headerMatch[1]
-          .split('|')
-          .slice(1)
-          .map((h) => h.replace(/[`*]/g, '').trim().toLowerCase())
-      : [];
-
+  const parseTableColumns = (headers = []) => {
     const roundCols = headers
       .map((h, idx) => {
-        const m = h.match(/\b(?:r|round\s*|pass\s*)(\d+)\b/);
+        const m = h.match(ROUND_COL_HEADER_RE);
         return m ? { idx, num: Number(m[1]) } : null;
       })
       .filter(Boolean)
       .sort((a, b) => a.num - b.num);
-    const explicitPrevCol = headers.findIndex((h) => /\b(?:prev(?:ious)?|prior|before)\b/.test(h));
+    const explicitPrevCol = headers.findIndex((h) => PREV_COL_HEADER_RE.test(h));
     const prevCol =
       explicitPrevCol >= 0 ? explicitPrevCol : roundCols.length >= 2 ? roundCols[roundCols.length - 2].idx : -1;
-    const nowCol =
+    const targetCol = headers.findIndex((h) => TARGET_COL_HEADER_RE.test(h));
+    const deltaCol = headers.findIndex((h) => DELTA_COL_HEADER_RE.test(h));
+    const notesCol = headers.findIndex((h) => NOTES_COL_HEADER_RE.test(h));
+    let nowCol =
       roundCols.length > 0
         ? roundCols[roundCols.length - 1].idx
-        : headers.findIndex((h, idx) => idx !== prevCol && /\b(?:now|curr(?:ent)?|score|rating)\b/.test(h));
-    const targetCol = headers.findIndex((h) => /\b(?:target|bar|goal)\b/.test(h));
+        : headers.findIndex((h, idx) => idx !== prevCol && idx !== targetCol && SCORE_COL_HEADER_RE.test(h));
+    if (nowCol < 0) {
+      nowCol = headers.findIndex(
+        (h, idx) => idx !== prevCol && idx !== targetCol && idx !== deltaCol && /\/\s*10\b/.test(h),
+      );
+    }
+    return { prevCol, nowCol, targetCol, deltaCol, notesCol };
+  };
 
-    if (targetCol >= 0 && cells[targetCol] && targetBar === null) {
+  const parseTableScoreCell = (cellText, { allowBare = true } = {}) => {
+    const c = String(cellText || '').trim();
+    if (!c || /^(?:n\/a|tbd|-+|—|–)$/i.test(c)) return null;
+    if (/^(?:>=|≥|[+-]\d)/.test(c)) return null;
+    if (/%/.test(c) || /\d\s*\/\s*(?!10\b)\d/.test(c)) return null;
+    const slashTen = c.match(/(\d+(?:\.\d+)?)\s*\/\s*10\b/);
+    if (slashTen) return parseScoreVal(slashTen[1]);
+    if (!allowBare) return null;
+    const bare = c.match(/^(\d+(?:\.\d+)?)(?:\s*\([^)]*\))?$/);
+    return bare ? parseScoreVal(bare[1]) : null;
+  };
+
+  const extractRowScoreFromTableCells = (cells, cols, { allowBareFallback = false, updateTargetBar = false } = {}) => {
+    const { prevCol, nowCol, targetCol, deltaCol, notesCol } = cols;
+    if (updateTargetBar && targetCol >= 0 && cells[targetCol] && targetBar === null) {
       const tm = cells[targetCol].match(/(\d+(?:\.\d+)?)/);
       const tv = tm ? parseScoreVal(tm[1]) : null;
       if (tv !== null && tv > 0) targetBar = tv;
     }
 
+    let curr = null;
+    let prev = null;
     if (nowCol >= 0 && cells[nowCol]) {
       const dm = parseDeltaExpr(cells[nowCol]);
       if (dm) {
-        previousOverall = dm.prev;
-        overallScore = dm.curr;
+        prev = dm.prev;
+        curr = dm.curr;
       } else {
-        const sm = cells[nowCol].match(/(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
-        if (sm) overallScore = parseScoreVal(sm[1]);
+        curr = parseTableScoreCell(cells[nowCol], { allowBare: true });
         if (prevCol >= 0 && cells[prevCol]) {
-          const pm = cells[prevCol].match(/(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
-          if (pm) previousOverall = parseScoreVal(pm[1]);
+          prev = parseTableScoreCell(cells[prevCol], { allowBare: true });
         }
       }
     }
 
-    if (overallScore === null) {
-      for (const cell of cells) {
-        const dm = parseDeltaExpr(cell);
+    if (curr === null) {
+      for (let i = 0; i < cells.length; i++) {
+        if (i === targetCol || i === notesCol) continue;
+        const dm = parseDeltaExpr(cells[i]);
         if (dm) {
-          previousOverall = dm.prev;
-          overallScore = dm.curr;
+          prev = dm.prev;
+          curr = dm.curr;
           break;
         }
       }
     }
 
-    if (overallScore === null) {
+    if (curr === null) {
       const scoreCells = [];
       let signedVal = null;
       for (let i = 0; i < cells.length; i++) {
-        if (i === targetCol) continue;
+        if (i === targetCol || i === notesCol) continue;
         const c = cells[i];
-        const sm = c.match(/^(?:>=|≥)?\s*(\d+(?:\.\d+)?)\s*\/\s*10$/);
-        if (sm && !/^(?:>=|≥)/.test(c)) {
-          const v = parseScoreVal(sm[1]);
-          if (v !== null) scoreCells.push(v);
-        } else if (signedVal === null && /^[+-]\d+(?:\.\d+)?$/.test(c)) {
+        if (signedVal === null && /^[+-]\d+(?:\.\d+)?$/.test(c)) {
           signedVal = Number(c);
+          continue;
         }
+        if (i === deltaCol) continue;
+        const v = parseTableScoreCell(c, { allowBare: allowBareFallback });
+        if (v !== null) scoreCells.push(v);
       }
       if (scoreCells.length >= 2) {
         const [a, b] = scoreCells;
@@ -1112,20 +1341,94 @@ export function parseRubricSummaryFromMarkdown(text = '') {
           (signedVal !== null && Math.abs(a - b - signedVal) < 0.05) ||
           (targetBar !== null && Math.abs(b - targetBar) < 0.01);
         if (looksLikeDelta && !looksLikeGap) {
-          previousOverall = a;
-          overallScore = b;
+          prev = a;
+          curr = b;
         } else if (looksLikeGap) {
-          overallScore = a;
-          if (targetBar === null && b > 0) targetBar = b;
+          curr = a;
+          if (updateTargetBar && targetBar === null && b > 0) targetBar = b;
         } else {
-          // Ambiguous two-score row without headers/delta: prefer the latest score cell
-          previousOverall = a;
-          overallScore = b;
+          prev = a;
+          curr = b;
         }
       } else if (scoreCells.length === 1) {
-        overallScore = scoreCells[0];
+        curr = scoreCells[0];
       }
     }
+
+    return { curr, prev };
+  };
+
+  const parseSegmentScoreAndPrev = (rawSeg) => {
+    const seg = String(rawSeg || '')
+      .replace(/[`*]/g, '')
+      .split('|')[0]
+      .split(/\bDistance(?:\s+to|\s*:)/i)[0]
+      .trim();
+    if (!/\/\s*10\b/.test(seg)) return null;
+    const leadDelta = seg.match(
+      /^(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/,
+    );
+    if (leadDelta) {
+      const p = parseScoreVal(leadDelta[1]);
+      const c = parseScoreVal(leadDelta[2]);
+      if (p !== null && c !== null) return { curr: c, prev: p };
+    }
+    const leadScoreMatch = seg.match(/^(\d+(?:\.\d+)?)\s*\/\s*10\b/);
+    const leadScore = leadScoreMatch ? parseScoreVal(leadScoreMatch[1]) : null;
+    const dm = parseDeltaExpr(seg);
+    if (dm && (leadScore === null || Math.abs(dm.curr - leadScore) < 0.01)) {
+      return { curr: dm.curr, prev: dm.prev };
+    }
+    if (leadScore !== null) {
+      return { curr: leadScore, prev: null };
+    }
+    const single = seg.match(/(\d+(?:\.\d+)?)\s*\/\s*10\b/);
+    if (single) {
+      const sv = parseScoreVal(single[1]);
+      if (sv !== null) return { curr: sv, prev: null };
+    }
+    return null;
+  };
+
+  let overallScore = null;
+  let previousOverall = null;
+  const bulletOverall = body.match(
+    /^\s*(?:[-*]\s*)?(?:\*\*)?Overall(?:\s+Score)?(?:\s*(?:&|\/)\s*Distance[^:]*)?(?:\*\*)?:\s*(.+)$/im,
+  );
+  const tableOverall = body.match(/^\s*\|\s*(?:\*\*)?Overall(?:\s+Score)?:?(?:\*\*)?\s*\|(.+)$/im);
+
+  const defaultHeaderMatch = body.match(/^\s*\|([^\n]+)\|\s*\n\s*\|(?:\s*:?-{2,}:?\s*\|)+/m);
+  const defaultHeaderRaw = defaultHeaderMatch ? defaultHeaderMatch[1].trim() : null;
+  const defaultHeaders = defaultHeaderMatch
+    ? defaultHeaderMatch[1]
+        .split('|')
+        .slice(1)
+        .map((h) => h.replace(/[`*]/g, '').trim().toLowerCase())
+    : [];
+  const defaultTableCols = parseTableColumns(defaultHeaders);
+  const bodyHasTenPointContext =
+    targetBar !== null ||
+    defaultTableCols.nowCol >= 0 ||
+    defaultTableCols.targetCol >= 0 ||
+    /\/\s*10\b/.test(body);
+
+  if (bulletOverall) {
+    const parsedOverall = parseSegmentScoreAndPrev(bulletOverall[1]);
+    if (parsedOverall) {
+      overallScore = parsedOverall.curr;
+      previousOverall = parsedOverall.prev;
+    }
+  } else if (tableOverall) {
+    const cells = tableOverall[1]
+      .replace(/\|\s*$/, '')
+      .split('|')
+      .map((c) => c.replace(/[`*]/g, '').trim());
+    const extracted = extractRowScoreFromTableCells(cells, defaultTableCols, {
+      allowBareFallback: bodyHasTenPointContext,
+      updateTargetBar: true,
+    });
+    overallScore = extracted.curr;
+    previousOverall = extracted.prev;
   }
 
   let distanceLabel = null;
@@ -1134,7 +1437,154 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     distanceLabel = distMatch[1].replace(/[`*]/g, '').trim().slice(0, 120) || null;
   }
 
-  if (overallScore === null && targetBar === null && !rubricSource && !distanceLabel) {
+  // Parse per-dimension scores from bullet items and markdown table rows so floor gates catch sub-bar dimensions.
+  const NON_DIM_LABEL_RE =
+    /^(?:rubric(?:\s+source)?|target(?:\s+bar)?|bar|overall(?:\s+score)?(?:\s*(?:&|\/)\s*distance.*)?|distance(?:\s+to.*)?|total|average|summary|dimension|dimensions|category|criterion|criteria|metric|aspect|area)$/i;
+  const OVERALL_LABEL_RE = /^overall(?:\s+score)?(?:\s*(?:&|\/)\s*distance.*)?$/i;
+  const parsedDimensions = [];
+  const seenDimKeys = new Set();
+  const addParsedDim = (rawName, curr, prev = null) => {
+    const cleanName = String(rawName || '')
+      .replace(/[`*]/g, '')
+      .replace(/^\d+[.)]\s*/, '')
+      .replace(/:\s*$/, '')
+      .trim();
+    if (!cleanName) return;
+    if (OVERALL_LABEL_RE.test(cleanName)) {
+      if (overallScore === null && typeof curr === 'number' && Number.isFinite(curr)) {
+        overallScore = curr;
+        if (typeof prev === 'number' && Number.isFinite(prev)) previousOverall = prev;
+      }
+      return;
+    }
+    if (NON_DIM_LABEL_RE.test(cleanName)) return;
+    if (typeof curr !== 'number' || !Number.isFinite(curr)) return;
+    const key = cleanName.toLowerCase();
+    if (seenDimKeys.has(key)) return;
+    seenDimKeys.add(key);
+    parsedDimensions.push({
+      name: cleanName,
+      score: curr,
+      previous_score: typeof prev === 'number' && Number.isFinite(prev) ? prev : null,
+    });
+  };
+
+  for (const rawLine of body.split(/\r?\n/)) {
+    const listMatch = rawLine.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
+    if (!listMatch) continue;
+    const cleanItem = listMatch[1].replace(/[`*]/g, '').trim();
+
+    // 1. Parenthetical score attached to dimension label before colon/dash/EOL:
+    //    e.g. `- **Visual Craft (8.4/10):** notes` or `- **Visual Craft** (8.2/10 -> 9.1/10): notes`
+    const parenMatch = cleanItem.match(
+      /^([^:|\n]+?)\s*\(\s*((?:\d+(?:\.\d+)?\s*(?:\/\s*10)?\s*(?:->|→)\s*\d+(?:\.\d+)?\s*\/\s*10|\d+(?:\.\d+)?\s*\/\s*10\s*(?:->|→)\s*\d+(?:\.\d+)?(?:\s*\/\s*10)?|\d+(?:\.\d+)?\s*\/\s*10)(?:\s*[,;][^)]*)?)\s*\)\s*(?::|\s+[—–-]\s+|$)/,
+    );
+    if (parenMatch) {
+      const parsed = parseSegmentScoreAndPrev(parenMatch[2]);
+      if (parsed) {
+        addParsedDim(parenMatch[1], parsed.curr, parsed.prev);
+        continue;
+      }
+    }
+
+    // 2. Em-dash / en-dash / hyphen separator before score:
+    //    e.g. `- **Gameplay — 8.6/10:** sluggish` or `- **Gameplay - 8.2/10 -> 9.1/10:** snappy`
+    const dashMatch = cleanItem.match(
+      /^([^:|\n]+?)\s+(?:—|–|-)\s+((?:\d+(?:\.\d+)?\s*(?:\/\s*10)?\s*(?:->|→)\s*\d+(?:\.\d+)?\s*\/\s*10|\d+(?:\.\d+)?\s*\/\s*10\s*(?:->|→)\s*\d+(?:\.\d+)?(?:\s*\/\s*10)?|\d+(?:\.\d+)?\s*\/\s*10)\b.*)$/,
+    );
+    if (dashMatch) {
+      const parsed = parseSegmentScoreAndPrev(dashMatch[2]);
+      if (parsed) {
+        addParsedDim(dashMatch[1], parsed.curr, parsed.prev);
+        continue;
+      }
+    }
+
+    // 3. Standard `Label: <score segment>`
+    const colonMatch = rawLine.match(/^\s*(?:[-*+]|\d+[.)])\s+([^:\n|]+?):\s*(.+)$/);
+    if (!colonMatch) continue;
+    const rawDimName = colonMatch[1].replace(/[`*]/g, '').replace(/^\d+[.)]\s*/, '').trim();
+    if (!rawDimName || NON_DIM_LABEL_RE.test(rawDimName)) continue;
+    const parsed = parseSegmentScoreAndPrev(colonMatch[2]);
+    if (parsed) {
+      addParsedDim(rawDimName, parsed.curr, parsed.prev);
+    }
+  }
+
+  const bodyLines = body.split(/\r?\n/);
+  let activeTableCols = defaultTableCols;
+  let activeHeaderLineIdx = -1;
+  for (let li = 0; li < bodyLines.length; li++) {
+    const rawLine = bodyLines[li];
+    const tm = rawLine.match(/^\s*\|(.+)\|\s*$/);
+    if (!tm) continue;
+    const allCells = tm[1].split('|').map((c) => c.replace(/[`*]/g, '').trim());
+    if (allCells.length < 2) continue;
+    const isSeparatorRow = allCells.every((c) => !c || /^:?-{2,}:?$/.test(c));
+    if (isSeparatorRow) {
+      if (li > 0) {
+        const prevTm = bodyLines[li - 1].match(/^\s*\|(.+)\|\s*$/);
+        if (prevTm) {
+          const hdrs = prevTm[1]
+            .split('|')
+            .slice(1)
+            .map((h) => h.replace(/[`*]/g, '').trim().toLowerCase());
+          activeTableCols = parseTableColumns(hdrs);
+          activeHeaderLineIdx = li - 1;
+        }
+      }
+      continue;
+    }
+    const nextLine = li + 1 < bodyLines.length ? bodyLines[li + 1] : '';
+    const nextTm = nextLine.match(/^\s*\|(.+)\|\s*$/);
+    if (
+      nextTm &&
+      nextTm[1]
+        .split('|')
+        .map((c) => c.trim())
+        .every((c) => !c || /^:?-{2,}:?$/.test(c))
+    ) {
+      activeHeaderLineIdx = li;
+      continue;
+    }
+    if (li === activeHeaderLineIdx) continue;
+    if (defaultHeaderRaw && tm[1].trim() === defaultHeaderRaw) continue;
+    const rowLabel = allCells[0].replace(/:\s*$/, '').trim();
+    if (!rowLabel) continue;
+    const cells = allCells.slice(1);
+    const allowBare =
+      bodyHasTenPointContext ||
+      activeTableCols.nowCol >= 0 ||
+      activeTableCols.targetCol >= 0 ||
+      targetBar !== null;
+    if (OVERALL_LABEL_RE.test(rowLabel)) {
+      if (overallScore === null) {
+        const extracted = extractRowScoreFromTableCells(cells, activeTableCols, {
+          allowBareFallback: allowBare,
+          updateTargetBar: true,
+        });
+        overallScore = extracted.curr;
+        previousOverall = extracted.prev;
+      }
+      continue;
+    }
+    if (NON_DIM_LABEL_RE.test(rowLabel)) continue;
+    const extracted = extractRowScoreFromTableCells(cells, activeTableCols, {
+      allowBareFallback: allowBare,
+      updateTargetBar: false,
+    });
+    if (extracted.curr !== null) {
+      addParsedDim(rowLabel, extracted.curr, extracted.prev);
+    }
+  }
+
+  if (
+    overallScore === null &&
+    targetBar === null &&
+    !rubricSource &&
+    !distanceLabel &&
+    parsedDimensions.length === 0
+  ) {
     return null;
   }
 
@@ -1153,6 +1603,201 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     target_bar: targetBar,
     gap,
     distance: distanceLabel,
+    dimensions: parsedDimensions,
+  };
+}
+
+const NONE_P0_ITEM_RE =
+  /^(?:none|n\/a|nil|(?:0|zero)\s+p0s?(?:\s+(?:remaining|found|open|left))?|no\s+(?:remaining\s+|open\s+|blocking\s+)?p0(?:\s+(?:findings|issues|items|blockers)|s)?(?:\s+(?:remaining|found|open|left))?)(?:\s*[.!])?(?:\s*(?:[—–-]|[:;(]).*)?$/i;
+
+function extractConcreteP0Findings(reviewText = '') {
+  const s = String(reviewText || '');
+  if (!s.trim()) return [];
+  const findings = [];
+  const p0SecRe = /^[ \t]*##\s+P0(?:s|\b)[^\n]*\n([\s\S]*?)(?=\n[ \t]*##\s+|$)/gim;
+  let secMatch;
+  while ((secMatch = p0SecRe.exec(s)) !== null) {
+    const body = secMatch[1].replace(/<!--[\s\S]*?-->/g, '');
+    for (const rawLine of body.split(/\r?\n/)) {
+      const bulletMatch = rawLine.match(/^\s*(?:[-*+•]|\d+[.)])\s+(.+)$/);
+      const taggedMatch = !bulletMatch
+        ? rawLine.match(/^\s*((?:\*\*)?\[(?:SPINE\/GENERATOR|SHARED_KIT|PACK_LOCAL|P0)\].+)$/i)
+        : null;
+      const itemRaw = bulletMatch ? bulletMatch[1] : taggedMatch ? taggedMatch[1] : '';
+      if (!itemRaw) continue;
+      const cleaned = itemRaw.replace(/[`*_~]/g, '').trim();
+      if (!cleaned) continue;
+      if (NONE_P0_ITEM_RE.test(cleaned)) continue;
+      findings.push(cleaned);
+    }
+  }
+  return findings;
+}
+
+/**
+ * Rewrites a downgraded Pre-Opus `READY_FOR_OPUS` markdown report on disk so `review.md`,
+ * mirrored artifacts, `show <id>`, and Round 2 `--parent` never display a false `READY_FOR_OPUS`.
+ */
+export function applyFloorGateDowngradeToMarkdown(reviewText = '', reason = '') {
+  const s = String(reviewText || '');
+  const cleanReason = String(reason || 'below minimum critic floor').trim();
+  const noteLine = `> [FLOOR GATE ENFORCED] READY_FOR_OPUS downgraded to FIX_FIRST: ${cleanReason}`;
+  const firstVerdictRe = /^[ \t]*(?:#+\s*)?(?:\*\*)?VERDICT(?:\*\*)?:\s*[*`]*READY_FOR_OPUS[*`]*[^\n]*$/im;
+  if (!firstVerdictRe.test(s)) {
+    return `VERDICT: FIX_FIRST\n${noteLine}\n\n${s}`;
+  }
+  let replacedFirst = false;
+  const globalVerdictRe = /^[ \t]*(?:#+\s*)?(?:\*\*)?VERDICT(?:\*\*)?:\s*[*`]*READY_FOR_OPUS[*`]*[^\n]*$/gim;
+  return s.replace(globalVerdictRe, () => {
+    if (!replacedFirst) {
+      replacedFirst = true;
+      return `VERDICT: FIX_FIRST\n${noteLine}`;
+    }
+    return 'VERDICT: FIX_FIRST';
+  });
+}
+
+/**
+ * Programmatic Fail-Closed >= 9.0/10 Critic Floor Gate:
+ * Mechanically downgrades `READY_FOR_OPUS` to `FIX_FIRST` whenever:
+ *   (a) `rubricSummary` or numeric `overall_score` is missing/unparsed,
+ *   (b) `overall_score < Math.max(minScore, target_bar ?? minScore)`,
+ *   (c) `target_bar < minScore`,
+ *   (d) any parsed dimension current score `< minScore`, OR
+ *   (e) `reviewText` contains a `## P0` section with non-`None.` findings.
+ */
+export function enforceMinimumCriticBar({
+  verdict = '',
+  rubricSummary = null,
+  minScore = MIN_READY_FOR_OPUS_SCORE,
+  reviewText = '',
+} = {}) {
+  const floor = Number.isFinite(minScore) ? minScore : MIN_READY_FOR_OPUS_SCORE;
+  const fmtScore = (n) => (Number.isInteger(n) ? n.toFixed(1) : String(n));
+  const fmtFloor = fmtScore(floor);
+  if (verdict !== 'READY_FOR_OPUS') {
+    return {
+      verdict,
+      bar_floor_enforced: false,
+      bar_floor_reason: null,
+    };
+  }
+
+  const violations = [];
+  if (!rubricSummary || typeof rubricSummary !== 'object') {
+    violations.push('missing parsed numeric rubric/overall score (no Quality Rubric section parsed)');
+  } else {
+    const hasOverall =
+      typeof rubricSummary.overall_score === 'number' && Number.isFinite(rubricSummary.overall_score);
+    const hasTarget =
+      typeof rubricSummary.target_bar === 'number' && Number.isFinite(rubricSummary.target_bar);
+    const effectiveBar = Math.max(floor, hasTarget ? rubricSummary.target_bar : floor);
+    const fmtEffectiveBar = fmtScore(effectiveBar);
+
+    if (!hasOverall) {
+      violations.push('missing parsed numeric rubric/overall score');
+    } else if (rubricSummary.overall_score < effectiveBar) {
+      if (effectiveBar > floor) {
+        violations.push(
+          `overall_score ${rubricSummary.overall_score}/10 < ${fmtEffectiveBar}/10 (target_bar)`,
+        );
+      } else {
+        violations.push(`overall_score ${rubricSummary.overall_score}/10 < ${fmtFloor}/10`);
+      }
+    }
+
+    if (hasTarget && rubricSummary.target_bar < floor) {
+      violations.push(
+        `target_bar ${rubricSummary.target_bar}/10 < ${fmtFloor}/10 (target bar below ${fmtFloor}/10 minimum floor)`,
+      );
+    }
+
+    const dims = rubricSummary.dimensions;
+    const extractDimScore = (val) => {
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+      if (val && typeof val === 'object') {
+        const cand = val.score ?? val.current ?? val.current_score ?? val.now ?? val.value ?? null;
+        if (typeof cand === 'number' && Number.isFinite(cand)) return cand;
+      }
+      return null;
+    };
+
+    if (Array.isArray(dims)) {
+      for (let i = 0; i < dims.length; i++) {
+        const d = dims[i];
+        const sc = extractDimScore(d);
+        if (sc !== null && sc < floor) {
+          const label =
+            d && typeof d === 'object'
+              ? String(d.name ?? d.dimension ?? d.label ?? `dimension[${i}]`).trim()
+              : `dimension[${i}]`;
+          violations.push(`dimension "${label}" ${sc}/10 < ${fmtFloor}/10`);
+        }
+      }
+    } else if (dims && typeof dims === 'object') {
+      for (const [k, v] of Object.entries(dims)) {
+        const sc = extractDimScore(v);
+        if (sc !== null && sc < floor) {
+          violations.push(`dimension "${k}" ${sc}/10 < ${fmtFloor}/10`);
+        }
+      }
+    }
+  }
+
+  const p0Findings = extractConcreteP0Findings(reviewText);
+  if (p0Findings.length > 0) {
+    violations.push(`non-empty ## P0 section contains ${p0Findings.length} blocking finding(s)`);
+  }
+
+  if (violations.length === 0) {
+    return {
+      verdict,
+      bar_floor_enforced: false,
+      bar_floor_reason: null,
+    };
+  }
+
+  return {
+    verdict: 'FIX_FIRST',
+    bar_floor_enforced: true,
+    bar_floor_reason: violations.join('; '),
+  };
+}
+
+export function evaluateDeltaFloorStall({
+  parentProvided = false,
+  verdict = '',
+  rubricSummary = null,
+  parentRubricSummary = null,
+  deltaFloor = DEFAULT_DELTA_FLOOR,
+} = {}) {
+  const floor = Number.isFinite(deltaFloor) && deltaFloor >= 0 ? deltaFloor : DEFAULT_DELTA_FLOOR;
+  let computedDelta = null;
+  if (rubricSummary && typeof rubricSummary.delta === 'number' && Number.isFinite(rubricSummary.delta)) {
+    computedDelta = Number(rubricSummary.delta.toFixed(2));
+  } else if (
+    rubricSummary &&
+    typeof rubricSummary.overall_score === 'number' &&
+    Number.isFinite(rubricSummary.overall_score) &&
+    parentRubricSummary &&
+    typeof parentRubricSummary.overall_score === 'number' &&
+    Number.isFinite(parentRubricSummary.overall_score)
+  ) {
+    computedDelta = Number((rubricSummary.overall_score - parentRubricSummary.overall_score).toFixed(2));
+  }
+
+  const stalled = Boolean(parentProvided) && verdict === 'FIX_FIRST' && computedDelta !== null && computedDelta < floor;
+  const signedDelta = computedDelta !== null ? (computedDelta >= 0 ? `+${computedDelta}` : `${computedDelta}`) : null;
+  const pivotReason = stalled
+    ? `Delta < +${floor} (${signedDelta}) across critic rounds; stop local micro-tweaks and pivot upstream (asset kit, floorplan/encounter contract, or generator/spine).`
+    : null;
+
+  return {
+    computed_delta: computedDelta,
+    delta_floor: floor,
+    stall_detected: stalled,
+    upstream_pivot_required: stalled,
+    pivot_reason: pivotReason,
   };
 }
 
@@ -1311,6 +1956,8 @@ export function buildBrutalCriticPrompt({
   rubricPaths = [],
   explicitRubric = null,
   images = [],
+  referencePaths = [],
+  upstreamPivotRequired = false,
   parentReview = null,
 }) {
   const sections = [];
@@ -1347,6 +1994,9 @@ ${excerptPriorReviewForPrompt(parentReview.reviewText, 5000)}
   const intake = [`- **Repo:** \`${repoRoot}\``, `- **Evidence dir (only writable path):** \`${evidenceDir}\``];
   if (images.length > 0) {
     intake.push(`- **Frames / Videos to inspect via \`read_file\` (use \`VideoOptions\` on videos):**\n${images.map((p) => `  - \`${p}\``).join('\n')}`);
+  }
+  if (Array.isArray(referencePaths) && referencePaths.length > 0) {
+    intake.push(`- **Side-by-Side Reference Anchor(s) (inspect via \`read_file\` and compare directly against live captures):**\n${referencePaths.map((p) => `  - \`${p}\``).join('\n')}`);
   }
   if (launchInfo) intake.push(`- **How to run / inspect live:** ${launchInfo}`);
   if (testCmd) intake.push(`- **Tests:** \`${testCmd}\``);
@@ -1389,23 +2039,30 @@ ${excerptPriorReviewForPrompt(parentReview.reviewText, 5000)}
 
   let rubricRule;
   if (hasPriorReview && hasPriorRubric) {
-    const explicitNote = explicitRubric ? ' (grounded in the explicit rubric above; default `>= 9.0/10`)' : '';
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar (Round ${parentReview.round + 1}):** Lock and reuse the exact rubric dimensions & target bar established in the prior round above${explicitNote} (do not move goalposts; flag genuinely new regressions as \`[NEW]\`), reporting \`prev -> now (delta)\` per dimension and remaining distance to \`READY_FOR_OPUS\`. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    const explicitNote = explicitRubric ? ' (from explicit rubric above; `target >= 9.0/10` min)' : '';
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar (Round ${parentReview.round + 1}):** Lock and reuse the exact rubric dimensions & target bar from the prior round${explicitNote} (enforce \`target >= 9.0/10\` min, never \`< 9.0/10\`; flag new regressions \`[NEW]\`), reporting \`prev -> now (delta)\` and distance to \`READY_FOR_OPUS\`. Emit \`VERDICT: FIX_FIRST\` on any P0 or score \`< bar\`.`;
   } else if (explicitRubric) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (target bar stated there, default \`>= 9.0/10\`). Lock these dimensions on this pass to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Grade against the explicit rubric above (\`target >= 9.0/10\` min, \`>= 9.5/10\` Stage 3 ship gates; never \`< 9.0/10\`). Lock dimensions across passes and emit \`VERDICT: FIX_FIRST\` on any P0 or score \`< bar\`.`;
   } else if (qualityBarPath) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visual scope, enforce \`${qualityBarPath}\` (\`/10\` for Visuals/World Craft, Variety, Gameplay/Combat Feel, Pacing, Overall; target \`>= 9.5/10\`). When that does not fit (non-gameplay UI/CLI/backend), use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`). Lock these dimensions to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** For gameplay/visuals, enforce \`${qualityBarPath}\` (\`target >= 9.5/10\` Stage 3 ship gates, \`target >= 9.0/10\` Stage 2 min; never \`< 9.0/10\`). Otherwise use another repo rubric above or **define your own concise 3-5 dimension rubric** (\`/10\`, \`target >= 9.0/10\` min; never \`< 9.0/10\`). Lock dimensions across passes; emit \`VERDICT: FIX_FIRST\` on any P0 or score \`< bar\`.`;
   } else if (allRepoRubrics.length > 0) {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above when appropriate; otherwise **define your own concise 3-5 dimension rubric** (\`/10\`, target e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Use a fitting repo rubric above, or **define your own concise 3-5 dimension rubric** (\`/10\`, \`target >= 9.0/10\` min, \`>= 9.5/10\` Stage 3 ship gates; never \`< 9.0/10\`). Lock dimensions across passes; emit \`VERDICT: FIX_FIRST\` on any P0 or score \`< bar\`.`;
   } else {
-    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 objective \`/10\` dimensions with explicit target bar, e.g. \`>= 9.0/10\`, or \`>= 9.5/10\` for visual/gameplay craft). Lock these dimensions to track progress across passes. Emit \`VERDICT: FIX_FIRST\` on any P0 or dimension below bar.`;
+    rubricRule = `\n4. **Quality Rubric & Distance-to-Bar:** Define your own concise, task-specific rubric (3-5 \`/10\` dimensions, \`target >= 9.0/10\` min, \`>= 9.5/10\` Stage 3 ship gates; never \`< 9.0/10\`). Lock dimensions across passes; emit \`VERDICT: FIX_FIRST\` on any P0 or score \`< bar\`.`;
   }
 
   const deltaHint = hasPriorRubric ? ' (`prev -> now`, delta)' : '';
+  const referenceRule =
+    Array.isArray(referencePaths) && referencePaths.length > 0
+      ? `\n- **Side-by-Side Reference Anchor:** Compare live renders/flyovers side-by-side against the reference anchor(s) above to prevent subjective oscillation.`
+      : '';
+  const pivotRule = upstreamPivotRequired
+    ? `\n- **UPSTREAM PIVOT REQUIRED:** Prior pass stalled below the delta floor; reject local micro-tweaks and require an upstream pivot (asset kit/sculpt, floorplan/encounter contract, or generator/spine).`
+    : '';
   sections.push(`# BRUTAL CRITIC MANDATE (KEEP IT REAL)
 ${productStep}
 2. **Look at the touched code & data too:** Trace *why* visual, gameplay, UX, physics, or state bugs happen (collision/LOS, hardcoded paths, clipping, mocks, regressions).
-3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a prototype curve. Skip praise and filler.${rubricRule}
+3. **Zero developer charity:** Hold this to real shipped commercial quality—never grade on a prototype curve. Skip praise and filler.${rubricRule}${referenceRule}${pivotRule}
 
 Start your reply with \`VERDICT: FIX_FIRST\` or \`VERDICT: READY_FOR_OPUS\`, then:
 ## Checked
@@ -1415,7 +2072,7 @@ Start your reply with \`VERDICT: FIX_FIRST\` or \`VERDICT: READY_FOR_OPUS\`, the
 - Dimension \`/10\` scores${deltaHint}, gap to bar, and 1-line justification.
 - **Overall:** \`<score>/10\`${deltaHint} | **Distance to Ready:** \`<Ready | Close | Moderate | Far — remaining gap>\`
 ## P0 (Fix Before Opus)
-- Concrete defects with frame/timestamp or \`file:///abs/path#Lstart-Lend\`. Write \`None.\` only if clean and at/above bar.
+- Concrete defects with frame/timestamp or \`file:///abs/path#Lstart-Lend\`. Tag each FIX_FIRST finding [SPINE/GENERATOR], [SHARED_KIT], or [PACK_LOCAL]. Write \`None.\` only if clean and at/above bar.
 ## P1 (Worth Fixing)
 - Highest-leverage polish items.
 
@@ -1445,6 +2102,7 @@ export function buildVerifierPrompt({
   statusPorcelain,
   astGraphCli,
   images,
+  preverifiedMedia = [],
   parentReview,
 }) {
   const tierMeta = TIER_DEFAULTS[tier] || TIER_DEFAULTS.ui;
@@ -1489,6 +2147,12 @@ ${parentReview.reviewText.slice(0, 8000)}
   if (images && images.length > 0) {
     intakeLines.push(`- **User Reference Images (inspect via \`read_file\`):** ${images.map((i) => `\`${i}\``).join(', ')}`);
   }
+  const hasPreverifiedMedia = Array.isArray(preverifiedMedia) && preverifiedMedia.length > 0;
+  if (hasPreverifiedMedia) {
+    intakeLines.push(
+      `- **Single-SHA Pre-Verified Product Captures (inspect in Pass 1 via \`read_file\` / \`VideoOptions\`):**\n${preverifiedMedia.map((p) => `  - \`${p}\``).join('\n')}`,
+    );
+  }
   intakeLines.push(`- **Dedicated Evidence Directory (write ALL temporary probe scripts, screenshots, and logs ONLY here—never in the repo root):** \`${evidenceDir}\``);
   if (astGraphCli) {
     intakeLines.push(`- **Code Navigation:** \`node ${astGraphCli} outline|symbol|refs|search|blast|tests <targets...> --workspace ${repoRoot}\``);
@@ -1512,16 +2176,21 @@ ${parentReview.reviewText.slice(0, 8000)}
     return scopeParts.join('\n\n');
   };
 
+  const preverifiedFastPathBlock = hasPreverifiedMedia
+    ? `\n- **PRE-VERIFIED SINGLE-SHA MEDIA FAST-PATH:** Single-SHA pre-verified product captures are supplied above. Inspect every pre-verified capture via \`read_file\` (\`VideoOptions\` on videos) first, then run **ONE fast (\`<= 45 s\`) live sanity check** (saved in \`${evidenceDir}\`) to confirm live reproducibility—do **NOT** spend 7 minutes building new capture rigs from scratch.`
+    : '';
+  const pass1TimeBudgetDiscipline = `\n- **PASS-1 TIME-BUDGET DISCIPLINE (ANTI-TIMEOUT):** Cap Pass 1 strictly at **\`<= 150 s\` wall-clock** and **\`<= 12\` screenshots** max before moving to Pass 2 and emitting your final \`VERDICT:\` line (exceeding the \`480s\` session timeout triggers \`VERIFICATION_BLOCKED\`). Use bounded shell timeouts and reuse existing project scripts/tests instead of building heavy capture harnesses from scratch.`;
+
   const hasScope = Boolean(diffStat || statusPorcelain || diffPatch || excludedGeneratedFiles > 0);
   if (tier === 'quick' && hasScope) {
     sections.push(buildScopeSection('# WORKING TREE SCOPE POINTER', true));
   }
   if (tier === 'ui') {
     sections.push(`# PASS 1 (MANDATORY FIRST): USE THE PRODUCT LIKE A SUBSTANTIALLY IGNORANT FIRST-TIME USER
-**CRITICAL ANTI-BIAS RULE:** Do **NOT** read source files, code comments, diffs, or internal design briefs until **AFTER** you have booted the live product, captured screenshots, and written down your raw first-impression critique! Reading developer comments biases reviewers into rationalizing jarring visual or UX blunders.
-1. Start the local app (or probe the provided live URL).
-2. Capture live rendered screenshots into \`${evidenceDir}\` (desktop/mobile for web apps; live 16:9 + 4:3 gameplay frames for games) across fresh + active states and reload persistence.
-3. **Visually inspect every captured screenshot using \`read_file\` BEFORE looking at any source file**.
+**CRITICAL ANTI-BIAS RULE:** Do **NOT** read source files, code comments, diffs, or internal design briefs until **AFTER** you have booted/inspected the product, reviewed screenshots/captures, and written down your raw first-impression critique! Reading developer comments biases reviewers into rationalizing jarring visual or UX blunders.${pass1TimeBudgetDiscipline}${preverifiedFastPathBlock}
+1. ${hasPreverifiedMedia ? 'Inspect every single-SHA pre-verified capture above via `read_file`, and run ONE fast (`<= 45 s`) live sanity check against the app/launch command.' : 'Start the local app (or probe the provided live URL).'}
+2. ${hasPreverifiedMedia ? `Save your fast live sanity-check output/frame into \`${evidenceDir}\` (\`<= 12\` screenshots total).` : `Capture live rendered screenshots (\`<= 12\` screenshots max) into \`${evidenceDir}\` (desktop/mobile for web apps; live 16:9 + 4:3 gameplay frames for games) across fresh + active states and reload persistence.`}
+3. **Visually inspect every captured screenshot/video using \`read_file\` BEFORE looking at any source file**.
 4. Judge ruthlessly from an ignorant first-time user's eyes:
    - **Literal What-I-See Test:** Name literally what every prominent foreground/midground/background object and UI element looks like without charitable developer excuses. Flag any bizarre foreground blockers, placeholder shapes, mismatched skies/lighting, sparse staging, or awkward UI conventions.
    - **First-5-second clarity & IA:** Does the active view immediately make sense? Do links/buttons go where a user expects?
@@ -1529,13 +2198,13 @@ ${parentReview.reviewText.slice(0, 8000)}
    - **Interaction & feel:** Does every clickable control actually work, give clear feedback, and complete the user's goal with zero console/network errors?`);
   } else if (tier === 'cli') {
     sections.push(`# PASS 1 (MANDATORY FIRST): USE THE CLI / TOOL LIKE A REAL USER
-Before auditing internal code, **run the actual CLI, plugin, or documented commands verbatim**:
+Before auditing internal code, **run the actual CLI, plugin, or documented commands verbatim**:${pass1TimeBudgetDiscipline}${preverifiedFastPathBlock}
 1. Execute the real entrypoints, flags, \`--help\`, and any copyable quickstart commands from docs/UI in a clean shell (always pipe stdin or use \`< /dev/null\` / short timeouts so a command cannot hang).
 2. Save real command transcripts/outputs to \`${evidenceDir}/cli-probe.log\`.
 3. Verify exit codes, stdout/stderr clarity, error messages on bad input, and that every documented flag/route actually exists.`);
   } else if (tier === 'api') {
     sections.push(`# PASS 1 (MANDATORY FIRST): EXERCISE THE LIVE SERVICE
-Before reading deep diffs, **start the real service (or hit the provided live URL)** and send real HTTP/RPC probes:
+Before reading deep diffs, **start the real service (or hit the provided live URL)** and send real HTTP/RPC probes:${pass1TimeBudgetDiscipline}${preverifiedFastPathBlock}
 1. Exercise the happy path end-to-end and verify persistence across reads/restarts.
 2. Send malformed payloads, auth/cross-tenant probes, and path-traversal checks; save probe logs to \`${evidenceDir}/api-probe.log\`.`);
   } else if (tier === 'quick') {
@@ -1682,7 +2351,7 @@ export function checkProductProof({ tier, verdict, reviewText, evidenceFiles }) 
       .some(
         (line) =>
           !negationRx.test(line) &&
-          /\b(playwright|chromium|screenshot|\.png|curl|http:\/\/127\.0\.0\.1|https:\/\/|probe|clicked|rendered|executed|booted|live server|cli-probe|exit=0|passed|ran\b|imported|verified live)\b/i.test(
+          /\b(playwright|chromium|screenshot|\.png|\.mp4|\.webm|curl|http:\/\/127\.0\.0\.1|https:\/\/|probe|clicked|rendered|executed|booted|live server|cli-probe|exit=0|passed|ran\b|imported|verified live)\b/i.test(
             line,
           ),
       );
@@ -1722,6 +2391,10 @@ export function parseCliArgs(argv) {
     model: '',
     timeout: '',
     images: [],
+    preverifiedMedia: [],
+    reference: [],
+    deltaFloor: DEFAULT_DELTA_FLOOR,
+    explicitDeltaFloor: false,
     artifactDir: process.env.AGY_ARTIFACT_DIR || '',
     explicitArtifactDir: false,
     mediaDirs: [],
@@ -1730,6 +2403,7 @@ export function parseCliArgs(argv) {
     noSquash: false,
     squashWip: false,
     json: false,
+    allWorktrees: false,
     globalLedger: DEFAULT_GLOBAL_LEDGER,
     sameFamily: false,
     dryRun: false,
@@ -1745,6 +2419,7 @@ export function parseCliArgs(argv) {
     '--no-squash',
     '--squash-wip',
     '--json',
+    '--all-worktrees',
     '--help',
     '-h',
   ]);
@@ -1801,6 +2476,18 @@ export function parseCliArgs(argv) {
     else if (a === '--timeout') opts.timeout = next();
     else if (a === '--images') {
       opts.images.push(...next().split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (a === '--preverified-media') {
+      opts.preverifiedMedia.push(...next().split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (a === '--reference') {
+      opts.reference.push(...next().split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (a === '--delta-floor') {
+      const rawDf = next();
+      const parsedDf = Number(rawDf);
+      if (!Number.isFinite(parsedDf) || parsedDf < 0) {
+        throw new Error(`Invalid --delta-floor value: ${rawDf} (expected non-negative number)`);
+      }
+      opts.deltaFloor = parsedDf;
+      opts.explicitDeltaFloor = true;
     } else if (a === '--artifact-dir') {
       opts.artifactDir = path.resolve(next());
       opts.explicitArtifactDir = true;
@@ -1818,6 +2505,7 @@ export function parseCliArgs(argv) {
     else if (a === '--no-squash') opts.noSquash = true;
     else if (a === '--squash-wip') opts.squashWip = true;
     else if (a === '--json') opts.json = true;
+    else if (a === '--all-worktrees') opts.allWorktrees = true;
     else if (a === '--global-ledger') opts.globalLedger = path.resolve(next());
     else if (a === '--limit') {
       const rawLim = next();
@@ -1832,6 +2520,19 @@ export function parseCliArgs(argv) {
     else if (raw.startsWith('-')) {
       throw new Error(`Unknown option: ${raw}`);
     } else opts.positional.push(raw);
+  }
+  if (!opts.help && subcommand !== 'help') {
+    if (opts.preverifiedMedia.length > 0 && subcommand !== 'run') {
+      throw new Error(
+        `--preverified-media is only supported on the "run" subcommand (got "${subcommand}"; use --images on "critic" or "blind")`,
+      );
+    }
+    if (opts.reference.length > 0 && subcommand !== 'critic') {
+      throw new Error(`--reference is only supported on the "critic" subcommand (got "${subcommand}")`);
+    }
+    if (opts.explicitDeltaFloor && subcommand !== 'critic') {
+      throw new Error(`--delta-floor is only supported on the "critic" subcommand (got "${subcommand}")`);
+    }
   }
   return { subcommand, opts };
 }
@@ -1862,7 +2563,7 @@ function printUsage() {
   node cross-review.mjs run --repo <dir> --author-family <gemini|claude> --prompt "<verbatim user request>" [options]
   node cross-review.mjs blind --author-family <gemini|claude> --premise "<1-sentence plain-English genre premise>" --images "<p1,p2>" [--same-family] [options]
   node cross-review.mjs prune --repo <dir> [--keep-media 3] [--artifact-dir <dir>] [--media-dir <d1,d2>] [--squash-wip] [--dry-run] [--json]
-  node cross-review.mjs history [--repo <dir>] [--limit 20]
+  node cross-review.mjs history [--repo <dir>] [--all-worktrees] [--limit 20]
   node cross-review.mjs show <review_id> [--repo <dir>]
 
 Options (critic / run / blind / prune):
@@ -1880,6 +2581,9 @@ Options (critic / run / blind / prune):
   --model "<slug>"                       Explicit frontier model override (opposite-family on \`run\`/\`blind\`; same-family on \`critic\`/\`blind --same-family\`)
   --timeout "<duration>"                 Override timeout (e.g. 300s / 480s)
   --images "<p1,p2>"                     Comma-separated rendered screenshot/video paths
+  --preverified-media "<p1,p2>"          (\`run\` only) Single-SHA pre-verified product captures so Pass 1 inspects them + runs ONE <=45s live sanity check
+  --reference "<p1,p2>"                  (\`critic\` only) Comma-separated or repeatable reference anchor image/video paths for side-by-side comparison
+  --delta-floor <N>                      (\`critic\` only) Minimum Round 2+ score improvement before flagging UPSTREAM_PIVOT_REQUIRED (default: ${DEFAULT_DELTA_FLOOR})
   --artifact-dir "<dir>"                 Optional conversation artifact dir to mirror review.md and prune old round videos/frames
   --media-dir "<d1,d2>"                  Additional generated capture/media dir(s) to prune superseded round videos & raw frame dumps
   --keep-media <N>                       Keep heavy media/videos for the most recent N rounds (default: ${DEFAULT_KEEP_MEDIA_ROUNDS}, env: CROSS_REVIEW_KEEP_MEDIA_ROUNDS)
@@ -1896,14 +2600,6 @@ function formatBytesCompact(bytes = 0) {
   if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MiB`;
   if (b >= 1024) return `${(b / 1024).toFixed(1)} KiB`;
   return `${b} B`;
-}
-
-function safeRealpath(targetPath) {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return path.resolve(targetPath);
-  }
 }
 
 function measureTreeBytes(targetPath, maxEntries = 200_000) {
@@ -1955,12 +2651,16 @@ function measureTreeBytes(targetPath, maxEntries = 200_000) {
 function readRunManifestMeta(runDir, dirName) {
   const manifestPath = path.join(runDir, 'manifest.json');
   let isDryRun = false;
+  let repoRootKey = null;
   try {
     if (fs.existsSync(manifestPath)) {
       const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
       isDryRun = Boolean(m?.dry_run);
+      if (typeof m?.repo_root === 'string' && m.repo_root.trim()) {
+        repoRootKey = canonicalizePath(m.repo_root.trim());
+      }
       const parsed = Date.parse(m?.created_at || '');
-      if (Number.isFinite(parsed)) return { sortMs: parsed, isDryRun };
+      if (Number.isFinite(parsed)) return { sortMs: parsed, isDryRun, repoRootKey };
     }
   } catch {
     // fallback to dirName / mtime
@@ -1969,12 +2669,12 @@ function readRunManifestMeta(runDir, dirName) {
   if (m) {
     const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
     const parsed = Date.parse(iso);
-    if (Number.isFinite(parsed)) return { sortMs: parsed, isDryRun };
+    if (Number.isFinite(parsed)) return { sortMs: parsed, isDryRun, repoRootKey };
   }
   try {
-    return { sortMs: fs.lstatSync(runDir).mtimeMs, isDryRun };
+    return { sortMs: fs.lstatSync(runDir).mtimeMs, isDryRun, repoRootKey };
   } catch {
-    return { sortMs: 0, isDryRun };
+    return { sortMs: 0, isDryRun, repoRootKey };
   }
 }
 
@@ -2083,7 +2783,17 @@ export function pruneCrossReviews(
   const absRepo = path.resolve(repoRoot);
   const keepCount =
     Number.isInteger(keepMediaRounds) && keepMediaRounds >= 0 ? keepMediaRounds : DEFAULT_KEEP_MEDIA_ROUNDS;
-  const runsDir = path.join(absRepo, '.cross-reviews', 'runs');
+  const storage = resolveDurableReviewsRoot(absRepo, { createSymlink: false });
+  const candidateRunsDirs = [];
+  const seenRunsReal = new Set();
+  for (const root of storage.readRoots) {
+    const rd = path.join(root, 'runs');
+    if (!fs.existsSync(rd)) continue;
+    const realRd = safeRealpath(rd);
+    if (seenRunsReal.has(realRd)) continue;
+    seenRunsReal.add(realRd);
+    candidateRunsDirs.push(rd);
+  }
   const protectedSet = new Set((protectedRunIds || []).filter(Boolean));
   const result = {
     repoRoot: absRepo,
@@ -2098,46 +2808,56 @@ export function pruneCrossReviews(
     details: [],
   };
 
-  if (!fs.existsSync(runsDir)) return result;
-
-  let entries;
-  try {
-    entries = fs.readdirSync(runsDir, { withFileTypes: true });
-  } catch {
-    return result;
-  }
+  if (candidateRunsDirs.length === 0) return result;
 
   const runs = [];
-  for (const ent of entries) {
-    if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
-    const runDir = path.join(runsDir, ent.name);
-    const meta = readRunManifestMeta(runDir, ent.name);
-    runs.push({
-      id: ent.name,
-      runDir,
-      sortMs: meta.sortMs,
-      isDryRun: meta.isDryRun,
-    });
+  const seenRunIds = new Set();
+  for (const runsDir of candidateRunsDirs) {
+    let entries;
+    try {
+      entries = fs.readdirSync(runsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+      if (seenRunIds.has(ent.name)) continue;
+      seenRunIds.add(ent.name);
+      const runDir = path.join(runsDir, ent.name);
+      const meta = readRunManifestMeta(runDir, ent.name);
+      runs.push({
+        id: ent.name,
+        runDir,
+        sortMs: meta.sortMs,
+        isDryRun: meta.isDryRun,
+        repoRootKey: meta.repoRootKey,
+      });
+    }
   }
   runs.sort((a, b) => b.sortMs - a.sortMs || b.id.localeCompare(a.id));
   result.totalRuns = runs.length;
 
   // Only real (non-dry_run) review runs consume `keepMediaRounds` keep slots so repeated
   // `--dry-run` invocations can never evict evidence from actual review rounds.
-  let keptRealRuns = 0;
+  // Bucket retention slots per canonical `repo_root` so concurrent worktrees sharing or aggregated
+  // across `<gitCommonDir>/cross-reviews` never evict each other's active `keepMediaRounds` evidence.
+  const defaultBucketKey = canonicalizePath(absRepo);
+  const keptRealRunsByBucket = new Map();
   for (let idx = 0; idx < runs.length; idx++) {
     const run = runs[idx];
+    const bucketKey = run.repoRootKey || defaultBucketKey;
+    const keptInBucket = keptRealRunsByBucket.get(bucketKey) || 0;
     if (protectedSet.has(run.id)) {
       result.keptRuns += 1;
-      if (!run.isDryRun) keptRealRuns += 1;
+      if (!run.isDryRun) keptRealRunsByBucket.set(bucketKey, keptInBucket + 1);
       continue;
     }
     if (run.isDryRun) {
       continue;
     }
-    if (keptRealRuns < keepCount) {
+    if (keptInBucket < keepCount) {
       result.keptRuns += 1;
-      keptRealRuns += 1;
+      keptRealRunsByBucket.set(bucketKey, keptInBucket + 1);
       continue;
     }
 
@@ -2640,8 +3360,10 @@ function hasCertifiedCommitProvenance(toplevel, commitShas = []) {
     if (cand.length < 7) return false;
     return shas.some((full) => full.startsWith(cand) || cand.startsWith(full));
   };
-  const indexPath = path.join(toplevel, '.cross-reviews', 'index.jsonl');
-  if (fs.existsSync(indexPath)) {
+  const storage = resolveDurableReviewsRoot(toplevel, { createSymlink: false });
+  for (const reviewsDir of storage.readRoots) {
+    const indexPath = path.join(reviewsDir, 'index.jsonl');
+    if (!fs.existsSync(indexPath)) continue;
     const rows = readJsonl(indexPath);
     for (const row of rows) {
       const v = String(row?.verdict || '').toUpperCase();
@@ -3187,18 +3909,79 @@ export function formatRubricBadge(summary, verdict = '') {
   return ` | rubric=${scorePart}${detailPart}`;
 }
 
-function resolveParentReviewRecord({ parentId, repoRoot, repoIndexPath, globalLedger }) {
-  const repoRows = repoIndexPath && fs.existsSync(repoIndexPath) ? readJsonl(repoIndexPath) : [];
+function collectReviewsReadRoots(repoRoot, explicitReadRoots = [], { includeAllWorktrees = false } = {}) {
+  const roots = [];
+  const seen = new Set();
+  const pushRoot = (p) => {
+    if (!p) return;
+    const abs = path.resolve(p);
+    const key = fs.existsSync(abs) ? safeRealpath(abs) : canonicalizePath(abs);
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(abs);
+  };
+  for (const r of explicitReadRoots || []) pushRoot(r);
+  if (repoRoot && fs.existsSync(repoRoot)) {
+    const storage = resolveDurableReviewsRoot(repoRoot, { createSymlink: false });
+    const selectedRoots = includeAllWorktrees
+      ? storage.allReadRoots || storage.readRoots
+      : storage.readRoots;
+    for (const r of selectedRoots) pushRoot(r);
+  } else if (repoRoot) {
+    pushRoot(path.join(repoRoot, '.cross-reviews'));
+  }
+  return roots;
+}
+
+function readMergedIndexRows(readRoots = []) {
+  const merged = [];
+  const byId = new Map();
+  for (const root of readRoots) {
+    const idxPath = path.join(root, 'index.jsonl');
+    if (!fs.existsSync(idxPath)) continue;
+    for (const row of readJsonl(idxPath)) {
+      const id = row?.review_id;
+      if (id) {
+        if (!byId.has(id)) {
+          byId.set(id, row);
+          merged.push(row);
+        }
+      } else {
+        merged.push(row);
+      }
+    }
+  }
+  merged.sort((a, b) => {
+    const ta = a?.created_at ? Date.parse(a.created_at) : NaN;
+    const tb = b?.created_at ? Date.parse(b.created_at) : NaN;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return 0;
+  });
+  return merged;
+}
+
+function resolveParentReviewRecord({ parentId, repoRoot, readRoots = [], repoIndexPath, globalLedger }) {
+  const effectiveRoots = collectReviewsReadRoots(
+    repoRoot,
+    [...(repoIndexPath ? [path.dirname(repoIndexPath)] : []), ...(readRoots || [])],
+    { includeAllWorktrees: true },
+  );
+  const repoRows = readMergedIndexRows(effectiveRoots);
   const globalRows = globalLedger && fs.existsSync(globalLedger) ? readJsonl(globalLedger) : [];
   let row =
     repoRows.find((r) => r.review_id === parentId) ||
     globalRows.find((r) => r.review_id === parentId) ||
     null;
 
-  let runDir = row?.run_dir || '';
-  if (!runDir && repoRoot) {
-    const candRunDir = path.join(repoRoot, '.cross-reviews', 'runs', parentId);
-    if (fs.existsSync(candRunDir)) runDir = candRunDir;
+  let runDir = row?.run_dir && fs.existsSync(row.run_dir) ? row.run_dir : '';
+  if (!runDir) {
+    for (const root of effectiveRoots) {
+      const candRunDir = path.join(root, 'runs', parentId);
+      if (fs.existsSync(candRunDir)) {
+        runDir = candRunDir;
+        break;
+      }
+    }
   }
 
   let manifest = null;
@@ -3227,20 +4010,47 @@ function resolveParentReviewRecord({ parentId, repoRoot, repoIndexPath, globalLe
   }
 
   const found = Boolean(row || manifest);
-  const reviewPath = row?.review_md || manifest?.review_md || (runDir ? path.join(runDir, 'review.md') : '');
-  const reviewText =
-    reviewPath && fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, 'utf8') : '';
+  const candReviewPaths = [
+    row?.review_md,
+    manifest?.review_md,
+    runDir ? path.join(runDir, 'review.md') : '',
+  ].filter(Boolean);
+  const reviewPath = candReviewPaths.find((p) => fs.existsSync(p)) || '';
+  const reviewText = reviewPath ? fs.readFileSync(reviewPath, 'utf8') : '';
   const isDryRun = Boolean(row?.dry_run || manifest?.dry_run);
 
   return { found, row, manifest, reviewText, isDryRun };
 }
 
+function readFloorReasonFromManifestFallback(runDir) {
+  if (!runDir) return '';
+  try {
+    const mp = path.join(runDir, 'manifest.json');
+    if (!fs.existsSync(mp)) return '';
+    const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+    return typeof m?.bar_floor_reason === 'string' ? m.bar_floor_reason.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function runHistory(opts) {
-  const repoLedger = path.join(opts.repo, '.cross-reviews', 'index.jsonl');
-  const source = fs.existsSync(repoLedger) ? repoLedger : opts.globalLedger;
-  const rows = readJsonl(source).slice(-opts.limit).reverse();
+  const storage =
+    opts.repo && fs.existsSync(opts.repo)
+      ? resolveDurableReviewsRoot(opts.repo, { createSymlink: false })
+      : null;
+  const includeAllWorktrees = Boolean(opts.allWorktrees) || Boolean(storage && !storage.isLinkedWorktree);
+  const readRoots = collectReviewsReadRoots(opts.repo, [], { includeAllWorktrees });
+  const presentLedgers = readRoots
+    .map((r) => path.join(r, 'index.jsonl'))
+    .filter((p) => fs.existsSync(p));
+  const useRepoLedgers = presentLedgers.length > 0;
+  const source = useRepoLedgers ? presentLedgers.join(' + ') : opts.globalLedger;
+  const allRows = useRepoLedgers ? readMergedIndexRows(readRoots) : readJsonl(opts.globalLedger);
+  const rows = allRows.slice(-opts.limit).reverse();
   if (rows.length === 0) {
-    console.log(`No cross-review records found in ${source}.`);
+    const emptyLabel = readRoots[0] ? path.join(readRoots[0], 'index.jsonl') : opts.globalLedger;
+    console.log(`No cross-review records found in ${useRepoLedgers ? source : emptyLabel}.`);
     return 0;
   }
   console.log(`Cross-Review Lineage (${source}, showing ${rows.length}):`);
@@ -3250,8 +4060,13 @@ function runHistory(opts) {
     const proof = r.product_used ? `prod=YES(${r.evidence_count || 0})` : `prod=NO`;
     const warn = r.product_proof_warning ? ' [MISSING_PRODUCT_PROOF]' : '';
     const rubricTag = formatRubricBadge(r.rubric_summary, r.verdict);
+    const floorReason = r.bar_floor_enforced
+      ? String(r.bar_floor_reason || readFloorReasonFromManifestFallback(r.run_dir) || 'below minimum floor').trim()
+      : '';
+    const floorTag = r.bar_floor_enforced ? ` [FLOOR_GATE: ${floorReason}]` : '';
+    const pivotTag = r.upstream_pivot_required ? ' [UPSTREAM_PIVOT]' : '';
     console.log(
-      `${r.review_id}${parentTag}${preTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict}${rubricTag} | ${proof}${warn} | ${r.review_md}`,
+      `${r.review_id}${parentTag}${preTag} | tier=${r.tier} | ${r.author_family}->${r.verifier_model} | ${r.verdict}${floorTag}${pivotTag}${rubricTag} | ${proof}${warn} | ${r.review_md}`,
     );
   }
   return 0;
@@ -3263,8 +4078,14 @@ function runShow(opts) {
     console.error('Error: specify <review_id>');
     return 2;
   }
-  const repoRun = path.join(opts.repo, '.cross-reviews', 'runs', id);
-  let runDir = fs.existsSync(repoRun) ? repoRun : '';
+  let runDir = '';
+  for (const root of collectReviewsReadRoots(opts.repo, [], { includeAllWorktrees: true })) {
+    const cand = path.join(root, 'runs', id);
+    if (fs.existsSync(cand)) {
+      runDir = cand;
+      break;
+    }
+  }
   if (!runDir) {
     const hit = readJsonl(opts.globalLedger).find((r) => r.review_id === id);
     if (hit?.run_dir && fs.existsSync(hit.run_dir)) runDir = hit.run_dir;
@@ -3289,6 +4110,18 @@ function runShow(opts) {
 async function executeBlindReview(opts) {
   if (opts.rubric) {
     console.error('Error: --rubric is only supported on the "critic" subcommand (blind mode stays structurally isolated from repo docs).');
+    return 2;
+  }
+  if (Array.isArray(opts.preverifiedMedia) && opts.preverifiedMedia.length > 0) {
+    console.error('Error: --preverified-media is only supported on the "run" subcommand (use --images for blind mode).');
+    return 2;
+  }
+  if (Array.isArray(opts.reference) && opts.reference.length > 0) {
+    console.error('Error: --reference is only supported on the "critic" subcommand.');
+    return 2;
+  }
+  if (opts.explicitDeltaFloor) {
+    console.error('Error: --delta-floor is only supported on the "critic" subcommand.');
     return 2;
   }
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
@@ -3346,17 +4179,22 @@ async function executeBlindReview(opts) {
   }
 
   const repoRoot = opts.repo && fs.existsSync(opts.repo) ? path.resolve(opts.repo) : null;
+  if (repoRoot) ensureGitExclude(repoRoot);
+  const blindStorage = repoRoot ? resolveDurableReviewsRoot(repoRoot) : null;
   const gitBefore = repoRoot ? getGitContext(repoRoot, opts.diffBase) : { isRepo: false, head: null, branch: null };
-  if (repoRoot && gitBefore.isRepo) ensureGitExclude(repoRoot);
 
   let round = 1;
   let rootReviewId = null;
   let parentReview = null;
   if (opts.parent) {
-    const repoIdx = repoRoot && gitBefore.isRepo ? path.join(repoRoot, '.cross-reviews', 'index.jsonl') : '';
+    const repoIdx =
+      repoRoot && gitBefore.isRepo && blindStorage
+        ? path.join(blindStorage.reviewsRoot, 'index.jsonl')
+        : '';
     const resolvedParent = resolveParentReviewRecord({
       parentId: opts.parent,
       repoRoot: repoRoot && gitBefore.isRepo ? repoRoot : null,
+      readRoots: repoRoot && gitBefore.isRepo && blindStorage ? blindStorage.readRoots : [],
       repoIndexPath: repoIdx,
       globalLedger: opts.globalLedger,
     });
@@ -3394,8 +4232,8 @@ async function executeBlindReview(opts) {
 
   const reviewId = buildReviewId(round, gitBefore.head || 'blind');
   const runDir =
-    repoRoot && gitBefore.isRepo
-      ? path.join(repoRoot, '.cross-reviews', 'runs', reviewId)
+    repoRoot && gitBefore.isRepo && blindStorage
+      ? path.join(blindStorage.reviewsRoot, 'runs', reviewId)
       : path.join(DEFAULT_GLOBAL_DIR, 'blind-runs', reviewId);
   const evidenceDir = path.join(runDir, 'evidence');
   fs.mkdirSync(evidenceDir, { recursive: true });
@@ -3464,7 +4302,7 @@ async function executeBlindReview(opts) {
       return 0;
     }
 
-    const { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
+    let { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
       cwd: blindSandboxDir,
       timeoutMs: parseDurationMs(timeout, 360_000) + 30_000,
       rawPath,
@@ -3475,6 +4313,22 @@ async function executeBlindReview(opts) {
     let verdict = parseVerdictFromMarkdown(reviewText, { preOpus: sameFamily });
     if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
     const rubricSummary = sameFamily ? parseRubricSummaryFromMarkdown(reviewText) : null;
+    const floorGate = sameFamily
+      ? enforceMinimumCriticBar({
+          verdict,
+          rubricSummary,
+          minScore: MIN_READY_FOR_OPUS_SCORE,
+          reviewText,
+        })
+      : { verdict, bar_floor_enforced: false, bar_floor_reason: null };
+    if (floorGate.bar_floor_enforced) {
+      verdict = floorGate.verdict;
+      reviewText = applyFloorGateDowngradeToMarkdown(reviewText, floorGate.bar_floor_reason);
+      fs.writeFileSync(reviewPath, reviewText + (reviewText.endsWith('\n') ? '' : '\n'), 'utf8');
+      console.log(
+        `[cross-review] Floor gate: READY_FOR_OPUS downgraded to FIX_FIRST (${floorGate.bar_floor_reason}; minimum >= ${MIN_READY_FOR_OPUS_SCORE.toFixed(1)}/10 required before cross-model review)`,
+      );
+    }
 
     const manifest = {
       review_id: reviewId,
@@ -3495,7 +4349,13 @@ async function executeBlindReview(opts) {
       verifier_model: verifierModel,
       verifier_conversation_id: envelope?.conversation_id || null,
       verdict,
-      ...(sameFamily ? { rubric_summary: rubricSummary } : {}),
+      ...(sameFamily
+        ? {
+            rubric_summary: rubricSummary,
+            bar_floor_enforced: floorGate.bar_floor_enforced,
+            bar_floor_reason: floorGate.bar_floor_reason,
+          }
+        : {}),
       exit_code: res.status,
       duration_seconds: envelope?.duration_seconds ?? elapsedSec,
       evidence_count: stagedFiles.length,
@@ -3506,8 +4366,8 @@ async function executeBlindReview(opts) {
     };
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 
-    if (repoRoot && gitBefore.isRepo) {
-      appendJsonl(path.join(repoRoot, '.cross-reviews', 'index.jsonl'), manifest);
+    if (repoRoot && gitBefore.isRepo && blindStorage) {
+      appendJsonl(path.join(blindStorage.reviewsRoot, 'index.jsonl'), manifest);
     }
     appendJsonl(opts.globalLedger, manifest);
 
@@ -3820,6 +4680,10 @@ async function invokeAgyJsonEnvelope(agyArgs, { cwd, timeoutMs, rawPath, reviewP
 }
 
 async function executeBrutalCritic(opts) {
+  if (Array.isArray(opts.preverifiedMedia) && opts.preverifiedMedia.length > 0) {
+    console.error('Error: --preverified-media is only supported on the "run" subcommand (use --images on "critic").');
+    return 2;
+  }
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
   if (!authorFamily) {
     console.error('Error: --author-family <gemini|claude> is required.');
@@ -3841,6 +4705,18 @@ async function executeBrutalCritic(opts) {
     }
     resolvedImages.push(abs);
   }
+
+  const resolvedReferences = [];
+  for (const rawRef of opts.reference || []) {
+    const abs = path.resolve(rawRef);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      console.error(`Error: reference file not found: ${rawRef}`);
+      return 2;
+    }
+    if (!resolvedReferences.includes(abs)) resolvedReferences.push(abs);
+  }
+  const deltaFloor =
+    Number.isFinite(opts.deltaFloor) && opts.deltaFloor >= 0 ? opts.deltaFloor : DEFAULT_DELTA_FLOOR;
 
   const targetFamily = authorFamily;
   const timeout = opts.timeout || CRITIC_DEFAULTS.timeout;
@@ -3870,8 +4746,9 @@ async function executeBrutalCritic(opts) {
   }
 
   ensureGitExclude(repoRoot);
+  const criticStorage = resolveDurableReviewsRoot(repoRoot);
   const gitBefore = getGitContext(repoRoot, opts.diffBase);
-  const repoReviewsDir = path.join(repoRoot, '.cross-reviews');
+  const repoReviewsDir = criticStorage.reviewsRoot;
   const repoIndexPath = path.join(repoReviewsDir, 'index.jsonl');
 
   let round = 1;
@@ -3882,6 +4759,7 @@ async function executeBrutalCritic(opts) {
     const resolvedParent = resolveParentReviewRecord({
       parentId: opts.parent,
       repoRoot,
+      readRoots: criticStorage.readRoots,
       repoIndexPath,
       globalLedger: opts.globalLedger,
     });
@@ -3909,6 +4787,19 @@ async function executeBrutalCritic(opts) {
       rootReviewId = opts.parent;
     }
   }
+
+  if (resolvedReferences.length === 0 && Array.isArray(parentManifest?.reference_paths)) {
+    for (const parentRef of parentManifest.reference_paths) {
+      try {
+        if (parentRef && fs.statSync(parentRef).isFile() && !resolvedReferences.includes(parentRef)) {
+          resolvedReferences.push(parentRef);
+        }
+      } catch {
+        // parent reference file no longer exists; skip
+      }
+    }
+  }
+  const parentUpstreamPivotRequired = Boolean(parentManifest?.upstream_pivot_required);
 
   const userPrompt = opts.promptFile ? fs.readFileSync(opts.promptFile, 'utf8') : opts.prompt;
   const astGraphCli = resolveAstGraphCli();
@@ -3976,6 +4867,8 @@ async function executeBrutalCritic(opts) {
     rubricPaths,
     explicitRubric,
     images: resolvedImages,
+    referencePaths: resolvedReferences,
+    upstreamPivotRequired: parentUpstreamPivotRequired,
     parentReview,
   });
 
@@ -4019,6 +4912,8 @@ async function executeBrutalCritic(opts) {
       rubric_text: explicitRubricText,
       repo_rubric_paths: rubricPaths,
       images: resolvedImages,
+      reference_paths: resolvedReferences,
+      delta_floor: deltaFloor,
       run_dir: runDir,
       brief_md: briefPath,
       evidence_dir: evidenceDir,
@@ -4028,7 +4923,7 @@ async function executeBrutalCritic(opts) {
     return 0;
   }
 
-  const { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
+  let { res, envelope, reviewText, elapsedSec } = await invokeAgyJsonEnvelope(agyArgs, {
     cwd: repoRoot,
     timeoutMs: parseDurationMs(timeout, 300_000) + 30_000,
     rawPath,
@@ -4048,6 +4943,27 @@ async function executeBrutalCritic(opts) {
   if ((res.status !== 0 || res.timedOut) && verdict === 'UNKNOWN') verdict = 'VERIFICATION_BLOCKED';
   const productUsed = checkCriticProof({ reviewText, resolvedImages, evidenceFiles });
   const rubricSummary = parseRubricSummaryFromMarkdown(reviewText);
+  const floorGate = enforceMinimumCriticBar({
+    verdict,
+    rubricSummary,
+    minScore: MIN_READY_FOR_OPUS_SCORE,
+    reviewText,
+  });
+  if (floorGate.bar_floor_enforced) {
+    verdict = floorGate.verdict;
+    reviewText = applyFloorGateDowngradeToMarkdown(reviewText, floorGate.bar_floor_reason);
+    fs.writeFileSync(reviewPath, reviewText + (reviewText.endsWith('\n') ? '' : '\n'), 'utf8');
+    console.log(
+      `[cross-review] Floor gate: READY_FOR_OPUS downgraded to FIX_FIRST (${floorGate.bar_floor_reason}; minimum >= ${MIN_READY_FOR_OPUS_SCORE.toFixed(1)}/10 required before cross-model review)`,
+    );
+  }
+  const stallEval = evaluateDeltaFloorStall({
+    parentProvided: Boolean(opts.parent),
+    verdict,
+    rubricSummary,
+    parentRubricSummary: parentManifest?.rubric_summary || null,
+    deltaFloor,
+  });
 
   const manifest = {
     review_id: reviewId,
@@ -4070,12 +4986,20 @@ async function executeBrutalCritic(opts) {
     verifier_model: criticModel,
     verifier_conversation_id: envelope?.conversation_id || null,
     verdict,
+    bar_floor_enforced: floorGate.bar_floor_enforced,
+    bar_floor_reason: floorGate.bar_floor_reason,
     exit_code: res.status,
     duration_seconds: envelope?.duration_seconds ?? elapsedSec,
     num_turns: envelope?.num_turns ?? null,
     usage: envelope?.usage ?? null,
     evidence_count: evidenceFiles.length + resolvedImages.length,
     evidence_files: evidenceFiles,
+    reference_paths: resolvedReferences,
+    delta_floor: deltaFloor,
+    computed_delta: stallEval.computed_delta,
+    stall_detected: stallEval.stall_detected,
+    upstream_pivot_required: stallEval.upstream_pivot_required,
+    pivot_reason: stallEval.pivot_reason,
     quality_bar_path: qualityBarPath,
     rubric_source: rubricSourceMode,
     rubric_path: primaryRubricPath,
@@ -4111,7 +5035,11 @@ async function executeBrutalCritic(opts) {
     verifier_model: manifest.verifier_model,
     verifier_conversation_id: manifest.verifier_conversation_id,
     verdict: manifest.verdict,
+    bar_floor_enforced: manifest.bar_floor_enforced,
+    bar_floor_reason: manifest.bar_floor_reason,
     rubric_summary: manifest.rubric_summary,
+    upstream_pivot_required: manifest.upstream_pivot_required,
+    pivot_reason: manifest.pivot_reason,
     product_used: productUsed,
     product_proof_warning: false,
     evidence_count: manifest.evidence_count,
@@ -4126,7 +5054,11 @@ async function executeBrutalCritic(opts) {
   if (opts.artifactDir) {
     const mirrorDir = path.join(opts.artifactDir, 'cross-reviews', reviewId);
     fs.mkdirSync(mirrorDir, { recursive: true });
-    fs.writeFileSync(path.join(mirrorDir, 'review.md'), reviewText, 'utf8');
+    fs.writeFileSync(
+      path.join(mirrorDir, 'review.md'),
+      reviewText + (reviewText.endsWith('\n') ? '' : '\n'),
+      'utf8',
+    );
     fs.writeFileSync(path.join(mirrorDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   }
 
@@ -4137,7 +5069,7 @@ async function executeBrutalCritic(opts) {
       protectedRunIds: [reviewId],
       artifactDir: opts.explicitArtifactDir ? opts.artifactDir : '',
       extraMediaDirs: opts.mediaDirs,
-      protectedPaths: resolvedImages,
+      protectedPaths: [...resolvedImages, ...resolvedReferences],
       allowSquash: verdict === 'FIX_FIRST' && !opts.noSquash,
       runWorktreeCompactor: true,
     });
@@ -4161,6 +5093,9 @@ async function executeBrutalCritic(opts) {
     const dist = rs.distance ? ` — ${rs.distance}` : '';
     const src = rs.rubric_source ? ` [${rs.rubric_source}]` : '';
     console.log(`Rubric:      ${badge || 'reported'}${dist}${src}`);
+  }
+  if (manifest.upstream_pivot_required) {
+    console.log(`Pivot:       UPSTREAM_PIVOT_REQUIRED — ${manifest.pivot_reason}`);
   }
   if (manifest.repo_mutated_by_verifier) {
     console.log(`WARNING:     VERIFIER_MUTATED_REPO — Unexpected git status changes: ${mutatedEntries.join(', ')}`);
@@ -4190,6 +5125,14 @@ async function executeReview(opts) {
     );
     return 2;
   }
+  if (Array.isArray(opts.reference) && opts.reference.length > 0) {
+    console.error('Error: --reference is only supported on the "critic" subcommand.');
+    return 2;
+  }
+  if (opts.explicitDeltaFloor) {
+    console.error('Error: --delta-floor is only supported on the "critic" subcommand.');
+    return 2;
+  }
   const authorFamily = normalizeFamily(opts.authorFamily || opts.authorModel);
   if (!authorFamily) {
     console.error('Error: --author-family <gemini|claude> is required.');
@@ -4215,8 +5158,19 @@ async function executeReview(opts) {
     return 2;
   }
 
-  // Ensure .cross-reviews/ is git-excluded and inspect filtered diff size before resolving tier/model
+  const resolvedPreverifiedMedia = [];
+  for (const rawMedia of opts.preverifiedMedia || []) {
+    const abs = path.resolve(rawMedia);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      console.error(`Error: preverified media file not found: ${rawMedia}`);
+      return 2;
+    }
+    if (!resolvedPreverifiedMedia.includes(abs)) resolvedPreverifiedMedia.push(abs);
+  }
+
+  // Ensure .cross-reviews is git-excluded, resolve durable worktree-safe reviews root, and inspect filtered diff size
   ensureGitExclude(repoRoot);
+  const reviewStorage = resolveDurableReviewsRoot(repoRoot);
   const gitBefore = getGitContext(repoRoot, opts.diffBase);
   const resolvedTierInfo =
     requestedTier === 'auto'
@@ -4224,7 +5178,7 @@ async function executeReview(opts) {
           diffMetrics: gitBefore.diffMetrics,
           parent: opts.parent,
           launch: opts.launch,
-          images: opts.images,
+          images: [...(opts.images || []), ...resolvedPreverifiedMedia],
         })
       : { tier: requestedTier, reason: 'explicit' };
   const effectiveTier = resolvedTierInfo.tier;
@@ -4259,23 +5213,30 @@ async function executeReview(opts) {
     }
   }
 
-  const repoReviewsDir = path.join(repoRoot, '.cross-reviews');
+  const repoReviewsDir = reviewStorage.reviewsRoot;
   const repoIndexPath = path.join(repoReviewsDir, 'index.jsonl');
 
-  // Resolve parent review lineage if --parent provided
+  // Resolve parent review lineage if --parent provided (across durable & legacy roots + global ledger)
   let round = 1;
   let rootReviewId = null;
   let parentReview = null;
   if (opts.parent) {
-    const existingRows = readJsonl(repoIndexPath);
-    const parentRow = existingRows.find((r) => r.review_id === opts.parent);
-    if (parentRow) {
+    const resolvedParent = resolveParentReviewRecord({
+      parentId: opts.parent,
+      repoRoot,
+      readRoots: reviewStorage.readRoots,
+      repoIndexPath,
+      globalLedger: opts.globalLedger,
+    });
+    if (resolvedParent.found && resolvedParent.row) {
+      const parentRow = resolvedParent.row;
       round = (Number(parentRow.round) || 1) + 1;
       rootReviewId = parentRow.root_review_id || parentRow.review_id;
-      const prevMd = parentRow.review_md && fs.existsSync(parentRow.review_md)
-        ? fs.readFileSync(parentRow.review_md, 'utf8')
-        : '';
-      parentReview = { review_id: parentRow.review_id, round: Number(parentRow.round) || 1, reviewText: prevMd };
+      parentReview = {
+        review_id: parentRow.review_id,
+        round: Number(parentRow.round) || 1,
+        reviewText: resolvedParent.reviewText,
+      };
     } else {
       round = 2;
       rootReviewId = opts.parent;
@@ -4314,6 +5275,7 @@ async function executeReview(opts) {
     statusPorcelain: gitBefore.statusPorcelain,
     astGraphCli,
     images: opts.images,
+    preverifiedMedia: resolvedPreverifiedMedia,
     parentReview,
   });
 
@@ -4351,6 +5313,7 @@ async function executeReview(opts) {
       verifier_family: targetFamily,
       verifier_model: verifierModel,
       timeout,
+      preverified_media: resolvedPreverifiedMedia,
       run_dir: runDir,
       brief_md: briefPath,
       evidence_dir: evidenceDir,
@@ -4410,6 +5373,7 @@ async function executeReview(opts) {
     product_proof_warning: proof.missingProofWarning,
     evidence_count: evidenceFiles.length,
     evidence_files: evidenceFiles,
+    preverified_media: resolvedPreverifiedMedia,
     repo_mutated_by_verifier: mutatedEntries.length > 0,
     mutated_entries: mutatedEntries,
     run_dir: runDir,
@@ -4452,7 +5416,11 @@ async function executeReview(opts) {
   if (opts.artifactDir) {
     const mirrorDir = path.join(opts.artifactDir, 'cross-reviews', reviewId);
     fs.mkdirSync(mirrorDir, { recursive: true });
-    fs.writeFileSync(path.join(mirrorDir, 'review.md'), reviewText, 'utf8');
+    fs.writeFileSync(
+      path.join(mirrorDir, 'review.md'),
+      reviewText + (reviewText.endsWith('\n') ? '' : '\n'),
+      'utf8',
+    );
     fs.writeFileSync(path.join(mirrorDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   }
 

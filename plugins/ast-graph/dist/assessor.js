@@ -207,6 +207,32 @@ export function getGlobalRegistryPath() {
     }
     return path.join(os.homedir(), '.gemini', 'config', 'ast-graph-workspaces.json');
 }
+const TEMPORARY_WORKTREE_PATH_RE = /(?:^|[\\/])(?:\.gemini[\\/]antigravity(?:-(?:cli|ide))?[\\/]worktrees|\.worktrees)(?:[\\/]|$)/;
+export function isTemporaryWorktreeWorkspace(workspacePath) {
+    const normalized = String(workspacePath || '').replace(/\\/g, '/');
+    return TEMPORARY_WORKTREE_PATH_RE.test(normalized);
+}
+export function pruneDeadTemporaryWorktrees(workspaces) {
+    const cleaned = {};
+    const removed = [];
+    for (const [key, entry] of Object.entries(workspaces || {})) {
+        const workspacePath = entry?.canonicalRoot || key;
+        const isTempWorktree = isTemporaryWorktreeWorkspace(workspacePath) || isTemporaryWorktreeWorkspace(key);
+        let exists = false;
+        try {
+            exists = Boolean(workspacePath && fs.existsSync(workspacePath));
+        }
+        catch {
+            exists = false;
+        }
+        if (isTempWorktree && !exists) {
+            removed.push(workspacePath);
+            continue;
+        }
+        cleaned[key] = entry;
+    }
+    return { workspaces: cleaned, removed };
+}
 function isEphemeralTempWorkspace(rootPath) {
     const normalized = rootPath.replace(/\\/g, '/');
     if (normalized.startsWith('/tmp/') ||
@@ -242,11 +268,13 @@ export function registerWorkspaceInGlobalRegistry(manifest) {
             try {
                 const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
                 if (parsed && typeof parsed.workspaces === 'object' && parsed.workspaces) {
-                    for (const [rootKey, entry] of Object.entries(parsed.workspaces)) {
+                    const { workspaces: prunedWorkspaces } = pruneDeadTemporaryWorktrees(parsed.workspaces);
+                    for (const [rootKey, entry] of Object.entries(prunedWorkspaces)) {
                         const candidate = entry?.canonicalRoot ?? rootKey;
-                        if (isLiveRegistryWorkspace(candidate, hasExplicitRegistry)) {
-                            cleaned[candidate] = entry;
+                        if (!hasExplicitRegistry && isEphemeralTempWorkspace(candidate)) {
+                            continue;
                         }
+                        cleaned[candidate] = entry;
                     }
                 }
             }
@@ -263,34 +291,56 @@ export function registerWorkspaceInGlobalRegistry(manifest) {
         // Non-fatal if home config dir is read-only
     }
 }
+function canonicalizeMaybeMissingRoot(targetPath) {
+    const resolved = path.resolve(targetPath);
+    try {
+        return fs.realpathSync(resolved);
+    }
+    catch {
+        const parent = path.dirname(resolved);
+        if (parent === resolved)
+            return resolved;
+        return path.join(canonicalizeMaybeMissingRoot(parent), path.basename(resolved));
+    }
+}
 export function unregisterWorkspaceFromGlobalRegistry(workspaceRoot) {
     const regPath = getGlobalRegistryPath();
     if (!fs.existsSync(regPath))
         return false;
+    const canonicalTarget = canonicalizeMaybeMissingRoot(workspaceRoot);
     const canonical = canonicalizeWorkspaceRoot(workspaceRoot);
     const rawResolved = path.resolve(workspaceRoot);
+    const targetForms = new Set([canonicalTarget, canonical, rawResolved]);
+    if (/^[a-zA-Z]:[\\/]/.test(workspaceRoot)) {
+        targetForms.add(workspaceRoot);
+    }
     try {
         const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-        if (!parsed?.workspaces)
+        if (!parsed?.workspaces || typeof parsed.workspaces !== 'object')
             return false;
         const hasExplicitRegistry = Boolean(process.env.AST_GRAPH_REGISTRY_PATH);
-        let removed = false;
-        const next = {};
+        let targetRemoved = false;
+        let ephemeralRemoved = false;
+        const withoutTarget = {};
         for (const [key, entry] of Object.entries(parsed.workspaces)) {
-            if (key === canonical || key === rawResolved || entry?.canonicalRoot === canonical || entry?.canonicalRoot === rawResolved) {
-                removed = true;
+            const candidate = entry?.canonicalRoot ?? key;
+            if (targetForms.has(key) ||
+                targetForms.has(candidate) ||
+                (path.isAbsolute(candidate) && targetForms.has(canonicalizeMaybeMissingRoot(candidate)))) {
+                targetRemoved = true;
                 continue;
             }
-            if (!isLiveRegistryWorkspace(entry?.canonicalRoot ?? key, hasExplicitRegistry)) {
-                removed = true;
+            if (!hasExplicitRegistry && isEphemeralTempWorkspace(candidate)) {
+                ephemeralRemoved = true;
                 continue;
             }
-            next[key] = entry;
+            withoutTarget[key] = entry;
         }
-        if (removed) {
+        const { workspaces: next, removed: deadWtRemoved } = pruneDeadTemporaryWorktrees(withoutTarget);
+        if (targetRemoved || deadWtRemoved.length > 0 || ephemeralRemoved) {
             fs.writeFileSync(regPath, JSON.stringify({ workspaces: next }, null, 2) + '\n', 'utf8');
         }
-        return removed;
+        return targetRemoved;
     }
     catch {
         return false;
@@ -333,11 +383,20 @@ export function getRegisteredWorkspaces() {
         return [];
     try {
         const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-        if (!parsed?.workspaces)
+        if (!parsed?.workspaces || typeof parsed.workspaces !== 'object')
             return [];
-        return Object.values(parsed.workspaces).filter((m) => {
+        const { workspaces: prunedWorkspaces, removed } = pruneDeadTemporaryWorktrees(parsed.workspaces);
+        if (removed.length > 0) {
             try {
-                return fs.existsSync(m.canonicalRoot);
+                fs.writeFileSync(regPath, JSON.stringify({ workspaces: prunedWorkspaces }, null, 2) + '\n', 'utf8');
+            }
+            catch {
+                // Non-fatal if registry is read-only
+            }
+        }
+        return Object.values(prunedWorkspaces).filter((m) => {
+            try {
+                return Boolean(m?.canonicalRoot && fs.existsSync(m.canonicalRoot));
             }
             catch {
                 return false;
