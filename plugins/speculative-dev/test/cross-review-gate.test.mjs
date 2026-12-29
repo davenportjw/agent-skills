@@ -15,6 +15,7 @@ import {
   normalizeCrossReviewConfig,
   normalizeCrossReviewFamily,
   normalizeUnifiedDiffForComparison,
+  resolveWorktreeReviewsDirs,
 } from '../scripts/cross-review-gate.mjs';
 import { evaluateAutoMergeEligibility } from '../scripts/decisions-client.mjs';
 import { emptyState, writeState } from '../scripts/ledger.mjs';
@@ -1302,6 +1303,250 @@ test('Probe 2A & 2C regression: inspectWorktreeCrossReview and readWorktreeAudit
     assert.equal(inspectRo.ok, true, inspectRo.reason);
     assert.equal(inspectRo.status, 'approved');
     assert.equal(execFileSync('git', ['-C', wtRo, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+  } finally {
+    if (roExcludePath) {
+      try {
+        fs.chmodSync(roExcludePath, 0o644);
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PROBE_A_LEGACY_DIR & PROBE_B_RO_AUDIT_STATE: legacy local .cross-reviews dir coexists with durable storage and readWorktreeAuditStatus enforces durable REWORK_REQUESTED & >20 shared-pool isolation', async () => {
+  const { readWorktreeAuditStatus, evaluateAuditGate } = await import('../scripts/audit-state.mjs');
+  const { resolveDurableReviewsRoot } = await import(
+    '../../../.skills/adversarial-subagent-challenger/scripts/cross-review.mjs'
+  );
+  const tmpDir = makeTempDir('spec-cr-probes-ab-');
+  let roExcludePath = '';
+  try {
+    const sharedLedger = path.join(tmpDir, 'probes-ab-ledger.jsonl');
+
+    // --- PROBE_A_LEGACY_DIR ---
+    // Linked worktree already has a real (non-symlink) `<wt>/.cross-reviews/` directory with an older run,
+    // and `cross-review.mjs` writes a newer APPROVED run to `<gitCommonDir>/cross-reviews/worktrees/<wtKey>/`.
+    const repoA = initTempGitRepo(path.join(tmpDir, 'repo-a'));
+    const wtLegacy = path.join(tmpDir, 'wt-legacy-dir');
+    execFileSync('git', ['-C', repoA, 'worktree', 'add', '-q', '-b', 'spec/wt-legacy', wtLegacy], {
+      stdio: 'pipe',
+    });
+    fs.appendFileSync(path.join(wtLegacy, 'math.mjs'), 'export function legacyFn(x) { return x + 10; }\n');
+    execFileSync('git', ['-C', wtLegacy, 'add', 'math.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wtLegacy, 'commit', '-qm', 'feat legacy'], { stdio: 'pipe' });
+    const headLegacy = execFileSync('git', ['-C', wtLegacy, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // Seed pre-existing real `<wtLegacy>/.cross-reviews/` directory with an older REWORK_REQUESTED run
+    const localLegacyDir = path.join(wtLegacy, '.cross-reviews');
+    const oldRevId = '20261229T110000Z-r1-oldloc0-11111111';
+    const oldRunDir = path.join(localLegacyDir, 'runs', oldRevId);
+    fs.mkdirSync(path.join(oldRunDir, 'evidence'), { recursive: true });
+    const oldMd =
+      'VERDICT: REWORK_REQUESTED\n\n## Live Product Verification\n- tested\n\n## Blocking Findings\n- Old bug.\n';
+    fs.writeFileSync(path.join(oldRunDir, 'review.md'), oldMd, 'utf8');
+    const oldManifest = {
+      review_id: oldRevId,
+      root_review_id: oldRevId,
+      round: 1,
+      created_at: '2026-12-29T11:00:00Z',
+      repo: path.basename(wtLegacy),
+      repo_root: wtLegacy,
+      git_head: headLegacy,
+      tier: 'lib',
+      author_family: 'gemini',
+      verifier_family: 'claude',
+      verifier_model: 'claude-opus-5-5-medium',
+      verdict: 'REWORK_REQUESTED',
+      product_used: true,
+      evidence_count: 1,
+      run_dir: oldRunDir,
+      review_md: path.join(oldRunDir, 'review.md'),
+    };
+    fs.writeFileSync(path.join(oldRunDir, 'manifest.json'), JSON.stringify(oldManifest, null, 2), 'utf8');
+    fs.appendFileSync(path.join(localLegacyDir, 'index.jsonl'), JSON.stringify(oldManifest) + '\n', 'utf8');
+    fs.appendFileSync(sharedLedger, JSON.stringify(oldManifest) + '\n', 'utf8');
+
+    // Now resolve durable root (as cross-review.mjs does) and write newer APPROVED run into durableWtDir
+    const legacyStorage = resolveDurableReviewsRoot(wtLegacy, { createSymlink: true });
+    assert.equal(legacyStorage.hasLegacyLocalDir, true);
+    assert.equal(fs.lstatSync(localLegacyDir).isSymbolicLink(), false);
+
+    const newRevId = '20261229T111000Z-r2-newdur0-22222222';
+    const newRunDir = path.join(legacyStorage.reviewsRoot, 'runs', newRevId);
+    fs.mkdirSync(path.join(newRunDir, 'evidence'), { recursive: true });
+    const newMd =
+      'VERDICT: APPROVED\n\n## Live Product Verification\n- Ran node --test (exit=0)\n\n## Blocking Findings\n- None.\n';
+    fs.writeFileSync(path.join(newRunDir, 'review.md'), newMd, 'utf8');
+    fs.writeFileSync(
+      path.join(newRunDir, 'raw.json'),
+      JSON.stringify({ exit_code: 0, envelope: { conversation_id: 'c-dur', response: newMd } }),
+      'utf8',
+    );
+    const newManifest = {
+      review_id: newRevId,
+      root_review_id: oldRevId,
+      parent_review_id: oldRevId,
+      round: 2,
+      created_at: '2026-12-29T11:10:00Z',
+      repo: path.basename(wtLegacy),
+      repo_root: wtLegacy,
+      git_head: headLegacy,
+      tier: 'recheck',
+      diff_metrics: { files: 1, lines: 2, changed_files: ['math.mjs'] },
+      author_family: 'gemini',
+      verifier_family: 'claude',
+      verifier_model: 'claude-opus-5-5-medium',
+      verdict: 'APPROVED',
+      product_used: true,
+      product_proof_warning: false,
+      evidence_count: 1,
+      run_dir: newRunDir,
+      review_md: path.join(newRunDir, 'review.md'),
+    };
+    fs.writeFileSync(path.join(newRunDir, 'manifest.json'), JSON.stringify(newManifest, null, 2), 'utf8');
+    fs.appendFileSync(path.join(legacyStorage.reviewsRoot, 'index.jsonl'), JSON.stringify(newManifest) + '\n', 'utf8');
+    fs.appendFileSync(sharedLedger, JSON.stringify(newManifest) + '\n', 'utf8');
+
+    const resolvedDirs = resolveWorktreeReviewsDirs(wtLegacy);
+    assert.equal(resolvedDirs.length, 3);
+    assert.equal(fs.realpathSync(resolvedDirs[0]), fs.realpathSync(legacyStorage.reviewsRoot));
+    assert.equal(fs.realpathSync(resolvedDirs[1]), fs.realpathSync(localLegacyDir));
+
+    const inspectLegacy = inspectWorktreeCrossReview(wtLegacy, {
+      headCommit: headLegacy,
+      authorFamily: 'gemini',
+      globalLedgerPath: sharedLedger,
+    });
+    assert.equal(inspectLegacy.ok, true, inspectLegacy.reason);
+    assert.equal(inspectLegacy.status, 'approved');
+    assert.equal(inspectLegacy.reviewId, newRevId);
+
+    const auditLegacy = readWorktreeAuditStatus(wtLegacy, { expectedCommit: headLegacy });
+    assert.equal(auditLegacy.available, true);
+    assert.equal(auditLegacy.status, 'approved');
+    assert.equal(auditLegacy.verdict, 'APPROVED');
+    assert.equal(auditLegacy.reviewId, newRevId);
+
+    // --- PROBE_B_RO_AUDIT_STATE ---
+    // Read-only `.git/info/exclude` linked worktree (no `<wt>/.cross-reviews` symlink on disk)
+    // with a durable `REWORK_REQUESTED` run MUST block `readWorktreeAuditStatus` and `evaluateAuditGate`.
+    const repoB = initTempGitRepo(path.join(tmpDir, 'repo-b'));
+    const wtRo = path.join(tmpDir, 'wt-ro-audit');
+    const wtNoise = path.join(tmpDir, 'wt-noise');
+    execFileSync('git', ['-C', repoB, 'worktree', 'add', '-q', '-b', 'spec/wt-ro-audit', wtRo], {
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['-C', repoB, 'worktree', 'add', '-q', '-b', 'spec/wt-noise', wtNoise], {
+      stdio: 'pipe',
+    });
+    fs.appendFileSync(path.join(wtRo, 'math.mjs'), 'export function roFn(x) { return x - 1; }\n');
+    execFileSync('git', ['-C', wtRo, 'add', 'math.mjs'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wtRo, 'commit', '-qm', 'feat ro audit'], { stdio: 'pipe' });
+    const headRo = execFileSync('git', ['-C', wtRo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    roExcludePath = path.join(repoB, '.git', 'info', 'exclude');
+    fs.mkdirSync(path.dirname(roExcludePath), { recursive: true });
+    fs.writeFileSync(roExcludePath, '# read-only exclude\n', 'utf8');
+    fs.chmodSync(roExcludePath, 0o444);
+
+    const roStorage = resolveDurableReviewsRoot(wtRo, { createSymlink: true });
+    assert.equal(fs.existsSync(path.join(wtRo, '.cross-reviews')), false);
+
+    const roRevId = '20261229T120000Z-r1-rorwk00-33333333';
+    const roRunDir = path.join(roStorage.reviewsRoot, 'runs', roRevId);
+    fs.mkdirSync(path.join(roRunDir, 'evidence'), { recursive: true });
+    const roMd =
+      'VERDICT: REWORK_REQUESTED\n\n## Live Product Verification\n- tested\n\n## Blocking Findings\n- Missing null check in roFn.\n- Missing overflow guard.\n';
+    fs.writeFileSync(path.join(roRunDir, 'review.md'), roMd, 'utf8');
+    const roManifest = {
+      review_id: roRevId,
+      root_review_id: roRevId,
+      round: 1,
+      created_at: '2026-12-29T12:00:00Z',
+      repo: path.basename(wtRo),
+      repo_root: wtRo,
+      git_head: headRo,
+      tier: 'lib',
+      author_family: 'gemini',
+      verifier_family: 'claude',
+      verifier_model: 'claude-opus-5-5-high',
+      verdict: 'REWORK_REQUESTED',
+      product_used: true,
+      evidence_count: 1,
+      run_dir: roRunDir,
+      review_md: path.join(roRunDir, 'review.md'),
+    };
+    fs.writeFileSync(path.join(roRunDir, 'manifest.json'), JSON.stringify(roManifest, null, 2), 'utf8');
+
+    const roAudit = readWorktreeAuditStatus(wtRo, { expectedCommit: headRo });
+    assert.equal(roAudit.available, true);
+    assert.equal(roAudit.status, 'rework_requested');
+    assert.equal(roAudit.verdict, 'REWORK_REQUESTED');
+    assert.equal(roAudit.reviewId, roRevId);
+    assert.equal(roAudit.blockingCount, 2);
+
+    const roGate = evaluateAuditGate({ ideaSize: 'S' }, roAudit, {});
+    assert.equal(roGate.gateStatus, 'failed');
+    assert.equal(roGate.freshReworkBlocked, true);
+    assert.match(roGate.gateReason, /requested rework \(2 blocking\)/);
+
+    // Also verify >20 newer runs from another worktree in a legacy shared `<gitCommonDir>/cross-reviews/runs/`
+    // never push this worktree's older run past `.slice(0, 20)`.
+    const sharedPoolRuns = path.join(repoB, '.git', 'cross-reviews', 'runs');
+    const wtTarget = wtNoise;
+    const headTarget = execFileSync('git', ['-C', wtTarget, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const targetRevId = '20261229T080000Z-r1-target0-00000001';
+    const targetRunDir = path.join(sharedPoolRuns, targetRevId);
+    fs.mkdirSync(targetRunDir, { recursive: true });
+    const targetMdPath = path.join(targetRunDir, 'review.md');
+    fs.writeFileSync(
+      targetMdPath,
+      'VERDICT: REWORK_REQUESTED\n\n## Blocking Findings\n- Legacy shared pool blocker.\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(targetRunDir, 'manifest.json'),
+      JSON.stringify({
+        review_id: targetRevId,
+        created_at: '2026-12-29T08:00:00Z',
+        repo_root: wtTarget,
+        git_head: headTarget,
+        tier: 'lib',
+        verifier_family: 'claude',
+        verifier_model: 'claude-opus-5-5-medium',
+        verdict: 'REWORK_REQUESTED',
+        review_md: targetMdPath,
+      }),
+      'utf8',
+    );
+    for (let i = 1; i <= 25; i++) {
+      const pad = String(i).padStart(2, '0');
+      const otherId = `20261229T09${pad}00Z-r1-other${pad}-999999${pad}`;
+      const otherDir = path.join(sharedPoolRuns, otherId);
+      fs.mkdirSync(otherDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(otherDir, 'manifest.json'),
+        JSON.stringify({
+          review_id: otherId,
+          created_at: `2026-12-29T09:${pad}:00Z`,
+          repo_root: wtRo,
+          git_head: headRo,
+          tier: 'lib',
+          verifier_family: 'claude',
+          verifier_model: 'claude-opus-5-5-medium',
+          verdict: 'APPROVED',
+        }),
+        'utf8',
+      );
+    }
+
+    const crowdedPoolAudit = readWorktreeAuditStatus(wtTarget, { expectedCommit: headTarget });
+    assert.equal(crowdedPoolAudit.available, true);
+    assert.equal(crowdedPoolAudit.reviewId, targetRevId);
+    assert.equal(crowdedPoolAudit.verdict, 'REWORK_REQUESTED');
+    assert.equal(evaluateAuditGate({ ideaSize: 'S' }, crowdedPoolAudit, {}).gateStatus, 'failed');
   } finally {
     if (roExcludePath) {
       try {

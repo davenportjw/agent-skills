@@ -115,20 +115,17 @@ function computeWorktreeReviewsKey(toplevelPath) {
   return `${slug}-${sha8}`;
 }
 
-function resolveWorktreeReviewsDirs(worktreePath) {
+export function resolveWorktreeReviewsDirs(worktreePath) {
   if (!worktreePath) return [];
   const localDir = path.join(worktreePath, '.cross-reviews');
-  if (fs.existsSync(localDir)) return [localDir];
-
-  const dirs = [localDir];
-  if (!fs.existsSync(worktreePath)) return dirs;
+  if (!fs.existsSync(worktreePath)) return [localDir];
   const topRes = runGitCapture(worktreePath, ['rev-parse', '--show-toplevel'], 5_000);
-  if (!topRes.ok || !topRes.stdout.trim()) return dirs;
+  if (!topRes.ok || !topRes.stdout.trim()) return [localDir];
   const toplevel = path.resolve(topRes.stdout.trim());
   const gitDirRes = runGitCapture(toplevel, ['rev-parse', '--git-dir'], 5_000);
   const commonDirRes = runGitCapture(toplevel, ['rev-parse', '--git-common-dir'], 5_000);
   if (!gitDirRes.ok || !commonDirRes.ok || !gitDirRes.stdout.trim() || !commonDirRes.stdout.trim()) {
-    return dirs;
+    return [localDir];
   }
   const resolvedGitDir = path.resolve(toplevel, gitDirRes.stdout.trim());
   const resolvedCommonDir = path.resolve(toplevel, commonDirRes.stdout.trim());
@@ -142,13 +139,20 @@ function resolveWorktreeReviewsDirs(worktreePath) {
       realGitDir !== realCommonDir &&
       fs.existsSync(path.join(resolvedGitDir, 'commondir')),
   );
-  if (!isLinkedWorktree) return dirs;
+  if (!isLinkedWorktree) return [localDir];
 
   const wtKey = computeWorktreeReviewsKey(realToplevel);
   const durableWtDir = path.join(resolvedCommonDir, 'cross-reviews', 'worktrees', wtKey);
   const durableSharedDir = path.join(resolvedCommonDir, 'cross-reviews');
-  if (fs.existsSync(durableWtDir)) dirs.push(durableWtDir);
-  if (fs.existsSync(durableSharedDir)) dirs.push(durableSharedDir);
+  const dirs = [];
+  const seen = new Set();
+  for (const cand of [durableWtDir, localDir, durableSharedDir]) {
+    if (!fs.existsSync(cand)) continue;
+    const canon = canonicalPath(cand);
+    if (!canon || seen.has(canon)) continue;
+    seen.add(canon);
+    dirs.push(cand);
+  }
   return dirs;
 }
 

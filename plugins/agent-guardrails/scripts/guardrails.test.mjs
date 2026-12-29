@@ -22,6 +22,7 @@ const {
   handleSessionStart,
   handlePreInvocation,
   loadConfig,
+  stripDoNotTouchSections,
 } = await import("./guardrails.mjs");
 
 test("blocks bare rg and rtk rg when rg is not installed, allows literal rg when installed", () => {
@@ -3116,4 +3117,131 @@ test("Round 1 Critic probes: swarm isolated-worktree $PWD hygiene, tasks-aware i
     /Pinned omitted swarm worker model to "gemini-helium-low" \(GREEN\)\./
   );
   assert.doesNotMatch(fallbackSwarmLow.reason || "", /spatial\/3D\/shader/i);
+});
+
+test("Round 2 Critic PROBE_F_DNT_BLANK_LINE: inline and heading Do-not-touch sections exit on blank-line / plain-paragraph prose while stripping inline values and indented continuation bullets", () => {
+  const now = Date.parse("2026-12-29T22:30:00Z");
+  const appTx = "/Users/example/.gemini/antigravity/brain/abc/transcript.jsonl";
+
+  const fullSpatialSnap = {
+    version: 1,
+    fetchedAt: new Date(now).toISOString(),
+    models: [
+      { slug: "gemini-helium-high", display: "Gemini Helium (High)" },
+      { slug: "gemini-helium-medium", display: "Gemini Helium (Medium)" },
+      { slug: "gemini-helium-low", display: "Gemini Helium (Low)" },
+    ],
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini Helium (High)", "Gemini Helium (Medium)", "Gemini Helium (Low)"],
+        buckets: [
+          {
+            id: "g-20h",
+            key: "Gemini Models::g-20h",
+            window: "20h",
+            windowSec: 72000,
+            remainingFraction: 0.9,
+            resetTime: "2026-12-30T18:00:00Z",
+          },
+        ],
+      },
+    ],
+  };
+
+  // Direct unit checks on stripDoNotTouchSections
+  assert.match(
+    stripDoNotTouchSections(
+      "Do not touch: ui/hud.tsx\n\nUpdate shaders/water.gdshader to add shoreline foam.\nVerify: npm test"
+    ),
+    /shaders\/water\.gdshader/
+  );
+  assert.match(
+    stripDoNotTouchSections(
+      "### Do not touch\n- ui/hud.tsx\n- ui/theme.ts\n\nUpdate shaders/water.gdshader to add shoreline foam.\nVerify: npm test"
+    ),
+    /shaders\/water\.gdshader/
+  );
+  assert.doesNotMatch(
+    stripDoNotTouchSections("Do not touch: shaders/water.gdshader\nVerify: npm test"),
+    /shaders\/water\.gdshader/
+  );
+
+  // 1. Prompts where real spatial prose follows inline or heading Do-not-touch without a `Scope:` header
+  for (const spatialPrompt of [
+    "Do not touch: ui/hud.tsx\n\nUpdate shaders/water.gdshader to fix shoreline foam.\nVerify: npm test",
+    "Do not touch: ui/hud.tsx\nUpdate shaders/water.gdshader to fix shoreline foam.\nVerify: npm test",
+    "Do not touch: ui/hud.tsx\n\n- Update shaders/water.gdshader uniform bindings\nVerify: npm test",
+    "- **Do not touch:** foo.ts\n  - ui/hud.tsx\nUpdate shaders/water.gdshader to add caustics.\nVerify: npm test",
+    "- **Do not touch:** ui/hud.tsx\n- Update shaders/water.gdshader to add caustics.\n- **Verify:** npm test",
+    "1. **Do not touch:** ui/hud.tsx\n2. Update shaders/water.gdshader to add caustics.\n3. **Verify:** npm test",
+    "### Do not touch\n- ui/hud.tsx\n\nUpdate shaders/water.gdshader to fix shoreline foam.\nVerify: npm test",
+    "### Do not touch\n- foo.ts\n- bar.ts\n\nUpdate shaders/water.gdshader to add caustics. Verify: npm test",
+    "### Do not touch\n\n- foo.ts\n\n**Update** `shaders/water.gdshader` to add caustics.\nVerify: npm test",
+    "### Do not touch: ui/hud.tsx\n\nUpdate shaders/water.gdshader to add caustics.\nVerify: npm test",
+  ]) {
+    const subRes = handlePreSwarm(
+      {
+        conversationId: "conv-r2-probe-f-spatial",
+        transcriptPath: appTx,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "builder", Role: "Builder", Prompt: spatialPrompt },
+        },
+      },
+      { quotaSnapshot: fullSpatialSnap, nowMs: now }
+    );
+    assert.equal(subRes.decision, "allow", `expected allow for:\n${spatialPrompt}`);
+    assert.deepEqual(
+      subRes.overwrite,
+      { Model: "Gemini Helium (High)" },
+      `expected Gemini Helium (High) for:\n${spatialPrompt}`
+    );
+
+    const swarmRes = handlePreSwarm(
+      {
+        conversationId: "conv-r2-probe-f-swarm",
+        toolCall: {
+          name: "swarm",
+          args: { action: "add", name: "worker-f", brief: spatialPrompt },
+        },
+      },
+      { quotaSnapshot: fullSpatialSnap, nowMs: now }
+    );
+    assert.equal(swarmRes.decision, "allow");
+    assert.equal(
+      swarmRes.overwrite?.model,
+      "gemini-helium-high",
+      `expected gemini-helium-high for:\n${spatialPrompt}`
+    );
+  }
+
+  // 2. Spatial mentions strictly inside inline `Do not touch:`, indented continuation bullets,
+  // or loose heading bullet lists still strip cleanly and stay on Gemini Helium (Medium)
+  for (const nonSpatialPrompt of [
+    "Scope: ui/hud.tsx\nDo not touch: shaders/water.gdshader\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
+    "- **Do not touch:** foo.ts\n  - shaders/water.gdshader\n  - scripts/prop.py (bmesh)\nUpdate ui/hud.tsx layout.\nVerify: npm test",
+    "Do not touch: foo.ts\n  - shaders/water.gdshader\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
+    "### Do not touch\n\n- shaders/water.gdshader\n\n- scripts/prop.py (bmesh)\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
+    "### Do not touch\n```text\nshaders/water.gdshader\n\nscripts/prop.py (bmesh)\n```\n\nUpdate ui/hud.tsx layout.\nVerify: npm test",
+  ]) {
+    const plainRes = handlePreSwarm(
+      {
+        conversationId: "conv-r2-probe-f-plain",
+        transcriptPath: appTx,
+        toolCall: {
+          name: "invoke_subagent",
+          args: { TypeName: "builder", Role: "UI Builder", Prompt: nonSpatialPrompt },
+        },
+      },
+      { quotaSnapshot: fullSpatialSnap, nowMs: now }
+    );
+    assert.equal(plainRes.decision, "allow", `expected allow for:\n${nonSpatialPrompt}`);
+    assert.deepEqual(
+      plainRes.overwrite,
+      { Model: "Gemini Helium (Medium)" },
+      `expected Gemini Helium (Medium) for:\n${nonSpatialPrompt}`
+    );
+    assert.doesNotMatch(plainRes.reason || "", /spatial\/3D\/shader/i);
+  }
 });

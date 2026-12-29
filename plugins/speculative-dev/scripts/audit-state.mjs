@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveWorktreeReviewsDirs } from './cross-review-gate.mjs';
 import {
   inferIdeaSize,
   normalizeIdeaSize,
@@ -12,7 +13,20 @@ function canonicalPath(targetPath) {
   try {
     return fs.realpathSync(resolved);
   } catch {
-    return resolved;
+    const trailing = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      trailing.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realBase = fs.realpathSync(cur);
+        return path.join(realBase, ...trailing);
+      } catch {
+        // continue walking up to nearest existing ancestor
+      }
+    }
   }
 }
 
@@ -122,16 +136,19 @@ export function readWorktreeAuditStatus(worktreePath, options = {}) {
   const candidates = [];
   if (worktreePath && fs.existsSync(worktreePath)) {
     const canonWt = canonicalPath(worktreePath);
-    const runsDir = path.join(worktreePath, '.cross-reviews', 'runs');
-    if (fs.existsSync(runsDir)) {
+    const reviewsDirs = resolveWorktreeReviewsDirs(worktreePath);
+    const seenReviewIds = new Set();
+    for (const revDir of reviewsDirs) {
+      const runsDir = path.join(revDir, 'runs');
+      if (!fs.existsSync(runsDir)) continue;
       try {
         const entries = fs
           .readdirSync(runsDir, { withFileTypes: true })
           .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
           .map((d) => d.name)
           .sort()
-          .reverse()
-          .slice(0, 20);
+          .reverse();
+        const dirMatches = [];
         for (const dirName of entries) {
           const manifestPath = path.join(runsDir, dirName, 'manifest.json');
           if (!fs.existsSync(manifestPath)) continue;
@@ -139,12 +156,24 @@ export function readWorktreeAuditStatus(worktreePath, options = {}) {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
             if (!manifest || manifest.dry_run === true || isPreOpusCriticRecord(manifest)) continue;
             if (manifest.repo_root && canonicalPath(manifest.repo_root) !== canonWt) continue;
-            const norm = normalizeAuditRecord(manifest, expectedCommit, 'worktree_manifest');
-            if (norm && norm.available) candidates.push(norm);
+            const reviewId = String(manifest.reviewId || manifest.review_id || dirName).trim();
+            if (reviewId && seenReviewIds.has(reviewId)) continue;
+            const adjReviewMd = path.join(runsDir, dirName, 'review.md');
+            const effectiveManifest =
+              !manifest.review_md && !manifest.reportPath && fs.existsSync(adjReviewMd)
+                ? { ...manifest, review_md: adjReviewMd }
+                : manifest;
+            const norm = normalizeAuditRecord(effectiveManifest, expectedCommit, 'worktree_manifest');
+            if (norm && norm.available) {
+              if (reviewId) seenReviewIds.add(reviewId);
+              dirMatches.push(norm);
+              if (dirMatches.length >= 20) break;
+            }
           } catch {
             // ignore unreadable manifest
           }
         }
+        candidates.push(...dirMatches);
       } catch {
         // ignore unreadable runs dir
       }

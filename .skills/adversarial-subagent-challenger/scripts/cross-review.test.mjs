@@ -3134,15 +3134,15 @@ test('Probes 1A-1E, 2B, P0 section guard, review.md/history downgrade parity, an
   assert.match(probe1C.bar_floor_reason, /dimension "Visual Craft" 8\.4\/10 < 9\.0\/10/);
   assert.match(probe1C.bar_floor_reason, /dimension "Gameplay" 8\.6\/10 < 9\.0\/10/);
 
-  // Probe 1D: Stage 3 ship gate `target_bar: 9.5` fails closed on `overall_score: 9.2`, while passing `9.5` with dims >= 9.0
+  // Probe 1D: Stage 3 ship gate `target_bar: 9.5` fails closed on `overall_score: 9.2` OR any dimension < 9.5, while passing `9.5` with all dims >= 9.5
   const probe1DFail = enforceMinimumCriticBar({
     verdict: 'READY_FOR_OPUS',
     rubricSummary: {
       overall_score: 9.2,
       target_bar: 9.5,
       dimensions: [
-        { name: 'Visuals', score: 9.3 },
-        { name: 'Gameplay', score: 9.1 },
+        { name: 'Visuals', score: 9.6 },
+        { name: 'Gameplay', score: 9.5 },
       ],
     },
   });
@@ -3157,13 +3157,105 @@ test('Probes 1A-1E, 2B, P0 section guard, review.md/history downgrade parity, an
       target_bar: 9.5,
       dimensions: [
         { name: 'Visuals', score: 9.7 },
-        { name: 'Audio', score: 9.0 },
+        { name: 'Audio', score: 9.5 },
       ],
     },
     reviewText: 'VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n- None.\n',
   });
   assert.equal(probe1DPass.verdict, 'READY_FOR_OPUS');
   assert.equal(probe1DPass.bar_floor_enforced, false);
+
+  // PROBE_D.d1_dim91_on_bar95: `overall_score: 9.5` on `target_bar: 9.5` MUST reject a `9.1` dimension
+  const probeD1Array = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: {
+      overall_score: 9.5,
+      target_bar: 9.5,
+      dimensions: [
+        { name: 'Visuals', score: 9.9 },
+        { name: 'Physics', score: 9.1 },
+      ],
+    },
+    reviewText: 'VERDICT: READY_FOR_OPUS\n\n## P0\n- None.\n',
+  });
+  assert.equal(probeD1Array.verdict, 'FIX_FIRST');
+  assert.equal(probeD1Array.bar_floor_enforced, true);
+  assert.match(probeD1Array.bar_floor_reason, /dimension "Physics" 9\.1\/10 < 9\.5\/10 \(target_bar\)/);
+
+  const probeD1Map = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: {
+      overall_score: 9.5,
+      target_bar: 9.5,
+      dimensions: { Visuals: 9.9, Physics: 9.1 },
+    },
+  });
+  assert.equal(probeD1Map.verdict, 'FIX_FIRST');
+  assert.equal(probeD1Map.bar_floor_enforced, true);
+  assert.match(probeD1Map.bar_floor_reason, /dimension "Physics" 9\.1\/10 < 9\.5\/10 \(target_bar\)/);
+
+  // PROBE_D.d2_tableTarget_bulletOverall: dimension table `Target` column populates `target_bar` even when `Overall` is a bullet outside the table
+  const parsedD2 = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+
+| Dimension | Score | Target | Notes |
+| --- | --- | --- | --- |
+| Visual Craft | 9.6/10 | 9.5/10 | Crisp |
+| Physics | 9.5/10 | 9.5/10 | Tight |
+
+- **Overall:** 9.3/10
+`);
+  assert.equal(parsedD2.target_bar, 9.5);
+  assert.equal(parsedD2.overall_score, 9.3);
+  const probeD2 = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: parsedD2,
+  });
+  assert.equal(probeD2.verdict, 'FIX_FIRST');
+  assert.equal(probeD2.bar_floor_enforced, true);
+  assert.match(probeD2.bar_floor_reason, /overall_score 9\.3\/10 < 9\.5\/10 \(target_bar\)/);
+
+  const parsedD2Bare = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+## Quality Rubric & Distance-to-Bar
+- **Overall:** 9.5/10
+
+| Dimension | Score | Target |
+| --- | --- | --- |
+| Visual Craft | 9.8 | 9.5 |
+| Physics | 9.2 | 9.5 |
+`);
+  assert.equal(parsedD2Bare.target_bar, 9.5);
+  assert.equal(parsedD2Bare.overall_score, 9.5);
+  const probeD2Bare = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: parsedD2Bare,
+  });
+  assert.equal(probeD2Bare.verdict, 'FIX_FIRST');
+  assert.match(probeD2Bare.bar_floor_reason, /dimension "Physics" 9\.2\/10 < 9\.5\/10 \(target_bar\)/);
+
+  // PROBE_D.d3_headingTarget95: `target_bar` specified directly in the `## Quality Rubric ...` heading line
+  for (const rubricHeading of [
+    '## Quality Rubric & Distance-to-Bar (target >= 9.5/10)',
+    '## Quality Bar Ratings (Target Bar: 9.5/10)',
+    '## Quality Rubric (>= 9.5/10)',
+  ]) {
+    const parsedD3 = parseRubricSummaryFromMarkdown(`VERDICT: READY_FOR_OPUS
+
+${rubricHeading}
+- **Visual Craft:** 9.6/10
+- **Overall:** 9.3/10
+`);
+    assert.equal(parsedD3.target_bar, 9.5, `failed target_bar extraction for heading: ${rubricHeading}`);
+    assert.equal(parsedD3.overall_score, 9.3);
+    const probeD3 = enforceMinimumCriticBar({
+      verdict: 'READY_FOR_OPUS',
+      rubricSummary: parsedD3,
+    });
+    assert.equal(probeD3.verdict, 'FIX_FIRST');
+    assert.match(probeD3.bar_floor_reason, /overall_score 9\.3\/10 < 9\.5\/10 \(target_bar\)/);
+  }
 
   // Probe 1E: Markdown tables with `Grade`, `Value`, `Result`, `Pass N` headers & bare [0..10] numbers
   for (const colHdr of ['Grade', 'Value', 'Result', 'Score', 'Now', 'Rating', 'Pass 2']) {
@@ -3206,22 +3298,73 @@ test('Probes 1A-1E, 2B, P0 section guard, review.md/history downgrade parity, an
   assert.equal(sneakyNoneOfViolation.verdict, 'FIX_FIRST');
   assert.equal(sneakyNoneOfViolation.bar_floor_enforced, true);
 
-  for (const cleanP0Line of ['- None.', '- None', '- N/A', '- 0 P0s', '- No open P0 findings.', '- None — all resolved.']) {
+  for (const cleanP0Line of [
+    '- None.',
+    '- None',
+    '- N/A',
+    '- 0 P0s',
+    '- No open P0 findings.',
+    '- None — all resolved.',
+    'None.',
+    '\nNone.\n',
+    '> _None — all Round 1 P0s verified fixed._',
+    '---\nNone.\n```\n### P0-fake inside fenced block\n```',
+  ]) {
     const cleanGate = enforceMinimumCriticBar({
       verdict: 'READY_FOR_OPUS',
       rubricSummary: { overall_score: 9.4, target_bar: 9.0, dimensions: [{ name: 'Craft', score: 9.4 }] },
-      reviewText: `VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n${cleanP0Line}\n`,
+      reviewText: `VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n${cleanP0Line}\n\n## P1\n### P1-1: Non-blocking polish\n`,
     });
     assert.equal(cleanGate.verdict, 'READY_FOR_OPUS', `unexpected failure on ${cleanP0Line}`);
   }
 
-  // applyFloorGateDowngradeToMarkdown unit check
+  // PROBE_D.d4_headingP0 & d4_plainP0: `### P0-1: ...` subheadings and plain-text paragraphs under `## P0` MUST block READY_FOR_OPUS
+  const probeD4Heading = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.6, target_bar: 9.5, dimensions: [{ name: 'Craft', score: 9.6 }] },
+    reviewText:
+      'VERDICT: READY_FOR_OPUS\n\n## P0 (Fix Before Opus)\n\n### P0-1: Crash on null\n\n## P1\n- Minor note.\n',
+  });
+  assert.equal(probeD4Heading.verdict, 'FIX_FIRST');
+  assert.equal(probeD4Heading.bar_floor_enforced, true);
+  assert.match(probeD4Heading.bar_floor_reason, /non-empty ## P0 section contains 1 blocking finding/);
+
+  const probeD4Plain = enforceMinimumCriticBar({
+    verdict: 'READY_FOR_OPUS',
+    rubricSummary: { overall_score: 9.6, target_bar: 9.5, dimensions: [{ name: 'Craft', score: 9.6 }] },
+    reviewText:
+      'VERDICT: READY_FOR_OPUS\n\n## P0\n\nClicking Export throws an unhandled TypeError when the list is empty.\n',
+  });
+  assert.equal(probeD4Plain.verdict, 'FIX_FIRST');
+  assert.equal(probeD4Plain.bar_floor_enforced, true);
+  assert.match(probeD4Plain.bar_floor_reason, /non-empty ## P0 section contains 1 blocking finding/);
+
+  // applyFloorGateDowngradeToMarkdown unit check + PROBE_E_APPROVED_REWRITE
   const rewrittenMd = applyFloorGateDowngradeToMarkdown(
     'VERDICT: READY_FOR_OPUS\n\n## Checked\n- ok\n',
     'overall_score 8.8/10 < 9.0/10',
   );
   assert.match(rewrittenMd, /^VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\] READY_FOR_OPUS downgraded to FIX_FIRST: overall_score 8\.8\/10 < 9\.0\/10/);
   assert.equal(parseVerdictFromMarkdown(rewrittenMd, { preOpus: true }), 'FIX_FIRST');
+
+  for (const approvedHeader of [
+    'VERDICT: APPROVED',
+    'verdict: approved',
+    '**VERDICT: APPROVED**',
+    '**VERDICT:** `APPROVED`',
+    '## VERDICT: APPROVED',
+  ]) {
+    const rewrittenApproved = applyFloorGateDowngradeToMarkdown(
+      `${approvedHeader}\n\n## Checked\n- ok\n\n${approvedHeader}\n`,
+      'overall_score 8.7/10 < 9.0/10',
+    );
+    assert.match(
+      rewrittenApproved,
+      /^VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\] READY_FOR_OPUS downgraded to FIX_FIRST: overall_score 8\.7\/10 < 9\.0\/10/,
+    );
+    assert.doesNotMatch(rewrittenApproved, /VERDICT[*_`:\s]+APPROVED/i);
+    assert.equal(parseVerdictFromMarkdown(rewrittenApproved, { preOpus: true }), 'FIX_FIRST');
+  }
 
   // Probe 2B E2E: downgraded review.md + mirrored artifact review.md + show + history `[FLOOR_GATE: ...]` & `[UPSTREAM_PIVOT]`
   // + per-repo_root pruneCrossReviews retention bucketing
@@ -3247,7 +3390,9 @@ test('Probes 1A-1E, 2B, P0 section guard, review.md/history downgrade parity, an
 const mode = process.env.P2B_MODE || 'downgrade';
 const response = mode === 'stall'
   ? 'VERDICT: FIX_FIRST\\n\\n## Checked\\n- ok\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.0/10\`)\\n- **Craft:** 8.9/10\\n- **Overall:** 8.9/10 (8.8 -> 8.9, +0.1)\\n\\n## P0 (Fix Before Opus)\\n- Still weak.'
-  : 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- ok\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.5/10\`)\\n- **Visual Craft (8.8/10):** needs polish\\n- **Overall:** 9.2/10\\n\\n## P0 (Fix Before Opus)\\n- None.';
+  : mode === 'approved_subfloor'
+    ? 'VERDICT: APPROVED\\n\\n## Checked\\n- ok\\n\\n## Quality Rubric & Distance-to-Bar (target >= 9.5/10)\\n- **Craft:** 9.1/10\\n- **Overall:** 9.5/10\\n\\n## P0\\n\\n### P0-1: Crash on null'
+    : 'VERDICT: READY_FOR_OPUS\\n\\n## Checked\\n- ok\\n\\n## Quality Rubric & Distance-to-Bar\\n- **Rubric:** \`self-defined\` (target \`>= 9.5/10\`)\\n- **Visual Craft (8.8/10):** needs polish\\n- **Overall:** 9.2/10\\n\\n## P0 (Fix Before Opus)\\n- None.';
 console.log(JSON.stringify({ conversation_id: 'stub-2b', duration_seconds: 0.1, num_turns: 1, response }));
 `,
       { mode: 0o755 },
@@ -3278,7 +3423,7 @@ console.log(JSON.stringify({ conversation_id: 'stub-2b', duration_seconds: 0.1, 
     assert.equal(rows[0].verdict, 'FIX_FIRST');
     assert.equal(rows[0].bar_floor_enforced, true);
     assert.match(rows[0].bar_floor_reason, /overall_score 9\.2\/10 < 9\.5\/10 \(target_bar\)/);
-    assert.match(rows[0].bar_floor_reason, /dimension "Visual Craft" 8\.8\/10 < 9\.0\/10/);
+    assert.match(rows[0].bar_floor_reason, /dimension "Visual Craft" 8\.8\/10 < 9\.5\/10 \(target_bar\)/);
 
     const diskReviewMd = fs.readFileSync(rows[0].review_md, 'utf8');
     assert.match(diskReviewMd, /^VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\] READY_FOR_OPUS downgraded to FIX_FIRST:/);
@@ -3315,6 +3460,35 @@ console.log(JSON.stringify({ conversation_id: 'stub-2b', duration_seconds: 0.1, 
     const histOut = execFileSync('node', [script, 'history', '--repo', repoDir], { encoding: 'utf8' });
     assert.match(histOut, /\[FLOOR_GATE: overall_score 9\.2\/10 < 9\.5\/10 \(target_bar\)/);
     assert.match(histOut, /\[UPSTREAM_PIVOT\]/);
+
+    // PROBE_E_APPROVED_REWRITE + PROBE_D E2E: critic accidentally emits `VERDICT: APPROVED` with heading target 9.5,
+    // 9.1 dimension, and `### P0-1: Crash on null` -> rewritten cleanly to `VERDICT: FIX_FIRST` on disk without stale `VERDICT: APPROVED`
+    execFileSync(
+      'node',
+      [
+        script,
+        'critic',
+        '--repo', repoDir,
+        '--author-family', 'gemini',
+        '--model', 'gemini-4-neon-high',
+        '--global-ledger', globalLedger,
+        '--no-compact',
+      ],
+      { encoding: 'utf8', env: { ...stubEnv, P2B_MODE: 'approved_subfloor' } },
+    );
+    const rowsAfterE = fs
+      .readFileSync(path.join(repoDir, '.cross-reviews', 'index.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(rowsAfterE.length, 3);
+    assert.equal(rowsAfterE[2].verdict, 'FIX_FIRST');
+    assert.equal(rowsAfterE[2].bar_floor_enforced, true);
+    assert.match(rowsAfterE[2].bar_floor_reason, /dimension "Craft" 9\.1\/10 < 9\.5\/10 \(target_bar\)/);
+    assert.match(rowsAfterE[2].bar_floor_reason, /non-empty ## P0 section contains 1 blocking finding/);
+    const diskApprovedRewrite = fs.readFileSync(rowsAfterE[2].review_md, 'utf8');
+    assert.match(diskApprovedRewrite, /^VERDICT: FIX_FIRST\n> \[FLOOR GATE ENFORCED\]/);
+    assert.doesNotMatch(diskApprovedRewrite, /VERDICT:\s*APPROVED/i);
 
     // Per-repo_root pruneCrossReviews retention bucketing: 3 older wtA runs + 4 newer wtB runs in one runs/ pool
     const poolRepo = path.join(tmp, 'pool-repo');

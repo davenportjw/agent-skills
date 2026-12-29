@@ -1391,34 +1391,160 @@ const INLINE_WORK_ORDER_SECTION_RE = new RegExp(
   `(?:^[ \\t]*|(?:[.!?;|][ \\t]+|[ \\t]+(?:—|--)[ \\t]+))(?:(?:[-*>]|\\d+[.)])[ \\t]*|#{1,6}[ \\t]+)?(?:\\*{1,2}|_{1,2}|\`)?(?<kind>${DO_NOT_TOUCH_LABEL_CORE}|${NEXT_WORK_ORDER_SECTION_CORE})(?:[ \\t]*:(?:\\*{1,2}|_{1,2}|\`)?|(?:\\*{1,2}|_{1,2}|\`)[ \\t]*:)[ \\t]*`,
   "gi"
 );
+const CODE_FENCE_LINE_RE = /^(?:`{3,}|~{3,})/;
+const MARKDOWN_HR_LINE_RE = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const UNORDERED_LIST_ITEM_RE = /^[ \t]*[-*+•][ \t]+/;
+const ORDERED_LIST_ITEM_RE = /^[ \t]*\d+[.)][ \t]+/;
 
-function stripDoNotTouchSections(raw) {
+function getLineIndentWidth(line) {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === " ") width += 1;
+    else if (ch === "\t") width += 4;
+    else break;
+  }
+  return width;
+}
+
+function getListKind(line) {
+  if (MARKDOWN_HR_LINE_RE.test(line.trim())) return "none";
+  if (UNORDERED_LIST_ITEM_RE.test(line)) return "unordered";
+  if (ORDERED_LIST_ITEM_RE.test(line)) return "ordered";
+  return "none";
+}
+
+export function stripDoNotTouchSections(raw) {
   const text = String(raw || "");
   if (!text) return "";
   const lines = text.split(/\r?\n/);
   const kept = [];
   let inDoNotTouch = false;
+  let dntInline = false;
+  let dntBaseIndent = 0;
+  let dntListKind = "none";
+  let dntSawBody = false;
+  let dntSawBlankAfterBody = false;
+  let dntInFence = false;
 
-  for (const rawLine of lines) {
+  const resetDnt = () => {
+    inDoNotTouch = false;
+    dntInline = false;
+    dntBaseIndent = 0;
+    dntListKind = "none";
+    dntSawBody = false;
+    dntSawBlankAfterBody = false;
+    dntInFence = false;
+  };
+
+  const enterDnt = ({ inline, baseIndent, listKind }) => {
+    inDoNotTouch = true;
+    dntInline = inline;
+    dntBaseIndent = baseIndent;
+    dntListKind = listKind;
+    dntSawBody = inline;
+    dntSawBlankAfterBody = false;
+    dntInFence = false;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
     let line = rawLine;
     const trimmed = line.trim();
 
+    if (!trimmed) {
+      if (inDoNotTouch) {
+        if (!dntInFence) {
+          if (dntInline) {
+            resetDnt();
+            kept.push(line);
+          } else if (dntSawBody) {
+            dntSawBlankAfterBody = true;
+          }
+        }
+      } else {
+        kept.push(line);
+      }
+      continue;
+    }
+
+    if (inDoNotTouch && CODE_FENCE_LINE_RE.test(trimmed)) {
+      if (dntInFence) {
+        dntInFence = false;
+        dntSawBody = true;
+        continue;
+      }
+      if (lines.slice(i + 1).some((l) => CODE_FENCE_LINE_RE.test(l.trim()))) {
+        dntInFence = true;
+        dntSawBody = true;
+        continue;
+      }
+    }
+
+    if (inDoNotTouch && dntInFence) {
+      dntSawBody = true;
+      continue;
+    }
+
+    let enteredOnThisLine = false;
+
     if (MARKDOWN_HEADING_RE.test(trimmed)) {
       if (DO_NOT_TOUCH_HEADING_PREFIX_RE.test(line)) {
-        inDoNotTouch = true;
-        line = line.replace(DO_NOT_TOUCH_HEADING_PREFIX_RE, "");
-        if (!line.trim()) continue;
+        const remainder = line.replace(DO_NOT_TOUCH_HEADING_PREFIX_RE, "");
+        if (!remainder.trim()) {
+          enterDnt({
+            inline: false,
+            baseIndent: getLineIndentWidth(rawLine),
+            listKind: "none",
+          });
+          continue;
+        }
+        enterDnt({
+          inline: true,
+          baseIndent: getLineIndentWidth(rawLine),
+          listKind: "none",
+        });
+        enteredOnThisLine = true;
+        line = remainder;
       } else {
-        inDoNotTouch = false;
+        resetDnt();
       }
     } else if (DO_NOT_TOUCH_STANDALONE_HEADER_RE.test(line)) {
-      inDoNotTouch = true;
+      enterDnt({
+        inline: false,
+        baseIndent: getLineIndentWidth(rawLine),
+        listKind: getListKind(rawLine),
+      });
       continue;
-    } else if (
-      inDoNotTouch &&
-      (LINE_NEXT_SECTION_STANDALONE_RE.test(line) || LINE_STOP_RULE_SENTENCE_RE.test(line))
-    ) {
-      inDoNotTouch = false;
+    } else if (inDoNotTouch) {
+      if (
+        LINE_NEXT_SECTION_STANDALONE_RE.test(line) ||
+        LINE_STOP_RULE_SENTENCE_RE.test(line) ||
+        (dntSawBody && MARKDOWN_HR_LINE_RE.test(trimmed))
+      ) {
+        resetDnt();
+      } else {
+        const indent = getLineIndentWidth(rawLine);
+        const listKind = getListKind(rawLine);
+        const isIndented = indent > dntBaseIndent;
+        const isListItem = listKind !== "none";
+
+        if (dntInline) {
+          const isContinuation = isIndented || (isListItem && dntListKind === "none");
+          if (!isContinuation) {
+            resetDnt();
+          }
+        } else if (dntSawBlankAfterBody) {
+          if (
+            !isIndented &&
+            (!isListItem || (dntListKind === "ordered" && listKind === "ordered"))
+          ) {
+            resetDnt();
+          }
+        } else if (!isIndented && dntListKind === "ordered" && listKind === "ordered") {
+          resetDnt();
+        }
+      }
     }
 
     INLINE_WORK_ORDER_SECTION_RE.lastIndex = 0;
@@ -1426,22 +1552,45 @@ function stripDoNotTouchSections(raw) {
     if (matches.length === 0) {
       if (!inDoNotTouch) {
         kept.push(line);
+      } else if (!enteredOnThisLine) {
+        dntSawBody = true;
       }
       continue;
     }
 
     let cursor = 0;
     let out = "";
-    for (const m of matches) {
+    for (let mIdx = 0; mIdx < matches.length; mIdx++) {
+      const m = matches[mIdx];
       if (!inDoNotTouch && m.index > cursor) {
         out += line.slice(cursor, m.index);
       }
       const kind = m.groups?.kind || "";
       if (DO_NOT_TOUCH_KIND_RE.test(kind)) {
-        inDoNotTouch = true;
-        cursor = m.index + m[0].length;
+        const afterLabelIdx = m.index + m[0].length;
+        const nextIdx = mIdx + 1 < matches.length ? matches[mIdx + 1].index : line.length;
+        const inlineSegment = line.slice(afterLabelIdx, nextIdx).trim();
+        if (!inDoNotTouch) {
+          const startsAtLineBegin =
+            !enteredOnThisLine && rawLine.slice(0, m.index).trim().length === 0;
+          enterDnt({
+            inline: inlineSegment.length > 0,
+            baseIndent: getLineIndentWidth(rawLine),
+            listKind: startsAtLineBegin ? getListKind(m[0]) : "none",
+          });
+        } else if (!dntInline) {
+          if (inlineSegment.length > 0) {
+            dntSawBody = true;
+          }
+        } else {
+          dntInline = inlineSegment.length > 0;
+          if (dntInline) {
+            dntSawBody = true;
+          }
+        }
+        cursor = afterLabelIdx;
       } else {
-        inDoNotTouch = false;
+        resetDnt();
         cursor = m.index;
       }
     }
@@ -1501,7 +1650,6 @@ const WORK_ORDER_FIELD_HEADER_RE =
 const PLACEHOLDER_VERIFY_RE =
   /^(?:none|n\/a|na|tbd|todo|null|skip|nothing|unknown|<[^>]+>|\[[^\]]+\]|\.{2,}|_+|-+)$/i;
 const STOP_RULE_SENTENCE_RE = /^stop\s+(?:after|at|on|if)\b/i;
-const CODE_FENCE_LINE_RE = /^(?:`{3,}|~{3,})/;
 const OPENING_CODE_FENCE_RE = /^(?:`{3,}|~{3,})[ \t]*[A-Za-z0-9_.+-]*[ \t]*$/;
 const ULTRA_EXPENSIVE_CRITIC_PARENT_RE = /\b(?:carbon|neon\s+xhigh)\b/i;
 const PENDING_ROOT_EDIT_TTL_MS = 300_000;

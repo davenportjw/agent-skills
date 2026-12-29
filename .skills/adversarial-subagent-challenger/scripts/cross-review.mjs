@@ -1192,10 +1192,11 @@ export function excerptPriorReviewForPrompt(reviewText = '', maxChars = 5000) {
 export function parseRubricSummaryFromMarkdown(text = '') {
   const s = String(text || '');
   const sectionMatch = s.match(
-    /##\s+(?:Quality Rubric(?:\s*&\s*Distance-to-Bar)?|Quality Bar Ratings)[^\n]*\n([\s\S]*?)(?=\n##\s+|$)/i,
+    /(##\s+(?:Quality Rubric(?:\s*&\s*Distance-to-Bar)?|Quality Bar Ratings)[^\n]*)(?:\n([\s\S]*?))?(?=\n[ \t]*##(?!#)\s+|$)/i,
   );
   if (!sectionMatch) return null;
-  const body = sectionMatch[1];
+  const headingLine = sectionMatch[1];
+  const body = sectionMatch[2] || '';
 
   let rubricSource = null;
   const srcLineMatch = body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Rubric(?:\s+Source)?(?:\*\*)?:\s*(.+)$/im);
@@ -1212,24 +1213,26 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     const n = Number(raw);
     return Number.isFinite(n) && n >= 0 && n <= 10 ? n : null;
   };
-  const headerBarLines = [];
+  const headerBarLines = [headingLine];
   if (srcLineMatch) headerBarLines.push(srcLineMatch[0]);
   const explicitTargetLine = body.match(/^\s*(?:[-*]\s*)?(?:\*\*)?(?:Target(?:\s+Bar)?|Bar)(?:\*\*)?:\s*(.+)$/im);
   if (explicitTargetLine) headerBarLines.push(explicitTargetLine[0]);
   const cleanHeader = headerBarLines.join('\n').replace(/[`*]/g, '');
   const cleanBody = body.replace(/[`*]/g, '');
   const headerBarMatch =
-    cleanHeader.match(/(?:target|bar)\s*(?::\s*)?(?:>=|≥|of\s+)?\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i) ||
-    cleanHeader.match(/(?:>=|≥)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
-  const bodyBarMatch =
-    headerBarMatch ||
+    cleanHeader.match(
+      /(?:target(?:\s+bar)?|bar)\s*(?::\s*|=\s*)?(?:>=|≥|of\s+)?\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i,
+    ) || cleanHeader.match(/(?:>=|≥)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
+  if (headerBarMatch) {
+    const n = parseScoreVal(headerBarMatch[1]);
+    if (n !== null && n > 0) targetBar = n;
+  }
+  const proseBodyBarMatch =
     cleanBody.match(/(?:target|bar)\s*(?::\s*)?(?:>=|≥)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/i) ||
     cleanBody.match(/vs\.?\s*(\d+(?:\.\d+)?)\s*\/\s*10/i) ||
     cleanBody.match(/(?:>=|≥)\s*(\d+(?:\.\d+)?)\s*\/\s*10/i);
-  if (bodyBarMatch) {
-    const n = parseScoreVal(bodyBarMatch[1]);
-    if (n !== null && n > 0) targetBar = n;
-  }
+  const proseBodyBarVal = proseBodyBarMatch ? parseScoreVal(proseBodyBarMatch[1]) : null;
+  const proseFallbackTargetBar = proseBodyBarVal !== null && proseBodyBarVal > 0 ? proseBodyBarVal : null;
 
   const parseDeltaExpr = (raw) => {
     const m = raw.match(/(\d+(?:\.\d+)?)\s*(?:\/\s*10)?\s*(?:->|→)\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?/);
@@ -1285,12 +1288,19 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     return bare ? parseScoreVal(bare[1]) : null;
   };
 
-  const extractRowScoreFromTableCells = (cells, cols, { allowBareFallback = false, updateTargetBar = false } = {}) => {
+  const extractRowScoreFromTableCells = (
+    cells,
+    cols,
+    { allowBareFallback = false, updateTargetBar = false, updateTargetBarFromTargetCol = false } = {},
+  ) => {
     const { prevCol, nowCol, targetCol, deltaCol, notesCol } = cols;
-    if (updateTargetBar && targetCol >= 0 && cells[targetCol] && targetBar === null) {
-      const tm = cells[targetCol].match(/(\d+(?:\.\d+)?)/);
-      const tv = tm ? parseScoreVal(tm[1]) : null;
-      if (tv !== null && tv > 0) targetBar = tv;
+    if ((updateTargetBar || updateTargetBarFromTargetCol) && targetCol >= 0 && cells[targetCol] && targetBar === null) {
+      const rawTargetCell = String(cells[targetCol]).trim();
+      if (!/%/.test(rawTargetCell) && !/\d\s*\/\s*(?!10\b)\d/.test(rawTargetCell)) {
+        const tm = rawTargetCell.match(/(\d+(?:\.\d+)?)/);
+        const tv = tm ? parseScoreVal(tm[1]) : null;
+        if (tv !== null && tv > 0) targetBar = tv;
+      }
     }
 
     let curr = null;
@@ -1336,10 +1346,11 @@ export function parseRubricSummaryFromMarkdown(text = '') {
       }
       if (scoreCells.length >= 2) {
         const [a, b] = scoreCells;
+        const knownBar = targetBar ?? proseFallbackTargetBar;
         const looksLikeDelta = signedVal !== null && Math.abs(b - a - signedVal) < 0.05;
         const looksLikeGap =
           (signedVal !== null && Math.abs(a - b - signedVal) < 0.05) ||
-          (targetBar !== null && Math.abs(b - targetBar) < 0.01);
+          (knownBar !== null && Math.abs(b - knownBar) < 0.01);
         if (looksLikeDelta && !looksLikeGap) {
           prev = a;
           curr = b;
@@ -1408,6 +1419,7 @@ export function parseRubricSummaryFromMarkdown(text = '') {
   const defaultTableCols = parseTableColumns(defaultHeaders);
   const bodyHasTenPointContext =
     targetBar !== null ||
+    proseFallbackTargetBar !== null ||
     defaultTableCols.nowCol >= 0 ||
     defaultTableCols.targetCol >= 0 ||
     /\/\s*10\b/.test(body);
@@ -1558,13 +1570,15 @@ export function parseRubricSummaryFromMarkdown(text = '') {
       activeTableCols.targetCol >= 0 ||
       targetBar !== null;
     if (OVERALL_LABEL_RE.test(rowLabel)) {
-      if (overallScore === null) {
+      if (overallScore === null || targetBar === null) {
         const extracted = extractRowScoreFromTableCells(cells, activeTableCols, {
           allowBareFallback: allowBare,
           updateTargetBar: true,
         });
-        overallScore = extracted.curr;
-        previousOverall = extracted.prev;
+        if (overallScore === null) {
+          overallScore = extracted.curr;
+          previousOverall = extracted.prev;
+        }
       }
       continue;
     }
@@ -1572,10 +1586,15 @@ export function parseRubricSummaryFromMarkdown(text = '') {
     const extracted = extractRowScoreFromTableCells(cells, activeTableCols, {
       allowBareFallback: allowBare,
       updateTargetBar: false,
+      updateTargetBarFromTargetCol: true,
     });
     if (extracted.curr !== null) {
       addParsedDim(rowLabel, extracted.curr, extracted.prev);
     }
+  }
+
+  if (targetBar === null && proseFallbackTargetBar !== null) {
+    targetBar = proseFallbackTargetBar;
   }
 
   if (
@@ -1608,46 +1627,87 @@ export function parseRubricSummaryFromMarkdown(text = '') {
 }
 
 const NONE_P0_ITEM_RE =
-  /^(?:none|n\/a|nil|(?:0|zero)\s+p0s?(?:\s+(?:remaining|found|open|left))?|no\s+(?:remaining\s+|open\s+|blocking\s+)?p0(?:\s+(?:findings|issues|items|blockers)|s)?(?:\s+(?:remaining|found|open|left))?)(?:\s*[.!])?(?:\s*(?:[—–-]|[:;(]).*)?$/i;
+  /^(?:none|n\/a|nil|(?:0|zero)\s+p0s?(?:\s+(?:remaining|remain|found|open|left|detected|identified))?|no\s+(?:remaining\s+|open\s+|blocking\s+)?p0(?:\s+(?:findings|issues|items|blockers|bugs|defects)|s)?(?:\s+(?:remaining|remain|found|open|left|detected|identified))?)(?:\s*[.!])?(?:\s*(?:[—–-]|[:;(]).*)?$/i;
 
 function extractConcreteP0Findings(reviewText = '') {
-  const s = String(reviewText || '');
+  const s = String(reviewText || '').replace(/<!--[\s\S]*?-->/g, '');
   if (!s.trim()) return [];
   const findings = [];
-  const p0SecRe = /^[ \t]*##\s+P0(?:s|\b)[^\n]*\n([\s\S]*?)(?=\n[ \t]*##\s+|$)/gim;
-  let secMatch;
-  while ((secMatch = p0SecRe.exec(s)) !== null) {
-    const body = secMatch[1].replace(/<!--[\s\S]*?-->/g, '');
-    for (const rawLine of body.split(/\r?\n/)) {
-      const bulletMatch = rawLine.match(/^\s*(?:[-*+•]|\d+[.)])\s+(.+)$/);
-      const taggedMatch = !bulletMatch
-        ? rawLine.match(/^\s*((?:\*\*)?\[(?:SPINE\/GENERATOR|SHARED_KIT|PACK_LOCAL|P0)\].+)$/i)
-        : null;
-      const itemRaw = bulletMatch ? bulletMatch[1] : taggedMatch ? taggedMatch[1] : '';
-      if (!itemRaw) continue;
-      const cleaned = itemRaw.replace(/[`*_~]/g, '').trim();
-      if (!cleaned) continue;
-      if (NONE_P0_ITEM_RE.test(cleaned)) continue;
-      findings.push(cleaned);
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inP0Section = false;
+
+  for (const rawLine of s.split(/\r?\n/)) {
+    const fenceMatch = rawLine.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        continue;
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && !fenceMatch[2].trim()) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+        continue;
+      }
     }
+    if (inFence) continue;
+
+    const h12Match = rawLine.match(/^[ \t]*(#{1,2})(?!#)\s+(.+)$/);
+    if (h12Match) {
+      const level = h12Match[1].length;
+      const headingText = h12Match[2].replace(/[`*_~]/g, '').trim();
+      inP0Section = level === 2 && /^P0(?:s|\b)/i.test(headingText);
+      continue;
+    }
+    if (!inP0Section) continue;
+
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) continue;
+    if (/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(trimmed)) continue;
+
+    let candidate = trimmed;
+    let prev = '';
+    while (candidate && candidate !== prev) {
+      prev = candidate;
+      candidate = candidate
+        .replace(/^(?:>\s*)+/, '')
+        .replace(/^#{3,6}\s+/, '')
+        .replace(/^(?:[-*+•]|\d+[.)])\s+/, '')
+        .replace(/^\[[ xX]\]\s+/, '')
+        .trim();
+    }
+    let cleaned = candidate.replace(/[`*_~]/g, '').trim();
+    const wrappedParen = cleaned.match(/^\(([^()]+)\)$/);
+    if (wrappedParen) cleaned = wrappedParen[1].trim();
+    if (!cleaned) continue;
+    if (NONE_P0_ITEM_RE.test(cleaned)) continue;
+    findings.push(cleaned);
   }
   return findings;
 }
 
 /**
- * Rewrites a downgraded Pre-Opus `READY_FOR_OPUS` markdown report on disk so `review.md`,
- * mirrored artifacts, `show <id>`, and Round 2 `--parent` never display a false `READY_FOR_OPUS`.
+ * Rewrites a downgraded Pre-Opus `READY_FOR_OPUS` (or accidental `APPROVED`) markdown report on disk
+ * so `review.md`, mirrored artifacts, `show <id>`, and Round 2 `--parent` never display a false pass.
  */
 export function applyFloorGateDowngradeToMarkdown(reviewText = '', reason = '') {
   const s = String(reviewText || '');
   const cleanReason = String(reason || 'below minimum critic floor').trim();
   const noteLine = `> [FLOOR GATE ENFORCED] READY_FOR_OPUS downgraded to FIX_FIRST: ${cleanReason}`;
-  const firstVerdictRe = /^[ \t]*(?:#+\s*)?(?:\*\*)?VERDICT(?:\*\*)?:\s*[*`]*READY_FOR_OPUS[*`]*[^\n]*$/im;
+  const firstVerdictRe =
+    /^[ \t]*(?:>\s*)?(?:#+\s*)?[*_`]*VERDICT[*_`]*\s*:[*_`]*\s*[*_`]*\b(?:READY_FOR_OPUS|APPROVED)\b[*_`]*[^\n]*$/im;
   if (!firstVerdictRe.test(s)) {
     return `VERDICT: FIX_FIRST\n${noteLine}\n\n${s}`;
   }
   let replacedFirst = false;
-  const globalVerdictRe = /^[ \t]*(?:#+\s*)?(?:\*\*)?VERDICT(?:\*\*)?:\s*[*`]*READY_FOR_OPUS[*`]*[^\n]*$/gim;
+  const globalVerdictRe =
+    /^[ \t]*(?:>\s*)?(?:#+\s*)?[*_`]*VERDICT[*_`]*\s*:[*_`]*\s*[*_`]*\b(?:READY_FOR_OPUS|APPROVED)\b[*_`]*[^\n]*$/gim;
   return s.replace(globalVerdictRe, () => {
     if (!replacedFirst) {
       replacedFirst = true;
@@ -1663,7 +1723,7 @@ export function applyFloorGateDowngradeToMarkdown(reviewText = '', reason = '') 
  *   (a) `rubricSummary` or numeric `overall_score` is missing/unparsed,
  *   (b) `overall_score < Math.max(minScore, target_bar ?? minScore)`,
  *   (c) `target_bar < minScore`,
- *   (d) any parsed dimension current score `< minScore`, OR
+ *   (d) any parsed dimension current score `< Math.max(minScore, target_bar ?? minScore)`, OR
  *   (e) `reviewText` contains a `## P0` section with non-`None.` findings.
  */
 export function enforceMinimumCriticBar({
@@ -1722,23 +1782,28 @@ export function enforceMinimumCriticBar({
       return null;
     };
 
+    const formatDimViolation = (label, sc) =>
+      effectiveBar > floor
+        ? `dimension "${label}" ${sc}/10 < ${fmtEffectiveBar}/10 (target_bar)`
+        : `dimension "${label}" ${sc}/10 < ${fmtFloor}/10`;
+
     if (Array.isArray(dims)) {
       for (let i = 0; i < dims.length; i++) {
         const d = dims[i];
         const sc = extractDimScore(d);
-        if (sc !== null && sc < floor) {
+        if (sc !== null && sc < effectiveBar) {
           const label =
             d && typeof d === 'object'
               ? String(d.name ?? d.dimension ?? d.label ?? `dimension[${i}]`).trim()
               : `dimension[${i}]`;
-          violations.push(`dimension "${label}" ${sc}/10 < ${fmtFloor}/10`);
+          violations.push(formatDimViolation(label, sc));
         }
       }
     } else if (dims && typeof dims === 'object') {
       for (const [k, v] of Object.entries(dims)) {
         const sc = extractDimScore(v);
-        if (sc !== null && sc < floor) {
-          violations.push(`dimension "${k}" ${sc}/10 < ${fmtFloor}/10`);
+        if (sc !== null && sc < effectiveBar) {
+          violations.push(formatDimViolation(k, sc));
         }
       }
     }
