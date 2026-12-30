@@ -50,7 +50,6 @@ import {
   deleteKeychainSecret,
   formatUnsupportedVertexLocationError,
   inferIdeaSize,
-  isAdcReauthError,
   isSafeGcpLocation,
   isSafeGcpProjectId,
   isSupportedVertexDecisionsLocation,
@@ -64,6 +63,7 @@ import {
   DISCARD_FEEDBACK_REASONS,
   buildViewPayload,
   clearStaleProposalAuthError,
+  isAdcAuthErrorText,
   loadConfig,
   normalizeDiscardBlocks,
   readJsonSafe,
@@ -270,15 +270,15 @@ const RECONCILABLE_AUTH_STATUSES = new Set(['proposed', 'queued', 'building', 'r
 
 function reconcileAuthStateOnDisk(statePath, { onlyAdc = false } = {}) {
   if (!statePath || !fs.existsSync(statePath)) return false;
-  const isAdcErr = (err) =>
-    isAdcReauthError(err || '') || /ADC OAuth|Vertex AI ADC/i.test(String(err || ''));
   const isAuthOrUnconfiguredErr = (err) => {
     const s = String(err || '');
     if (!s) return false;
     return (
-      isAdcErr(s) ||
-      /\b(401|403|unauthenticated|unauthorized|forbidden|permission_denied|api_key_invalid|unconfigured)\b/i.test(s) ||
-      /api key|not configured|auth set|auth vertex|keychain|credentials/i.test(s)
+      isAdcAuthErrorText(s) ||
+      /Gemini Decisions API (?:credentials not configured|failed \((?:401|403)\))/i.test(s) ||
+      /\b(?:401|403)\b.*\b(?:unauthenticated|unauthorized|forbidden|permission_denied|api_key_invalid)\b/i.test(s) ||
+      /\b(?:api_key_invalid|unauthenticated|unauthorized)\b/i.test(s) ||
+      /auth set --verify|auth vertex --project/i.test(s)
     );
   };
   let changed = false;
@@ -286,7 +286,9 @@ function reconcileAuthStateOnDisk(statePath, { onlyAdc = false } = {}) {
     const curState = readState(statePath);
     const clearErr = Boolean(
       curState.lastScanError &&
-        (onlyAdc ? isAdcErr(curState.lastScanError) : isAuthOrUnconfiguredErr(curState.lastScanError)),
+        (onlyAdc
+          ? isAdcAuthErrorText(curState.lastScanError)
+          : isAuthOrUnconfiguredErr(curState.lastScanError)),
     );
     const hasAuthErrorProposals = (curState.proposals || []).some(
       (p) =>

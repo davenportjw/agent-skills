@@ -1820,7 +1820,7 @@ export function recordSessionObservation(state, session, now = new Date()) {
   return { ...state, sessions: existing.slice(-50) };
 }
 
-function isAdcAuthErrorText(err) {
+export function isAdcAuthErrorText(err) {
   return isAdcReauthError(err || '') || /ADC OAuth|Vertex AI ADC/i.test(String(err || ''));
 }
 

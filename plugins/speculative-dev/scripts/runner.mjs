@@ -159,6 +159,7 @@ import {
   forgetTasteMemoryRule,
   getBudgetSnapshot,
   getOrderedBuildQueue,
+  isAdcAuthErrorText,
   isRepoIgnored,
   loadConfig,
   markProposalsStale,
@@ -14830,8 +14831,6 @@ export async function runSpeculativeScan(options = {}) {
   }
 
   const ACTIVE_AUTH_STATUSES = new Set(['proposed', 'queued', 'building', 'ready_branch', 'stale']);
-  const isAdcErrorText = (err) =>
-    isAdcReauthError(err || '') || /ADC OAuth|Vertex AI ADC/i.test(String(err || ''));
   const clearStaleActiveAuthErrors = ({ onlyAdc = false } = {}) => {
     let changed = false;
     const nextProposals = (state.proposals || []).map((p) => {
@@ -14848,7 +14847,7 @@ export async function runSpeculativeScan(options = {}) {
   if (scoredCount > 0 && !detectedNeedsReauth) {
     state.decisionsNeedsReauth = false;
     clearStaleActiveAuthErrors({ onlyAdc: false });
-    if (isAdcErrorText(state.lastScanError)) {
+    if (isAdcAuthErrorText(state.lastScanError)) {
       state.lastScanError = '';
       if (state.lastScanStatus === 'error') {
         state.lastScanStatus = 'ok';
@@ -14858,7 +14857,7 @@ export async function runSpeculativeScan(options = {}) {
     state.decisionsNeedsReauth = true;
   } else if (auth.source !== 'vertex-adc') {
     state.decisionsNeedsReauth = false;
-    if (isAdcErrorText(state.lastScanError)) {
+    if (isAdcAuthErrorText(state.lastScanError)) {
       state.lastScanError = '';
       if (state.lastScanStatus === 'error') {
         state.lastScanStatus = 'ok';
@@ -14870,10 +14869,10 @@ export async function runSpeculativeScan(options = {}) {
       (p) =>
         p &&
         ACTIVE_AUTH_STATUSES.has(p.status) &&
-        ((p.decisionStatus === 'auth_error' && !p.decision && isAdcErrorText(p.decisionError)) ||
-          (p.decision && isAdcErrorText(p.decisionError))),
+        ((p.decisionStatus === 'auth_error' && !p.decision && isAdcAuthErrorText(p.decisionError)) ||
+          (p.decision && isAdcAuthErrorText(p.decisionError))),
     );
-    if (state.decisionsNeedsReauth || isAdcErrorText(state.lastScanError) || hasStaleAdcProposal) {
+    if (state.decisionsNeedsReauth || isAdcAuthErrorText(state.lastScanError) || hasStaleAdcProposal) {
       const resolveAdc =
         typeof options.resolveAdcTokenImpl === 'function'
           ? options.resolveAdcTokenImpl
@@ -14892,7 +14891,7 @@ export async function runSpeculativeScan(options = {}) {
       }
       if (adcCheck?.ok && adcCheck.accessToken) {
         state.decisionsNeedsReauth = false;
-        if (isAdcErrorText(state.lastScanError)) {
+        if (isAdcAuthErrorText(state.lastScanError)) {
           state.lastScanError = '';
           if (state.lastScanStatus === 'error') {
             state.lastScanStatus = 'ok';
@@ -16684,8 +16683,6 @@ async function runBacklogIdeationSweepInner(options = {}) {
       'ready_branch',
       'stale',
     ]);
-    const isAdcErrorText = (err) =>
-      isAdcReauthError(err || '') || /ADC OAuth|Vertex AI ADC/i.test(String(err || ''));
     const nextCursors = { ...(latest.state.backlogIdeationCursorByRepo || {}) };
     // Stagger timestamps by 1ms per position in sweep order so round-robin ties never
     // bias back to whichever repo sorts first alphabetically.
@@ -16697,7 +16694,7 @@ async function runBacklogIdeationSweepInner(options = {}) {
     const shouldReconcileNonAdc = !detectedNeedsReauth && auth.source !== 'vertex-adc';
     const shouldClearAdcScanError =
       (shouldReconcileAfterScore || shouldReconcileNonAdc) &&
-      isAdcErrorText(latest.state.lastScanError);
+      isAdcAuthErrorText(latest.state.lastScanError);
     let nextProposals = latest.state.proposals;
     if (shouldReconcileAfterScore || shouldReconcileNonAdc) {
       const onlyAdc = !shouldReconcileAfterScore;

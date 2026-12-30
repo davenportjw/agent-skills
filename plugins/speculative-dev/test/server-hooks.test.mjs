@@ -5901,6 +5901,125 @@ test('CLI auth mode transitions (auth vertex --clear, auth set --verify, auth ve
     const cardJson = JSON.parse(cardOut.join('\n'));
     assert.equal(cardJson.summary.authAlert.needsReauth, false);
     assert.equal(cardJson.html.includes('id="card-auth-alert"'), false);
+
+    // 5. `auth set --verify` must NOT wipe an unrelated non-auth scan error containing "credentials"
+    {
+      const stNonAuth = readState(paths.statePath);
+      const unrelatedErr = 'Failed to parse fixture credentials.json while indexing repository';
+      stNonAuth.decisionsNeedsReauth = false;
+      stNonAuth.lastScanStatus = 'error';
+      stNonAuth.lastScanError = unrelatedErr;
+      writeState(stNonAuth, paths.statePath);
+
+      const nonAuthVerifyCode = await runCli(
+        ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { ...keychainIo, env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+      );
+      assert.equal(nonAuthVerifyCode, 0);
+      const afterNonAuth = readState(paths.statePath);
+      assert.equal(afterNonAuth.lastScanStatus, 'error');
+      assert.equal(afterNonAuth.lastScanError, unrelatedErr);
+    }
+
+    // 6. POST /api/auth/refresh { verify: true } with Keychain auth cleans stale ADC errors on disk (while keeping non-ADC auth errors)
+    {
+      const stStaleAdcOnDisk = readState(paths.statePath);
+      stStaleAdcOnDisk.decisionsNeedsReauth = true;
+      stStaleAdcOnDisk.lastScanStatus = 'error';
+      stStaleAdcOnDisk.lastScanError = raptErr;
+      stStaleAdcOnDisk.proposals = [
+        {
+          id: 'spec_refresh_keychain_proposed',
+          slug: 'refresh-keychain-proposed',
+          fingerprint: 'fp-refresh-keychain-proposed',
+          title: 'Proposed item with stale ADC auth_error under Keychain auth',
+          status: 'proposed',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'spec_refresh_keychain_stale',
+          slug: 'refresh-keychain-stale',
+          fingerprint: 'fp-refresh-keychain-stale',
+          title: 'Stale item with stale ADC auth_error under Keychain auth',
+          status: 'stale',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'spec_refresh_keychain_building',
+          slug: 'refresh-keychain-building',
+          fingerprint: 'fp-refresh-keychain-building',
+          title: 'Building item with stale ADC decisionError under Keychain auth',
+          status: 'building',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: { pAdopt: 0.88, lane: 'auto_build', reviewTax: 0.5 },
+          decisionStatus: 'scored',
+          decisionError: raptErr,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'spec_refresh_keychain_401',
+          slug: 'refresh-keychain-401',
+          fingerprint: 'fp-refresh-keychain-401',
+          title: 'Proposed item with non-ADC 401 auth_error preserved by ADC-only cleanup',
+          status: 'proposed',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: 'Gemini Decisions API failed (401): API key not valid',
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      writeState(stStaleAdcOnDisk, paths.statePath);
+
+      const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+        body: JSON.stringify({ verify: true }),
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshBody = await refreshRes.json();
+      assert.equal(refreshBody.ok, true);
+      assert.equal(refreshBody.verified, true);
+      assert.equal(refreshBody.needsReauth, false);
+      assert.equal(refreshBody.decisionsAuthSource, 'keychain');
+
+      const persistedAfterRefresh = readState(paths.statePath);
+      assert.equal(persistedAfterRefresh.decisionsNeedsReauth, false);
+      assert.equal(persistedAfterRefresh.lastScanStatus, 'ok');
+      assert.equal(persistedAfterRefresh.lastScanError, '');
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_proposed')?.decisionStatus,
+        'unscored',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_proposed')?.decisionError,
+        '',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_stale')?.decisionStatus,
+        'unscored',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_building')?.decisionError,
+        '',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_401')?.decisionStatus,
+        'auth_error',
+      );
+    }
   } finally {
     clearKeychainCache();
     clearAdcTokenCache();

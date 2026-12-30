@@ -45,6 +45,7 @@ import {
   buildViewPayload,
   clearStaleProposalAuthError,
   getBudgetSnapshot,
+  isAdcAuthErrorText,
   isRepoIgnored,
   loadConfig,
   normalizeBacklogConfig,
@@ -1142,8 +1143,7 @@ export function createSpeculativeServer(options = {}) {
   function stateHasStaleAdcAuthSignals(st) {
     return (
       Boolean(st?.decisionsNeedsReauth) ||
-      isAdcReauthError(st?.lastScanError) ||
-      /ADC OAuth|Vertex AI ADC/i.test(st?.lastScanError || '') ||
+      isAdcAuthErrorText(st?.lastScanError) ||
       (st?.proposals || []).some(
         (p) => p && ACTIVE_AUTH_STATUSES.has(p.status) && clearStaleProposalAuthError(p, { onlyAdc: false }) !== p,
       )
@@ -1169,9 +1169,7 @@ export function createSpeculativeServer(options = {}) {
         await withStateMutationLock(statePath, () =>
           withStateFileLock(statePath, () => {
             const curState = readState(statePath);
-            const clearErr =
-              curState.lastScanError &&
-              (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError));
+            const clearErr = isAdcAuthErrorText(curState.lastScanError);
             const hasAuthErrorProposals = (curState.proposals || []).some(
               (p) =>
                 p &&
@@ -1253,6 +1251,38 @@ export function createSpeculativeServer(options = {}) {
     }
     if (auth.configured) {
       lastReauthError = '';
+      await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const curState = readState(statePath);
+          const clearErr = isAdcAuthErrorText(curState.lastScanError);
+          const hasStaleAdcProposals = (curState.proposals || []).some(
+            (p) =>
+              p &&
+              ACTIVE_AUTH_STATUSES.has(p.status) &&
+              clearStaleProposalAuthError(p, { onlyAdc: true }) !== p,
+          );
+          if (curState.decisionsNeedsReauth || clearErr || hasStaleAdcProposals) {
+            const nextProposals = hasStaleAdcProposals
+              ? (curState.proposals || []).map((p) =>
+                  p && ACTIVE_AUTH_STATUSES.has(p.status)
+                    ? clearStaleProposalAuthError(p, { onlyAdc: true })
+                    : p,
+                )
+              : curState.proposals;
+            writeState(
+              {
+                ...curState,
+                decisionsNeedsReauth: false,
+                lastScanStatus:
+                  clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
+                lastScanError: clearErr ? '' : curState.lastScanError,
+                proposals: nextProposals,
+              },
+              statePath,
+            );
+          }
+        }),
+      );
       return { verified: true, authError: '', needsReauth: false };
     }
     return { verified: false, authError: auth.error || '', needsReauth: false };
@@ -5901,8 +5931,9 @@ if (isMain) {
       console.error('[speculative-dev] Aux Pane Web UI server error:', err);
     });
     webServer.listen(sidecarWebPort, host, () => {
+      const boundWebPort = webServer.address()?.port ?? sidecarWebPort;
       console.log(
-        `[speculative-dev] Antigravity Aux Pane Web UI listening on http://${host}:${sidecarWebPort}`,
+        `[speculative-dev] Antigravity Aux Pane Web UI listening on http://${host}:${boundWebPort}`,
       );
     });
   }
@@ -5930,6 +5961,7 @@ if (isMain) {
   });
 
   server.listen(port, host, () => {
-    console.log(`[speculative-dev] Inbox sidecar listening on http://${host}:${port}`);
+    const boundPort = server.address()?.port ?? port;
+    console.log(`[speculative-dev] Inbox sidecar listening on http://${host}:${boundPort}`);
   });
 }
