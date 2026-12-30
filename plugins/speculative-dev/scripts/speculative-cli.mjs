@@ -63,6 +63,7 @@ import {
   DEFAULT_USER_CONFIG_PATH,
   DISCARD_FEEDBACK_REASONS,
   buildViewPayload,
+  clearStaleProposalAuthError,
   loadConfig,
   normalizeDiscardBlocks,
   readJsonSafe,
@@ -291,31 +292,15 @@ function reconcileAuthStateOnDisk(statePath, { onlyAdc = false } = {}) {
       (p) =>
         p &&
         RECONCILABLE_AUTH_STATUSES.has(p.status) &&
-        ((p.decisionStatus === 'auth_error' && !p.decision && (!onlyAdc || isAdcErr(p.decisionError))) ||
-          (p.decision && isAdcErr(p.decisionError))),
+        clearStaleProposalAuthError(p, { onlyAdc }) !== p,
     );
     if (curState.decisionsNeedsReauth || clearErr || hasAuthErrorProposals) {
       const nextProposals = hasAuthErrorProposals
-        ? (curState.proposals || []).map((p) => {
-            if (
-              p &&
-              RECONCILABLE_AUTH_STATUSES.has(p.status) &&
-              p.decisionStatus === 'auth_error' &&
-              !p.decision &&
-              (!onlyAdc || isAdcErr(p.decisionError))
-            ) {
-              return { ...p, decisionStatus: 'unscored', decisionError: '' };
-            }
-            if (
-              p &&
-              RECONCILABLE_AUTH_STATUSES.has(p.status) &&
-              p.decision &&
-              isAdcErr(p.decisionError)
-            ) {
-              return { ...p, decisionError: '' };
-            }
-            return p;
-          })
+        ? (curState.proposals || []).map((p) =>
+            p && RECONCILABLE_AUTH_STATUSES.has(p.status)
+              ? clearStaleProposalAuthError(p, { onlyAdc })
+              : p,
+          )
         : curState.proposals;
       writeState(
         {

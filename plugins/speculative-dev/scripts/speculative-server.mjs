@@ -3390,49 +3390,61 @@ export function createSpeculativeServer(options = {}) {
           return;
         }
         const proposalId = body.proposalId.trim();
-        const curState = readState(statePath);
-        const target = (curState.proposals || []).find((p) => p && p.id === proposalId);
-        if (!target) {
-          sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` });
-          return;
-        }
-        if (target.status !== 'queued' && target.status !== 'proposed') {
-          sendJson(res, 409, {
-            ok: false,
-            code: 'NOT_HOLDABLE',
-            error: `Only queued or proposed ideas can be held directly (current status: ${target.status}).`,
-          });
-          return;
-        }
         const nowIso = new Date().toISOString();
         const reason =
           String(body.reason || '').trim().slice(0, 240) ||
           'Held due to live AST/file collision with an active stream.';
         const collisionId = String(body.collisionId || '').trim().slice(0, 80);
-        let updatedProposal = null;
-        const nextProposals = (curState.proposals || []).map((p) => {
-          if (!p || p.id !== proposalId) return p;
-          const next = {
-            ...p,
-            status: 'proposed',
-            updatedAt: nowIso,
-            gate: {
-              ...(p.gate || {}),
-              action: 'propose',
-              heldByCollision: true,
-              ...(collisionId ? { heldCollisionId: collisionId } : {}),
-              reason,
-            },
-          };
-          delete next.queue;
-          const cleaned = clearStaleProposalAuthError(next);
-          updatedProposal = cleaned;
-          return cleaned;
-        });
-        writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
+        const holdResult = await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const curState = readState(statePath);
+            const target = (curState.proposals || []).find((p) => p && p.id === proposalId);
+            if (!target) {
+              return { ok: false, status: 404, code: 'NOT_FOUND', error: `Proposal "${proposalId}" not found.` };
+            }
+            if (target.status !== 'queued' && target.status !== 'proposed') {
+              return {
+                ok: false,
+                status: 409,
+                code: 'NOT_HOLDABLE',
+                error: `Only queued or proposed ideas can be held directly (current status: ${target.status}).`,
+              };
+            }
+            let updatedProposal = null;
+            const nextProposals = (curState.proposals || []).map((p) => {
+              if (!p || p.id !== proposalId) return p;
+              const next = {
+                ...p,
+                status: 'proposed',
+                updatedAt: nowIso,
+                gate: {
+                  ...(p.gate || {}),
+                  action: 'propose',
+                  heldByCollision: true,
+                  ...(collisionId ? { heldCollisionId: collisionId } : {}),
+                  reason,
+                },
+              };
+              delete next.queue;
+              const cleaned = clearStaleProposalAuthError(next);
+              updatedProposal = cleaned;
+              return cleaned;
+            });
+            writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
+            return { ok: true, proposal: updatedProposal };
+          }),
+        );
+        if (!holdResult.ok) {
+          sendJson(res, holdResult.status || 400, {
+            ok: false,
+            code: holdResult.code,
+            error: holdResult.error,
+          });
+          return;
+        }
         cachedMonitorKey = '';
         const view = broadcast(getFreshView());
-        sendJson(res, 200, { ok: true, proposal: updatedProposal, view });
+        sendJson(res, 200, { ok: true, proposal: holdResult.proposal, view });
         return;
       }
 
