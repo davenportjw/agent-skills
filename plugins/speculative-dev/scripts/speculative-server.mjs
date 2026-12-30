@@ -43,6 +43,7 @@ import {
   DEFAULT_USER_CONFIG_PATH,
   PLUGIN_ROOT,
   buildViewPayload,
+  clearStaleProposalAuthError,
   getBudgetSnapshot,
   isRepoIgnored,
   loadConfig,
@@ -1144,11 +1145,7 @@ export function createSpeculativeServer(options = {}) {
       isAdcReauthError(st?.lastScanError) ||
       /ADC OAuth|Vertex AI ADC/i.test(st?.lastScanError || '') ||
       (st?.proposals || []).some(
-        (p) =>
-          p &&
-          ACTIVE_AUTH_STATUSES.has(p.status) &&
-          ((p.decisionStatus === 'auth_error' && !p.decision) ||
-            (p.decision && isAdcReauthError(p.decisionError || ''))),
+        (p) => p && ACTIVE_AUTH_STATUSES.has(p.status) && clearStaleProposalAuthError(p, { onlyAdc: false }) !== p,
       )
     );
   }
@@ -1179,8 +1176,7 @@ export function createSpeculativeServer(options = {}) {
               (p) =>
                 p &&
                 ACTIVE_AUTH_STATUSES.has(p.status) &&
-                ((p.decisionStatus === 'auth_error' && !p.decision) ||
-                  (p.decision && isAdcReauthError(p.decisionError || ''))),
+                clearStaleProposalAuthError(p, { onlyAdc: false }) !== p,
             );
             const hasAdcAuthErrorProposals = (curState.proposals || []).some(
               (p) =>
@@ -1198,25 +1194,11 @@ export function createSpeculativeServer(options = {}) {
             if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
               const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
               const nextProposals = hasAuthErrorProposals
-                ? (curState.proposals || []).map((p) => {
-                    if (
-                      p &&
-                      ACTIVE_AUTH_STATUSES.has(p.status) &&
-                      p.decisionStatus === 'auth_error' &&
-                      !p.decision
-                    ) {
-                      return { ...p, decisionStatus: 'unscored', decisionError: '' };
-                    }
-                    if (
-                      p &&
-                      ACTIVE_AUTH_STATUSES.has(p.status) &&
-                      p.decision &&
-                      isAdcReauthError(p.decisionError || '')
-                    ) {
-                      return { ...p, decisionError: '' };
-                    }
-                    return p;
-                  })
+                ? (curState.proposals || []).map((p) =>
+                    p && ACTIVE_AUTH_STATUSES.has(p.status)
+                      ? clearStaleProposalAuthError(p, { onlyAdc: false })
+                      : p,
+                  )
                 : curState.proposals;
               writeState(
                 {
@@ -3443,8 +3425,9 @@ export function createSpeculativeServer(options = {}) {
             },
           };
           delete next.queue;
-          updatedProposal = next;
-          return next;
+          const cleaned = clearStaleProposalAuthError(next);
+          updatedProposal = cleaned;
+          return cleaned;
         });
         writeState({ ...curState, proposals: nextProposals, updatedAt: nowIso }, statePath);
         cachedMonitorKey = '';

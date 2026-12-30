@@ -5908,3 +5908,116 @@ test('CLI auth mode transitions (auth vertex --clear, auth set --verify, auth ve
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/monitor/hold-collision clears stale auth_error when holding queued proposal and /api/auth/refresh clears non-rapt ADC errors on decided proposals', async () => {
+  clearKeychainCache();
+  clearAdcTokenCache();
+  const paths = makeTempPaths();
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  const nonRaptAdcErr = 'Vertex AI ADC token request failed (HTTP 500)';
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-proj-123', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.decisionsNeedsReauth = false;
+  st.lastScanStatus = 'ok';
+  st.lastScanError = '';
+  st.proposals.push(
+    {
+      id: 'spec_hold_collision_auth',
+      slug: 'hold-collision-auth',
+      fingerprint: 'fp-hold-collision-auth',
+      title: 'Queued proposal with stale invalid_rapt held by collision radar',
+      status: 'queued',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      queue: { priority: 'manual', queuedAt: new Date().toISOString(), order: 1 },
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'spec_decided_nonrapt_adc',
+      slug: 'decided-nonrapt-adc',
+      fingerprint: 'fp-decided-nonrapt-adc',
+      title: 'Already decided proposal carrying non-rapt Vertex AI ADC error',
+      status: 'proposed',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      decision: { pAdopt: 0.85, lane: 'propose_only', reviewTax: 0.5 },
+      decisionStatus: 'scored',
+      decisionError: nonRaptAdcErr,
+      createdAt: new Date().toISOString(),
+    },
+  );
+  writeState(st, paths.statePath);
+
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    reconcileOnStartup: false,
+    env: {},
+    resolveAdcTokenImpl: async () => ({
+      ok: true,
+      accessToken: 'ya29.ValidAfterHoldCollision',
+      source: 'adc-authorized-user',
+    }),
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  try {
+    // 1. Initial GET /api/state hides historical queued auth_error
+    const beforeState = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(beforeState.decisionsNeedsReauth, false);
+
+    // 2. POST /api/monitor/hold-collision moves queued -> proposed and clears stale auth_error without resurrecting reauth
+    const holdRes = await fetch(`${baseUrl}/api/monitor/hold-collision`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({
+        proposalId: 'spec_hold_collision_auth',
+        collisionId: 'col-1',
+        reason: 'Live file overlap with active stream',
+      }),
+    });
+    assert.equal(holdRes.status, 200);
+    const holdBody = await holdRes.json();
+    assert.equal(holdBody.ok, true);
+    assert.equal(holdBody.proposal.status, 'proposed');
+    assert.equal(holdBody.proposal.decisionStatus, 'unscored');
+    assert.equal(holdBody.proposal.decisionError, '');
+    assert.equal(holdBody.view.decisionsNeedsReauth, false);
+
+    // 3. POST /api/auth/refresh { verify: true } clears non-rapt ADC decisionError on already-decided proposals
+    const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ verify: true }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshBody = await refreshRes.json();
+    assert.equal(refreshBody.ok, true);
+    assert.equal(refreshBody.verified, true);
+    const decidedAfter = readState(paths.statePath).proposals.find((p) => p.id === 'spec_decided_nonrapt_adc');
+    assert.equal(decidedAfter?.decisionStatus, 'scored');
+    assert.equal(decidedAfter?.decisionError, '');
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
