@@ -31,6 +31,7 @@ import {
   clearKeychainCache,
   isAdcReauthError,
   resolveDecisionsAuth,
+  resolveDefaultAdcFilePath,
   resolveVertexAdcToken,
 } from './decisions-client.mjs';
 import { VALID_CROSS_REVIEW_TIERS } from './cross-review-gate.mjs';
@@ -1113,10 +1114,261 @@ export function createSpeculativeServer(options = {}) {
     return enriched;
   }
 
+  const runnerOpts = {
+    statePath,
+    userConfigPath,
+    defaultsPath,
+    env,
+    fetchImpl: options.fetchImpl,
+    agyExecImpl: options.agyExecImpl,
+    existsSyncImpl: options.existsSyncImpl,
+    fleetExecImpl: options.fleetExecImpl,
+    ideator: options.ideator,
+    brainDir: options.brainDir,
+    brainDirs: options.brainDirs,
+    readConversationTokens: options.readConversationTokens,
+    readKeychainImpl: options.readKeychainImpl,
+    resolveAdcTokenImpl: options.resolveAdcTokenImpl,
+    execFileSyncImpl: options.execFileSyncImpl,
+    platform: options.platform,
+    crossReviewImpl: options.crossReviewImpl,
+    requireCrossReview: options.requireCrossReview,
+    globalLedgerPath: options.globalLedgerPath,
+  };
+
+  const ACTIVE_AUTH_STATUSES = new Set(['proposed', 'queued', 'building', 'ready_branch', 'stale']);
+
+  function stateHasStaleAdcAuthSignals(st) {
+    return (
+      Boolean(st?.decisionsNeedsReauth) ||
+      isAdcReauthError(st?.lastScanError) ||
+      /ADC OAuth|Vertex AI ADC/i.test(st?.lastScanError || '') ||
+      (st?.proposals || []).some(
+        (p) =>
+          p &&
+          ACTIVE_AUTH_STATUSES.has(p.status) &&
+          ((p.decisionStatus === 'auth_error' && !p.decision) ||
+            (p.decision && isAdcReauthError(p.decisionError || ''))),
+      )
+    );
+  }
+
+  async function verifyVertexAuthAndReconcile() {
+    const config = loadConfig({ userConfigPath, defaultsPath });
+    const auth = resolveDecisionsAuth(config.decisions, env, hasAuthOpts ? authOpts : {});
+    if (auth.configured && auth.authType === 'vertex') {
+      const resolveAdc =
+        typeof options.resolveAdcTokenImpl === 'function'
+          ? options.resolveAdcTokenImpl
+          : resolveVertexAdcToken;
+      const adcRes = await resolveAdc({
+        env,
+        fetchImpl: options.fetchImpl,
+        execFileSyncImpl: options.execFileSyncImpl,
+        platform: options.platform,
+      });
+      if (adcRes?.ok && adcRes.accessToken) {
+        lastReauthError = '';
+        await withStateMutationLock(statePath, () =>
+          withStateFileLock(statePath, () => {
+            const curState = readState(statePath);
+            const clearErr =
+              curState.lastScanError &&
+              (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError));
+            const hasAuthErrorProposals = (curState.proposals || []).some(
+              (p) =>
+                p &&
+                ACTIVE_AUTH_STATUSES.has(p.status) &&
+                ((p.decisionStatus === 'auth_error' && !p.decision) ||
+                  (p.decision && isAdcReauthError(p.decisionError || ''))),
+            );
+            const hasAdcAuthErrorProposals = (curState.proposals || []).some(
+              (p) =>
+                p &&
+                p.status === 'proposed' &&
+                p.decisionStatus === 'auth_error' &&
+                !p.decision &&
+                isAdcReauthError(p.decisionError || ''),
+            );
+            const hadBogusZeroTokenCalls =
+              curState.dailyUsage?.authErrorCallsReconciled !== true &&
+              Number(curState.dailyUsage?.decisionCalls || 0) > 0 &&
+              Number(curState.dailyUsage?.decisionTokensUsed || 0) === 0 &&
+              (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAdcAuthErrorProposals);
+            if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
+              const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
+              const nextProposals = hasAuthErrorProposals
+                ? (curState.proposals || []).map((p) => {
+                    if (
+                      p &&
+                      ACTIVE_AUTH_STATUSES.has(p.status) &&
+                      p.decisionStatus === 'auth_error' &&
+                      !p.decision
+                    ) {
+                      return { ...p, decisionStatus: 'unscored', decisionError: '' };
+                    }
+                    if (
+                      p &&
+                      ACTIVE_AUTH_STATUSES.has(p.status) &&
+                      p.decision &&
+                      isAdcReauthError(p.decisionError || '')
+                    ) {
+                      return { ...p, decisionError: '' };
+                    }
+                    return p;
+                  })
+                : curState.proposals;
+              writeState(
+                {
+                  ...curState,
+                  decisionsNeedsReauth: false,
+                  lastScanStatus: clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
+                  lastScanError: clearErr ? '' : curState.lastScanError,
+                  proposals: nextProposals,
+                  ...(refunded > 0
+                    ? {
+                        dailyUsage: {
+                          ...curState.dailyUsage,
+                          decisionCalls: 0,
+                          authErrorCallsReconciled: true,
+                        },
+                        stats: {
+                          ...curState.stats,
+                          decisionCallsTotal: Math.max(
+                            0,
+                            Number(curState.stats?.decisionCallsTotal || 0) - refunded,
+                          ),
+                        },
+                      }
+                    : {}),
+                },
+                statePath,
+              );
+            }
+          }),
+        );
+        return { verified: true, authError: '', needsReauth: false };
+      }
+      const authError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
+      const needsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authError));
+      await withStateMutationLock(statePath, () =>
+        withStateFileLock(statePath, () => {
+          const curState = readState(statePath);
+          if (curState.lastScanError !== authError || curState.decisionsNeedsReauth !== needsReauth) {
+            writeState(
+              {
+                ...curState,
+                decisionsNeedsReauth: needsReauth,
+                lastScanStatus: 'error',
+                lastScanError: authError,
+              },
+              statePath,
+            );
+          }
+        }),
+      );
+      return { verified: false, authError, needsReauth };
+    }
+    if (auth.configured) {
+      lastReauthError = '';
+      return { verified: true, authError: '', needsReauth: false };
+    }
+    return { verified: false, authError: auth.error || '', needsReauth: false };
+  }
+
+  function maybeTriggerPostReauthRescore() {
+    if (closed || options.autoRescoreOnReauth === false || ambientState.scanning) return;
+    const cfgNow = loadConfig({ userConfigPath, defaultsPath });
+    const prefsNow = normalizePreferences(cfgNow.preferences || {});
+    const stNow = readState(statePath);
+    const unscoredCandidates = (stNow.proposals || []).filter(
+      (p) =>
+        p &&
+        p.status === 'proposed' &&
+        !p.decision &&
+        p.decisionStatus !== 'api_error' &&
+        !isRepoIgnored(p, prefsNow.ignoreRepos),
+    );
+    if (unscoredCandidates.length === 0) return;
+    const scanKey = `reauth-rescore-${++nextScanSeq}`;
+    activeOpKeys.add(scanKey);
+    ambientState.scanning = true;
+    if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+    runSpeculativeScan({
+      ...runnerOpts,
+      workspaceRoot: options.workspaceRoot || env.SPECULATIVE_DEV_WORKSPACE || '',
+      brainDir: options.brainDir,
+      candidates: unscoredCandidates,
+      forceIdeate: false,
+      ideator: false,
+      reuseExistingScores: true,
+      onProgress: (evt = {}) => {
+        setScanInFlightTokens(scanKey, evt);
+        if (sseClients.size > 0 && !closed) broadcast(getFreshView());
+      },
+    })
+      .then((scanRes) => {
+        if (!closed && scanRes?.view) broadcast(scanRes.view);
+      })
+      .catch(() => {})
+      .finally(() => {
+        activeOpKeys.delete(scanKey);
+        setScanInFlightTokens(scanKey, 0);
+        ambientState.scanning =
+          ambientInFlight ||
+          activeOpKeys.size > 0 ||
+          activeScanTokens.size > 0 ||
+          activeScanDecisionTokens.size > 0;
+        if (!closed) broadcast(getFreshView());
+      });
+  }
+
+  const adcFilePath = resolveDefaultAdcFilePath(env, options.platform);
+  let lastAdcMtimeMs = adcFilePath ? statMtimeMs(adcFilePath) : 0;
+  let adcAutoReconcileInFlight = false;
+  let pendingAdcReconcile = false;
+
+  function runAdcAutoReconcileIfNeeded() {
+    if (closed || reauthInProgress || adcAutoReconcileInFlight) return;
+    const cfgNow = loadConfig({ userConfigPath, defaultsPath });
+    const authNow = resolveDecisionsAuth(cfgNow.decisions, env, hasAuthOpts ? authOpts : {});
+    const stNow = readState(statePath);
+    if (!(authNow.configured && authNow.authType === 'vertex' && stateHasStaleAdcAuthSignals(stNow))) {
+      return;
+    }
+    adcAutoReconcileInFlight = true;
+    verifyVertexAuthAndReconcile()
+      .then((verifyRes) => {
+        if (!closed) broadcast(getFreshView());
+        if (verifyRes?.verified) {
+          maybeTriggerPostReauthRescore();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        adcAutoReconcileInFlight = false;
+        if (pendingAdcReconcile && !closed) {
+          pendingAdcReconcile = false;
+          clearAdcTokenCache();
+          runAdcAutoReconcileIfNeeded();
+        }
+      });
+  }
+
   let startupReconcileDone = options.reconcileOnStartup === false;
   let debounceTimer = null;
   function checkExternalChange() {
-    if (!startupReconcileDone) return;
+    if (closed || !startupReconcileDone) return;
+    const nextAdcMtimeMs = adcFilePath ? statMtimeMs(adcFilePath) : 0;
+    if (nextAdcMtimeMs > 0 && nextAdcMtimeMs !== lastAdcMtimeMs) {
+      lastAdcMtimeMs = nextAdcMtimeMs;
+      clearAdcTokenCache();
+      if (adcAutoReconcileInFlight && !reauthInProgress) {
+        pendingAdcReconcile = true;
+      } else {
+        runAdcAutoReconcileIfNeeded();
+      }
+    }
     const nextSig = computeDiskSig();
     if (nextSig !== lastDiskSig) {
       lastDiskSig = nextSig;
@@ -1191,28 +1443,6 @@ export function createSpeculativeServer(options = {}) {
   const fleetLogsCache = new Map();
   const fleetLogsInFlight = new Map();
   const FLEET_LOGS_CACHE_TTL_MS = 2500;
-
-  const runnerOpts = {
-    statePath,
-    userConfigPath,
-    defaultsPath,
-    env,
-    fetchImpl: options.fetchImpl,
-    agyExecImpl: options.agyExecImpl,
-    existsSyncImpl: options.existsSyncImpl,
-    fleetExecImpl: options.fleetExecImpl,
-    ideator: options.ideator,
-    brainDir: options.brainDir,
-    brainDirs: options.brainDirs,
-    readConversationTokens: options.readConversationTokens,
-    readKeychainImpl: options.readKeychainImpl,
-    resolveAdcTokenImpl: options.resolveAdcTokenImpl,
-    execFileSyncImpl: options.execFileSyncImpl,
-    platform: options.platform,
-    crossReviewImpl: options.crossReviewImpl,
-    requireCrossReview: options.requireCrossReview,
-    globalLedgerPath: options.globalLedgerPath,
-  };
 
   function resolveSafeOptionalWorkspace(rawWorkspace) {
     if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim() || rawWorkspace.includes('\0')) {
@@ -1923,6 +2153,24 @@ export function createSpeculativeServer(options = {}) {
               }
               if (res.changed && sseClients.size > 0) {
                 broadcast(getFreshView());
+              }
+            }
+            if (!closed && !reauthInProgress) {
+              const cfgNow = loadConfig({ userConfigPath, defaultsPath });
+              const authNow = resolveDecisionsAuth(cfgNow.decisions, env, hasAuthOpts ? authOpts : {});
+              const stNow = readState(statePath);
+              if (authNow.configured && authNow.authType === 'vertex' && stateHasStaleAdcAuthSignals(stNow)) {
+                const adcMtimeAtCheck = adcFilePath ? statMtimeMs(adcFilePath) : 0;
+                clearAdcTokenCache();
+                const verifyRes = await verifyVertexAuthAndReconcile();
+                lastDiskSig = computeDiskSig();
+                lastAdcMtimeMs = adcMtimeAtCheck;
+                if (!closed && verifyRes?.verified) {
+                  if (sseClients.size > 0) {
+                    broadcast(getFreshView());
+                  }
+                  maybeTriggerPostReauthRescore();
+                }
               }
             }
             return res;
@@ -3602,103 +3850,6 @@ export function createSpeculativeServer(options = {}) {
         return;
       }
 
-      async function verifyVertexAuthAndReconcile() {
-        const config = loadConfig({ userConfigPath, defaultsPath });
-        const auth = resolveDecisionsAuth(config.decisions, env, hasAuthOpts ? authOpts : {});
-        if (auth.configured && auth.authType === 'vertex') {
-          const resolveAdc =
-            typeof options.resolveAdcTokenImpl === 'function'
-              ? options.resolveAdcTokenImpl
-              : resolveVertexAdcToken;
-          const adcRes = await resolveAdc({
-            env,
-            fetchImpl: options.fetchImpl,
-            execFileSyncImpl: options.execFileSyncImpl,
-            platform: options.platform,
-          });
-          if (adcRes?.ok && adcRes.accessToken) {
-            lastReauthError = '';
-            const curState = readState(statePath);
-            const clearErr =
-              curState.lastScanError &&
-              (isAdcReauthError(curState.lastScanError) || /ADC OAuth|Vertex AI ADC/i.test(curState.lastScanError));
-            const hasAuthErrorProposals = (curState.proposals || []).some(
-              (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision,
-            );
-            const hasAdcAuthErrorProposals = (curState.proposals || []).some(
-              (p) =>
-                p &&
-                p.status === 'proposed' &&
-                p.decisionStatus === 'auth_error' &&
-                !p.decision &&
-                isAdcReauthError(p.decisionError || ''),
-            );
-            const hadBogusZeroTokenCalls =
-              curState.dailyUsage?.authErrorCallsReconciled !== true &&
-              Number(curState.dailyUsage?.decisionCalls || 0) > 0 &&
-              Number(curState.dailyUsage?.decisionTokensUsed || 0) === 0 &&
-              (Boolean(curState.decisionsNeedsReauth) || Boolean(clearErr) || hasAdcAuthErrorProposals);
-            if (clearErr || curState.decisionsNeedsReauth || hasAuthErrorProposals || hadBogusZeroTokenCalls) {
-              const refunded = hadBogusZeroTokenCalls ? Number(curState.dailyUsage?.decisionCalls || 0) : 0;
-              const nextProposals = hasAuthErrorProposals
-                ? (curState.proposals || []).map((p) =>
-                    p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && !p.decision
-                      ? { ...p, decisionStatus: 'unscored', decisionError: '' }
-                      : p,
-                  )
-                : curState.proposals;
-              writeState(
-                {
-                  ...curState,
-                  decisionsNeedsReauth: false,
-                  lastScanStatus: clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
-                  lastScanError: clearErr ? '' : curState.lastScanError,
-                  proposals: nextProposals,
-                  ...(refunded > 0
-                    ? {
-                        dailyUsage: {
-                          ...curState.dailyUsage,
-                          decisionCalls: 0,
-                          authErrorCallsReconciled: true,
-                        },
-                        stats: {
-                          ...curState.stats,
-                          decisionCallsTotal: Math.max(
-                            0,
-                            Number(curState.stats?.decisionCallsTotal || 0) - refunded,
-                          ),
-                        },
-                      }
-                    : {}),
-                },
-                statePath,
-              );
-            }
-            return { verified: true, authError: '', needsReauth: false };
-          }
-          const authError = adcRes?.error || 'Failed to resolve Google Cloud Vertex AI ADC access token.';
-          const needsReauth = Boolean(adcRes?.needsReauth || isAdcReauthError(authError));
-          const curState = readState(statePath);
-          if (curState.lastScanError !== authError || curState.decisionsNeedsReauth !== needsReauth) {
-            writeState(
-              {
-                ...curState,
-                decisionsNeedsReauth: needsReauth,
-                lastScanStatus: 'error',
-                lastScanError: authError,
-              },
-              statePath,
-            );
-          }
-          return { verified: false, authError, needsReauth };
-        }
-        if (auth.configured) {
-          lastReauthError = '';
-          return { verified: true, authError: '', needsReauth: false };
-        }
-        return { verified: false, authError: auth.error || '', needsReauth: false };
-      }
-
       if (req.method === 'POST' && pathname === '/api/auth/reauth') {
         await readJsonBody(req);
         const config = loadConfig({ userConfigPath, defaultsPath });
@@ -3778,51 +3929,8 @@ export function createSpeculativeServer(options = {}) {
               lastReauthError = verifyRes.authError || 'Sign-in finished, but ADC token verification still failed.';
             }
             if (!closed) broadcast(getFreshView());
-            if (verifyRes.verified && !closed && options.autoRescoreOnReauth !== false && !ambientState.scanning) {
-              const cfgNow = loadConfig({ userConfigPath, defaultsPath });
-              const prefsNow = normalizePreferences(cfgNow.preferences || {});
-              const stNow = readState(statePath);
-              const unscoredCandidates = (stNow.proposals || []).filter(
-                (p) =>
-                  p &&
-                  p.status === 'proposed' &&
-                  !p.decision &&
-                  p.decisionStatus !== 'api_error' &&
-                  !isRepoIgnored(p, prefsNow.ignoreRepos),
-              );
-              if (unscoredCandidates.length > 0) {
-                const scanKey = `reauth-rescore-${++nextScanSeq}`;
-                activeOpKeys.add(scanKey);
-                ambientState.scanning = true;
-                if (sseClients.size > 0 && !closed) broadcast(getFreshView());
-                runSpeculativeScan({
-                  ...runnerOpts,
-                  workspaceRoot: options.workspaceRoot || env.SPECULATIVE_DEV_WORKSPACE || '',
-                  brainDir: options.brainDir,
-                  candidates: unscoredCandidates,
-                  forceIdeate: false,
-                  ideator: false,
-                  reuseExistingScores: true,
-                  onProgress: (evt = {}) => {
-                    setScanInFlightTokens(scanKey, evt);
-                    if (sseClients.size > 0 && !closed) broadcast(getFreshView());
-                  },
-                })
-                  .then((scanRes) => {
-                    if (!closed && scanRes?.view) broadcast(scanRes.view);
-                  })
-                  .catch(() => {})
-                  .finally(() => {
-                    activeOpKeys.delete(scanKey);
-                    setScanInFlightTokens(scanKey, 0);
-                    ambientState.scanning =
-                      ambientInFlight ||
-                      activeOpKeys.size > 0 ||
-                      activeScanTokens.size > 0 ||
-                      activeScanDecisionTokens.size > 0;
-                    if (!closed) broadcast(getFreshView());
-                  });
-              }
+            if (verifyRes.verified) {
+              maybeTriggerPostReauthRescore();
             }
           } else {
             const firstErrLine = stderrTail

@@ -1820,6 +1820,31 @@ export function recordSessionObservation(state, session, now = new Date()) {
   return { ...state, sessions: existing.slice(-50) };
 }
 
+function isAdcAuthErrorText(err) {
+  return isAdcReauthError(err || '') || /ADC OAuth|Vertex AI ADC/i.test(String(err || ''));
+}
+
+/**
+ * Pure helper that clears stale decision auth errors from a proposal.
+ * - Unscored `auth_error` proposals reset to `decisionStatus: 'unscored', decisionError: ''`
+ *   (restricted to ADC errors when `onlyAdc: true`).
+ * - Already-decided proposals clear any leftover ADC `decisionError`.
+ */
+export function clearStaleProposalAuthError(proposal, { onlyAdc = false } = {}) {
+  if (!proposal || typeof proposal !== 'object') return proposal;
+  if (
+    !proposal.decision &&
+    proposal.decisionStatus === 'auth_error' &&
+    (!onlyAdc || isAdcAuthErrorText(proposal.decisionError))
+  ) {
+    return { ...proposal, decisionStatus: 'unscored', decisionError: '' };
+  }
+  if (proposal.decision && isAdcAuthErrorText(proposal.decisionError)) {
+    return { ...proposal, decisionError: '' };
+  }
+  return proposal;
+}
+
 /**
  * Immediately moves any `status === 'queued' && queue?.priority === 'auto'` proposals
  * linked to `conversationId` back to `proposed` with `heldByActiveThread` + `threadContinued`.
@@ -1862,7 +1887,7 @@ export function holdAutoQueuedBuildsForThread(state, conversationId, reason = ''
       },
     };
     delete updated.queue;
-    return updated;
+    return clearStaleProposalAuthError(updated);
   });
   if (!changed) return { state, heldIds };
   return { state: { ...state, proposals: nextProposals }, heldIds };
@@ -2088,7 +2113,7 @@ export function dropAutoQueuedBuildsForTokenLimit(state, reason = '', now = new 
       },
     };
     delete updated.queue;
-    return updated;
+    return clearStaleProposalAuthError(updated);
   });
   return {
     state: changed ? { ...state, proposals: nextProposals } : state,
@@ -2129,6 +2154,10 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
             ...existing,
             decision: item.decision || existing.decision,
             decisionStatus: item.decisionStatus || existing.decisionStatus,
+            decisionError:
+              item.decisionStatus === 'scored' || item.decision
+                ? ''
+                : item.decisionError ?? existing.decisionError ?? '',
             gate: item.gate || existing.gate,
             updatedAt: nowIso,
           });
@@ -2142,6 +2171,10 @@ export function upsertProposals(state, scoredCandidates, options = {}) {
           staleAt: nowIso,
           decision: item.decision || existing.decision,
           decisionStatus: item.decisionStatus || existing.decisionStatus,
+          decisionError:
+            item.decisionStatus === 'scored' || item.decision
+              ? ''
+              : item.decisionError ?? existing.decisionError ?? '',
           gate: item.gate || existing.gate,
           updatedAt: nowIso,
         });
@@ -2634,11 +2667,12 @@ export function restoreStaleProposal(state, proposalId, options = {}) {
   delete updated.staleReason;
   delete updated.staleAt;
   delete updated.supersededByTitle;
+  const cleaned = clearStaleProposalAuthError(updated);
   const nextProposals = [...state.proposals];
-  nextProposals[idx] = updated;
+  nextProposals[idx] = cleaned;
   return {
     state: { ...state, proposals: nextProposals },
-    proposal: updated,
+    proposal: cleaned,
     code: 'OK',
   };
 }
@@ -3716,9 +3750,10 @@ export function restoreDiscardBlockItemInState(state, blockId, itemId, options =
     delete updated.resolutionReason;
     delete updated.resolvedAt;
     delete updated.previousStatus;
+    const cleaned = clearStaleProposalAuthError(updated);
     nextProposals = [...state.proposals];
-    nextProposals[pIdx] = updated;
-    restoredProposal = updated;
+    nextProposals[pIdx] = cleaned;
+    restoredProposal = cleaned;
     if (item.countedAsNegativeDiscard) {
       nextStats.discarded = Math.max(0, Number(nextStats.discarded || 0) - 1);
     }
@@ -5203,7 +5238,11 @@ export function buildViewPayload(state, config, env = process.env, options = {})
   const pendingFeedbackItems = discardBlocks.reduce((sum, blk) => sum + blk.pendingCount, 0);
   const tournaments = buildTournamentMatrices(safeStateProposals);
   const adcAuthErrorProposal = activeProposals.find(
-    (p) => p.decisionStatus === 'auth_error' && isAdcReauthError(p.decisionError),
+    (p) =>
+      p.status === 'proposed' &&
+      !p.decision &&
+      p.decisionStatus === 'auth_error' &&
+      isAdcReauthError(p.decisionError),
   );
   const decisionsReauthError =
     auth.source === 'vertex-adc'
@@ -5220,6 +5259,11 @@ export function buildViewPayload(state, config, env = process.env, options = {})
       ? 'missing_adc'
       : 'expired_session'
     : '';
+  const suppressStaleAdcScanError =
+    auth.source !== 'vertex-adc' && isAdcAuthErrorText(state.lastScanError);
+  const viewLastScanError = suppressStaleAdcScanError ? '' : state.lastScanError;
+  const viewLastScanStatus =
+    suppressStaleAdcScanError && state.lastScanStatus === 'error' ? 'ok' : state.lastScanStatus;
   const unscoredProposalsCount = activeProposals.filter(
     (p) => p.status === 'proposed' && !p.decision,
   ).length;
@@ -5240,8 +5284,8 @@ export function buildViewPayload(state, config, env = process.env, options = {})
     mode: state.mode,
     updatedAt: state.updatedAt,
     lastScanAt: state.lastScanAt,
-    lastScanStatus: state.lastScanStatus,
-    lastScanError: state.lastScanError,
+    lastScanStatus: viewLastScanStatus,
+    lastScanError: viewLastScanError,
     lastScanSummary: state.lastScanSummary || '',
     lastValiditySummary: state.lastValiditySummary || '',
     lastBacklogIdeationSummary: state.lastBacklogIdeationSummary || '',

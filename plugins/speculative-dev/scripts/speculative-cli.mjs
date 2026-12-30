@@ -50,6 +50,7 @@ import {
   deleteKeychainSecret,
   formatUnsupportedVertexLocationError,
   inferIdeaSize,
+  isAdcReauthError,
   isSafeGcpLocation,
   isSafeGcpProjectId,
   isSupportedVertexDecisionsLocation,
@@ -262,6 +263,75 @@ function notifyDaemonBestEffort(port) {
     req.on('error', () => resolve());
     req.end('{}');
   });
+}
+
+const RECONCILABLE_AUTH_STATUSES = new Set(['proposed', 'queued', 'building', 'ready_branch', 'stale']);
+
+function reconcileAuthStateOnDisk(statePath, { onlyAdc = false } = {}) {
+  if (!statePath || !fs.existsSync(statePath)) return false;
+  const isAdcErr = (err) =>
+    isAdcReauthError(err || '') || /ADC OAuth|Vertex AI ADC/i.test(String(err || ''));
+  const isAuthOrUnconfiguredErr = (err) => {
+    const s = String(err || '');
+    if (!s) return false;
+    return (
+      isAdcErr(s) ||
+      /\b(401|403|unauthenticated|unauthorized|forbidden|permission_denied|api_key_invalid|unconfigured)\b/i.test(s) ||
+      /api key|not configured|auth set|auth vertex|keychain|credentials/i.test(s)
+    );
+  };
+  let changed = false;
+  withStateFileLock(statePath, () => {
+    const curState = readState(statePath);
+    const clearErr = Boolean(
+      curState.lastScanError &&
+        (onlyAdc ? isAdcErr(curState.lastScanError) : isAuthOrUnconfiguredErr(curState.lastScanError)),
+    );
+    const hasAuthErrorProposals = (curState.proposals || []).some(
+      (p) =>
+        p &&
+        RECONCILABLE_AUTH_STATUSES.has(p.status) &&
+        ((p.decisionStatus === 'auth_error' && !p.decision && (!onlyAdc || isAdcErr(p.decisionError))) ||
+          (p.decision && isAdcErr(p.decisionError))),
+    );
+    if (curState.decisionsNeedsReauth || clearErr || hasAuthErrorProposals) {
+      const nextProposals = hasAuthErrorProposals
+        ? (curState.proposals || []).map((p) => {
+            if (
+              p &&
+              RECONCILABLE_AUTH_STATUSES.has(p.status) &&
+              p.decisionStatus === 'auth_error' &&
+              !p.decision &&
+              (!onlyAdc || isAdcErr(p.decisionError))
+            ) {
+              return { ...p, decisionStatus: 'unscored', decisionError: '' };
+            }
+            if (
+              p &&
+              RECONCILABLE_AUTH_STATUSES.has(p.status) &&
+              p.decision &&
+              isAdcErr(p.decisionError)
+            ) {
+              return { ...p, decisionError: '' };
+            }
+            return p;
+          })
+        : curState.proposals;
+      writeState(
+        {
+          ...curState,
+          decisionsNeedsReauth: false,
+          lastScanStatus:
+            clearErr && curState.lastScanStatus === 'error' ? 'ok' : curState.lastScanStatus,
+          lastScanError: clearErr ? '' : curState.lastScanError,
+          proposals: nextProposals,
+        },
+        statePath,
+      );
+      changed = true;
+    }
+  });
+  return changed;
 }
 
 function formatPct(value) {
@@ -898,8 +968,6 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         return 1;
       }
 
-      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
-
       const effectiveAuth = resolveDecisionsAuth(
         config.decisions || {},
         env,
@@ -928,6 +996,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           platform: io.platform,
         });
         if (!verifyRes.ok) {
+          if (io.notify !== false) await notifyDaemonBestEffort(config.port);
           const payload = {
             ok: false,
             saved: true,
@@ -949,6 +1018,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           );
           return 1;
         }
+        reconcileAuthStateOnDisk(statePath, { onlyAdc: false });
+        if (io.notify !== false) await notifyDaemonBestEffort(config.port);
         if (!flags.quiet) {
           out(
             flags.json
@@ -975,6 +1046,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         }
         return 0;
       }
+
+      if (effectiveAuth.source !== 'vertex-adc') {
+        reconcileAuthStateOnDisk(statePath, { onlyAdc: true });
+      }
+      if (io.notify !== false) await notifyDaemonBestEffort(config.port);
 
       if (!flags.quiet) {
         out(
@@ -1042,6 +1118,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           { decisions: { useVertex: false, vertexProject: '', vertexLocation: DEFAULT_VERTEX_DECISIONS_LOCATION } },
           userConfigPath,
         );
+        reconcileAuthStateOnDisk(statePath, { onlyAdc: true });
         if (io.notify !== false) await notifyDaemonBestEffort(config.port);
         if (!flags.quiet) {
           out(
@@ -1153,6 +1230,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
           },
           userConfigPath,
         );
+        reconcileAuthStateOnDisk(statePath, { onlyAdc: false });
         if (io.notify !== false) await notifyDaemonBestEffort(config.port);
         if (!flags.quiet) {
           out(
@@ -1181,6 +1259,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         return 0;
       }
 
+      const switchingVertexProjectOrEnabling =
+        rawProject !== (config.decisions?.vertexProject || '').trim() ||
+        config.decisions?.useVertex !== true;
       saveUserConfig(
         {
           decisions: {
@@ -1191,6 +1272,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         },
         userConfigPath,
       );
+      if (switchingVertexProjectOrEnabling) {
+        reconcileAuthStateOnDisk(statePath, { onlyAdc: true });
+      }
       if (io.notify !== false) await notifyDaemonBestEffort(config.port);
       if (!flags.quiet) {
         out(
@@ -4122,6 +4206,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       scheduler,
       workGraph,
       repo: flags.repo || '',
+      env,
+      ...(hasAuthOpts ? authOpts : {}),
     });
     if (flags.json) {
       out(
