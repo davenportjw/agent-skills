@@ -150,6 +150,7 @@ import {
   buildFeedbackSummary,
   buildViewPayload,
   clearProposalsInState,
+  clearStaleProposalAuthError,
   dismissDiscardBlockInState,
   dropAutoQueuedBuildsForTokenLimit,
   evaluateBacklogGraph,
@@ -158,6 +159,7 @@ import {
   forgetTasteMemoryRule,
   getBudgetSnapshot,
   getOrderedBuildQueue,
+  isAdcAuthErrorText,
   isRepoIgnored,
   loadConfig,
   markProposalsStale,
@@ -5222,8 +5224,9 @@ export function unqueueSpeculativeBuild(proposalId, options = {}) {
     };
   }
   const nowIso = (options.now || new Date()).toISOString();
-  const updatedProposal = { ...proposal, status: 'proposed', updatedAt: nowIso };
-  delete updatedProposal.queue;
+  const rawUpdatedProposal = { ...proposal, status: 'proposed', updatedAt: nowIso };
+  delete rawUpdatedProposal.queue;
+  const updatedProposal = clearStaleProposalAuthError(rawUpdatedProposal);
   const nextProposals = [...state.proposals];
   nextProposals[idx] = updatedProposal;
   const saved = writeState({ ...state, proposals: nextProposals }, statePath);
@@ -6499,7 +6502,7 @@ export async function drainBuildQueue(options = {}) {
                 },
               };
               delete updated.queue;
-              nextProposals[idx] = updated;
+              nextProposals[idx] = clearStaleProposalAuthError(updated);
               writeState({ ...latest.state, proposals: nextProposals }, statePath);
             }
           });
@@ -14827,12 +14830,76 @@ export async function runSpeculativeScan(options = {}) {
     state.lastScanError = firstError;
   }
 
-  if (scoredCount > 0) {
+  const ACTIVE_AUTH_STATUSES = new Set(['proposed', 'queued', 'building', 'ready_branch', 'stale']);
+  const clearStaleActiveAuthErrors = ({ onlyAdc = false } = {}) => {
+    let changed = false;
+    const nextProposals = (state.proposals || []).map((p) => {
+      if (!p || !ACTIVE_AUTH_STATUSES.has(p.status)) return p;
+      const cleaned = clearStaleProposalAuthError(p, { onlyAdc });
+      if (cleaned !== p) changed = true;
+      return cleaned;
+    });
+    if (changed) {
+      state.proposals = nextProposals;
+    }
+  };
+
+  if (scoredCount > 0 && !detectedNeedsReauth) {
     state.decisionsNeedsReauth = false;
+    clearStaleActiveAuthErrors({ onlyAdc: false });
+    if (isAdcAuthErrorText(state.lastScanError)) {
+      state.lastScanError = '';
+      if (state.lastScanStatus === 'error') {
+        state.lastScanStatus = 'ok';
+      }
+    }
   } else if (detectedNeedsReauth) {
     state.decisionsNeedsReauth = true;
   } else if (auth.source !== 'vertex-adc') {
     state.decisionsNeedsReauth = false;
+    if (isAdcAuthErrorText(state.lastScanError)) {
+      state.lastScanError = '';
+      if (state.lastScanStatus === 'error') {
+        state.lastScanStatus = 'ok';
+      }
+    }
+    clearStaleActiveAuthErrors({ onlyAdc: true });
+  } else if (auth.configured && auth.authType === 'vertex' && authAbortStatus !== 'auth_error') {
+    const hasStaleAdcProposal = (state.proposals || []).some(
+      (p) =>
+        p &&
+        ACTIVE_AUTH_STATUSES.has(p.status) &&
+        ((p.decisionStatus === 'auth_error' && !p.decision && isAdcAuthErrorText(p.decisionError)) ||
+          (p.decision && isAdcAuthErrorText(p.decisionError))),
+    );
+    if (state.decisionsNeedsReauth || isAdcAuthErrorText(state.lastScanError) || hasStaleAdcProposal) {
+      const resolveAdc =
+        typeof options.resolveAdcTokenImpl === 'function'
+          ? options.resolveAdcTokenImpl
+          : resolveVertexAdcToken;
+      let adcCheck = null;
+      try {
+        adcCheck = await resolveAdc({
+          env: options.env || process.env,
+          fetchImpl: options.fetchImpl,
+          execFileSyncImpl: options.execFileSyncImpl,
+          platform: options.platform,
+          nowMs: now.getTime(),
+        });
+      } catch {
+        adcCheck = null;
+      }
+      if (adcCheck?.ok && adcCheck.accessToken) {
+        state.decisionsNeedsReauth = false;
+        if (isAdcAuthErrorText(state.lastScanError)) {
+          state.lastScanError = '';
+          if (state.lastScanStatus === 'error') {
+            state.lastScanStatus = 'ok';
+          }
+        }
+        clearStaleActiveAuthErrors({ onlyAdc: true });
+      }
+    }
   }
 
   state = writeState(state, statePath);
@@ -16604,6 +16671,18 @@ async function runBacklogIdeationSweepInner(options = {}) {
 
   const commitRes = await withStateMutationLock(statePath, () => {
     const latest = loadSyncedStateAndConfig({ ...options, now });
+    const auth = resolveDecisionsAuth(
+      latest.config.decisions,
+      options.env || process.env,
+      authOpts(options),
+    );
+    const RECONCILABLE_STATUSES = new Set([
+      'proposed',
+      'queued',
+      'building',
+      'ready_branch',
+      'stale',
+    ]);
     const nextCursors = { ...(latest.state.backlogIdeationCursorByRepo || {}) };
     // Stagger timestamps by 1ms per position in sweep order so round-robin ties never
     // bias back to whichever repo sorts first alphabetically.
@@ -16611,8 +16690,28 @@ async function runBacklogIdeationSweepInner(options = {}) {
     for (let i = 0; i < succeededRepoPaths.length; i += 1) {
       nextCursors[succeededRepoPaths[i]] = new Date(baseMs + i).toISOString();
     }
+    const shouldReconcileAfterScore = scoredCount > 0 && !detectedNeedsReauth;
+    const shouldReconcileNonAdc = !detectedNeedsReauth && auth.source !== 'vertex-adc';
+    const shouldClearAdcScanError =
+      (shouldReconcileAfterScore || shouldReconcileNonAdc) &&
+      isAdcAuthErrorText(latest.state.lastScanError);
+    let nextProposals = latest.state.proposals;
+    if (shouldReconcileAfterScore || shouldReconcileNonAdc) {
+      const onlyAdc = !shouldReconcileAfterScore;
+      let cleanedAny = false;
+      const mapped = (latest.state.proposals || []).map((p) => {
+        if (!p || !RECONCILABLE_STATUSES.has(p.status)) return p;
+        const cleaned = clearStaleProposalAuthError(p, { onlyAdc });
+        if (cleaned !== p) cleanedAny = true;
+        return cleaned;
+      });
+      if (cleanedAny) {
+        nextProposals = mapped;
+      }
+    }
     let nextState = {
       ...latest.state,
+      proposals: nextProposals,
       lastBacklogIdeationAt: nowIso,
       lastBacklogIdeationStatus: finalStatus,
       lastBacklogIdeationError: firstError,
@@ -16636,7 +16735,18 @@ async function runBacklogIdeationSweepInner(options = {}) {
         lifetimeTokensUsed:
           Number(latest.state.stats.lifetimeTokensUsed || 0) + deltaAgyTokens + deltaDecisionTokens,
       },
-      ...(detectedNeedsReauth ? { decisionsNeedsReauth: true } : {}),
+      ...(detectedNeedsReauth
+        ? { decisionsNeedsReauth: true }
+        : shouldReconcileAfterScore || shouldReconcileNonAdc
+          ? { decisionsNeedsReauth: false }
+          : {}),
+      ...(shouldClearAdcScanError
+        ? {
+            lastScanError: '',
+            lastScanStatus:
+              latest.state.lastScanStatus === 'error' ? 'ok' : latest.state.lastScanStatus,
+          }
+        : {}),
     };
     const clearedMidSweep = Boolean(
       latest.state.proposalsClearedAt &&

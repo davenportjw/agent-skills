@@ -5096,3 +5096,1047 @@ test('SessionStart hook surfaces prominent auth-expired warning with unscored co
     fs.rmSync(paths.dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/auth/refresh { verify: true }, POST /api/auth/reauth, and CLI auth vertex --verify clear stale auth_error on queued + proposed proposals without looping', async () => {
+  const paths = makeTempPaths();
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-proj-123', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+
+  const seedStaleAuthState = () => {
+    const st = readState(paths.statePath);
+    st.decisionsNeedsReauth = true;
+    st.lastScanStatus = 'error';
+    st.lastScanError = raptErr;
+    st.proposals = [
+      {
+        id: 'spec_loop_queued',
+        slug: 'loop-queued',
+        fingerprint: 'fp-loop-queued',
+        title: 'Queued proposal with historical auth_error',
+        status: 'queued',
+        repoPath: paths.dir,
+        repoName: 'demo-repo',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'spec_loop_proposed',
+        slug: 'loop-proposed',
+        fingerprint: 'fp-loop-proposed',
+        title: 'Proposed item with auth_error',
+        status: 'proposed',
+        repoPath: paths.dir,
+        repoName: 'demo-repo',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'spec_loop_building',
+        slug: 'loop-building',
+        fingerprint: 'fp-loop-building',
+        title: 'Building item with stale rapt decisionError',
+        status: 'building',
+        repoPath: paths.dir,
+        repoName: 'demo-repo',
+        decision: { pAdopt: 0.9, lane: 'auto_build', reviewTax: 0.4 },
+        decisionStatus: 'scored',
+        decisionError: raptErr,
+        createdAt: new Date().toISOString(),
+      },
+    ];
+    writeState(st, paths.statePath);
+  };
+
+  let activeChild = null;
+  const makeMockChild = () => {
+    const handlers = new Map();
+    const stderrHandlers = new Map();
+    return {
+      stderr: {
+        on(ev, fn) {
+          if (!stderrHandlers.has(ev)) stderrHandlers.set(ev, []);
+          stderrHandlers.get(ev).push(fn);
+        },
+      },
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(fn);
+      },
+      emit(ev, val) {
+        for (const fn of handlers.get(ev) || []) fn(val);
+      },
+      kill() {},
+    };
+  };
+
+  seedStaleAuthState();
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    autoRescoreOnReauth: false,
+    reconcileOnStartup: false,
+    env: {},
+    resolveAdcTokenImpl: async () => ({
+      ok: true,
+      accessToken: 'ya29.test-fresh-token',
+      source: 'adc-authorized-user',
+    }),
+    spawnReauthImpl: () => {
+      activeChild = makeMockChild();
+      return activeChild;
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // 1. POST /api/auth/refresh { verify: true } clears queued + proposed + building stale errors immediately
+    const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: JSON.stringify({ verify: true }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshBody = await refreshRes.json();
+    assert.equal(refreshBody.ok, true);
+    assert.equal(refreshBody.verified, true);
+    assert.equal(refreshBody.needsReauth, false);
+    assert.equal(refreshBody.view.decisionsNeedsReauth, false);
+
+    const afterRefresh = readState(paths.statePath);
+    assert.equal(afterRefresh.decisionsNeedsReauth, false);
+    assert.equal(afterRefresh.lastScanError, '');
+    assert.equal(afterRefresh.proposals.find((p) => p.id === 'spec_loop_queued')?.decisionStatus, 'unscored');
+    assert.equal(afterRefresh.proposals.find((p) => p.id === 'spec_loop_queued')?.decisionError, '');
+    assert.equal(afterRefresh.proposals.find((p) => p.id === 'spec_loop_proposed')?.decisionStatus, 'unscored');
+    assert.equal(afterRefresh.proposals.find((p) => p.id === 'spec_loop_proposed')?.decisionError, '');
+    assert.equal(afterRefresh.proposals.find((p) => p.id === 'spec_loop_building')?.decisionError, '');
+
+    // 2. POST /api/auth/reauth also clears queued + proposed stale auth_error and never loops
+    seedStaleAuthState();
+    const reauthRes = await fetch(`${baseUrl}/api/auth/reauth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+      body: '{}',
+    });
+    assert.equal(reauthRes.status, 202);
+    activeChild.emit('close', 0);
+
+    let reauthView = null;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      reauthView = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (reauthView.decisionsNeedsReauth === false && reauthView.decisionsReauthInProgress === false) {
+        break;
+      }
+    }
+    assert.equal(reauthView.decisionsNeedsReauth, false);
+    const afterReauth = readState(paths.statePath);
+    assert.equal(afterReauth.proposals.find((p) => p.id === 'spec_loop_queued')?.decisionStatus, 'unscored');
+    assert.equal(afterReauth.proposals.find((p) => p.id === 'spec_loop_proposed')?.decisionStatus, 'unscored');
+    assert.equal(afterReauth.proposals.find((p) => p.id === 'spec_loop_building')?.decisionError, '');
+
+    // 3. CLI `auth vertex --verify` reconciles stale statePath after live verification succeeds
+    seedStaleAuthState();
+    const cliCode = await runCli(
+      [
+        'auth',
+        'vertex',
+        '--project',
+        'test-proj-123',
+        '--location',
+        'global',
+        '--verify',
+        '--json',
+        '--state',
+        paths.statePath,
+        '--config',
+        paths.userConfigPath,
+      ],
+      {
+        env: {},
+        notify: false,
+        stdout: () => {},
+        stderr: () => {},
+        resolveAdcTokenImpl: async () => ({
+          ok: true,
+          accessToken: 'ya29.cli-verified',
+          source: 'adc-authorized-user',
+        }),
+        fetchImpl: async () => {
+          const body = {
+            model: 'gemini-decision-2',
+            answers: { worth_speculating: { type: 'noul', noul: 0.7, confidence: 0.7 } },
+          };
+          return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+        },
+      },
+    );
+    assert.equal(cliCode, 0);
+    const afterCli = readState(paths.statePath);
+    assert.equal(afterCli.decisionsNeedsReauth, false);
+    assert.equal(afterCli.lastScanStatus, 'ok');
+    assert.equal(afterCli.lastScanError, '');
+    assert.equal(afterCli.proposals.find((p) => p.id === 'spec_loop_queued')?.decisionStatus, 'unscored');
+    assert.equal(afterCli.proposals.find((p) => p.id === 'spec_loop_proposed')?.decisionStatus, 'unscored');
+    assert.equal(afterCli.proposals.find((p) => p.id === 'spec_loop_building')?.decisionError, '');
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('updating ADC credentials file on disk (CLOUDSDK_CONFIG mtime advance) automatically reconciles decisionsNeedsReauth', async () => {
+  const paths = makeTempPaths();
+  const cloudDir = path.join(paths.dir, 'gcloud-config');
+  fs.mkdirSync(cloudDir, { recursive: true });
+  const adcFilePath = path.join(cloudDir, 'application_default_credentials.json');
+  fs.writeFileSync(adcFilePath, JSON.stringify({ type: 'authorized_user', refresh_token: 'old-token' }), 'utf8');
+  const oldTime = new Date(Date.now() - 10_000);
+  fs.utimesSync(adcFilePath, oldTime, oldTime);
+
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-proj-123', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.decisionsNeedsReauth = true;
+  st.lastScanStatus = 'error';
+  st.lastScanError = raptErr;
+  st.proposals.push(
+    {
+      id: 'spec_ext_adc_proposed',
+      slug: 'ext-adc-proposed',
+      fingerprint: 'fp-ext-adc-proposed',
+      title: 'Pending proposal awaiting external ADC sign-in',
+      status: 'proposed',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'spec_ext_adc_queued',
+      slug: 'ext-adc-queued',
+      fingerprint: 'fp-ext-adc-queued',
+      title: 'Queued proposal with stale auth_error',
+      status: 'queued',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+  );
+  writeState(st, paths.statePath);
+
+  let adcHealthy = false;
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    autoRescoreOnReauth: false,
+    reconcileOnStartup: false,
+    env: { CLOUDSDK_CONFIG: cloudDir },
+    platform: 'darwin',
+    resolveAdcTokenImpl: async () =>
+      adcHealthy
+        ? { ok: true, accessToken: 'ya29.external-adc-recovered', source: 'adc-authorized-user' }
+        : {
+            ok: false,
+            accessToken: '',
+            source: 'none',
+            needsReauth: true,
+            error: raptErr,
+          },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    const before = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(before.decisionsNeedsReauth, true);
+
+    // Simulate external `gcloud auth application-default login` updating the ADC file on disk
+    adcHealthy = true;
+    fs.writeFileSync(adcFilePath, JSON.stringify({ type: 'authorized_user', refresh_token: 'fresh-token' }), 'utf8');
+    const newerTime = new Date(Date.now() + 2_000);
+    fs.utimesSync(adcFilePath, newerTime, newerTime);
+
+    let after = null;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      after = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (after.decisionsNeedsReauth === false) break;
+    }
+    assert.equal(after.decisionsNeedsReauth, false);
+    assert.equal(after.lastScanError, '');
+    const persisted = readState(paths.statePath);
+    assert.equal(persisted.decisionsNeedsReauth, false);
+    assert.equal(persisted.proposals.find((p) => p.id === 'spec_ext_adc_proposed')?.decisionStatus, 'unscored');
+    assert.equal(persisted.proposals.find((p) => p.id === 'spec_ext_adc_queued')?.decisionStatus, 'unscored');
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('ui/index.html btnCheckAdcAuth filters p.status === "proposed" and inline script parses cleanly', () => {
+  const html = fs.readFileSync(UI_INDEX_PATH, 'utf8');
+  const btnIdx = html.indexOf('if (btnCheckAdcAuth)');
+  assert.ok(btnIdx > 0, 'btnCheckAdcAuth handler must exist in ui/index.html');
+  const handlerSlice = html.slice(btnIdx, btnIdx + 1200);
+  assert.match(
+    handlerSlice,
+    /p\s*&&\s*p\.status\s*===\s*'proposed'\s*&&\s*!p\.decision\s*&&\s*p\.decisionStatus\s*!==\s*'api_error'/,
+    'btnCheckAdcAuth must only trigger scoreOnly scan when a proposed item lacks a decision',
+  );
+
+  const scriptMatches = Array.from(html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi));
+  assert.ok(scriptMatches.length > 0, 'ui/index.html must contain inline script blocks');
+  for (const match of scriptMatches) {
+    const code = match[1] || '';
+    if (!code.trim()) continue;
+    assert.doesNotThrow(() => new Function(code), 'Inline <script> in ui/index.html must parse cleanly');
+  }
+});
+
+test('server startup/restart auto-reconciles stale Vertex ADC auth errors across proposed/queued/stale proposals and auto-rescores unscored proposed items', async () => {
+  clearKeychainCache();
+  clearAdcTokenCache();
+  const paths = makeTempPaths();
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-startup-proj', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.decisionsNeedsReauth = true;
+  st.lastScanStatus = 'error';
+  st.lastScanError = raptErr;
+  st.proposals.push(
+    {
+      id: 'spec_startup_proposed',
+      slug: 'startup-proposed',
+      fingerprint: 'fp-startup-proposed',
+      title: 'Proposed idea held on expired ADC before daemon restart',
+      status: 'proposed',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      files: ['a.js'],
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'spec_startup_queued',
+      slug: 'startup-queued',
+      fingerprint: 'fp-startup-queued',
+      title: 'Queued idea with historical ADC auth_error',
+      status: 'queued',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      files: ['b.js'],
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'spec_startup_stale',
+      slug: 'startup-stale',
+      fingerprint: 'fp-startup-stale',
+      title: 'Stale idea with historical ADC auth_error',
+      status: 'stale',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      files: ['c.js'],
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+  );
+  writeState(st, paths.statePath);
+
+  let scoreApiCalls = 0;
+  let adcProbeCalls = 0;
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    env: {},
+    resolveAdcTokenImpl: async () => {
+      adcProbeCalls += 1;
+      return { ok: true, accessToken: 'ya29.startup-already-valid', source: 'adc-authorized-user' };
+    },
+    fetchImpl: async () => {
+      scoreApiCalls += 1;
+      const body = {
+        model: 'gemini-decision-2',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.82, confidence: 0.82 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.78,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 120, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    let view = null;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+      view = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      const prop = view.activeProposals?.find((p) => p.id === 'spec_startup_proposed');
+      if (view.decisionsNeedsReauth === false && prop?.decisionStatus === 'scored') {
+        break;
+      }
+    }
+    assert.ok(adcProbeCalls >= 1, 'Expected startup reconciliation to probe ADC');
+    assert.equal(view.decisionsNeedsReauth, false);
+    assert.equal(view.lastScanError, '');
+    assert.equal(view.lastScanStatus, 'ok');
+    assert.equal(scoreApiCalls, 1, 'Unscored proposed item must be auto-rescored after startup auth reconciliation');
+
+    const persisted = readState(paths.statePath);
+    assert.equal(persisted.decisionsNeedsReauth, false);
+    assert.equal(persisted.lastScanError, '');
+    const propProposed = persisted.proposals.find((p) => p.id === 'spec_startup_proposed');
+    const propQueued = persisted.proposals.find((p) => p.id === 'spec_startup_queued');
+    const propStale = persisted.proposals.find((p) => p.id === 'spec_startup_stale');
+    assert.equal(propProposed?.decisionStatus, 'scored');
+    assert.equal(propProposed?.decisionError || '', '');
+    assert.equal(propQueued?.decisionStatus, 'unscored');
+    assert.equal(propQueued?.decisionError, '');
+    assert.equal(propStale?.status, 'stale');
+    assert.equal(propStale?.decisionStatus, 'unscored');
+    assert.equal(propStale?.decisionError, '');
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('drop-safe ADC mtime watcher queues a second ADC write arriving mid-reconcile and clears decisionsNeedsReauth on follow-up pass', async () => {
+  clearKeychainCache();
+  clearAdcTokenCache();
+  const paths = makeTempPaths();
+  const cloudDir = path.join(paths.dir, 'gcloud-config');
+  fs.mkdirSync(cloudDir, { recursive: true });
+  const adcFilePath = path.join(cloudDir, 'application_default_credentials.json');
+  fs.writeFileSync(adcFilePath, JSON.stringify({ type: 'authorized_user', refresh_token: 'v0' }), 'utf8');
+  const t0 = new Date(Date.now() - 20_000);
+  fs.utimesSync(adcFilePath, t0, t0);
+
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-drop-safe-proj', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.decisionsNeedsReauth = true;
+  st.lastScanStatus = 'error';
+  st.lastScanError = raptErr;
+  st.proposals.push(
+    {
+      id: 'spec_dropsafe_proposed',
+      slug: 'dropsafe-proposed',
+      fingerprint: 'fp-dropsafe-proposed',
+      title: 'Proposed item awaiting drop-safe ADC reconcile',
+      status: 'proposed',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'spec_dropsafe_stale',
+      slug: 'dropsafe-stale',
+      fingerprint: 'fp-dropsafe-stale',
+      title: 'Stale item awaiting drop-safe ADC reconcile',
+      status: 'stale',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+  );
+  writeState(st, paths.statePath);
+
+  let adcCallCount = 0;
+  let markFirstStarted;
+  const firstAdcStarted = new Promise((resolve) => {
+    markFirstStarted = resolve;
+  });
+  let releaseFirstAdc;
+  const firstAdcGate = new Promise((resolve) => {
+    releaseFirstAdc = resolve;
+  });
+
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    autoRescoreOnReauth: false,
+    reconcileOnStartup: false,
+    env: { CLOUDSDK_CONFIG: cloudDir },
+    platform: 'darwin',
+    resolveAdcTokenImpl: async () => {
+      adcCallCount += 1;
+      if (adcCallCount === 1) {
+        markFirstStarted();
+        await firstAdcGate;
+        return { ok: false, accessToken: '', source: 'none', needsReauth: true, error: raptErr };
+      }
+      return { ok: true, accessToken: 'ya29.second-write-recovered', source: 'adc-authorized-user' };
+    },
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+
+  try {
+    // 1. First ADC file write starts reconcile call #1 (which stays paused on firstAdcGate)
+    fs.writeFileSync(adcFilePath, JSON.stringify({ type: 'authorized_user', refresh_token: 'v1-expired' }), 'utf8');
+    const t1 = new Date(Date.now() - 5_000);
+    fs.utimesSync(adcFilePath, t1, t1);
+    await Promise.race([
+      firstAdcStarted,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for first ADC reconcile')), 3000)),
+    ]);
+    assert.equal(adcCallCount, 1);
+
+    // 2. Second ADC file write arrives WHILE call #1 is still in-flight; wait past one 500ms tick so watcher latches pendingAdcReconcile
+    fs.writeFileSync(adcFilePath, JSON.stringify({ type: 'authorized_user', refresh_token: 'v2-fresh' }), 'utf8');
+    const t2 = new Date(Date.now() + 5_000);
+    fs.utimesSync(adcFilePath, t2, t2);
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal(adcCallCount, 1, 'Second ADC reconcile must stay serialized until first finishes');
+
+    // 3. Release call #1 (expired) -> pending second reconcile runs immediately without any further file writes and clears reauth
+    releaseFirstAdc();
+    let after = null;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+      after = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+      if (after.decisionsNeedsReauth === false && adcCallCount >= 2) break;
+    }
+    assert.equal(adcCallCount, 2, 'Queued second ADC write must trigger follow-up verifyVertexAuthAndReconcile');
+    assert.equal(after.decisionsNeedsReauth, false);
+    assert.equal(after.lastScanError, '');
+    const persisted = readState(paths.statePath);
+    assert.equal(persisted.decisionsNeedsReauth, false);
+    assert.equal(persisted.proposals.find((p) => p.id === 'spec_dropsafe_proposed')?.decisionStatus, 'unscored');
+    assert.equal(persisted.proposals.find((p) => p.id === 'spec_dropsafe_stale')?.decisionStatus, 'unscored');
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI auth mode transitions (auth vertex --clear, auth set --verify, auth vertex project switch) clear stale ADC errors across state, /api/state, and chat-card', async () => {
+  clearKeychainCache();
+  clearAdcTokenCache();
+  const paths = makeTempPaths();
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+
+  const seedExpiredVertex = ({ includeApiKeyErr = false } = {}) => {
+    fs.writeFileSync(
+      paths.userConfigPath,
+      JSON.stringify({
+        decisions: { useVertex: true, vertexProject: 'expired-proj-1', vertexLocation: 'global' },
+      }),
+      'utf8',
+    );
+    const st = readState(paths.statePath);
+    st.decisionsNeedsReauth = true;
+    st.lastScanStatus = 'error';
+    st.lastScanError = includeApiKeyErr ? 'Gemini Decisions API failed (401): API key not valid' : raptErr;
+    st.proposals = [
+      {
+        id: 'spec_cli_switch_proposed',
+        slug: 'cli-switch-proposed',
+        fingerprint: 'fp-cli-switch-proposed',
+        title: 'Proposed item with ADC auth_error',
+        status: 'proposed',
+        repoPath: paths.dir,
+        repoName: 'demo-repo',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'spec_cli_switch_stale',
+        slug: 'cli-switch-stale',
+        fingerprint: 'fp-cli-switch-stale',
+        title: 'Stale item with ADC auth_error',
+        status: 'stale',
+        repoPath: paths.dir,
+        repoName: 'demo-repo',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'spec_cli_switch_building',
+        slug: 'cli-switch-building',
+        fingerprint: 'fp-cli-switch-building',
+        title: 'Building item with stale ADC decisionError',
+        status: 'building',
+        repoPath: paths.dir,
+        repoName: 'demo-repo',
+        decision: { pAdopt: 0.88, lane: 'auto_build', reviewTax: 0.5 },
+        decisionStatus: 'scored',
+        decisionError: raptErr,
+        createdAt: new Date().toISOString(),
+      },
+      ...(includeApiKeyErr
+        ? [
+            {
+              id: 'spec_cli_switch_401',
+              slug: 'cli-switch-401',
+              fingerprint: 'fp-cli-switch-401',
+              title: 'Proposed item with non-ADC 401 auth_error',
+              status: 'proposed',
+              repoPath: paths.dir,
+              repoName: 'demo-repo',
+              decision: null,
+              decisionStatus: 'auth_error',
+              decisionError: 'Gemini Decisions API failed (401): API key not valid',
+              createdAt: new Date().toISOString(),
+            },
+          ]
+        : []),
+    ];
+    writeState(st, paths.statePath);
+  };
+
+  let storedKeychainSecret = '';
+  const keychainIo = {
+    readSecret: async () => 'AIzaSyMockedKeychainSwitch001',
+    writeKeychainImpl: ({ apiKey, service, account }) => {
+      storedKeychainSecret = apiKey;
+      return { ok: true, service, account };
+    },
+    readKeychainImpl: () => storedKeychainSecret,
+    fetchImpl: async () => {
+      const body = {
+        model: 'gemini-decision-2',
+        answers: { worth_speculating: { type: 'noul', noul: 0.72, confidence: 0.72 } },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    },
+  };
+
+  let srv = null;
+  try {
+    // 1. Re-saving the exact SAME expired Vertex project without --verify preserves decisionsNeedsReauth
+    seedExpiredVertex();
+    const sameProjCode = await runCli(
+      [
+        'auth',
+        'vertex',
+        '--project',
+        'expired-proj-1',
+        '--location',
+        'global',
+        '--json',
+        '--state',
+        paths.statePath,
+        '--config',
+        paths.userConfigPath,
+      ],
+      { env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+    );
+    assert.equal(sameProjCode, 0);
+    assert.equal(readState(paths.statePath).decisionsNeedsReauth, true);
+
+    // 2. Switching to a different Vertex project without --verify clears old project's stale ADC errors
+    const switchProjCode = await runCli(
+      [
+        'auth',
+        'vertex',
+        '--project',
+        'fresh-proj-2',
+        '--location',
+        'global',
+        '--json',
+        '--state',
+        paths.statePath,
+        '--config',
+        paths.userConfigPath,
+      ],
+      { env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+    );
+    assert.equal(switchProjCode, 0);
+    const afterProjSwitch = readState(paths.statePath);
+    assert.equal(afterProjSwitch.decisionsNeedsReauth, false);
+    assert.equal(afterProjSwitch.lastScanError, '');
+    assert.equal(afterProjSwitch.proposals.find((p) => p.id === 'spec_cli_switch_stale')?.decisionStatus, 'unscored');
+
+    // 3. `auth vertex --clear` clears ADC errors on disk (including stale + building)
+    seedExpiredVertex();
+    const clearCode = await runCli(
+      ['auth', 'vertex', '--clear', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      { env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+    );
+    assert.equal(clearCode, 0);
+    const afterClear = readState(paths.statePath);
+    assert.equal(afterClear.decisionsNeedsReauth, false);
+    assert.equal(afterClear.lastScanStatus, 'ok');
+    assert.equal(afterClear.lastScanError, '');
+    assert.equal(afterClear.proposals.find((p) => p.id === 'spec_cli_switch_proposed')?.decisionStatus, 'unscored');
+    assert.equal(afterClear.proposals.find((p) => p.id === 'spec_cli_switch_stale')?.decisionStatus, 'unscored');
+    assert.equal(afterClear.proposals.find((p) => p.id === 'spec_cli_switch_building')?.decisionError, '');
+
+    // 4. `auth set --verify` after clearing Vertex reconciles both ADC and non-ADC 401 errors, and /api/state + chat-card report clean Keychain auth
+    seedExpiredVertex({ includeApiKeyErr: true });
+    const clearAgainCode = await runCli(
+      ['auth', 'vertex', '--clear', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      { env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+    );
+    assert.equal(clearAgainCode, 0);
+    // Non-ADC 401 error remains until `auth set --verify` succeeds
+    assert.equal(readState(paths.statePath).proposals.find((p) => p.id === 'spec_cli_switch_401')?.decisionStatus, 'auth_error');
+
+    const setVerifyCode = await runCli(
+      ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      { ...keychainIo, env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+    );
+    assert.equal(setVerifyCode, 0);
+    const afterSetVerify = readState(paths.statePath);
+    assert.equal(afterSetVerify.decisionsNeedsReauth, false);
+    assert.equal(afterSetVerify.lastScanStatus, 'ok');
+    assert.equal(afterSetVerify.lastScanError, '');
+    assert.equal(afterSetVerify.proposals.find((p) => p.id === 'spec_cli_switch_401')?.decisionStatus, 'unscored');
+    assert.equal(afterSetVerify.proposals.find((p) => p.id === 'spec_cli_switch_proposed')?.decisionStatus, 'unscored');
+    assert.equal(afterSetVerify.proposals.find((p) => p.id === 'spec_cli_switch_stale')?.decisionStatus, 'unscored');
+
+    // Verify GET /api/state has zero stale ADC errors under Keychain auth
+    srv = createSpeculativeServer({
+      statePath: paths.statePath,
+      userConfigPath: paths.userConfigPath,
+      ambient: false,
+      reconcileOnStartup: false,
+      env: {},
+      readKeychainImpl: keychainIo.readKeychainImpl,
+    });
+    await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+    const apiState = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(apiState.decisionsConfigured, true);
+    assert.equal(apiState.decisionsAuthSource, 'keychain');
+    assert.equal(apiState.decisionsNeedsReauth, false);
+    assert.equal(apiState.lastScanError, '');
+
+    // Verify CLI `chat-card` also reports zero stale ADC errors with injected env/readKeychainImpl
+    const cardOut = [];
+    const cardCode = await runCli(
+      ['chat-card', 'overview', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+      {
+        env: {},
+        notify: false,
+        fetchMonitor: false,
+        includeDirtyGit: false,
+        includeTodos: false,
+        readKeychainImpl: keychainIo.readKeychainImpl,
+        stdout: (s) => cardOut.push(s),
+        stderr: () => {},
+      },
+    );
+    assert.equal(cardCode, 0);
+    const cardJson = JSON.parse(cardOut.join('\n'));
+    assert.equal(cardJson.summary.authAlert.needsReauth, false);
+    assert.equal(cardJson.html.includes('id="card-auth-alert"'), false);
+
+    // 5. `auth set --verify` must NOT wipe an unrelated non-auth scan error containing "credentials"
+    {
+      const stNonAuth = readState(paths.statePath);
+      const unrelatedErr = 'Failed to parse fixture credentials.json while indexing repository';
+      stNonAuth.decisionsNeedsReauth = false;
+      stNonAuth.lastScanStatus = 'error';
+      stNonAuth.lastScanError = unrelatedErr;
+      writeState(stNonAuth, paths.statePath);
+
+      const nonAuthVerifyCode = await runCli(
+        ['auth', 'set', '--verify', '--json', '--state', paths.statePath, '--config', paths.userConfigPath],
+        { ...keychainIo, env: {}, notify: false, stdout: () => {}, stderr: () => {} },
+      );
+      assert.equal(nonAuthVerifyCode, 0);
+      const afterNonAuth = readState(paths.statePath);
+      assert.equal(afterNonAuth.lastScanStatus, 'error');
+      assert.equal(afterNonAuth.lastScanError, unrelatedErr);
+    }
+
+    // 6. POST /api/auth/refresh { verify: true } with Keychain auth cleans stale ADC errors on disk (while keeping non-ADC auth errors)
+    {
+      const stStaleAdcOnDisk = readState(paths.statePath);
+      stStaleAdcOnDisk.decisionsNeedsReauth = true;
+      stStaleAdcOnDisk.lastScanStatus = 'error';
+      stStaleAdcOnDisk.lastScanError = raptErr;
+      stStaleAdcOnDisk.proposals = [
+        {
+          id: 'spec_refresh_keychain_proposed',
+          slug: 'refresh-keychain-proposed',
+          fingerprint: 'fp-refresh-keychain-proposed',
+          title: 'Proposed item with stale ADC auth_error under Keychain auth',
+          status: 'proposed',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'spec_refresh_keychain_stale',
+          slug: 'refresh-keychain-stale',
+          fingerprint: 'fp-refresh-keychain-stale',
+          title: 'Stale item with stale ADC auth_error under Keychain auth',
+          status: 'stale',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'spec_refresh_keychain_building',
+          slug: 'refresh-keychain-building',
+          fingerprint: 'fp-refresh-keychain-building',
+          title: 'Building item with stale ADC decisionError under Keychain auth',
+          status: 'building',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: { pAdopt: 0.88, lane: 'auto_build', reviewTax: 0.5 },
+          decisionStatus: 'scored',
+          decisionError: raptErr,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'spec_refresh_keychain_401',
+          slug: 'refresh-keychain-401',
+          fingerprint: 'fp-refresh-keychain-401',
+          title: 'Proposed item with non-ADC 401 auth_error preserved by ADC-only cleanup',
+          status: 'proposed',
+          repoPath: paths.dir,
+          repoName: 'demo-repo',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: 'Gemini Decisions API failed (401): API key not valid',
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      writeState(stStaleAdcOnDisk, paths.statePath);
+
+      const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-speculative-csrf': srv.csrfToken },
+        body: JSON.stringify({ verify: true }),
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshBody = await refreshRes.json();
+      assert.equal(refreshBody.ok, true);
+      assert.equal(refreshBody.verified, true);
+      assert.equal(refreshBody.needsReauth, false);
+      assert.equal(refreshBody.decisionsAuthSource, 'keychain');
+
+      const persistedAfterRefresh = readState(paths.statePath);
+      assert.equal(persistedAfterRefresh.decisionsNeedsReauth, false);
+      assert.equal(persistedAfterRefresh.lastScanStatus, 'ok');
+      assert.equal(persistedAfterRefresh.lastScanError, '');
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_proposed')?.decisionStatus,
+        'unscored',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_proposed')?.decisionError,
+        '',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_stale')?.decisionStatus,
+        'unscored',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_building')?.decisionError,
+        '',
+      );
+      assert.equal(
+        persistedAfterRefresh.proposals.find((p) => p.id === 'spec_refresh_keychain_401')?.decisionStatus,
+        'auth_error',
+      );
+    }
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    if (srv) await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/monitor/hold-collision clears stale auth_error when holding queued proposal and /api/auth/refresh clears non-rapt ADC errors on decided proposals', async () => {
+  clearKeychainCache();
+  clearAdcTokenCache();
+  const paths = makeTempPaths();
+  const raptErr =
+    'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+  const nonRaptAdcErr = 'Vertex AI ADC token request failed (HTTP 500)';
+  fs.writeFileSync(
+    paths.userConfigPath,
+    JSON.stringify({
+      decisions: { useVertex: true, vertexProject: 'test-proj-123', vertexLocation: 'global' },
+    }),
+    'utf8',
+  );
+  const st = readState(paths.statePath);
+  st.decisionsNeedsReauth = false;
+  st.lastScanStatus = 'ok';
+  st.lastScanError = '';
+  st.proposals.push(
+    {
+      id: 'spec_hold_collision_auth',
+      slug: 'hold-collision-auth',
+      fingerprint: 'fp-hold-collision-auth',
+      title: 'Queued proposal with stale invalid_rapt held by collision radar',
+      status: 'queued',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      queue: { priority: 'manual', queuedAt: new Date().toISOString(), order: 1 },
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'spec_decided_nonrapt_adc',
+      slug: 'decided-nonrapt-adc',
+      fingerprint: 'fp-decided-nonrapt-adc',
+      title: 'Already decided proposal carrying non-rapt Vertex AI ADC error',
+      status: 'proposed',
+      repoPath: paths.dir,
+      repoName: 'demo-repo',
+      decision: { pAdopt: 0.85, lane: 'propose_only', reviewTax: 0.5 },
+      decisionStatus: 'scored',
+      decisionError: nonRaptAdcErr,
+      createdAt: new Date().toISOString(),
+    },
+  );
+  writeState(st, paths.statePath);
+
+  const srv = createSpeculativeServer({
+    statePath: paths.statePath,
+    userConfigPath: paths.userConfigPath,
+    ambient: false,
+    reconcileOnStartup: false,
+    env: {},
+    resolveAdcTokenImpl: async () => ({
+      ok: true,
+      accessToken: 'ya29.ValidAfterHoldCollision',
+      source: 'adc-authorized-user',
+    }),
+  });
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.server.address().port}`;
+  try {
+    // 1. Initial GET /api/state hides historical queued auth_error
+    const beforeState = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
+    assert.equal(beforeState.decisionsNeedsReauth, false);
+
+    // 2. POST /api/monitor/hold-collision moves queued -> proposed and clears stale auth_error without resurrecting reauth
+    const holdRes = await fetch(`${baseUrl}/api/monitor/hold-collision`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({
+        proposalId: 'spec_hold_collision_auth',
+        collisionId: 'col-1',
+        reason: 'Live file overlap with active stream',
+      }),
+    });
+    assert.equal(holdRes.status, 200);
+    const holdBody = await holdRes.json();
+    assert.equal(holdBody.ok, true);
+    assert.equal(holdBody.proposal.status, 'proposed');
+    assert.equal(holdBody.proposal.decisionStatus, 'unscored');
+    assert.equal(holdBody.proposal.decisionError, '');
+    assert.equal(holdBody.view.decisionsNeedsReauth, false);
+
+    // 3. POST /api/auth/refresh { verify: true } clears non-rapt ADC decisionError on already-decided proposals
+    const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-speculative-csrf': srv.csrfToken,
+      },
+      body: JSON.stringify({ verify: true }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshBody = await refreshRes.json();
+    assert.equal(refreshBody.ok, true);
+    assert.equal(refreshBody.verified, true);
+    const decidedAfter = readState(paths.statePath).proposals.find((p) => p.id === 'spec_decided_nonrapt_adc');
+    assert.equal(decidedAfter?.decisionStatus, 'scored');
+    assert.equal(decidedAfter?.decisionError, '');
+  } finally {
+    clearKeychainCache();
+    clearAdcTokenCache();
+    await srv.close();
+    fs.rmSync(paths.dir, { recursive: true, force: true });
+  }
+});

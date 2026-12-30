@@ -931,3 +931,68 @@ test('chat card renders prominent cross-tab auth-expired banner, error dot, and 
     'Auth alert banner must appear above the tab bar so it stays visible across all 6 screens',
   );
 });
+
+test('chat card suppresses stale Vertex ADC auth-expired banners when config.decisions resolves to a non-Vertex source', () => {
+  const staleVertexState = {
+    mode: 'auto-budget',
+    decisionsNeedsReauth: true,
+    lastScanError:
+      'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.',
+    proposals: [
+      {
+        id: 'spec_non_vertex_a',
+        title: 'Pending idea with stale ADC error',
+        repoName: 'turflight',
+        status: 'proposed',
+        ideaSize: 'S',
+        decisionStatus: 'auth_error',
+        decisionError: 'ADC OAuth refresh failed: reauth related error (invalid_rapt).',
+      },
+    ],
+  };
+
+  // 1. Keychain auth (useVertex: false + readKeychainImpl returns API key)
+  const keychainSummary = buildMissionControlChatSummary({
+    view: 'overview',
+    state: staleVertexState,
+    config: { decisions: { useVertex: false, vertexProject: '' } },
+    env: {},
+    readKeychainImpl: () => 'AIzaSyMockedKeychainKey',
+  });
+  assert.equal(keychainSummary.authAlert.needsReauth, false);
+  assert.equal(keychainSummary.needsYou.some((x) => /Vertex AI auth|ADC/i.test(x)), false);
+  assert.equal(keychainSummary.suggestedActions.some((a) => a.id === 'rescore_after_reauth'), false);
+  const keychainHtml = renderChatCardHtml(keychainSummary);
+  assert.equal(keychainHtml.includes('card-auth-alert'), false);
+
+  // 2. Environment GEMINI_API_KEY auth (useVertex: false + env.GEMINI_API_KEY)
+  const envSummary = buildMissionControlChatSummary({
+    view: 'overview',
+    state: staleVertexState,
+    config: { decisions: { useVertex: false, vertexProject: '' } },
+    env: { GEMINI_API_KEY: 'AIzaSyEnvApiKey' },
+  });
+  assert.equal(envSummary.authAlert.needsReauth, false);
+  const envHtml = renderChatCardHtml(envSummary);
+  assert.equal(envHtml.includes('card-auth-alert'), false);
+
+  // 3. Unconfigured non-Vertex config (source: 'none') also suppresses Vertex ADC alert
+  const unconfiguredSummary = buildMissionControlChatSummary({
+    view: 'overview',
+    state: staleVertexState,
+    config: { decisions: { useVertex: false, vertexProject: '', useKeychain: false } },
+    env: {},
+  });
+  assert.equal(unconfiguredSummary.authAlert.needsReauth, false);
+  assert.equal(renderChatCardHtml(unconfiguredSummary).includes('card-auth-alert'), false);
+
+  // 4. Active Vertex config still surfaces the Vertex ADC alert banner
+  const vertexSummary = buildMissionControlChatSummary({
+    view: 'overview',
+    state: staleVertexState,
+    config: { decisions: { useVertex: true, vertexProject: 'active-vertex-proj', vertexLocation: 'global' } },
+    env: {},
+  });
+  assert.equal(vertexSummary.authAlert.needsReauth, true);
+  assert.ok(renderChatCardHtml(vertexSummary).includes('id="card-auth-alert"'));
+});

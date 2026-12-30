@@ -18496,7 +18496,7 @@
           if (res.view) renderView(res.view);
           if (res.verified) {
             const hasUnscored = (res.view?.activeProposals || []).some(
-              (p) => !p.decision && p.decisionStatus !== 'api_error',
+              (p) => p && p.status === 'proposed' && !p.decision && p.decisionStatus !== 'api_error',
             );
             showFeedback(
               hasUnscored

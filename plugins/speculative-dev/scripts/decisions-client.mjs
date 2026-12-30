@@ -380,7 +380,7 @@ function base64UrlEncode(input) {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-function resolveDefaultAdcFilePath(env = process.env, platform = process.platform) {
+export function resolveDefaultAdcFilePath(env = process.env, platform = process.platform) {
   const explicit = trimNonEmpty(env?.GOOGLE_APPLICATION_CREDENTIALS);
   if (explicit) return explicit;
   if (platform === 'win32') {

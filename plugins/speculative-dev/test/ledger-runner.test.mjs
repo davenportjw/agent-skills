@@ -14,14 +14,18 @@ import {
   buildTournamentMatrices,
   buildViewPayload,
   clearProposalsInState,
+  clearStaleProposalAuthError,
+  dropAutoQueuedBuildsForTokenLimit,
   emptyState,
   evaluateBacklogGraph,
   expireStaleProposals,
+  holdAutoQueuedBuildsForThread,
   loadConfig,
   markProposalsStale,
   readState,
   recordSessionObservation,
   resolveProposalProvenance,
+  restoreDiscardBlockItemInState,
   restoreStaleProposal,
   saveUserConfig,
   upsertProposals,
@@ -50,6 +54,7 @@ import {
   registerBacklogRepo,
   removeBacklogItem,
   restoreProposal,
+  runBacklogIdeationSweep,
   runSpeculativeScan,
   setSpeculativeMode,
   syncRepoBacklog,
@@ -3556,4 +3561,750 @@ test('resolveProposalProvenance prefers untruncated label from sessionIndex over
   );
   assert.equal(provenance.sessions.length, 1);
   assert.equal(provenance.sessions[0].label, fullLabel);
+});
+
+test('buildViewPayload ignores historical auth_error on queued, building, ready_branch, and already-decided proposals', () => {
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig(
+      { decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' } },
+      cfg.userConfigPath,
+    );
+    const config = loadConfig(cfg);
+    const raptErr = 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+    const state = {
+      ...emptyState(),
+      decisionsNeedsReauth: false,
+      lastScanStatus: 'ok',
+      lastScanError: '',
+      proposals: [
+        {
+          id: 'spec_q_auth',
+          fingerprint: 'fp_q_auth',
+          title: 'Queued proposal with stale auth_error',
+          repoPath: '/tmp/demo',
+          repoName: 'demo',
+          status: 'queued',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+        },
+        {
+          id: 'spec_b_auth',
+          fingerprint: 'fp_b_auth',
+          title: 'Building proposal with stale auth_error',
+          repoPath: '/tmp/demo',
+          repoName: 'demo',
+          status: 'building',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+        },
+        {
+          id: 'spec_r_auth',
+          fingerprint: 'fp_r_auth',
+          title: 'Ready branch proposal with stale auth_error',
+          repoPath: '/tmp/demo',
+          repoName: 'demo',
+          status: 'ready_branch',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+        },
+        {
+          id: 'spec_p_decided',
+          fingerprint: 'fp_p_decided',
+          title: 'Proposed proposal that already has a decision',
+          repoPath: '/tmp/demo',
+          repoName: 'demo',
+          status: 'proposed',
+          decision: { pAdopt: 0.85, lane: 'propose_only', reviewTax: 0.4 },
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+        },
+      ],
+    };
+
+    const view = buildViewPayload(state, config, {});
+    assert.equal(view.decisionsNeedsReauth, false);
+    assert.equal(view.decisionsReauthError, undefined);
+
+    // An unscored `proposed` proposal with auth_error MUST still surface decisionsNeedsReauth
+    state.proposals.push({
+      id: 'spec_p_unscored_auth',
+      fingerprint: 'fp_p_unscored_auth',
+      title: 'Unscored proposed item hit invalid_rapt',
+      repoPath: '/tmp/demo',
+      repoName: 'demo',
+      status: 'proposed',
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+    });
+    const viewWithProposedAuthErr = buildViewPayload(state, config, {});
+    assert.equal(viewWithProposedAuthErr.decisionsNeedsReauth, true);
+    assert.equal(viewWithProposedAuthErr.decisionsReauthKind, 'expired_session');
+  } finally {
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('upsertProposals clears stale decisionError when gate.action === "drop" transitions scored proposals', () => {
+  const repoPath = '/tmp/demo-repo';
+  const now = new Date('2026-12-20T12:00:00Z');
+  const candGrace = makeCandidate({ repoPath, title: 'Restored proposal within grace period' });
+  const candStale = makeCandidate({ repoPath, title: 'Normal proposal transitioning to stale' });
+  const raptErr = 'ADC OAuth refresh failed: reauth related error (invalid_rapt).';
+
+  const initialState = {
+    ...emptyState(),
+    proposals: [
+      {
+        ...candGrace,
+        id: 'spec_drop_grace',
+        status: 'proposed',
+        restoredAt: new Date(now.getTime() - 3600_000).toISOString(),
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+      },
+      {
+        ...candStale,
+        id: 'spec_drop_stale',
+        status: 'proposed',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+      },
+    ],
+  };
+
+  const next = upsertProposals(
+    initialState,
+    [
+      {
+        ...candGrace,
+        decision: { pAdopt: 0.25, lane: 'skip', reviewTax: 1.2 },
+        decisionStatus: 'scored',
+        gate: { action: 'drop', reason: 'Below threshold' },
+      },
+      {
+        ...candStale,
+        decision: { pAdopt: 0.2, lane: 'skip', reviewTax: 1.3 },
+        decisionStatus: 'scored',
+        gate: { action: 'drop', reason: 'Below threshold' },
+      },
+    ],
+    { now },
+  );
+
+  const pGrace = next.proposals.find((p) => p.id === 'spec_drop_grace');
+  const pStale = next.proposals.find((p) => p.id === 'spec_drop_stale');
+  assert.equal(pGrace.status, 'proposed');
+  assert.equal(pGrace.decisionStatus, 'scored');
+  assert.equal(pGrace.decisionError, '');
+  assert.equal(pStale.status, 'stale');
+  assert.equal(pStale.decisionStatus, 'scored');
+  assert.equal(pStale.decisionError, '');
+});
+
+test('runSpeculativeScan auto-clears decisionsNeedsReauth and stale auth_error proposals on ADC recovery when scoredCount > 0 and scoredCount === 0', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig(
+      {
+        decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' },
+        budget: { dailyDecisionCalls: 20 },
+      },
+      cfg.userConfigPath,
+    );
+
+    const raptErr = 'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+    let adcCalls = 0;
+    let apiCalls = 0;
+
+    const resolveAdcTokenImpl = async () => {
+      adcCalls += 1;
+      return { ok: true, accessToken: 'ya29.RecoveredToken', source: 'adc-authorized-user' };
+    };
+    const decisionsFetch = async () => {
+      apiCalls += 1;
+      const body = {
+        model: 'gemini-decision-2',
+        answers: {
+          worth_speculating: { type: 'noul', noul: 0.85, confidence: 0.85 },
+          execution_lane: {
+            type: 'choice',
+            choice: 'propose_only',
+            confidence: 0.8,
+            probabilities: { auto_build: 0.2, propose_only: 0.75, skip: 0.05 },
+          },
+          review_tax: { type: 'score', score: 0.7, confidence: 0.8 },
+        },
+        usage: { total_input_tokens: 100, total_output_tokens: 0 },
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+
+    // Part A: scoredCount > 0 leaves an older unharvested proposed auth_error item + queued auth_error item behind
+    const seededA = readState(cfg.statePath);
+    seededA.decisionsNeedsReauth = true;
+    seededA.lastScanStatus = 'error';
+    seededA.lastScanError = raptErr;
+    seededA.proposals.push(
+      {
+        id: 'spec_unharvested_old',
+        fingerprint: 'fp_unharvested_old',
+        title: 'Older unharvested proposed item',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+      },
+      {
+        id: 'spec_queued_old',
+        fingerprint: 'fp_queued_old',
+        title: 'Queued item with stale auth_error',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'queued',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+      },
+      {
+        id: 'spec_decided_stale_err',
+        fingerprint: 'fp_decided_stale_err',
+        title: 'Already scored item carrying stale rapt error',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'proposed',
+        decision: { pAdopt: 0.8, lane: 'propose_only', reviewTax: 0.5 },
+        decisionStatus: 'scored',
+        decisionError: raptErr,
+      },
+    );
+    writeState(seededA, cfg.statePath);
+
+    const freshCand = makeCandidate({ title: 'Fresh candidate scored after recovery', repoPath: repo, repoName: path.basename(repo) });
+    const resA = await runSpeculativeScan({
+      ...cfg,
+      candidates: [freshCand],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(resA.scoredCount, 1);
+    assert.equal(resA.state.decisionsNeedsReauth, false);
+    assert.equal(resA.view.decisionsNeedsReauth, false);
+    assert.equal(resA.state.lastScanError, '');
+    assert.equal(resA.state.proposals.find((p) => p.id === 'spec_unharvested_old')?.decisionStatus, 'unscored');
+    assert.equal(resA.state.proposals.find((p) => p.id === 'spec_unharvested_old')?.decisionError, '');
+    assert.equal(resA.state.proposals.find((p) => p.id === 'spec_queued_old')?.decisionStatus, 'unscored');
+    assert.equal(resA.state.proposals.find((p) => p.id === 'spec_queued_old')?.decisionError, '');
+    assert.equal(resA.state.proposals.find((p) => p.id === 'spec_decided_stale_err')?.decisionError, '');
+
+    // Part B1: scoredCount === 0 with empty candidates runs one cheap local ADC check (zero Decisions API calls)
+    const seededB1 = readState(cfg.statePath);
+    seededB1.decisionsNeedsReauth = true;
+    seededB1.lastScanStatus = 'error';
+    seededB1.lastScanError = raptErr;
+    seededB1.proposals = seededB1.proposals.map((p) =>
+      p.id === 'spec_unharvested_old' || p.id === 'spec_queued_old'
+        ? { ...p, decisionStatus: 'auth_error', decisionError: raptErr }
+        : p,
+    );
+    writeState(seededB1, cfg.statePath);
+
+    adcCalls = 0;
+    const apiBeforeB1 = apiCalls;
+    const resB1 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(resB1.scoredCount, 0);
+    assert.equal(adcCalls, 1);
+    assert.equal(apiCalls, apiBeforeB1, 'Zero-candidate ADC recovery check must make zero Decisions API calls');
+    assert.equal(resB1.state.decisionsNeedsReauth, false);
+    assert.equal(resB1.view.decisionsNeedsReauth, false);
+    assert.equal(resB1.state.lastScanStatus, 'ok');
+    assert.equal(resB1.state.lastScanError, '');
+    assert.equal(resB1.state.proposals.find((p) => p.id === 'spec_unharvested_old')?.decisionStatus, 'unscored');
+    assert.equal(resB1.state.proposals.find((p) => p.id === 'spec_queued_old')?.decisionStatus, 'unscored');
+
+    // Part B2: scoredCount === 0 with reused score candidate also clears decisionsNeedsReauth and stale auth_error
+    const seededB2 = readState(cfg.statePath);
+    seededB2.decisionsNeedsReauth = true;
+    seededB2.lastScanError = raptErr;
+    seededB2.proposals = seededB2.proposals.map((p) =>
+      p.id === 'spec_queued_old'
+        ? { ...p, decisionStatus: 'auth_error', decisionError: raptErr }
+        : p,
+    );
+    writeState(seededB2, cfg.statePath);
+
+    adcCalls = 0;
+    const apiBeforeB2 = apiCalls;
+    const resB2 = await runSpeculativeScan({
+      ...cfg,
+      candidates: [freshCand],
+      reuseExistingScores: true,
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: decisionsFetch,
+    });
+    assert.equal(resB2.scoredCount, 0);
+    assert.equal(resB2.reusedScoreCount, 1);
+    assert.equal(adcCalls, 1);
+    assert.equal(apiCalls, apiBeforeB2, 'Reused-only scan ADC recovery check must make zero Decisions API calls');
+    assert.equal(resB2.state.decisionsNeedsReauth, false);
+    assert.equal(resB2.view.decisionsNeedsReauth, false);
+    assert.equal(resB2.state.proposals.find((p) => p.id === 'spec_queued_old')?.decisionStatus, 'unscored');
+
+    // Part C: HTTP 403 auth_error from the current scan must NOT be wiped by local ADC recovery check
+    const seededC = readState(cfg.statePath);
+    seededC.decisionsNeedsReauth = true;
+    writeState(seededC, cfg.statePath);
+    const forbiddenCand = makeCandidate({ title: 'Forbidden 403 candidate', repoPath: repo, repoName: path.basename(repo) });
+    const resC = await runSpeculativeScan({
+      ...cfg,
+      candidates: [forbiddenCand],
+      env: {},
+      resolveAdcTokenImpl,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 403,
+        text: async () => JSON.stringify({ error: { message: 'Permission denied on Vertex project' } }),
+      }),
+    });
+    const forbiddenProp = resC.state.proposals.find((p) => p.fingerprint === forbiddenCand.fingerprint);
+    assert.equal(forbiddenProp?.decisionStatus, 'auth_error');
+    assert.match(forbiddenProp?.decisionError || '', /403|Permission denied/i);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('transitioning historical auth_error proposals back to proposed clears decisionError and never resurrects decisionsNeedsReauth', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig(
+      { decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' } },
+      cfg.userConfigPath,
+    );
+    const config = loadConfig(cfg);
+    const now = new Date('2026-12-20T15:00:00Z');
+    const raptErr =
+      'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+    const convId = 'conv-reauth-hold-11112222';
+    const baseProposal = (id, overrides = {}) => ({
+      id,
+      fingerprint: `fp_${id}`,
+      title: `Proposal ${id}`,
+      repoPath: repo,
+      repoName: path.basename(repo),
+      decision: null,
+      decisionStatus: 'auth_error',
+      decisionError: raptErr,
+      createdAt: '2026-12-19T10:00:00Z',
+      updatedAt: '2026-12-19T10:00:00Z',
+      ...overrides,
+    });
+
+    // Pure helper sanity check (already-decided proposal keeps decision, clears ADC decisionError)
+    const decidedCleaned = clearStaleProposalAuthError({
+      id: 'spec_decided',
+      decision: { pAdopt: 0.88, lane: 'propose_only', reviewTax: 0.4 },
+      decisionStatus: 'scored',
+      decisionError: raptErr,
+    });
+    assert.deepEqual(decidedCleaned.decision, { pAdopt: 0.88, lane: 'propose_only', reviewTax: 0.4 });
+    assert.equal(decidedCleaned.decisionError, '');
+
+    // 1. holdAutoQueuedBuildsForThread
+    const heldInput = {
+      ...emptyState(),
+      decisionsNeedsReauth: false,
+      proposals: [
+        baseProposal('spec_hold_thread', {
+          status: 'queued',
+          conversationId: convId,
+          queue: { priority: 'auto', order: 1, queuedAt: '2026-12-20T14:00:00Z' },
+        }),
+      ],
+    };
+    const heldRes = holdAutoQueuedBuildsForThread(heldInput, convId, 'Thread continued', now);
+    assert.deepEqual(heldRes.heldIds, ['spec_hold_thread']);
+    assert.equal(heldRes.state.proposals[0].status, 'proposed');
+    assert.equal(heldRes.state.proposals[0].decisionStatus, 'unscored');
+    assert.equal(heldRes.state.proposals[0].decisionError, '');
+    assert.equal(buildViewPayload(heldRes.state, config, {}).decisionsNeedsReauth, false);
+
+    // 2. dropAutoQueuedBuildsForTokenLimit
+    const droppedInput = {
+      ...emptyState(),
+      decisionsNeedsReauth: false,
+      proposals: [
+        baseProposal('spec_drop_limit', {
+          status: 'queued',
+          queue: { priority: 'auto', order: 1, queuedAt: '2026-12-20T14:00:00Z' },
+        }),
+      ],
+    };
+    const droppedRes = dropAutoQueuedBuildsForTokenLimit(droppedInput, 'Daily token cap reached', now);
+    assert.equal(droppedRes.droppedCount, 1);
+    assert.equal(droppedRes.state.proposals[0].status, 'proposed');
+    assert.equal(droppedRes.state.proposals[0].decisionStatus, 'unscored');
+    assert.equal(droppedRes.state.proposals[0].decisionError, '');
+    assert.equal(buildViewPayload(droppedRes.state, config, {}).decisionsNeedsReauth, false);
+
+    // 3. restoreStaleProposal
+    const staleInput = {
+      ...emptyState(),
+      decisionsNeedsReauth: false,
+      proposals: [
+        baseProposal('spec_restore_stale', {
+          status: 'stale',
+          staleReason: 'Below threshold',
+          staleAt: '2026-12-19T12:00:00Z',
+        }),
+      ],
+    };
+    const staleRes = restoreStaleProposal(staleInput, 'spec_restore_stale', { now });
+    assert.equal(staleRes.code, 'OK');
+    assert.equal(staleRes.proposal.status, 'proposed');
+    assert.equal(staleRes.proposal.decisionStatus, 'unscored');
+    assert.equal(staleRes.proposal.decisionError, '');
+    assert.equal(buildViewPayload(staleRes.state, config, {}).decisionsNeedsReauth, false);
+
+    // 4. restoreDiscardBlockItemInState
+    const discardInput = {
+      ...emptyState(),
+      decisionsNeedsReauth: false,
+      proposals: [
+        baseProposal('spec_restore_discard', {
+          status: 'discarded',
+          discardedBy: 'validity_scan',
+          discardBlockId: 'blk_auth_1',
+          resolvedAt: '2026-12-19T14:00:00Z',
+        }),
+      ],
+      discardBlocks: [
+        {
+          id: 'blk_auth_1',
+          createdAt: '2026-12-19T14:00:00Z',
+          items: [
+            {
+              itemId: 'spec_restore_discard',
+              kind: 'proposal',
+              title: 'Proposal spec_restore_discard',
+              repoPath: repo,
+              repoName: path.basename(repo),
+              category: 'obsolete_direction',
+              reason: 'Validity scan discard',
+              countedAsNegativeDiscard: false,
+            },
+          ],
+        },
+      ],
+    };
+    const discardRes = restoreDiscardBlockItemInState(
+      discardInput,
+      'blk_auth_1',
+      'spec_restore_discard',
+      { now },
+    );
+    assert.equal(discardRes.code, 'OK');
+    assert.equal(discardRes.restoredProposal.status, 'proposed');
+    assert.equal(discardRes.restoredProposal.decisionStatus, 'unscored');
+    assert.equal(discardRes.restoredProposal.decisionError, '');
+    assert.equal(buildViewPayload(discardRes.state, config, {}).decisionsNeedsReauth, false);
+
+    // 5. unqueueSpeculativeBuild
+    const unqueueState = readState(cfg.statePath, now);
+    unqueueState.decisionsNeedsReauth = false;
+    unqueueState.proposals = [
+      baseProposal('spec_unqueue_auth', {
+        status: 'queued',
+        queue: { priority: 'manual', order: 1, queuedAt: '2026-12-20T14:00:00Z' },
+      }),
+    ];
+    writeState(unqueueState, cfg.statePath);
+    const unqueueRes = unqueueSpeculativeBuild('spec_unqueue_auth', { ...cfg, env: {}, now });
+    assert.equal(unqueueRes.ok, true);
+    assert.equal(unqueueRes.proposal.status, 'proposed');
+    assert.equal(unqueueRes.proposal.decisionStatus, 'unscored');
+    assert.equal(unqueueRes.proposal.decisionError, '');
+    assert.equal(unqueueRes.view.decisionsNeedsReauth, false);
+
+    // 6. drainBuildQueue active-thread hold
+    const drainState = readState(cfg.statePath, now);
+    drainState.decisionsNeedsReauth = false;
+    drainState.sessions = [
+      {
+        conversationId: convId,
+        status: 'active',
+        workspaceRoot: repo,
+        observedAt: now.toISOString(),
+        lastActivityAt: now.toISOString(),
+        turnSeq: 2,
+      },
+    ];
+    drainState.proposals = [
+      baseProposal('spec_drain_hold_auth', {
+        status: 'queued',
+        conversationId: convId,
+        queue: { priority: 'auto', order: 1, queuedAt: '2026-12-20T14:00:00Z' },
+      }),
+    ];
+    writeState(drainState, cfg.statePath);
+    const drainRes = await drainBuildQueue({ ...cfg, env: {}, now, scanBrain: false });
+    assert.equal(drainRes.ok, true);
+    const drainedProp = drainRes.state.proposals.find((p) => p.id === 'spec_drain_hold_auth');
+    assert.equal(drainedProp?.status, 'proposed');
+    assert.equal(drainedProp?.decisionStatus, 'unscored');
+    assert.equal(drainedProp?.decisionError, '');
+    assert.equal(drainRes.view.decisionsNeedsReauth, false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('switching away from Vertex ADC to an API key clears stale ADC lastScanError and decisionsNeedsReauth in buildViewPayload and runSpeculativeScan', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig({ decisions: { useVertex: false } }, cfg.userConfigPath);
+    const config = loadConfig(cfg);
+    const env = { GEMINI_API_KEY: 'AIzaTestKeyForNonVertexAuth' };
+    const raptErr =
+      'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+
+    const state = {
+      ...emptyState(),
+      decisionsNeedsReauth: true,
+      lastScanStatus: 'error',
+      lastScanError: raptErr,
+      proposals: [
+        {
+          id: 'spec_adc_stale_p',
+          fingerprint: 'fp_adc_stale_p',
+          title: 'Stale ADC proposal',
+          repoPath: repo,
+          repoName: path.basename(repo),
+          status: 'stale',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+        },
+        {
+          id: 'spec_adc_proposed_p',
+          fingerprint: 'fp_adc_proposed_p',
+          title: 'Proposed ADC proposal',
+          repoPath: repo,
+          repoName: path.basename(repo),
+          status: 'proposed',
+          decision: null,
+          decisionStatus: 'auth_error',
+          decisionError: raptErr,
+        },
+      ],
+    };
+
+    const view = buildViewPayload(state, config, env);
+    assert.equal(view.decisionsConfigured, true);
+    assert.equal(view.decisionsAuthSource, 'env');
+    assert.equal(view.decisionsNeedsReauth, false);
+    assert.equal(view.lastScanError, '');
+    assert.equal(view.lastScanStatus, 'ok');
+
+    // Non-ADC scan errors must remain visible when not using Vertex ADC
+    const nonAdcView = buildViewPayload(
+      { ...state, lastScanError: 'HTTP 429 rate limit exceeded', lastScanStatus: 'error' },
+      config,
+      env,
+    );
+    assert.equal(nonAdcView.lastScanError, 'HTTP 429 rate limit exceeded');
+    assert.equal(nonAdcView.lastScanStatus, 'error');
+
+    // runSpeculativeScan with 0 candidates persists the non-Vertex cleanup across proposed + stale
+    writeState(state, cfg.statePath);
+    const scanRes = await runSpeculativeScan({
+      ...cfg,
+      candidates: [],
+      env,
+    });
+    assert.equal(scanRes.state.decisionsNeedsReauth, false);
+    assert.equal(scanRes.state.lastScanError, '');
+    assert.equal(scanRes.state.lastScanStatus, 'ok');
+    assert.equal(
+      scanRes.state.proposals.find((p) => p.id === 'spec_adc_stale_p')?.decisionStatus,
+      'unscored',
+    );
+    assert.equal(
+      scanRes.state.proposals.find((p) => p.id === 'spec_adc_stale_p')?.decisionError,
+      '',
+    );
+    assert.equal(
+      scanRes.state.proposals.find((p) => p.id === 'spec_adc_proposed_p')?.decisionStatus,
+      'unscored',
+    );
+    assert.equal(scanRes.view.decisionsNeedsReauth, false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('runBacklogIdeationSweep sets decisionsNeedsReauth on ADC failure and clears stale ADC state + stale proposals on subsequent scored sweep', async () => {
+  const repo = makeTempGitRepo();
+  const cfg = makeTempConfigPaths();
+  try {
+    saveUserConfig(
+      {
+        decisions: { useVertex: true, vertexProject: 'demo-proj', vertexLocation: 'global' },
+        budget: { dailyDecisionCalls: 20 },
+        backlog: {
+          enabled: true,
+          ideationEnabled: true,
+          ideationReposPerSweep: 1,
+          ideationMaxIdeasPerRepo: 2,
+          registeredRepos: [{ path: repo, name: path.basename(repo) }],
+        },
+        ideator: { enabled: false },
+      },
+      cfg.userConfigPath,
+    );
+
+    const raptErr =
+      'ADC OAuth refresh failed: reauth related error (invalid_rapt). Run "gcloud auth application-default login" to re-authenticate.';
+
+    // Seed two unblocked tracked backlog items plus an existing stale proposal carrying auth_error
+    const initial = readState(cfg.statePath);
+    initial.lastScanStatus = 'error';
+    initial.lastScanError = raptErr;
+    initial.backlog = {
+      repos: {
+        [repo]: {
+          repoPath: repo,
+          repoName: path.basename(repo),
+          items: [
+            {
+              id: 'bl_item_1',
+              key: 'BL-1',
+              title: 'Add retry jitter guard to backlog sync worker',
+              summary: 'Avoid thundering herd retries on transient failures',
+              status: 'todo',
+              dependsOn: [],
+              files: ['index.mjs'],
+            },
+            {
+              id: 'bl_item_2',
+              key: 'BL-2',
+              title: 'Emit structured latency metrics on queue drain completion',
+              summary: 'Record drain timing counters for monitoring',
+              status: 'todo',
+              dependsOn: [],
+              files: ['index.mjs'],
+            },
+          ],
+        },
+      },
+    };
+    initial.proposals = [
+      {
+        id: 'spec_stale_adc_backlog',
+        fingerprint: 'fp_stale_adc_backlog',
+        title: 'Stale proposal from earlier ADC outage',
+        repoPath: repo,
+        repoName: path.basename(repo),
+        status: 'stale',
+        staleAt: '2026-12-19T10:00:00Z',
+        decision: null,
+        decisionStatus: 'auth_error',
+        decisionError: raptErr,
+      },
+    ];
+    writeState(initial, cfg.statePath);
+
+    // Step 1: Sweep fails with ADC invalid_rapt -> sets decisionsNeedsReauth: true
+    const failRes = await runBacklogIdeationSweep({
+      ...cfg,
+      force: true,
+      ideator: false,
+      maxIdeasPerRepo: 1,
+      env: {},
+      now: new Date('2026-12-20T16:00:00Z'),
+      resolveAdcTokenImpl: async () => ({
+        ok: false,
+        needsReauth: true,
+        error: raptErr,
+      }),
+    });
+    assert.equal(failRes.scoredCount, 0);
+    assert.equal(failRes.state.decisionsNeedsReauth, true);
+    assert.equal(failRes.view.decisionsNeedsReauth, true);
+
+    // Step 2: Subsequent sweep succeeds (scoredCount > 0 && !detectedNeedsReauth) ->
+    // clears decisionsNeedsReauth, stale ADC lastScanError, and stale/proposed auth_error proposals
+    const okBody = {
+      model: 'gemini-decision-2',
+      answers: {
+        worth_speculating: { type: 'noul', noul: 0.86, confidence: 0.86 },
+        execution_lane: {
+          type: 'choice',
+          choice: 'propose_only',
+          confidence: 0.8,
+          probabilities: { auto_build: 0.15, propose_only: 0.8, skip: 0.05 },
+        },
+        review_tax: { type: 'score', score: 0.6, confidence: 0.8 },
+      },
+      usage: { total_input_tokens: 110, total_output_tokens: 0 },
+    };
+    const okRes = await runBacklogIdeationSweep({
+      ...cfg,
+      force: true,
+      ideator: false,
+      maxIdeasPerRepo: 2,
+      env: {},
+      now: new Date('2026-12-20T16:15:00Z'),
+      resolveAdcTokenImpl: async () => ({
+        ok: true,
+        accessToken: 'ya29.RecoveredBacklogToken',
+        source: 'adc-authorized-user',
+      }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(okBody),
+        json: async () => okBody,
+      }),
+    });
+    assert.ok(okRes.scoredCount >= 1, 'Expected at least 1 newly scored backlog proposal');
+    assert.equal(okRes.state.decisionsNeedsReauth, false);
+    assert.equal(okRes.state.lastScanError, '');
+    assert.equal(okRes.state.lastScanStatus, 'ok');
+    assert.equal(okRes.view.decisionsNeedsReauth, false);
+    assert.equal(okRes.view.lastScanError, '');
+
+    const cleanedStale = okRes.state.proposals.find((p) => p.id === 'spec_stale_adc_backlog');
+    assert.equal(cleanedStale?.decisionStatus, 'unscored');
+    assert.equal(cleanedStale?.decisionError, '');
+
+    // Every remaining non-terminal proposal from Step 1 that had auth_error is also cleaned
+    const leftoverAuthErrors = okRes.state.proposals.filter((p) => p.decisionStatus === 'auth_error');
+    assert.equal(leftoverAuthErrors.length, 0);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cfg.dir, { recursive: true, force: true });
+  }
 });

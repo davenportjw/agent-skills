@@ -22,7 +22,12 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { isAdcReauthError, normalizeAutoshipConfig, normalizeIdeaSize } from './decisions-client.mjs';
+import {
+  isAdcReauthError,
+  normalizeAutoshipConfig,
+  normalizeIdeaSize,
+  resolveDecisionsAuth,
+} from './decisions-client.mjs';
 import { normalizeExecutorConfig } from './fleet-executor.mjs';
 import { getBudgetSnapshot } from './ledger.mjs';
 
@@ -323,6 +328,11 @@ export function buildMissionControlChatSummary({
   scheduler = null,
   workGraph = null,
   repo = '',
+  env = process.env,
+  authSource = '',
+  readKeychainImpl,
+  execFileSyncImpl,
+  platform,
 } = {}) {
   const activeView = normalizeChatView(view);
   const repoFilter = String(repo || '').trim();
@@ -410,19 +420,39 @@ export function buildMissionControlChatSummary({
       : [];
   const tasteRules = Array.isArray(state.tasteMemory?.rules) ? state.tasteMemory.rules : [];
 
+  const hasDecisionsConfig = Boolean(
+    config?.decisions && typeof config.decisions === 'object' && Object.keys(config.decisions).length > 0,
+  );
+  const resolvedAuthSource = authSource
+    ? String(authSource)
+    : hasDecisionsConfig
+      ? resolveDecisionsAuth(config.decisions, env, {
+          ...(typeof readKeychainImpl === 'function' ? { readKeychainImpl } : {}),
+          ...(typeof execFileSyncImpl === 'function' ? { execFileSyncImpl } : {}),
+          ...(typeof platform === 'string' ? { platform } : {}),
+        }).source
+      : '';
+  const vertexAuthActive = !resolvedAuthSource || resolvedAuthSource === 'vertex-adc';
   const allProposalsUnfiltered = Array.isArray(state.proposals) ? state.proposals : [];
   const unscoredProposedAll = allProposalsUnfiltered.filter(
     (p) => p && p.status === 'proposed' && !p.decision,
   ).length;
   const adcAuthErrProp = allProposalsUnfiltered.find(
-    (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error' && isAdcReauthError(p.decisionError),
+    (p) =>
+      p &&
+      p.status === 'proposed' &&
+      !p.decision &&
+      p.decisionStatus === 'auth_error' &&
+      isAdcReauthError(p.decisionError),
   );
-  const reauthErrText = isAdcReauthError(state.lastScanError)
-    ? String(state.lastScanError)
-    : state.decisionsNeedsReauth && state.lastScanError
+  const reauthErrText = vertexAuthActive
+    ? isAdcReauthError(state.lastScanError)
       ? String(state.lastScanError)
-      : String(adcAuthErrProp?.decisionError || '');
-  const needsReauth = Boolean(state.decisionsNeedsReauth || reauthErrText);
+      : state.decisionsNeedsReauth && state.lastScanError
+        ? String(state.lastScanError)
+        : String(adcAuthErrProp?.decisionError || '')
+    : '';
+  const needsReauth = vertexAuthActive && Boolean(state.decisionsNeedsReauth || reauthErrText);
   const authAlert = {
     needsReauth,
     kind: needsReauth ? (/not found/i.test(reauthErrText) ? 'missing_adc' : 'expired_session') : '',

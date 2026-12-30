@@ -581,7 +581,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
       Boolean(state.decisionsNeedsReauth) ||
       Boolean(state.lastScanError) ||
       state.proposals.some(
-        (p) => p && p.status === 'proposed' && p.decisionStatus === 'auth_error',
+        (p) => p && p.status === 'proposed' && !p.decision && p.decisionStatus === 'auth_error',
       );
     if (!state.onboardingNotifiedAt || hasPotentialReauthSignal) {
       const { resolveDecisionsAuth, isAdcReauthError } = await loadDecisionsClient();
@@ -600,6 +600,7 @@ export async function handleHookEvent(eventArg = '', rawStdin = '', options = {}
           (p) =>
             p &&
             p.status === 'proposed' &&
+            !p.decision &&
             p.decisionStatus === 'auth_error' &&
             isAdcReauthError(p.decisionError),
         );
